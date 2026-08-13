@@ -5,7 +5,7 @@ const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Record {
+enum FixtureRecord {
     TerminalBytes(Vec<u8>),
 }
 
@@ -19,8 +19,8 @@ enum ProtocolError {
     TrailingBytes { bytes: usize },
 }
 
-fn encode_record(record: &Record) -> Result<Vec<u8>, ProtocolError> {
-    let Record::TerminalBytes(payload) = record;
+fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
+    let FixtureRecord::TerminalBytes(payload) = record;
     let declared_len = payload.len();
     if declared_len > MAX_RECORD_BYTES {
         return Err(ProtocolError::RecordTooLarge {
@@ -37,7 +37,7 @@ fn encode_record(record: &Record) -> Result<Vec<u8>, ProtocolError> {
     Ok(encoded)
 }
 
-fn decode_record(encoded: &[u8]) -> Result<Record, ProtocolError> {
+fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
     if encoded.len() < HEADER_BYTES {
         return Err(ProtocolError::Truncated);
     }
@@ -66,7 +66,7 @@ fn decode_record(encoded: &[u8]) -> Result<Record, ProtocolError> {
             bytes: encoded.len() - HEADER_BYTES - payload_len,
         });
     }
-    Ok(Record::TerminalBytes(
+    Ok(FixtureRecord::TerminalBytes(
         encoded[HEADER_BYTES..HEADER_BYTES + payload_len].to_vec(),
     ))
 }
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn binary_protocol_round_trips_opaque_terminal_bytes() {
-        let record = Record::TerminalBytes(vec![0, 255]);
+        let record = FixtureRecord::TerminalBytes(vec![0, 255]);
         let encoded = encode_record(&record).expect("bounded record encodes");
 
         assert_eq!(
@@ -88,6 +88,28 @@ mod tests {
 
         let truncated = [b"MSF1".as_slice(), &[1, 1, 0, 0, 0, 2], &[0]].concat();
         assert_eq!(decode_record(&truncated), Err(ProtocolError::Truncated));
+    }
+
+    #[test]
+    fn binary_protocol_uses_locked_fixture_record_type() {
+        let encoded = [b"MSF1".as_slice(), &[1, 1, 0, 0, 0, 0]].concat();
+        let decoded = decode_record(&encoded).expect("empty terminal record decodes");
+
+        assert!(std::any::type_name_of_val(&decoded).ends_with("::FixtureRecord"));
+    }
+
+    #[test]
+    fn binary_protocol_round_trips_the_exact_record_size_boundary() {
+        let record = FixtureRecord::TerminalBytes(vec![0xa5; MAX_RECORD_BYTES]);
+        let encoded = encode_record(&record);
+
+        assert_eq!(
+            encoded.as_ref().map(Vec::len),
+            Ok(HEADER_BYTES + MAX_RECORD_BYTES)
+        );
+        let encoded = encoded.expect("the inclusive record-size boundary encodes");
+        assert_eq!(&encoded[..HEADER_BYTES], b"MSF1\x01\x01\x00\x00\x10\x00");
+        assert_eq!(decode_record(&encoded), Ok(record));
     }
 
     #[test]
@@ -123,7 +145,7 @@ mod tests {
             })
         );
         assert_eq!(
-            encode_record(&Record::TerminalBytes(vec![0; MAX_RECORD_BYTES + 1])),
+            encode_record(&FixtureRecord::TerminalBytes(vec![0; MAX_RECORD_BYTES + 1])),
             Err(ProtocolError::RecordTooLarge {
                 bytes: MAX_RECORD_BYTES + 1,
                 limit: MAX_RECORD_BYTES,

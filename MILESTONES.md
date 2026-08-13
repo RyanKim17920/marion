@@ -877,6 +877,11 @@ acceptance evidence, so every marker remains unchanged.
     process, thread, binary target, signal owner, or production dispatch; production remains dark
     and M3 remains `[partial]`.
 
+    **Native signal fixture codec review corrections move no milestone marker.** The private codec
+    now compiles only with its non-default feature, uses the plan-locked `FixtureRecord` name, and
+    proves the inclusive 4096-byte framing boundary. No process, thread, binary target, signal
+    owner, or production dispatch exists; production remains dark and M3 remains `[partial]`.
+
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
     pre-create both lifecycle and claimed-connection workers behind abortable gates before the

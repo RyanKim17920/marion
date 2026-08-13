@@ -86,7 +86,7 @@ pub(crate) mod native_launch;
 ))]
 pub(crate) mod native_relay;
 #[cfg(all(
-    any(test, feature = "native-signal-fixture"),
+    feature = "native-signal-fixture",
     target_has_atomic = "32",
     any(
         all(
