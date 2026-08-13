@@ -871,6 +871,12 @@ acceptance evidence, so every marker remains unchanged.
     places both required-feature target declarations in F3 alongside their source paths; this
     documentation-only traceability correction leaves production dark and M3 `[partial]`.
 
+    **Native signal fixture record framing in this commit moves no milestone marker.** A private,
+    feature-gated pure codec now round-trips opaque terminal bytes and rejects invalid magic,
+    version, tag, length, truncation, and trailing data before copying a payload. It creates no
+    process, thread, binary target, signal owner, or production dispatch; production remains dark
+    and M3 remains `[partial]`.
+
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
     pre-create both lifecycle and claimed-connection workers behind abortable gates before the
