@@ -857,6 +857,11 @@ acceptance evidence, so every marker remains unchanged.
     or runtime-test claim; M3 remains `[partial]`. macOS/Linux runtime, INT/HUP/TSTP/CONT, and
     socket/lease/node-survival end-to-end evidence remain outstanding.
 
+    **Synchronous native-relay signal implementation plan approved on 2026-08-13 moves no
+    milestone marker.** The reviewed plan fixes the lifecycle capability, bounded-output,
+    cleanup-order, and sacrificial-process fixture contracts before implementation. Production
+    dispatch remains dark, no runtime behavior is claimed, and M3 remains `[partial]`.
+
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
     pre-create both lifecycle and claimed-connection workers behind abortable gates before the
