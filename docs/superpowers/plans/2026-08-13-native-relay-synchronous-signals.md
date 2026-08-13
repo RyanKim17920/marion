@@ -421,20 +421,13 @@ The attach dossier is therefore two commits: step 3 lands `Attached/open_attache
 - Modify `MILESTONES.md` under the current M3 evidence block
 
 **Interfaces:**
-- Adds Cargo feature `native-signal-fixture = []` outside `default`, plus `[[bin]] name = "marion-native-signal-fixture"`, `path = "src/bin/marion-native-signal-fixture.rs"`, and `required-features = ["native-signal-fixture"]`. Normal `cargo build/test` never compiles or launches the helper.
+- F1 adds the locked direct `libc` dependency and `native-signal-fixture = []` outside `default`, but declares no absent target path. F3 adds the required-feature helper `[[bin]]` and integration `[[test]]` declarations in the same working change that creates both source paths. Normal `cargo build/test` never compiles or launches the helper.
 - Keeps `mod native_signal_fixture` private and exposes only `#[cfg(feature = "native-signal-fixture")] #[doc(hidden)] pub fn __native_signal_fixture_main() -> !`. That entry parses `std::env::args_os()` as `marion-native-signal-fixture protocol-v1 <watchdog|session-supervisor|probe> <scenario>` and delegates; every other arity/value exits 64 before output/thread creation. It exports no fixture type, production facade, relay `run`, token, or signal owner.
 - The binary contains only `fn main() { marion_supervisor::__native_signal_fixture_main() }`.
-- Black-box E2E is exactly this required-feature integration target; Cargo sets `CARGO_BIN_EXE_marion-native-signal-fixture` at compile time. Unit tests never assume that variable exists:
-
-```toml
-[[test]]
-name = "native-signal-e2e"
-path = "tests/native_signal_e2e.rs"
-required-features = ["native-signal-fixture"]
-```
+- Black-box E2E is exactly the required-feature integration target locked in F3; Cargo sets `CARGO_BIN_EXE_marion-native-signal-fixture` at compile time. Unit tests never assume that variable exists.
 - Produces every process-fixture API used later; later tasks may add scenario enum variants and binary record payloads but may not create another subprocess runner or libtest reexec path.
 - Changes test infrastructure only; it does not introduce signal ownership or activate production.
-- This task is deliberately eight commits: F1 dependency/feature/bin manifest, F2 binary entry dispatch, F3 binary protocol, F4 prepared exec, F5 PTY/fd ownership, F6 job-control containment, F7 migrate old probes, F8 private pure adapters. No later commit may be folded into an earlier one.
+- This task is deliberately eight commits: F1 dependency/feature manifest, F2 pure record codec, F3 binary entry/targets/stdout dispatch, F4 prepared exec, F5 PTY/fd ownership, F6 job-control containment, F7 migrate old probes, F8 private pure adapters. No later commit may be folded into an earlier one.
 
 ```rust
 pub(crate) const PTY_MASTER_FD: libc::c_int = 3;          // Watchdog only
@@ -717,21 +710,26 @@ All sources are duplicated with `F_DUPFD_CLOEXEC` above `STABLE_FD_CEILING`. Ses
 
 Watchdog opens the PTY and supervisor-status/exec-error CLOEXEC pipes. It retains the master as the sole reader (normalizing it to `PTY_MASTER_FD` if needed), while `PreparedExec` maps only slave/status-writer/exec-error-writer for SessionSupervisor. SessionSupervisor creates fresh CLOEXEC Probe control and exec-error pipes, retains each read end, and maps the Probe's control writer, exec-error writer, and slave stdin/stdout. Probe explicitly closes inherited `SUPERVISOR_STATUS_FD`; SessionSupervisor never inherits the PTY master. Consequently Probe control EOF is observable as soon as the sole Probe writer exits, Supervisor status EOF is observable as soon as the sole Supervisor writer exits, and no unintended writer can hold either pipe open.
 
-- [ ] **F1: Add direct `libc` and the non-default helper targets before fixture source, then commit.**
+- [ ] **F1: Add direct `libc` and the empty non-default helper feature, then commit.**
 
-Add `libc = "0.2"`, `native-signal-fixture = []` outside the default feature list, the required-feature `[[bin]]` declaration, and the exact `[[test]] name = "native-signal-e2e"` declaration above. Do not create the binary or integration source yet. This is manifest wiring, not production behavior, so it has no artificial RED. Run:
+Add only `libc = "0.2"` and `native-signal-fixture = []` outside the default feature list. Do not declare either helper target and do not create the binary or integration source yet: Cargo must never observe a manifest target whose path is absent. This is dependency/feature wiring, not production behavior, so it has no artificial RED. Run:
 
 ```bash
 cargo check -p marion-supervisor --locked --lib
 cargo tree -p marion-supervisor --locked -i libc
 cargo metadata --no-deps --format-version 1
+cargo fmt --all --check
 ```
 
-Expected GREEN: the library checks without the helper, `libc` is direct with no lockfile package-version change, and metadata shows a non-default required-feature bin. Append exactly: `The native supervisor now declares its locked libc dependency and a non-default required-feature signal-fixture target; normal builds and production dispatch remain unchanged and M3 remains [partial].`
+Expected GREEN: the library and workspace formatting checks pass without either absent helper path, `libc` is direct with no lockfile package-version change, and metadata shows the empty `native-signal-fixture` feature outside `default` but no helper bin or integration-test target. Append exactly:
+
+> The native supervisor now declares its locked libc dependency and an empty non-default
+> `native-signal-fixture` feature; normal builds and production dispatch remain unchanged and M3
+> remains `[partial]`.
 
 ```bash
 git add crates/marion-supervisor/Cargo.toml Cargo.lock MILESTONES.md
-git commit -m "build: declare direct native libc dependency"
+git commit -m "build: prepare native signal fixture"
 ```
 
 - [ ] **F2: Add the pure length-delimited record codec before launching any process, then commit.**
@@ -744,11 +742,33 @@ Qualified RED: compilation succeeds, exactly one unit test fails on the declared
 
 - [ ] **F3: Prove the dedicated Watchdog entry and stdout report channel, then commit.**
 
-Create the sole doc-hidden entry, dedicated binary, and integration source. Every integration helper calls one `launch_fixture` that invokes only argv `protocol-v1 watchdog <scenario>` through the bounded runner, captures Watchdog stdout to EOF, and accepts exactly one framed `ScenarioReport`; it rejects timeout, truncation, nonzero/signal exit, malformed/trailing bytes, or missing EOF. Supervisor and Probe roles are not launched yet. Add `binary_entry_dispatches_watchdog_without_libtest_or_threads`. For RED, the Watchdog `DispatchWatchdog` stub deliberately emits `ScenarioReport { role: FixtureRole::Probe, topology: None, ..empty }`; assert `FixtureRole::Watchdog`.
+Create the sole doc-hidden entry, dedicated binary, and integration source. In that same working change—never in an earlier commit and never while either path is absent—add these exact Cargo targets:
+
+```toml
+[[bin]]
+name = "marion-native-signal-fixture"
+path = "src/bin/marion-native-signal-fixture.rs"
+required-features = ["native-signal-fixture"]
+test = false
+bench = false
+doc = false
+
+[[test]]
+name = "native-signal-e2e"
+path = "tests/native_signal_e2e.rs"
+required-features = ["native-signal-fixture"]
+```
+
+Every integration helper calls one `launch_fixture` that invokes only argv `protocol-v1 watchdog <scenario>` through the bounded runner, captures Watchdog stdout to EOF, and accepts exactly one framed `ScenarioReport`; it rejects timeout, truncation, nonzero/signal exit, malformed/trailing bytes, or missing EOF. Supervisor and Probe roles are not launched yet. Add `binary_entry_dispatches_watchdog_without_libtest_or_threads`. For RED, the Watchdog `DispatchWatchdog` stub deliberately emits `ScenarioReport { role: FixtureRole::Probe, topology: None, ..empty }`; assert `FixtureRole::Watchdog`.
 
 `cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e binary_entry_dispatches_watchdog_without_libtest_or_threads -- --exact --nocapture --test-threads=1`
 
-Qualified RED: compilation succeeds, exactly one integration test reaches the role assertion and fails on `Probe != Watchdog`; timeout, stderr parsing, direct Probe launch, missing `CARGO_BIN_EXE`, or zero tests is invalid. GREEN dispatches the Watchdog at process entry before any thread/runtime work and writes exactly one correct length-framed report to stdout, then closes stdout and exits zero. Record and compare entry thread IDs in the report to prove no helper thread was created. Rerun unchanged for exactly one pass. Commit the module, binary, integration test, `lib.rs`, Cargo manifest, and milestone as `test: isolate native signal fixture entry`.
+Qualified RED: compilation succeeds, both newly declared paths exist, exactly one integration test reaches the role assertion and fails on `Probe != Watchdog`; timeout, stderr parsing, direct Probe launch, missing `CARGO_BIN_EXE`, absent-target discovery failure, or zero tests is invalid. GREEN dispatches the Watchdog at process entry before any thread/runtime work and writes exactly one correct length-framed report to stdout, then closes stdout and exits zero. Record and compare entry thread IDs in the report to prove no helper thread was created. Rerun unchanged for exactly one pass, then run `cargo fmt --all --check` and require GREEN.
+
+```bash
+git add crates/marion-supervisor/Cargo.toml crates/marion-supervisor/src/native_signal_fixture.rs crates/marion-supervisor/src/bin/marion-native-signal-fixture.rs crates/marion-supervisor/tests/native_signal_e2e.rs crates/marion-supervisor/src/lib.rs MILESTONES.md
+git commit -m "test: isolate native signal fixture entry"
+```
 
 - [ ] **F4: Add allocation-free prepared exec and exact exec-error semantics.**
 
