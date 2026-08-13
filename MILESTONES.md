@@ -862,6 +862,10 @@ acceptance evidence, so every marker remains unchanged.
     cleanup-order, and sacrificial-process fixture contracts before implementation. Production
     dispatch remains dark, no runtime behavior is claimed, and M3 remains `[partial]`.
 
+    The native supervisor now declares its locked libc dependency and an empty non-default
+    `native-signal-fixture` feature; normal builds and production dispatch remain unchanged and M3
+    remains `[partial]`.
+
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
     pre-create both lifecycle and claimed-connection workers behind abortable gates before the

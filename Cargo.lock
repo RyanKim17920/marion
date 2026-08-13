@@ -491,6 +491,7 @@ dependencies = [
  "blake3",
  "getrandom",
  "insta",
+ "libc",
  "marion-core",
  "marion-harness",
  "marion-proto",

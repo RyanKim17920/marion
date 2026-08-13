@@ -8,6 +8,9 @@ rust-version.workspace = true
 name = "marion_supervisor"
 path = "src/lib.rs"
 
+[features]
+native-signal-fixture = []
+
 [[bin]]
 name = "marion-supervisor"
 path = "src/main.rs"
@@ -22,6 +25,7 @@ path = "src/bin/marion.rs"
 [dependencies]
 blake3 = "1"
 getrandom = "0.4"
+libc = "0.2"
 marion-core = { path = "../marion-core" }
 serde.workspace = true
 serde_json.workspace = true
