@@ -91,14 +91,6 @@ mod tests {
     }
 
     #[test]
-    fn binary_protocol_uses_locked_fixture_record_type() {
-        let encoded = [b"MSF1".as_slice(), &[1, 1, 0, 0, 0, 0]].concat();
-        let decoded = decode_record(&encoded).expect("empty terminal record decodes");
-
-        assert!(std::any::type_name_of_val(&decoded).ends_with("::FixtureRecord"));
-    }
-
-    #[test]
     fn binary_protocol_round_trips_the_exact_record_size_boundary() {
         let record = FixtureRecord::TerminalBytes(vec![0xa5; MAX_RECORD_BYTES]);
         let encoded = encode_record(&record);

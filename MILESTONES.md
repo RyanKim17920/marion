@@ -882,6 +882,11 @@ acceptance evidence, so every marker remains unchanged.
     proves the inclusive 4096-byte framing boundary. No process, thread, binary target, signal
     owner, or production dispatch exists; production remains dark and M3 remains `[partial]`.
 
+    **Native signal fixture test cleanup in this commit moves no milestone marker.** Unstable
+    diagnostic runtime testing of the private type name is removed while the plan-locked
+    `FixtureRecord` name and all framing, malformed-input, and 4096-byte boundary behavior remain
+    unchanged. Production remains dark and M3 remains `[partial]`.
+
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
     pre-create both lifecycle and claimed-connection workers behind abortable gates before the
