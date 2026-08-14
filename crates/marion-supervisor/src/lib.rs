@@ -100,6 +100,25 @@ pub(crate) mod native_relay;
     )
 ))]
 mod native_signal_fixture;
+
+#[cfg(all(
+    feature = "native-signal-fixture",
+    target_has_atomic = "32",
+    any(
+        all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    )
+))]
+#[doc(hidden)]
+pub fn __native_signal_fixture_main() -> ! {
+    native_signal_fixture::main()
+}
 mod native_tty;
 mod pane_client;
 /// §4.3's registry, running: `marion_core::registry::replay` as a boot path plus a tail, rather

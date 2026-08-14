@@ -22,6 +22,19 @@ path = "src/main.rs"
 name = "marion"
 path = "src/bin/marion.rs"
 
+[[bin]]
+name = "marion-native-signal-fixture"
+path = "src/bin/marion-native-signal-fixture.rs"
+required-features = ["native-signal-fixture"]
+test = false
+bench = false
+doc = false
+
+[[test]]
+name = "native-signal-e2e"
+path = "tests/native_signal_e2e.rs"
+required-features = ["native-signal-fixture"]
+
 [dependencies]
 blake3 = "1"
 getrandom = "0.4"

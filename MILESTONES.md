@@ -968,6 +968,8 @@ acceptance evidence, so every marker remains unchanged.
     no-logic `main` instead of the formatter-incompatible literal one-line spelling. This is
     documentation only; production remains dark and M3 remains `[partial]`.
 
+    Native signal fixtures now provide a required-feature one-statement binary entry and a bounded Watchdog launch that accepts one decoded stdout report; scenario comparison and thread evidence are not yet present, production remains dark, and M3 remains [partial].
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

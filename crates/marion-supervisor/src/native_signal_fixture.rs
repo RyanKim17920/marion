@@ -1,3 +1,7 @@
+use std::ffi::OsStr;
+use std::io::Write;
+
+const PROTOCOL_SELECTOR: &str = "protocol-v1";
 const PROTOCOL_MAGIC: [u8; 4] = *b"MSF1";
 const PROTOCOL_VERSION: u8 = 1;
 const TERMINAL_BYTES_TAG: u8 = 1;
@@ -6,6 +10,74 @@ const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
 const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
 
+pub(super) fn main() -> ! {
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    let protocol = args.next();
+    let role = args.next().and_then(|arg| parse_role(&arg));
+    let scenario = args.next().and_then(|arg| parse_scenario(&arg));
+
+    if protocol.as_deref() != Some(OsStr::new(PROTOCOL_SELECTOR))
+        || args.next().is_some()
+        || role.is_none()
+        || scenario.is_none()
+    {
+        std::process::exit(64);
+    }
+
+    match (
+        role.expect("validated role"),
+        scenario.expect("validated scenario"),
+    ) {
+        (FixtureRole::Watchdog, scenario) => watchdog_main(scenario),
+        (FixtureRole::SessionSupervisor | FixtureRole::Probe, _) => std::process::exit(64),
+    }
+}
+
+fn parse_role(selector: &OsStr) -> Option<FixtureRole> {
+    if selector == OsStr::new("watchdog") {
+        Some(FixtureRole::Watchdog)
+    } else if selector == OsStr::new("session-supervisor") {
+        Some(FixtureRole::SessionSupervisor)
+    } else if selector == OsStr::new("probe") {
+        Some(FixtureRole::Probe)
+    } else {
+        None
+    }
+}
+
+fn parse_scenario(selector: &OsStr) -> Option<FixtureScenario> {
+    (selector == OsStr::new("dispatch-watchdog")).then_some(FixtureScenario::DispatchWatchdog)
+}
+
+fn watchdog_main(scenario: FixtureScenario) -> ! {
+    let record = FixtureRecord::ScenarioReport {
+        scenario,
+        report: ScenarioReport {
+            role: FixtureRole::Watchdog,
+            topology: None,
+            states: vec![],
+            terminal_bytes: vec![],
+            control_records: vec![],
+            probe_control_eof: false,
+            supervisor_status_eof: false,
+        },
+    };
+    let encoded = match encode_record(&record) {
+        Ok(encoded) => encoded,
+        Err(_) => std::process::exit(70),
+    };
+    {
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        if stdout.write_all(&encoded).is_err() || stdout.flush().is_err() {
+            std::process::exit(74);
+        }
+    }
+    std::process::exit(0)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 enum FixtureRecord {
     TerminalBytes(Vec<u8>),
@@ -83,6 +155,7 @@ struct ScenarioReport {
     supervisor_status_eof: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 enum ProtocolError {
     Truncated,
@@ -138,6 +211,7 @@ fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
     if encoded.len() < HEADER_BYTES {
         return Err(ProtocolError::Truncated);
