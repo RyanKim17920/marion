@@ -983,6 +983,8 @@ acceptance evidence, so every marker remains unchanged.
 
     Native signal fixture launch acceptance now rejects a valid decoded report whose scenario differs from the requested argv scenario; production remains dark and M3 remains [partial].
 
+    Native signal fixture Watchdog dispatch now reports that its synchronous report-construction path matches the captured entry thread; this does not claim no unrelated thread existed, production remains dark, and M3 remains [partial].
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

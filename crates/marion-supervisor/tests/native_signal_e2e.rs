@@ -15,6 +15,8 @@ const MAX_RECORD_BYTES: usize = 4096;
 const MAX_CAPTURE_BYTES: usize = HEADER_BYTES + MAX_RECORD_BYTES + 1;
 const MAX_DRAIN_READS_PER_TICK: usize = 16;
 const OUTER_BOUND: Duration = Duration::from_secs(13);
+const ENTRY_THREAD_SAME: &str = "entry-thread=same";
+const ENTRY_THREAD_DIFFERENT: &str = "entry-thread=different";
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,7 +435,12 @@ fn accept_fixture_capture(
             bytes: payload.len() - 4 - marker_len,
         });
     }
-    if marker_len != 0 {
+    let marker_bytes = &payload[4..];
+    if !marker_bytes.is_ascii() {
+        return Err(FixtureLaunchError::UnsupportedScenarioReport);
+    }
+    let marker = std::str::from_utf8(marker_bytes).expect("ASCII is valid UTF-8");
+    if !matches!(marker, ENTRY_THREAD_SAME | ENTRY_THREAD_DIFFERENT) {
         return Err(FixtureLaunchError::UnsupportedScenarioReport);
     }
     if decoded_scenario != requested {
@@ -448,7 +455,7 @@ fn accept_fixture_capture(
         topology: None,
         states: vec![],
         terminal_bytes: vec![],
-        control_records: vec![],
+        control_records: vec![marker.to_owned()],
         probe_control_eof: false,
         supervisor_status_eof: false,
     })
@@ -480,12 +487,22 @@ fn binary_entry_dispatches_watchdog_without_libtest() {
 }
 
 #[test]
+fn binary_entry_marks_watchdog_dispatch_on_entry_thread() {
+    let report = launch_fixture(FixtureScenario::DispatchWatchdog).expect(
+        "fixture binds the requested scenario, exits zero after stdout EOF, and emits one frame",
+    );
+
+    assert_eq!(report.role, FixtureRole::Watchdog);
+    assert_eq!(report.control_records, ["entry-thread=same"]);
+}
+
+#[test]
 fn launcher_acceptance_rejects_mismatched_scenario() {
     use std::os::unix::process::ExitStatusExt;
 
     let capture = FixtureCapture {
         status: ExitStatus::from_raw(0),
-        stdout: b"MSF1\x01\x02\x00\x00\x00\x04\x01\x01\x00\x00".to_vec(),
+        stdout: b"MSF1\x01\x02\x00\x00\x00\x15\x01\x01\x00\x11entry-thread=same".to_vec(),
         stdout_eof: true,
     };
 

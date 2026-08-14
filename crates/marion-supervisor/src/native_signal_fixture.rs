@@ -9,6 +9,34 @@ const SCENARIO_REPORT_TAG: u8 = 2;
 const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
 const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
+const ENTRY_THREAD_SAME: &str = "entry-thread=same";
+const ENTRY_THREAD_DIFFERENT: &str = "entry-thread=different";
+
+struct EntryThreadWitness {
+    id: std::thread::ThreadId,
+}
+
+impl EntryThreadWitness {
+    fn capture_after_argv_parse() -> Self {
+        Self {
+            id: std::thread::current().id(),
+        }
+    }
+
+    fn evidence_on_current_thread(&self) -> &'static str {
+        if self.id == std::thread::current().id() {
+            "entry-thread=same"
+        } else {
+            "entry-thread=different"
+        }
+    }
+}
+
+enum FixtureError {
+    UnsupportedRole,
+    Encode,
+    Write,
+}
 
 pub(super) fn main() -> ! {
     let mut args = std::env::args_os();
@@ -25,12 +53,25 @@ pub(super) fn main() -> ! {
         std::process::exit(64);
     }
 
-    match (
-        role.expect("validated role"),
-        scenario.expect("validated scenario"),
-    ) {
-        (FixtureRole::Watchdog, scenario) => watchdog_main(scenario),
-        (FixtureRole::SessionSupervisor | FixtureRole::Probe, _) => std::process::exit(64),
+    let role = role.expect("validated role");
+    let scenario = scenario.expect("validated scenario");
+    let entry_thread = EntryThreadWitness::capture_after_argv_parse();
+    match run_role(role, scenario, &entry_thread) {
+        Ok(()) => std::process::exit(0),
+        Err(FixtureError::UnsupportedRole) => std::process::exit(64),
+        Err(FixtureError::Encode) => std::process::exit(70),
+        Err(FixtureError::Write) => std::process::exit(74),
+    }
+}
+
+fn run_role(
+    role: FixtureRole,
+    scenario: FixtureScenario,
+    entry_thread: &EntryThreadWitness,
+) -> Result<(), FixtureError> {
+    match role {
+        FixtureRole::Watchdog => watchdog_main(scenario, entry_thread),
+        FixtureRole::SessionSupervisor | FixtureRole::Probe => Err(FixtureError::UnsupportedRole),
     }
 }
 
@@ -50,7 +91,10 @@ fn parse_scenario(selector: &OsStr) -> Option<FixtureScenario> {
     (selector == OsStr::new("dispatch-watchdog")).then_some(FixtureScenario::DispatchWatchdog)
 }
 
-fn watchdog_main(scenario: FixtureScenario) -> ! {
+fn watchdog_main(
+    scenario: FixtureScenario,
+    entry_thread: &EntryThreadWitness,
+) -> Result<(), FixtureError> {
     let record = FixtureRecord::ScenarioReport {
         scenario,
         report: ScenarioReport {
@@ -58,23 +102,21 @@ fn watchdog_main(scenario: FixtureScenario) -> ! {
             topology: None,
             states: vec![],
             terminal_bytes: vec![],
-            control_records: vec![],
+            control_records: vec![entry_thread.evidence_on_current_thread().to_owned()],
             probe_control_eof: false,
             supervisor_status_eof: false,
         },
     };
-    let encoded = match encode_record(&record) {
-        Ok(encoded) => encoded,
-        Err(_) => std::process::exit(70),
-    };
+    let encoded = encode_record(&record).map_err(|_| FixtureError::Encode)?;
     {
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
-        if stdout.write_all(&encoded).is_err() || stdout.flush().is_err() {
-            std::process::exit(74);
-        }
+        stdout
+            .write_all(&encoded)
+            .and_then(|()| stdout.flush())
+            .map_err(|_| FixtureError::Write)?;
     }
-    std::process::exit(0)
+    Ok(())
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -165,6 +207,7 @@ enum ProtocolError {
     RecordTooLarge { bytes: usize, limit: usize },
     TrailingBytes { bytes: usize },
     UnknownRole(u8),
+    InvalidThreadEvidence,
     UnsupportedScenarioReport,
 }
 
@@ -191,21 +234,32 @@ fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
                 && report.topology.is_none()
                 && report.states.is_empty()
                 && report.terminal_bytes.is_empty()
-                && report.control_records.is_empty()
                 && !report.probe_control_eof
                 && !report.supervisor_status_eof =>
         {
+            let [marker] = report.control_records.as_slice() else {
+                return Err(ProtocolError::UnsupportedScenarioReport);
+            };
+            if !matches!(marker.as_str(), ENTRY_THREAD_SAME | ENTRY_THREAD_DIFFERENT) {
+                return Err(ProtocolError::UnsupportedScenarioReport);
+            }
             let role = match report.role {
                 FixtureRole::Watchdog => 1,
                 FixtureRole::SessionSupervisor => 2,
                 FixtureRole::Probe => 3,
             };
-            Ok([
-                b"MSF1".as_slice(),
-                &[PROTOCOL_VERSION, SCENARIO_REPORT_TAG, 0, 0, 0, 4],
-                &[DISPATCH_WATCHDOG_SCENARIO, role, 0, 0],
-            ]
-            .concat())
+            let marker_len = u16::try_from(marker.len()).expect("admitted marker length fits u16");
+            let payload_len = 4 + marker.len();
+            let mut encoded = Vec::with_capacity(HEADER_BYTES + payload_len);
+            encoded.extend_from_slice(&PROTOCOL_MAGIC);
+            encoded.push(PROTOCOL_VERSION);
+            encoded.push(SCENARIO_REPORT_TAG);
+            encoded.extend_from_slice(&(payload_len as u32).to_be_bytes());
+            encoded.push(DISPATCH_WATCHDOG_SCENARIO);
+            encoded.push(role);
+            encoded.extend_from_slice(&marker_len.to_be_bytes());
+            encoded.extend_from_slice(marker.as_bytes());
+            Ok(encoded)
         }
         FixtureRecord::ScenarioReport { .. } => Err(ProtocolError::UnsupportedScenarioReport),
     }
@@ -257,14 +311,22 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
                 3 => FixtureRole::Probe,
                 role => return Err(ProtocolError::UnknownRole(role)),
             };
-            let marker_len = u16::from_be_bytes([payload[2], payload[3]]);
-            if marker_len != 0 {
-                return Err(ProtocolError::UnsupportedScenarioReport);
+            let marker_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+            if payload.len() < 4 + marker_len {
+                return Err(ProtocolError::Truncated);
             }
-            if payload.len() > 4 {
+            if payload.len() > 4 + marker_len {
                 return Err(ProtocolError::TrailingBytes {
-                    bytes: payload.len() - 4,
+                    bytes: payload.len() - 4 - marker_len,
                 });
+            }
+            let marker_bytes = &payload[4..];
+            if !marker_bytes.is_ascii() {
+                return Err(ProtocolError::InvalidThreadEvidence);
+            }
+            let marker = std::str::from_utf8(marker_bytes).expect("ASCII is valid UTF-8");
+            if !matches!(marker, ENTRY_THREAD_SAME | ENTRY_THREAD_DIFFERENT) {
+                return Err(ProtocolError::InvalidThreadEvidence);
             }
             Ok(FixtureRecord::ScenarioReport {
                 scenario: FixtureScenario::DispatchWatchdog,
@@ -273,7 +335,7 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
                     topology: None,
                     states: vec![],
                     terminal_bytes: vec![],
-                    control_records: vec![],
+                    control_records: vec![marker.to_owned()],
                     probe_control_eof: false,
                     supervisor_status_eof: false,
                 },
@@ -304,24 +366,48 @@ mod tests {
 
     #[test]
     fn scenario_report_codec_round_trips_dispatch_watchdog() {
-        let watchdog = FixtureRecord::ScenarioReport {
+        let watchdog_same = FixtureRecord::ScenarioReport {
             scenario: FixtureScenario::DispatchWatchdog,
             report: ScenarioReport {
                 role: FixtureRole::Watchdog,
                 topology: None,
                 states: vec![],
                 terminal_bytes: vec![],
-                control_records: vec![],
+                control_records: vec!["entry-thread=same".to_owned()],
                 probe_control_eof: false,
                 supervisor_status_eof: false,
             },
         };
-        let watchdog_encoded = encode_record(&watchdog).expect("role-only report encodes");
+        let watchdog_same_encoded =
+            encode_record(&watchdog_same).expect("same-thread report encodes");
         assert_eq!(
-            watchdog_encoded,
-            b"MSF1\x01\x02\x00\x00\x00\x04\x01\x01\x00\x00"
+            watchdog_same_encoded,
+            b"MSF1\x01\x02\x00\x00\x00\x15\x01\x01\x00\x11entry-thread=same"
         );
-        assert_eq!(decode_record(&watchdog_encoded), Ok(watchdog));
+        assert_eq!(decode_record(&watchdog_same_encoded), Ok(watchdog_same));
+
+        let watchdog_different = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::DispatchWatchdog,
+            report: ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: None,
+                states: vec![],
+                terminal_bytes: vec![],
+                control_records: vec!["entry-thread=different".to_owned()],
+                probe_control_eof: false,
+                supervisor_status_eof: false,
+            },
+        };
+        let watchdog_different_encoded =
+            encode_record(&watchdog_different).expect("different-thread report encodes");
+        assert_eq!(
+            watchdog_different_encoded,
+            b"MSF1\x01\x02\x00\x00\x00\x1a\x01\x01\x00\x16entry-thread=different"
+        );
+        assert_eq!(
+            decode_record(&watchdog_different_encoded),
+            Ok(watchdog_different)
+        );
 
         let session_supervisor = FixtureRecord::ScenarioReport {
             scenario: FixtureScenario::DispatchWatchdog,
@@ -330,16 +416,16 @@ mod tests {
                 topology: None,
                 states: vec![],
                 terminal_bytes: vec![],
-                control_records: vec![],
+                control_records: vec!["entry-thread=same".to_owned()],
                 probe_control_eof: false,
                 supervisor_status_eof: false,
             },
         };
         let session_supervisor_encoded =
-            encode_record(&session_supervisor).expect("role-only report encodes");
+            encode_record(&session_supervisor).expect("same-thread report encodes");
         assert_eq!(
             session_supervisor_encoded,
-            b"MSF1\x01\x02\x00\x00\x00\x04\x01\x02\x00\x00"
+            b"MSF1\x01\x02\x00\x00\x00\x15\x01\x02\x00\x11entry-thread=same"
         );
         assert_eq!(
             decode_record(&session_supervisor_encoded),
@@ -353,15 +439,15 @@ mod tests {
                 topology: None,
                 states: vec![],
                 terminal_bytes: vec![],
-                control_records: vec![],
+                control_records: vec!["entry-thread=same".to_owned()],
                 probe_control_eof: false,
                 supervisor_status_eof: false,
             },
         };
-        let probe_encoded = encode_record(&probe).expect("role-only report encodes");
+        let probe_encoded = encode_record(&probe).expect("same-thread report encodes");
         assert_eq!(
             probe_encoded,
-            b"MSF1\x01\x02\x00\x00\x00\x04\x01\x03\x00\x00"
+            b"MSF1\x01\x02\x00\x00\x00\x15\x01\x03\x00\x11entry-thread=same"
         );
         assert_eq!(decode_record(&probe_encoded), Ok(probe));
     }
@@ -557,13 +643,10 @@ mod tests {
     }
 
     #[test]
-    fn scenario_report_decoding_rejects_a_nonzero_marker_length() {
+    fn scenario_report_decoding_rejects_a_missing_marker_byte() {
         let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 4], &[1, 1, 0, 1]].concat();
 
-        assert_eq!(
-            decode_record(&encoded),
-            Err(ProtocolError::UnsupportedScenarioReport)
-        );
+        assert_eq!(decode_record(&encoded), Err(ProtocolError::Truncated));
     }
 
     #[test]
@@ -573,6 +656,27 @@ mod tests {
         assert_eq!(
             decode_record(&encoded),
             Err(ProtocolError::TrailingBytes { bytes: 1 })
+        );
+    }
+
+    #[test]
+    fn scenario_report_decoding_rejects_invalid_thread_evidence() {
+        let non_ascii = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], &[1, 1, 0, 1, 0xff]].concat();
+        assert_eq!(
+            decode_record(&non_ascii),
+            Err(ProtocolError::InvalidThreadEvidence)
+        );
+
+        let unrecognized = [
+            b"MSF1".as_slice(),
+            &[1, 2, 0, 0, 0, 8],
+            &[1, 1, 0, 4],
+            b"nope",
+        ]
+        .concat();
+        assert_eq!(
+            decode_record(&unrecognized),
+            Err(ProtocolError::InvalidThreadEvidence)
         );
     }
 
