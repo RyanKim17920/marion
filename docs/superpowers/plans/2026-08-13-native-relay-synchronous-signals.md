@@ -1041,13 +1041,18 @@ The following exact declarations are retained authority for F4g only. They do no
 provisional F4f PTY surface in the fixed-interface block above. F4f implements only
 `normalize_pty_pair_with`, the opener-plus-duplicator `open_pty_at_with`, and its exact
 `FixtureError`-returning one-expression `open_pty_at`. F4g removes those provisional seams and
-replaces them with the already-fixed `FixtureFailure` type plus the exact `PtyFdOps`,
-`open_pty_at_with_ops`, and `FixtureFailure`-returning `open_pty_at` declarations below. The shared
-`open_pty_at` name is a staged replacement, never a Rust overload; no declaration or implementation
-from this future block enters F4f source.
+replaces them with the already-fixed `FixtureFailure` type plus the exact unsafe `PtyFdOps`, exact
+six-slot `PtyFdLedger`, unsafe `open_pty_at_with_ops`, and unsafe `FixtureFailure`-returning
+`open_pty_at` declarations below. The shared `open_pty_at` name is a staged replacement, never a
+Rust overload; no declaration or implementation from this future block enters F4f source.
 
 ```rust
-trait PtyFdOps {
+// SAFETY: implementations must obey every raw-fd transfer rule below. `openpty` transfers each
+// distinct nonnegative output exactly once on Ok and transfers nothing on Err, whose outputs are
+// ignored. `duplicate_cloexec` transfers one fresh unique owned fd on Ok and none on Err. `dup2`
+// transfers ownership of the target slot on Ok and none on Err. `close` consumes the ledger's
+// ownership on its first attempt, including Err/EINTR. Flag operations never transfer ownership.
+unsafe trait PtyFdOps {
     fn openpty(
         &mut self,
         raw_master: &mut libc::c_int,
@@ -1076,17 +1081,216 @@ trait PtyFdOps {
     fn close(&mut self, fd: libc::c_int) -> Result<(), std::io::Error>;
 }
 
-fn open_pty_at_with_ops<O: PtyFdOps>(
+struct LibcPtyFdOps;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PtyLedgerSlot(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArmedPtyFd {
+    stage: FixtureCleanupStage,
+    fd: libc::c_int,
+}
+
+struct PtyFdLedger<'ops, O: PtyFdOps> {
+    ops: &'ops mut O,
+    entries: [Option<ArmedPtyFd>; 6],
+    len: usize,
+}
+
+impl<'ops, O: PtyFdOps> PtyFdLedger<'ops, O> {
+    fn new(ops: &'ops mut O) -> Self {
+        Self {
+            ops,
+            entries: [None; 6],
+            len: 0,
+        }
+    }
+
+    // SAFETY: `fd` is one valid, open, uniquely transferred descriptor owner for this stage. No
+    // other live owner or alias may later close it. A reused integer is a new generation and may
+    // be armed only after the earlier generation's slot was disarmed.
+    unsafe fn arm(
+        &mut self,
+        stage: FixtureCleanupStage,
+        fd: libc::c_int,
+    ) -> PtyLedgerSlot {
+        const ORDER: [FixtureCleanupStage; 6] = [
+            FixtureCleanupStage::PtyRawMasterClose,
+            FixtureCleanupStage::PtyRawSlaveClose,
+            FixtureCleanupStage::PtyMasterScratchClose,
+            FixtureCleanupStage::PtySlaveScratchClose,
+            FixtureCleanupStage::PtyStableMasterClose,
+            FixtureCleanupStage::PtyStableSlaveClose,
+        ];
+        assert!(self.len < self.entries.len(), "PTY fd ledger capacity exceeded");
+        assert_eq!(stage, ORDER[self.len], "PTY fd ledger stage order changed");
+        let slot = PtyLedgerSlot(self.len);
+        self.entries[self.len] = Some(ArmedPtyFd { stage, fd });
+        self.len += 1;
+        slot
+    }
+
+    fn close_slot(&mut self, slot: PtyLedgerSlot) -> Option<FixtureCleanupFailure> {
+        let armed = self.entries[slot.0].take()?;
+        self.ops
+            .close(armed.fd)
+            .err()
+            .map(|source| FixtureCleanupFailure {
+                stage: armed.stage,
+                source: FixtureCleanupError::Close {
+                    fd: armed.fd,
+                    source,
+                },
+            })
+    }
+
+    fn close_all_armed(&mut self, cleanup: &mut Vec<FixtureCleanupFailure>) {
+        for index in 0..self.len {
+            if let Some(failure) = self.close_slot(PtyLedgerSlot(index)) {
+                cleanup.push(failure);
+            }
+        }
+    }
+
+    // SAFETY: the selected slot is still armed and its descriptor remains a valid, open, unique
+    // owner. This call disarms the slot and transfers that one owner into the returned OwnedFd.
+    unsafe fn take_owned(&mut self, slot: PtyLedgerSlot) -> OwnedFd {
+        let armed = self.entries[slot.0]
+            .take()
+            .expect("taken PTY ledger slot remains armed");
+        // SAFETY: the caller proves this armed descriptor remains one valid unique owner.
+        unsafe { OwnedFd::from_raw_fd(armed.fd) }
+    }
+
+    // This internal delegation exists only so setup can execute the next ordered fd operation
+    // while the ledger retains the sole mutable operations adapter.
+    fn ops_mut(&mut self) -> &mut O {
+        &mut *self.ops
+    }
+}
+
+impl<O: PtyFdOps> Drop for PtyFdLedger<'_, O> {
+    fn drop(&mut self) {
+        for entry in &mut self.entries[..self.len] {
+            if let Some(armed) = entry.take() {
+                let _ = self.ops.close(armed.fd);
+            }
+        }
+    }
+}
+
+fn aggregate_pty_failure(
+    primary: Option<FixtureError>,
+    cleanup: Vec<FixtureCleanupFailure>,
+) -> Option<FixtureFailure>;
+
+// SAFETY: the caller transfers every distinct nonnegative descriptor returned by a successful
+// PtyFdOps::openpty call exactly once.
+unsafe fn adopt_successful_openpty_outputs(
+    master: libc::c_int,
+    slave: libc::c_int,
+) -> Result<[OwnedFd; 2], FixtureError>;
+
+// SAFETY: for inputs accepted by `pty_targets`, the caller exclusively relinquishes both target
+// slots before this call. No live owner or alias may later close either target descriptor.
+unsafe fn open_pty_at_with_ops<O: PtyFdOps>(
     master_target: libc::c_int,
     slave_target: libc::c_int,
     ops: &mut O,
 ) -> Result<StablePty, FixtureFailure>;
 
-fn open_pty_at(
+// SAFETY: for inputs accepted by `pty_targets`, the caller exclusively relinquishes both target
+// slots before this call. No live owner or alias may later close either target descriptor.
+#[cfg_attr(not(test), allow(dead_code))]
+unsafe fn open_pty_at(
     master_target: libc::c_int,
     slave_target: libc::c_int,
-) -> Result<StablePty, FixtureFailure>;
+) -> Result<StablePty, FixtureFailure> {
+    let mut ops = LibcPtyFdOps;
+    // SAFETY: the caller's exclusive target-slot relinquishment is forwarded unchanged.
+    unsafe { open_pty_at_with_ops(master_target, slave_target, &mut ops) }
+}
 ```
+
+`PtyFdLedger::new` starts with `[None; 6]` and `len == 0`. Its only accepted arm order is
+`PtyRawMasterClose`, `PtyRawSlaveClose`, `PtyMasterScratchClose`, `PtySlaveScratchClose`,
+`PtyStableMasterClose`, then `PtyStableSlaveClose`; `arm` returns the appended slot and rejects
+capacity or stage-order drift. `close_slot` takes the entry before exactly one `ops.close(fd)` call,
+so success, `EINTR`, and every other error leave the slot disarmed. An error becomes the exact
+`FixtureCleanupFailure { stage, source: FixtureCleanupError::Close { fd, source } }`.
+`close_all_armed` visits slots from zero through `len - 1`, appends every returned failure, and
+continues after every error. Numeric fd reuse across disarmed generations is valid; assertions and
+failure identity key by the retained stage, not by assuming integers are globally unique.
+
+Normal success and error paths explicitly close or take every armed slot before the ledger leaves
+scope. `Drop` is only a fail-closed panic/unwind fallback: it takes every remaining entry before a
+best-effort single `ops.close(fd)`, retains no report, and never retries `EINTR`. It must not replace
+normal explicit draining, fabricate success, or double-close an entry. `take_owned` is used only
+after every fallible setup operation and every earlier close result have been resolved; it disarms
+the stable slot before constructing the one `OwnedFd` owner.
+
+After successful output validation, move the ordered raw `OwnedFd`s through `into_raw_fd` and arm
+raw master then raw slave immediately; no `OwnedFd` remains live for either integer. Arm each raw
+integer returned by successful `duplicate_cloexec` immediately as master scratch then slave
+scratch. After successful `dup2`, arm that transferred target immediately as stable master or
+stable slave before any later fallible operation. Those are the only raw-to-ledger transfer sites.
+
+`LibcPtyFdOps::openpty` initializes and fills the caller's outputs through the admitted real
+`libc::openpty` call. On failure it snapshots errno immediately, returns `Err`, and transfers
+nothing; both outputs remain opaque and ignored. On success the two outputs enter the existing
+success-only adoption/`InvalidPtyOutput` validation and each distinct nonnegative output is
+transferred exactly once. `duplicate_cloexec` uses the existing checked
+`F_DUPFD_CLOEXEC` behavior and transfers only a fresh successful descriptor. `dup2` transfers the
+target slot only after success. The flag methods preserve the exact F4f labels, fd meanings, order,
+readbacks, and immediate errno capture. `close` calls `libc::close` once and consumes ownership
+regardless of its return; it never retries `EINTR`. `checked_isatty` remains the existing direct
+real-descriptor validation rather than expanding the ownership trait.
+
+The private cfg(test) `ObservedPtyCall`/probe remains the F4f attempt authority. Instrument each
+literal outer dup2/flag call site immediately before invoking its `PtyFdOps` method; the outer site
+owns the exact operation label and fd meaning that the raw trait deliberately does not duplicate.
+An injected `EIO` records the attempt, maps to the same `FixtureError::PtyOperation`, and returns
+before invoking the adapter. The direct `checked_isatty` instrumentation remains attempt 14. Close
+events use the F4g adapter's separate stage-aware trace and never enter the 15-call F4f vector.
+
+`LibcPtyFdOps::openpty` is the sole raw-open syscall path after F4g. Delete F4f's
+`open_raw_pty_with`, `open_raw_pty`, `OpenPtyOutcome`, and outcome-taking adopter entirely; do not
+retain any of them under `cfg(test)` and do not suppress their warnings. Refactor only the Success
+logic into exact unsafe `adopt_successful_openpty_outputs(master, slave) ->
+Result<[OwnedFd; 2], FixtureError>`. `open_pty_at_with_ops` calls that adopter only after
+`ops.openpty` returns `Ok(())`. On `Err(source)`, it returns the exact `openpty` primary without
+reading, comparing, adopting, closing, probing, or otherwise using either output integer. If the
+migrated real rows need a helper, use one actually-called `#[cfg(test)] fn open_real_pty_pair()`
+that invokes `LibcPtyFdOps::openpty` and the same successful-output adopter; it is not another
+syscall implementation. Both cfg(test) and non-test warning gates must stay clean with no
+`allow`/`expect`.
+
+Compile authority must include an `unsafe impl PtyFdOps` real adapter, an `unsafe impl PtyFdOps`
+test adapter, and these exact unsafe function-pointer types; a safe trait, safe impl, or safe entry
+function is a compile failure:
+
+```rust
+let _open_pty_at_with_ops: unsafe fn(
+    libc::c_int,
+    libc::c_int,
+    &mut LibcPtyFdOps,
+) -> Result<StablePty, FixtureFailure> = open_pty_at_with_ops::<LibcPtyFdOps>;
+let _open_pty_at: unsafe fn(
+    libc::c_int,
+    libc::c_int,
+) -> Result<StablePty, FixtureFailure> = open_pty_at;
+fn require_pty_fd_ops<O: PtyFdOps>() {}
+require_pty_fd_ops::<LibcPtyFdOps>();
+```
+
+Every test call is an explicit unsafe block with a local target-slot relinquishment and adapter-
+transfer justification. Later production calls exactly `open_pty_at(PTY_MASTER_FD, PTY_SLAVE_FD)`
+inside an explicit unsafe block whose local comment proves the new fixture process has relinquished
+slots 3 and 4 and retains no live owner or alias that may later close them. The precondition applies
+only when `pty_targets(master_target, slave_target)` admits the pair. Rejected negative, equal, or
+overflow inputs perform zero fd operations and require no ownership claim, but remain under the
+same unsafe API so its function type is exact.
 
 There is deliberately no declaration-only `PreparedExec::exec_in_child` in the fixed interface or
 in F4i/F4j. F4p adds the complete compile-valid
@@ -1389,21 +1593,62 @@ SessionSupervisor `setsid`/`TIOCSCTTY` sequence may do that. The F4f real tests 
 targets `64/65`, never libtest's unrelated fd `3/4`; the production wrapper passes exactly `3/4`.
 
 F4g replaces—not coexists with—the provisional F4f opener-plus-duplicator seam and
-`FixtureError`-returning `open_pty_at` with the retained exact `PtyFdOps`,
-`open_pty_at_with_ops`, and `FixtureFailure`-returning `open_pty_at` interface. It activates
-`FixtureFailure`, PTY cleanup stages, and an armed ledger. Ledger acquisition order is exactly raw
-master, raw slave, master scratch, slave scratch, stable master, stable slave. Before each close
-attempt, disarm that one entry; call close exactly once, including on `EINTR`; continue every still-armed entry in
-acquisition order. Its one independently falsifiable law is preservation of an already-existing
-setup primary: every close failure is appended as typed cleanup in attempt order and may never
-replace the setup primary.
+`FixtureError`-returning `open_pty_at` with the retained exact unsafe `PtyFdOps`, six-slot
+`PtyFdLedger`, unsafe `open_pty_at_with_ops`, and unsafe `FixtureFailure`-returning `open_pty_at`
+interface. Both raw-target entry functions require exclusive caller relinquishment, and every real
+or test adapter is an `unsafe impl` of the per-method transfer contract. F4g activates
+`FixtureFailure`, PTY cleanup stages, and the armed ledger. Acquisition order is exactly raw master,
+raw slave, master scratch, slave scratch, stable master, stable slave. Each close takes and disarms
+its entry before one call, including `EINTR`; cleanup continues in slot order, and Drop is only an
+unreported fail-closed fallback after normal paths explicitly drain.
 
-F4h adds the separate progression-close law for a path that has no prior primary. The first failed
-progression close becomes `FixtureError::Close { fd, source }`; every later failed close appends to
-that new primary's cleanup vector in attempt order, while every remaining entry is still attempted
-once. This is a distinct RED/GREEN microcommit from F4g. Together F4g/F4h cover setup failure,
-success-path progression failure, every armed-ledger mutation, and close-error continuation; they
-never retry close or silently discard a cleanup failure.
+After both scratch descriptors are armed, F4g explicitly attempts raw-master then raw-slave close
+before the first stable map. Those close results are latched while setup continues because the
+unsafe operations contract consumes each owner even on error. Stable master is armed only after
+successful `dup2-master`; stable slave is armed only after successful `dup2-slave`. After both maps,
+master scratch then slave scratch are explicitly closed, their failures are likewise latched, and
+the unchanged explicit master flags/readbacks, slave flags/readbacks, and direct `isatty-slave`
+validation run. A setup failure drains every still-armed slot. If any prior close failed but setup
+otherwise completes, both stable slots are also drained before aggregation; only a completely clean
+path may unsafely take the stable owners from the ledger into `StablePty`.
+
+`aggregate_pty_failure(primary, cleanup)` is the only partition point. In F4g GREEN, a supplied
+setup primary always becomes `FixtureFailure.primary` and the complete ordered close-failure vector
+remains `cleanup`. With no setup primary and no cleanup it returns `None`. With no setup primary and
+one or more close failures, F4g deliberately uses a provisional selector: remove the **last**
+failed close, convert it to `FixtureError::Close { fd, source }`, and retain every preceding failure
+as ordered cleanup. This no-primary partition is implementation authority but intentionally has no
+passing F4g regression; F4h alone owns its causal correction.
+
+The F4g GREEN body is compile-exactly:
+
+```rust
+fn aggregate_pty_failure(
+    primary: Option<FixtureError>,
+    mut cleanup: Vec<FixtureCleanupFailure>,
+) -> Option<FixtureFailure> {
+    if let Some(primary) = primary {
+        return Some(FixtureFailure { primary, cleanup });
+    }
+    let promoted = cleanup.pop()?;
+    let (fd, source) = match promoted.source {
+        FixtureCleanupError::Close { fd, source } => (fd, source),
+        _ => unreachable!("PTY aggregation receives only close cleanup failures"),
+    };
+    Some(FixtureFailure {
+        primary: FixtureError::Close { fd, source },
+        cleanup,
+    })
+}
+```
+
+F4h adds one all-six, no-setup-primary test. At frozen F4g HEAD, its exact aggregate is stable-slave
+close as primary plus the earlier five failures as cleanup. The test expects raw-master close as
+primary plus the later five failures as cleanup, so the RED compares both the wrong primary and the
+wrong cleanup partition. GREEN changes only the selector from last to first; it does not change
+ledger acquisition, close attempts, continuation, or setup-primary precedence. Together F4g/F4h
+cover setup failure, progression-close promotion, every armed-ledger mutation, and close-error
+continuation; they never retry close or silently discard a cleanup failure.
 
 Before fork, every transient pipe end and every mapping source is duplicated with
 `fcntl(F_DUPFD_CLOEXEC, STABLE_FD_CEILING + 1)`, so every retained transient raw fd is strictly
@@ -2307,10 +2552,12 @@ The five sentinel rows kill mutations 1/2; seven zero-call rows kill 3; the lite
 lifetime remains source-reviewed supporting evidence, not a required mutation. Preserve the
 existing success/composition tuple that kills raw-order and scratch-bypass changes. Successful-call
 `InvalidPtyOutput`, errno capture, owner-drop order, blocking/CLOEXEC, stable-field order, and
-scratch-release evidence from the original F4f authority remain required. F4f adds no cleanup aggregation or process behavior; F4g alone activates
-the retained `PtyFdOps`/`FixtureFailure` replacement interface, the armed transactional ledger, and
-setup-primary preservation, while F4h alone promotes a progression-close failure. F4g removes the
-provisional F4f seams when it activates that interface; the two versions never coexist.
+scratch-release evidence from the original F4f authority remain required. F4f adds no cleanup
+aggregation or process behavior; F4g alone activates the retained unsafe `PtyFdOps`/
+`FixtureFailure` replacement interface, unsafe target-slot entry functions, fixed six-slot ledger,
+setup-primary preservation, and provisional last-close no-primary partition. F4h alone changes
+that selector to the first close. F4g removes the provisional F4f seams when it activates that
+interface; the two versions never coexist.
 
 From the final milestone-edited tree, run the ordinary focused command as well as the warning form,
 the unchanged F4e scratch proof, all exact F4a-F4d/protocol regressions, the full source and
@@ -2364,25 +2611,144 @@ Freeze and obtain both reviews before F4g.
 
 Only now replace the provisional F4f `normalize_pty_pair_with` duplicator seam,
 `open_pty_at_with` opener-plus-duplicator seam, and
-`open_pty_at -> Result<StablePty, FixtureError>` with the retained exact future F4g-only
-`PtyFdOps`, `open_pty_at_with_ops`, and
+`open_pty_at -> Result<StablePty, FixtureError>` with the retained exact future F4g-only unsafe
+`PtyFdOps`, six-slot `PtyFdLedger`, unsafe `open_pty_at_with_ops`, and unsafe
 `open_pty_at -> Result<StablePty, FixtureFailure>` interface. Activate the fixed
-`FixtureFailure` carrier, PTY cleanup stages/errors, and the armed acquisition ledger in the same
-phase; do not retain any provisional F4f seam as a coexisting overload or adapter. No part
-of this interface enters F4f source. The compiling RED deliberately replaces an injected setup
-primary with the first close failure. One table-valued test reaches its final aggregate assertion
-and fails only because the
-primary is `FixtureError::Close { fd: raw_master, .. }` rather than the original
-`FixtureError::PtyOperation { operation: "dup2-slave", .. }`; all scripted
-close failures are otherwise present. GREEN preserves the setup primary and appends every failed
-close in ledger attempt order. The mutation matrix proves disarm-before-close, exactly one attempt
-including `EINTR`, continued cleanup, and the exact raw-master/raw-slave/master-scratch/
-slave-scratch/stable-master/stable-slave order. It does not yet define a primary for a close failure
-on an otherwise-successful progression.
+`FixtureFailure` carrier, PTY cleanup stages/errors, `aggregate_pty_failure`, real unsafe adapter,
+and armed acquisition ledger in this same phase; do not retain a provisional F4f seam as an
+overload, adapter, or suppression. Preserve `#[cfg_attr(not(test), allow(dead_code))]` immediately
+on the unused-until-later unsafe `open_pty_at`, keep every other item private, and add no Cargo/lib
+cfg or public surface.
+
+Migrate every assertion in the existing
+`portable_pty_pair_is_blocking_cloexec_and_normalized` test explicitly through the replacement
+interface. Preserve the five failure shapes—`(-1,-1)`, each one-sided nonnegative observation,
+two distinct nonnegative observations, and one equal nonnegative observation—but migrate them away
+from the deleted Failure adopter. Each row retains real `/dev/null` owners and passes only their
+borrowed raw integers to an unsafe test implementation whose `openpty` writes those observations
+and returns `Err(EIO)`; its unsafe contract transfers nothing on Err. The exact `openpty` primary
+must win, every retained owner remains open, and the row then drops each real owner normally. The
+existing injected-EIO route uses the same production `open_pty_at_with_ops` error path and proves it
+does not inspect the adversarial outputs. Success-valid, one-negative, and equal-output rows call
+`adopt_successful_openpty_outputs` directly and retain their ordered-owner/exact
+`InvalidPtyOutput`/one-close-per-distinct-output assertions. All real PTY pair rows use
+`LibcPtyFdOps::openpty`, optionally through one used `#[cfg(test)] open_real_pty_pair` helper.
+Migrate the direct invalid-fd rows to the real `LibcPtyFdOps` methods and retain their `EBADF`
+results; the outer literal call-site probe retains the exact operation-label/fd/error mapping.
+The seven target-preflight rows use an unsafe-impl counting adapter and prove rejected inputs invoke
+neither `openpty` nor duplication; their unsafe call comments state that rejected inputs acquire no
+target ownership. The existing real forced-alias identity/blocking/CLOEXEC/isatty tuple, exact
+15-attempt trace, 15 ordinal `EIO` prefixes, scratch/raw/stable closure assertions, and master/slave
+order all remain executable. Any adapter method that reports an ownership-producing success must
+perform the corresponding real descriptor operation and transfer that real owner. Injected
+`openpty`, duplicate, or `dup2` errors transfer nothing; an injected close error first consumes the
+real descriptor with exactly one real close and then returns the scripted error. Do not use fake
+integers on an ownership-success path.
+
+Add the single persistent test
+`pty_cleanup_preserves_setup_primary_and_appends_every_close_failure`. Its causal row A reserves
+`64..=67` across one real PTY open, then releases those reservations before an explicit unsafe
+`open_pty_at_with_ops(64, 65, &mut ops)` call whose comment proves both target slots are empty and
+no retained owner or alias can later close them. The unsafe-impl adapter temporarily owns that exact
+preopened real pair and its `openpty` success moves the pair once into the two output integers; it
+does not allocate another PTY. The adapter performs real success transfers and records every stage.
+Scratch creation yields real owners `66/67`; raw-master and raw-slave close
+both succeed before the first map; `dup2-master` succeeds and arms stable-master `64`; injected
+`dup2-slave` returns `EIO` before libc, so stable-slave is never armed. Rollback close failures are
+exactly these three ordered entries, with one attempted real close each:
+
+```text
+PtyMasterScratchClose fd 66 EIO
+PtySlaveScratchClose  fd 67 EINTR
+PtyStableMasterClose  fd 64 EIO
+```
+
+The compiling RED deliberately routes nonempty cleanup through the first-close promotion even when
+a setup primary exists. It therefore reaches the final aggregate assertion with reachable
+`FixtureError::Close { fd: 66, source: EIO }` as primary and the later two failures as cleanup,
+instead of the required exact `FixtureError::PtyOperation { operation: "dup2-slave", fd: Some(67),
+source: EIO }` primary plus all three cleanup failures. Raw-master is not a valid RED primary: both
+raw slots were successfully closed and disarmed before `dup2-slave` failed. GREEN changes only
+`aggregate_pty_failure` precedence so `Some(primary)` returns that original setup error plus the
+complete cleanup vector. The unchanged command must become `1 passed; 0 failed`.
+
+After GREEN, add row B to the same test. Again reserve `64..=67` across a real open and use explicit
+unsafe target relinquishment. Both real scratch descriptors and both stable maps succeed; raw
+close, then scratch close, each consume their entries once while returning the scripted failures.
+Inject the later setup primary at exact `fcntl(F_GETFL)-master`/fd `64` with `EIO`; rollback then
+closes both armed stable slots. Require this exact six-stage failure order, with actual raw fd
+values captured from the row and deterministic scratch/stable values:
+
+```text
+PtyRawMasterClose      raw_master EIO
+PtyRawSlaveClose       raw_slave  EINTR
+PtyMasterScratchClose  66         EIO
+PtySlaveScratchClose   67         EINTR
+PtyStableMasterClose   64         EIO
+PtyStableSlaveClose    65         EINTR
+```
+
+Row B expects the exact master-GETFL setup primary plus all six cleanup failures. It proves raw
+close failures are latched while both maps still execute, scratch close failures are latched while
+flag setup begins, stable slots are armed only after their successful maps, and every descriptor is
+`EBADF` after unwind. Across both rows assert the literal operation trace, exact stage/fd/errno
+vectors, one close call per stage, no retry after `EINTR`, continuation after every close error,
+raw close attempts before the first map, stable-slave absence in row A, stable-slave presence in
+row B, and no owner left in the ledger. `Drop` is source-reviewed as panic-only fallback and is not
+used to produce normal-path evidence.
+
+The F4g GREEN must also install the deliberately provisional no-setup-primary partition in the
+fixed authority: no failures returns `None`; otherwise `cleanup.pop()` selects the last close as
+`FixtureError::Close` and leaves every preceding failure as cleanup. Do not add a passing F4g test
+for this selector. F4h owns its failure and correction.
+
+Run the causal command first, unchanged for RED and GREEN:
 
 ```bash
-cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture --test-threads=1
 ```
+
+Required falsifying mutations, each compiled under the warning-qualified focused command, must fail
+the named stage/trace/aggregate assertion and then restore to `1 passed; 0 failed`: make the trait,
+either implementation, or either entry function safe; let an ownership-success adapter return a
+fake fd; move raw closes after the first map; arm either stable slot before its successful `dup2`;
+disarm after rather than before close; retry `EINTR`; stop after a close error; change the six-slot
+capacity or any stage order; omit or duplicate any raw/scratch/stable close; arm stable-slave on row
+A; omit stable-slave on row B; replace the setup primary; drop any cleanup failure; reorder either
+cleanup vector; bypass the ledger with numeric close or direct `OwnedFd::from_raw_fd`; or retain an
+owner/alias after unsafe target relinquishment. Preserve the migrated F4f mutation evidence and
+the direct real `checked_isatty` call; do not add isatty to `PtyFdOps`.
+
+From the final milestone-edited F4g tree, run this exact matrix:
+
+```bash
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture --test-threads=1
+env RUSTFLAGS="-D warnings" cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::portable_pty_pair_is_blocking_cloexec_and_normalized -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_scratch_allocation_avoids_targets_and_stable_ceiling -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::exec_error_eof_report_codec_uses_exact_five_byte_payload -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::internal_probe_control_eof_records_use_tag_five_and_one_boolean_byte -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::probe_state_record_codec_uses_tag_four -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::role_record_codec_uses_tag_three -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::unknown_tag_precedes_outer_payload_validation -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::binary_protocol_round_trips_the_exact_record_size_boundary -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::binary_protocol_rejects_malformed_frames -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests -- --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e -- --test-threads=1
+cargo clippy -p marion-supervisor --locked --features native-signal-fixture --lib -- -D warnings
+cargo check -p marion-supervisor --locked --features native-signal-fixture --lib
+cargo check -p marion-supervisor --locked --lib
+cargo fmt --all -- --check
+git diff --check
+git diff --cached --check
+```
+
+Expected final counts are exactly `20 passed; 0 failed; 681 filtered out` for the private source
+module and unchanged `13 passed; 0 failed` for `native-signal-e2e`. Do not claim all-target Clippy
+or check cleanliness. Review the exact source-plus-milestone diff, unsafe contracts/call sites,
+real-descriptor transfer paths, six-slot stage order, both reachable setup-primary rows, provisional
+last selector without a passing no-primary test, migrated F4f evidence, privacy/cfg, and absence of
+F4h+ behavior before commit.
 
 Append exactly: `Native signal fixture PTY rollback now preserves an existing setup primary and
 appends every exact-once close failure in acquisition order; production remains dark and M3
@@ -2397,17 +2763,67 @@ Freeze and obtain both reviews before F4h.
 
 - [ ] **F4h: Promote the first progression-close failure and retain later failures.**
 
-Add only the no-prior-primary branch to F4g's frozen carrier. The compiling RED selects the last
-injected close failure as primary after attempting all entries; the test reaches its final ordered
-aggregate assertion and fails only because `stable-slave` is primary instead of the first failed
-`raw-master` close. GREEN promotes the first progression-close failure immediately, appends every
-later failure, disarms each entry before its one close call, and continues through the ledger. The
-unchanged F4g test reruns to prove this branch does not replace an existing setup primary.
+Add only `pty_cleanup_promotes_first_progression_close_and_continues` and the selector change in
+F4g's frozen `aggregate_pty_failure`; do not change the unsafe trait, ledger, operation order,
+close behavior, setup-primary branch, adapters, or F4g test. The new test uses the same real-
+descriptor adapter and exclusive unsafe targets with no injected setup failure. All raw and scratch
+close attempts consume their entries but return the exact six-stage `EIO/EINTR` vector from F4g
+row B; because cleanup is already nonempty, setup completes through both end-normalization sequences
+and `isatty-slave`, then explicitly drains both stable slots rather than transferring them into a
+successful `StablePty`.
+
+At frozen F4g HEAD the provisional `cleanup.pop()` branch makes stable-slave/fd 65/`EINTR` the
+primary and retains raw-master through stable-master as the earlier five cleanup failures. The
+causal test expects raw-master's captured fd/`EIO` as primary and raw-slave through stable-slave as
+the later five cleanup failures. This is a qualified RED in both partitions; do not claim that only
+the primary differs. GREEN changes only last selection to first selection, converting
+the F4g line `let promoted = cleanup.pop()?;` to
+`let promoted = if cleanup.is_empty() { return None; } else { cleanup.remove(0) };` and preserving
+the remaining five in order. All six close
+calls already occurred once before aggregation; the selector performs no close and cannot retry
+`EINTR`.
 
 ```bash
-cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_promotes_first_progression_close_and_continues -- --exact --nocapture
-cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_promotes_first_progression_close_and_continues -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture --test-threads=1
 ```
+
+Mutate last/first selection, fail to remove the promoted entry, remove a middle entry, reverse the
+five-entry cleanup suffix, retry `EINTR`, stop before stable-slave, or allow the no-primary path to
+replace a supplied setup primary. Each mutation must compile under the warning-qualified F4h
+command, fail the intended full aggregate or unchanged F4g assertion, restore immediately, and
+return both focused commands to `1 passed; 0 failed`.
+
+From the final milestone-edited F4h tree, run:
+
+```bash
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_promotes_first_progression_close_and_continues -- --exact --nocapture --test-threads=1
+env RUSTFLAGS="-D warnings" cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_promotes_first_progression_close_and_continues -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::portable_pty_pair_is_blocking_cloexec_and_normalized -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_scratch_allocation_avoids_targets_and_stable_ceiling -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::exec_error_eof_report_codec_uses_exact_five_byte_payload -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::internal_probe_control_eof_records_use_tag_five_and_one_boolean_byte -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::probe_state_record_codec_uses_tag_four -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::role_record_codec_uses_tag_three -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::unknown_tag_precedes_outer_payload_validation -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::binary_protocol_round_trips_the_exact_record_size_boundary -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::binary_protocol_rejects_malformed_frames -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests -- --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e -- --test-threads=1
+cargo clippy -p marion-supervisor --locked --features native-signal-fixture --lib -- -D warnings
+cargo check -p marion-supervisor --locked --features native-signal-fixture --lib
+cargo check -p marion-supervisor --locked --lib
+cargo fmt --all -- --check
+git diff --check
+git diff --cached --check
+```
+
+Expected final counts are exactly `21 passed; 0 failed; 681 filtered out` for the private source
+module and unchanged `13 passed; 0 failed` for `native-signal-e2e`. Inspect the exact two-path diff
+and prove the implementation change is only the last-to-first selector plus its one persistent
+test/milestone; F4g's setup-primary rows remain unchanged and GREEN. Task 1 remains thirty-one
+implementation microcommits.
 
 Append exactly: `Native signal fixture PTY progression now promotes its first close failure and
 retains every later close failure without overwriting a prior setup primary; production remains
@@ -2845,8 +3261,8 @@ cargo test -p marion-supervisor --locked --features native-signal-fixture --lib 
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::exec_error_eof_report_codec_uses_exact_five_byte_payload -- --exact --nocapture
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_scratch_allocation_avoids_targets_and_stable_ceiling -- --exact --nocapture --test-threads=1
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::portable_pty_pair_is_blocking_cloexec_and_normalized -- --exact --nocapture --test-threads=1
-cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture
-cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_promotes_first_progression_close_and_continues -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_promotes_first_progression_close_and_continues -- --exact --nocapture --test-threads=1
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::prepared_exec_prebuilds_null_terminated_argv_and_env -- --exact --nocapture
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::prepared_exec_uses_error_first_maps_release_fd_and_exact_close_sets -- --exact --nocapture
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::first_error_map_failure_uses_the_original_high_source -- --exact --nocapture
@@ -4084,8 +4500,8 @@ Only after archived logs show all four exact jobs green may a separate evidence-
 | ExecErrorEof report framing and mirror | 1 F4d | exact five-byte tag-2 payload, scenario-first decode, typed booleans, both Probe-control EOF values, exact admitted shapes |
 | Collision-safe PTY scratch allocation | 1 F4e | targets 64/65, minima 66/66, retained scratch 66/67, out-of-range rejection, zero-op overflow |
 | Portable PTY stable normalization | 1 F4f | unsafe conditional raw-opener seam with explicit justified calls, opaque/unowned failed-`openpty` outputs, success-only adoption, seven-row outer zero-op preflight, exact 15-call success trace and 15 ordinal `EIO` prefixes, alias-safe raw-scratch-stable ownership, forced-alias blocking/CLOEXEC/isatty proof, and opener/duplicator composition without cleanup aggregation |
-| Existing PTY setup-primary preservation | 1 F4g | replace the provisional F4f opener/duplicator generic seams with the retained exact `PtyFdOps`/`open_pty_at_with_ops`/`FixtureFailure` interface; armed-ledger exact-once close matrix retains setup primary and appends all close failures |
-| First PTY progression-close promotion | 1 F4h | first failed progression close becomes primary and every later failure remains ordered cleanup |
+| Existing PTY setup-primary preservation | 1 F4g | unsafe `PtyFdOps` transfer contract and unsafe target-slot relinquishment; exact six-slot disarm-before-close ledger; reachable pre-map and post-map setup-primary rows retain the exact setup error plus three/all-six ordered failures; no-primary partition provisionally selects last without a passing F4g regression |
+| First PTY progression-close promotion | 1 F4h | all-six no-primary RED proves provisional stable-slave primary plus earlier-five cleanup; selector-only GREEN promotes raw-master and retains the later-five cleanup partition |
 | Retained null-terminated argv/environment | 1 F4i | pointer identity/count/null tails and interior-NUL rejection without a child body |
 | Error-first maps, close sets, and release pipe | 1 F4j | literal arrays, every source/opposite above fd 8, fd-8 release, original-source failure sink |
 | General capped bounded runner | 1 F4k | authoritative `run.rs` API, exact per-stream limits, discard-through-EOF, zero-limit and existing-runner regressions |
@@ -4128,19 +4544,33 @@ After every task, dispatch two fresh reviewers: first checks spec conformance an
       snapshots the real primary immediately; transfers ownership only on Success; closes each
       distinct nonnegative invalid-success output once; and preserves the exact target/open/scratch/
       map/flag/isatty error order and labels.
-- [ ] Confirm `open_raw_pty_with` is an unsafe fn everywhere with the exact conditional
-      `Ok`-transfers-distinct-nonnegative/`Err`-transfers-nothing contract, and every production,
-      test, and injected-shim call is an explicit unsafe block with its local ownership
-      justification.
+- [ ] Confirm at F4f HEAD that `open_raw_pty_with` is unsafe everywhere with the exact conditional
+      `Ok`-transfers-distinct-nonnegative/`Err`-transfers-nothing contract and explicit justified
+      calls; then confirm F4g deletes both raw-opener helper names, makes `LibcPtyFdOps::openpty` the
+      sole syscall path, and retains only success-specific adoption.
 - [ ] Confirm the five sentinel rows leave every nonnegative failure observation open, all seven
       rejected targets call neither opener nor duplicator, the success trace is exactly 15 attempts,
       every ordinal `EIO` stops at its exact prefix with exact label/fd and full RAII unwind,
-      `open_pty_at` remains one forwarding expression, and no probe state or F4g/F4h behavior enters
-      non-test production.
-- [ ] Confirm the exact future F4g-only `PtyFdOps`, `open_pty_at_with_ops`, and
-      `open_pty_at -> Result<StablePty, FixtureFailure>` declarations remain fixed, F4f compiles
-      only its provisional opener-plus-duplicator seams, and F4g replaces those seams rather than
-      coexisting with or introducing them early.
+      F4f's `open_pty_at` remains one forwarding expression, and no probe state or F4g/F4h behavior
+      enters F4f production; then confirm F4g migrates every row through its replacement interface.
+- [ ] Confirm the exact future F4g-only unsafe `PtyFdOps`, six-slot `PtyFdLedger`, unsafe
+      `open_pty_at_with_ops`, and unsafe `open_pty_at -> Result<StablePty, FixtureFailure>`
+      declarations remain fixed; F4f compiles only its provisional opener-plus-duplicator seams,
+      and F4g replaces those seams rather than coexisting with or introducing them early.
+- [ ] Confirm every F4g real/test adapter is an `unsafe impl` with success/error transfer laws;
+      every accepted raw target call explicitly relinquishes both slots; close disarms before one
+      attempt including `EINTR`; normal paths drain every armed stage; and Drop is fallback only.
+- [ ] Confirm F4g returns an `openpty` Err without inspecting either output, calls exact
+      `adopt_successful_openpty_outputs` only on Ok, migrates all five borrowed-sentinel shapes plus
+      injected EIO through the unsafe ops seam, and uses only real descriptors for transfer-success
+      paths.
+- [ ] Confirm F4g row A cannot name an already-closed raw stage, retains exact `dup2-slave` plus
+      master-scratch/slave-scratch/stable-master failures, while row B retains master GETFL plus all
+      six stages; stable slave is absent before failed dup2 and present only after successful map.
+- [ ] Confirm F4g's no-primary branch deliberately selects the last close and removes it from the
+      earlier cleanup partition without a passing F4g regression; F4h's sole selector change makes
+      raw-master primary and the later five cleanup, and the unchanged setup-primary test stays
+      GREEN.
 - [ ] Confirm the feature-only exact errno 0.3.14 direct edge is absent from normal/default targets,
       its Unix allocation-free body was re-audited, and Marion declares no errno ABI symbol.
 - [ ] Confirm every commit contains exactly one logical slice plus `MILESTONES.md`, with M3 still `[partial]`.
