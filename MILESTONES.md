@@ -1020,6 +1020,17 @@ acceptance evidence, so every marker remains unchanged.
     on reviewed F4r. This docs-only repair changes no executable behavior; production remains dark
     and M3 remains `[partial]`.
 
+    **Native signal fixture F4 Probe-subchain causal round-4 repair in this commit moves no
+    milestone marker.** This explicitly supersedes only the immediately preceding round-3 F4p
+    Watchdog-only RED without rewriting that historical record or changing F4a-F4r/thirty commits.
+    The authoritative F4p RED now runs a real capped Outer -> Watchdog -> SessionSupervisor path:
+    Supervisor creates the actual Probe control pipe, closes its sole local writer without forking
+    Probe, derives true only from bounded `read == 0`, relays typed status, and is directly reaped.
+    F4p GREEN adds only the real typed Probe fork/exec subchain, distinct group, fd-8 release, and
+    direct Probe reap while retaining undrained fd 6. F4q still owns status EOF and F4r still owns
+    fd-7 CLOEXEC. This docs-only repair changes no executable behavior; production remains dark and
+    M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
