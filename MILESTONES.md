@@ -1031,6 +1031,18 @@ acceptance evidence, so every marker remains unchanged.
     fd-7 CLOEXEC. This docs-only repair changes no executable behavior; production remains dark and
     M3 remains `[partial]`.
 
+    **Native signal fixture F4 internal control-EOF record round-5 repair in this commit moves no
+    milestone marker.** This explicitly supersedes the immediately preceding F4a-F4r/thirty-commit
+    authority without rewriting its historical record. The authoritative plan now moves every
+    unknown-tag sentinel to unassigned tag 6, assigns tag 5 exactly to the total one-byte
+    `ProbeControlEof(bool)` record, and inserts its own causal codec microcommit between ProbeState
+    and ExecErrorEof. The live Probe-subchain slice relays actual true/false control observations
+    over that exact record before Watchdog builds the outer report; Watchdog derives Supervisor
+    status EOF only from local fd-5 read-zero, and no `SupervisorStatusEof` record exists. F4 is
+    F4a-F4s, the eight fixture phases total thirty-one implementation microcommits, and F5 is gated
+    on reviewed F4s. This docs-only repair changes no executable behavior; production remains dark
+    and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
