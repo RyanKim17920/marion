@@ -7,6 +7,7 @@ const PROTOCOL_VERSION: u8 = 1;
 const TERMINAL_BYTES_TAG: u8 = 1;
 const SCENARIO_REPORT_TAG: u8 = 2;
 const ROLE_TAG: u8 = 3;
+const PROBE_STATE_TAG: u8 = 4;
 #[cfg(test)]
 const UNKNOWN_TAG_SENTINEL: u8 = 6;
 const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
@@ -128,6 +129,7 @@ enum FixtureRecord {
         report: ScenarioReport,
     },
     Role(FixtureRole),
+    ProbeState(ProbeState),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +212,8 @@ enum ProtocolError {
     UnknownRole(u8),
     InvalidThreadEvidence,
     UnsupportedScenarioReport,
+    UnsupportedProbeStateEncoding,
+    UnsupportedProbeState { kind: u8, value: u8 },
 }
 
 fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
@@ -277,6 +281,16 @@ fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
             encoded.push(role);
             Ok(encoded)
         }
+        FixtureRecord::ProbeState(ProbeState::Phase(Phase::ExecStarted)) => {
+            let mut encoded = Vec::with_capacity(HEADER_BYTES + 2);
+            encoded.extend_from_slice(&PROTOCOL_MAGIC);
+            encoded.push(PROTOCOL_VERSION);
+            encoded.push(PROBE_STATE_TAG);
+            encoded.extend_from_slice(&2_u32.to_be_bytes());
+            encoded.extend_from_slice(&[1, 1]);
+            Ok(encoded)
+        }
+        FixtureRecord::ProbeState(_) => Err(ProtocolError::UnsupportedProbeStateEncoding),
     }
 }
 
@@ -293,7 +307,7 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
     }
     if !matches!(
         encoded[5],
-        TERMINAL_BYTES_TAG | SCENARIO_REPORT_TAG | ROLE_TAG
+        TERMINAL_BYTES_TAG | SCENARIO_REPORT_TAG | ROLE_TAG | PROBE_STATE_TAG
     ) {
         return Err(ProtocolError::UnknownTag(encoded[5]));
     }
@@ -375,6 +389,22 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
                 role => return Err(ProtocolError::UnknownRole(role)),
             };
             Ok(FixtureRecord::Role(role))
+        }
+        PROBE_STATE_TAG => {
+            if payload.len() < 2 {
+                return Err(ProtocolError::Truncated);
+            }
+            if payload.len() > 2 {
+                return Err(ProtocolError::TrailingBytes {
+                    bytes: payload.len() - 2,
+                });
+            }
+            match (payload[0], payload[1]) {
+                (1, 1) => Ok(FixtureRecord::ProbeState(ProbeState::Phase(
+                    Phase::ExecStarted,
+                ))),
+                (kind, value) => Err(ProtocolError::UnsupportedProbeState { kind, value }),
+            }
         }
         tag => Err(ProtocolError::UnknownTag(tag)),
     }
@@ -546,6 +576,68 @@ mod tests {
         let probe_encoded = encode_record(&probe).expect("Probe role encodes");
         assert_eq!(probe_encoded, b"MSF1\x01\x03\x00\x00\x00\x01\x03");
         assert_eq!(decode_record(&probe_encoded), Ok(probe));
+    }
+
+    #[test]
+    fn probe_state_record_codec_uses_tag_four() {
+        let zero_length = b"MSF1\x01\x04\x00\x00\x00\x00";
+        assert_eq!(decode_record(zero_length), Err(ProtocolError::Truncated));
+
+        let one_byte = b"MSF1\x01\x04\x00\x00\x00\x01\x01";
+        assert_eq!(decode_record(one_byte), Err(ProtocolError::Truncated));
+
+        let extra_byte = b"MSF1\x01\x04\x00\x00\x00\x03\x01\x01\xa5";
+        assert_eq!(
+            decode_record(extra_byte),
+            Err(ProtocolError::TrailingBytes { bytes: 1 })
+        );
+
+        let unknown_kind = b"MSF1\x01\x04\x00\x00\x00\x02\x02\x01";
+        assert_eq!(
+            decode_record(unknown_kind),
+            Err(ProtocolError::UnsupportedProbeState { kind: 2, value: 1 })
+        );
+
+        let exec_started_frame = b"MSF1\x01\x04\x00\x00\x00\x02\x01\x01";
+        assert_eq!(
+            decode_record(exec_started_frame),
+            Ok(FixtureRecord::ProbeState(ProbeState::Phase(
+                Phase::ExecStarted
+            )))
+        );
+
+        let unsupported_states = [
+            ProbeState::Phase(Phase::TopologyReady),
+            ProbeState::Phase(Phase::AttachedReady),
+            ProbeState::Phase(Phase::Active),
+            ProbeState::Phase(Phase::SocketShutdown),
+            ProbeState::Phase(Phase::KeyboardJoined),
+            ProbeState::Phase(Phase::TerminalRestored),
+            ProbeState::Phase(Phase::ActionsRestored),
+            ProbeState::Phase(Phase::Finished),
+            ProbeState::Stopped(0),
+            ProbeState::Continued,
+            ProbeState::Exited(0),
+            ProbeState::Signaled(0),
+        ];
+        for state in unsupported_states {
+            assert_eq!(
+                encode_record(&FixtureRecord::ProbeState(state)),
+                Err(ProtocolError::UnsupportedProbeStateEncoding),
+                "unexpectedly encoded {state:?}"
+            );
+        }
+
+        let exec_started = FixtureRecord::ProbeState(ProbeState::Phase(Phase::ExecStarted));
+        let encoded = encode_record(&exec_started).expect("ExecStarted ProbeState encodes");
+        assert_eq!(decode_record(&encoded), Ok(exec_started));
+        assert_eq!(encoded, exec_started_frame);
+
+        let unsupported_phase = b"MSF1\x01\x04\x00\x00\x00\x02\x01\x00";
+        assert_eq!(
+            decode_record(unsupported_phase),
+            Err(ProtocolError::UnsupportedProbeState { kind: 1, value: 0 })
+        );
     }
 
     #[test]
