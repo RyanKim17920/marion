@@ -6,6 +6,8 @@ const PROTOCOL_MAGIC: [u8; 4] = *b"MSF1";
 const PROTOCOL_VERSION: u8 = 1;
 const TERMINAL_BYTES_TAG: u8 = 1;
 const SCENARIO_REPORT_TAG: u8 = 2;
+const ROLE_TAG: u8 = 3;
+const UNKNOWN_TAG_SENTINEL: u8 = 6;
 const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
 const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
@@ -124,6 +126,7 @@ enum FixtureRecord {
         scenario: FixtureScenario,
         report: ScenarioReport,
     },
+    Role(FixtureRole),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +262,20 @@ fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
             Ok(encoded)
         }
         FixtureRecord::ScenarioReport { .. } => Err(ProtocolError::UnsupportedScenarioReport),
+        FixtureRecord::Role(role) => {
+            let role = match role {
+                FixtureRole::Watchdog => 1,
+                FixtureRole::SessionSupervisor => 2,
+                FixtureRole::Probe => 3,
+            };
+            let mut encoded = Vec::with_capacity(HEADER_BYTES + 1);
+            encoded.extend_from_slice(&PROTOCOL_MAGIC);
+            encoded.push(PROTOCOL_VERSION);
+            encoded.push(ROLE_TAG);
+            encoded.extend_from_slice(&1_u32.to_be_bytes());
+            encoded.push(role);
+            Ok(encoded)
+        }
     }
 }
 
@@ -273,7 +290,10 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
     if encoded[4] != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion(encoded[4]));
     }
-    if !matches!(encoded[5], TERMINAL_BYTES_TAG | SCENARIO_REPORT_TAG) {
+    if !matches!(
+        encoded[5],
+        TERMINAL_BYTES_TAG | SCENARIO_REPORT_TAG | ROLE_TAG
+    ) {
         return Err(ProtocolError::UnknownTag(encoded[5]));
     }
     let payload_len = u32::from_be_bytes(encoded[6..10].try_into().expect("fixed-size header"));
@@ -337,6 +357,23 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
                     supervisor_status_eof: false,
                 },
             })
+        }
+        ROLE_TAG => {
+            if payload.is_empty() {
+                return Err(ProtocolError::Truncated);
+            }
+            if payload.len() > 1 {
+                return Err(ProtocolError::TrailingBytes {
+                    bytes: payload.len() - 1,
+                });
+            }
+            let role = match payload[0] {
+                1 => FixtureRole::Watchdog,
+                2 => FixtureRole::SessionSupervisor,
+                3 => FixtureRole::Probe,
+                role => return Err(ProtocolError::UnknownRole(role)),
+            };
+            Ok(FixtureRecord::Role(role))
         }
         tag => Err(ProtocolError::UnknownTag(tag)),
     }
@@ -451,14 +488,63 @@ mod tests {
 
     #[test]
     fn unknown_tag_precedes_outer_payload_validation() {
-        let oversized = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0x10, 1]].concat();
-        assert_eq!(decode_record(&oversized), Err(ProtocolError::UnknownTag(3)));
+        let oversized = [
+            b"MSF1".as_slice(),
+            &[1, UNKNOWN_TAG_SENTINEL, 0, 0, 0x10, 1],
+        ]
+        .concat();
+        assert_eq!(decode_record(&oversized), Err(ProtocolError::UnknownTag(6)));
 
-        let truncated = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0, 1]].concat();
-        assert_eq!(decode_record(&truncated), Err(ProtocolError::UnknownTag(3)));
+        let truncated = [b"MSF1".as_slice(), &[1, UNKNOWN_TAG_SENTINEL, 0, 0, 0, 1]].concat();
+        assert_eq!(decode_record(&truncated), Err(ProtocolError::UnknownTag(6)));
 
-        let trailing = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0, 0], &[42]].concat();
-        assert_eq!(decode_record(&trailing), Err(ProtocolError::UnknownTag(3)));
+        let trailing = [
+            b"MSF1".as_slice(),
+            &[1, UNKNOWN_TAG_SENTINEL, 0, 0, 0, 0],
+            &[42],
+        ]
+        .concat();
+        assert_eq!(decode_record(&trailing), Err(ProtocolError::UnknownTag(6)));
+    }
+
+    #[test]
+    fn role_record_codec_uses_tag_three() {
+        let zero_length = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0, 0]].concat();
+        assert_eq!(decode_record(&zero_length), Err(ProtocolError::Truncated));
+
+        let trailing = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0, 2], &[3, 0xa5]].concat();
+        assert_eq!(
+            decode_record(&trailing),
+            Err(ProtocolError::TrailingBytes { bytes: 1 })
+        );
+
+        let unknown_role = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0, 1], &[4]].concat();
+        assert_eq!(
+            decode_record(&unknown_role),
+            Err(ProtocolError::UnknownRole(4))
+        );
+
+        let watchdog = FixtureRecord::Role(FixtureRole::Watchdog);
+        let watchdog_encoded = encode_record(&watchdog).expect("Watchdog role encodes");
+        assert_eq!(watchdog_encoded, b"MSF1\x01\x03\x00\x00\x00\x01\x01");
+        assert_eq!(decode_record(&watchdog_encoded), Ok(watchdog));
+
+        let session_supervisor = FixtureRecord::Role(FixtureRole::SessionSupervisor);
+        let session_supervisor_encoded =
+            encode_record(&session_supervisor).expect("SessionSupervisor role encodes");
+        assert_eq!(
+            session_supervisor_encoded,
+            b"MSF1\x01\x03\x00\x00\x00\x01\x02"
+        );
+        assert_eq!(
+            decode_record(&session_supervisor_encoded),
+            Ok(session_supervisor)
+        );
+
+        let probe = FixtureRecord::Role(FixtureRole::Probe);
+        let probe_encoded = encode_record(&probe).expect("Probe role encodes");
+        assert_eq!(probe_encoded, b"MSF1\x01\x03\x00\x00\x00\x01\x03");
+        assert_eq!(decode_record(&probe_encoded), Ok(probe));
     }
 
     #[test]
@@ -709,10 +795,10 @@ mod tests {
         );
 
         let mut unknown_tag = valid.clone();
-        unknown_tag[5] = 3;
+        unknown_tag[5] = UNKNOWN_TAG_SENTINEL;
         assert_eq!(
             decode_record(&unknown_tag),
-            Err(ProtocolError::UnknownTag(3))
+            Err(ProtocolError::UnknownTag(6))
         );
 
         let oversized = [b"MSF1".as_slice(), &[1, 1, 0, 0, 0x10, 1]].concat();
