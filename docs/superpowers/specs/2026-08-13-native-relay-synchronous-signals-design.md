@@ -12,7 +12,18 @@ Activation occurs after bootstrap, claim, socket open, and attach `Ready`, but i
 
 While ownership is active, the coordinator is the only client thread eligible to run Marion's termination handlers. Every subsequently created client thread inherits those signals blocked. No Marion or foreign client code may mutate an owned disposition until exact restoration. These are supported-process invariants, not synchronization claims about arbitrary process-global `sigaction` users.
 
-The design uses direct `libc` types, constants, and functions, never handwritten ABI declarations. Compilation gates match the native relay: macOS or Linux, `x86_64` or `aarch64`, and the required `target_has_atomic` capability. The implementation uses the already locked `libc` dependency.
+The production native-signal design uses direct `libc` types, constants, and functions and never
+adds handwritten ABI declarations. The feature-only raw-fork fixture has one narrow Linux errno
+exception because locked `libc` 0.2.189 exposes no ordinary-Linux errno accessor: it may add only
+`errno = { version = "=0.3.14", default-features = false, optional = true }` and wire
+`native-signal-fixture = ["dep:errno"]`. Immediately after a failing libc call and before any
+branch or cleanup, macOS reads `*libc::__error()` while Linux reads `errno::errno().0`; Marion
+declares no ABI symbol. The locked errno 0.3.14 Unix body has been source-audited to the
+allocation-free `unsafe { Errno(*errno_location()) }`; any version change requires a fresh
+post-fork allocation/locking/ABI audit before it is admissible. Compilation gates remain exact:
+macOS or Linux, `x86_64` or `aarch64`, plus `target_has_atomic = "32"`. Normal/default targets do
+not activate Marion's optional direct `dep:errno` edge or compile the fixture errno helper; this
+claim does not erase unrelated transitive errno use already present through `rustix`.
 
 ## Startup and activation seam
 

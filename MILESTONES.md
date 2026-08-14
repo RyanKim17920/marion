@@ -1000,6 +1000,16 @@ acceptance evidence, so every marker remains unchanged.
     and allocation-free post-fork behavior, and gates F5 on reviewed F4m without changing executable
     behavior; production remains dark and M3 remains `[partial]`.
 
+    **Native signal fixture F4 lifecycle-contract round-2 repair in this commit moves no milestone
+    marker.** This explicitly supersedes the immediately preceding twenty-five-commit/F4a-F4m plan
+    without rewriting that historical record. The authoritative plan now splits collision-safe PTY
+    scratch allocation, stable normalization, setup-primary preservation, and progression-close
+    promotion; dedicates fd 8 to EOF-only Probe release while retaining typed control on fd 6;
+    source-audits exact optional errno 0.3.14 for Linux post-fork reads; and makes real status EOF
+    and fd-7 CLOEXEC separate causal proofs. F4 is F4a-F4p, the eight fixture phases total
+    twenty-eight implementation microcommits, and F5 is gated on reviewed F4p. This docs-only repair
+    changes no executable behavior; production remains dark and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
