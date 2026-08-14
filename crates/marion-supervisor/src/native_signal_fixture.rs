@@ -16,8 +16,19 @@ enum FixtureRecord {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 enum FixtureScenario {
     DispatchWatchdog,
+    FdTopology,
+    FixtureSuccess,
+    FixtureHang,
+    CustomDisposition,
+    DefaultTerminate(libc::c_int),
+    DefaultStopResume,
+    StopCancelled,
+    LateTerminate(libc::c_int),
+    ProductionReconnect(libc::c_int),
+    ParkedProcessTree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,11 +38,45 @@ enum FixtureRole {
     Probe,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum ProbeState {
+    Phase(Phase),
+    Stopped(libc::c_int),
+    Continued,
+    Exited(libc::c_int),
+    Signaled(libc::c_int),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum Phase {
+    ExecStarted,
+    TopologyReady,
+    AttachedReady,
+    Active,
+    SocketShutdown,
+    KeyboardJoined,
+    TerminalRestored,
+    ActionsRestored,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Topology {
+    supervisor_pid: libc::pid_t,
+    probe_pid: libc::pid_t,
+    sid: libc::pid_t,
+    supervisor_pgid: libc::pid_t,
+    probe_pgid: libc::pid_t,
+    foreground_pgid: libc::pid_t,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ScenarioReport {
     role: FixtureRole,
-    topology: Option<()>,
-    states: Vec<()>,
+    topology: Option<Topology>,
+    states: Vec<ProbeState>,
     terminal_bytes: Vec<u8>,
     control_records: Vec<String>,
     probe_control_eof: bool,
@@ -102,6 +147,9 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
     }
     if encoded[4] != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion(encoded[4]));
+    }
+    if !matches!(encoded[5], TERMINAL_BYTES_TAG | SCENARIO_REPORT_TAG) {
+        return Err(ProtocolError::UnknownTag(encoded[5]));
     }
     let payload_len = u32::from_be_bytes(encoded[6..10].try_into().expect("fixed-size header"));
     let payload_len = usize::try_from(payload_len).expect("u32 fits usize on supported targets");
@@ -242,6 +290,90 @@ mod tests {
             b"MSF1\x01\x02\x00\x00\x00\x04\x01\x03\x00\x00"
         );
         assert_eq!(decode_record(&probe_encoded), Ok(probe));
+    }
+
+    #[test]
+    fn unknown_tag_precedes_outer_payload_validation() {
+        let oversized = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0x10, 1]].concat();
+        assert_eq!(decode_record(&oversized), Err(ProtocolError::UnknownTag(3)));
+
+        let truncated = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0, 1]].concat();
+        assert_eq!(decode_record(&truncated), Err(ProtocolError::UnknownTag(3)));
+
+        let trailing = [b"MSF1".as_slice(), &[1, 3, 0, 0, 0, 0], &[42]].concat();
+        assert_eq!(decode_record(&trailing), Err(ProtocolError::UnknownTag(3)));
+    }
+
+    #[test]
+    fn scenario_report_encoding_rejects_an_invalid_shape() {
+        let record = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::DispatchWatchdog,
+            report: ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: Some(Topology {
+                    supervisor_pid: 1,
+                    probe_pid: 2,
+                    sid: 3,
+                    supervisor_pgid: 4,
+                    probe_pgid: 5,
+                    foreground_pgid: 6,
+                }),
+                states: vec![],
+                terminal_bytes: vec![],
+                control_records: vec![],
+                probe_control_eof: false,
+                supervisor_status_eof: false,
+            },
+        };
+
+        assert_eq!(
+            encode_record(&record),
+            Err(ProtocolError::UnsupportedScenarioReport)
+        );
+    }
+
+    #[test]
+    fn scenario_report_decoding_rejects_a_short_payload() {
+        let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 3], &[1, 1, 0]].concat();
+
+        assert_eq!(decode_record(&encoded), Err(ProtocolError::Truncated));
+    }
+
+    #[test]
+    fn scenario_report_decoding_rejects_an_unknown_scenario() {
+        let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 4], &[2, 1, 0, 0]].concat();
+
+        assert_eq!(
+            decode_record(&encoded),
+            Err(ProtocolError::UnsupportedScenarioReport)
+        );
+    }
+
+    #[test]
+    fn scenario_report_decoding_rejects_an_unknown_role() {
+        let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 4], &[1, 4, 0, 0]].concat();
+
+        assert_eq!(decode_record(&encoded), Err(ProtocolError::UnknownRole(4)));
+    }
+
+    #[test]
+    fn scenario_report_decoding_rejects_a_nonzero_marker_length() {
+        let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 4], &[1, 1, 0, 1]].concat();
+
+        assert_eq!(
+            decode_record(&encoded),
+            Err(ProtocolError::UnsupportedScenarioReport)
+        );
+    }
+
+    #[test]
+    fn scenario_report_decoding_rejects_inner_trailing_bytes() {
+        let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], &[1, 1, 0, 0, 42]].concat();
+
+        assert_eq!(
+            decode_record(&encoded),
+            Err(ProtocolError::TrailingBytes { bytes: 1 })
+        );
     }
 
     #[test]

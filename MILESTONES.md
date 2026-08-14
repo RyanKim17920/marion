@@ -889,6 +889,12 @@ acceptance evidence, so every marker remains unchanged.
 
     Native signal fixtures now frame and decode the role-only tag-2 DispatchWatchdog scenario report; no fixture process or public helper exists, production remains dark, and M3 remains [partial].
 
+    **Native signal fixture tag-2 codec review corrections move no milestone marker.** Unknown
+    tags now fail before their payload declarations are interpreted, and the private role-only
+    report uses the plan-locked `Topology` and `ProbeState` shapes with direct malformed-shape
+    coverage. No fixture target, process, public helper, scenario binding, thread evidence, or
+    production dispatch exists; production remains dark and M3 remains `[partial]`.
+
     **Native signal fixture thread-evidence specification in this commit moves no milestone
     marker.** The F3 plan now fixes an in-child opaque thread-ID comparison, serializes only a
     stable same/different marker through the existing report, and narrows the proof to the Watchdog
