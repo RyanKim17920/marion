@@ -985,6 +985,11 @@ acceptance evidence, so every marker remains unchanged.
 
     Native signal fixture Watchdog dispatch now reports that its synchronous report-construction path matches the captured entry thread; this does not claim no unrelated thread existed, production remains dark, and M3 remains [partial].
 
+    **Native signal fixture entry-thread error alignment moves no milestone marker.** The private
+    role and protocol errors now use the plan-locked vocabulary and preserve the underlying protocol
+    error, while stdout write failures retain their direct exit-74 path. Observable fixture behavior
+    is unchanged, production remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

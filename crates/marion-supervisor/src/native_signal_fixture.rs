@@ -33,9 +33,8 @@ impl EntryThreadWitness {
 }
 
 enum FixtureError {
-    UnsupportedRole,
-    Encode,
-    Write,
+    InvalidRole,
+    Protocol(ProtocolError),
 }
 
 pub(super) fn main() -> ! {
@@ -58,9 +57,8 @@ pub(super) fn main() -> ! {
     let entry_thread = EntryThreadWitness::capture_after_argv_parse();
     match run_role(role, scenario, &entry_thread) {
         Ok(()) => std::process::exit(0),
-        Err(FixtureError::UnsupportedRole) => std::process::exit(64),
-        Err(FixtureError::Encode) => std::process::exit(70),
-        Err(FixtureError::Write) => std::process::exit(74),
+        Err(FixtureError::InvalidRole) => std::process::exit(64),
+        Err(FixtureError::Protocol(_error)) => std::process::exit(70),
     }
 }
 
@@ -71,7 +69,7 @@ fn run_role(
 ) -> Result<(), FixtureError> {
     match role {
         FixtureRole::Watchdog => watchdog_main(scenario, entry_thread),
-        FixtureRole::SessionSupervisor | FixtureRole::Probe => Err(FixtureError::UnsupportedRole),
+        FixtureRole::SessionSupervisor | FixtureRole::Probe => Err(FixtureError::InvalidRole),
     }
 }
 
@@ -107,14 +105,13 @@ fn watchdog_main(
             supervisor_status_eof: false,
         },
     };
-    let encoded = encode_record(&record).map_err(|_| FixtureError::Encode)?;
+    let encoded = encode_record(&record).map_err(FixtureError::Protocol)?;
     {
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
-        stdout
-            .write_all(&encoded)
-            .and_then(|()| stdout.flush())
-            .map_err(|_| FixtureError::Write)?;
+        if stdout.write_all(&encoded).is_err() || stdout.flush().is_err() {
+            std::process::exit(74);
+        }
     }
     Ok(())
 }
