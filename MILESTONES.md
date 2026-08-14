@@ -896,16 +896,23 @@ acceptance evidence, so every marker remains unchanged.
     **Native signal fixture entry-boundary correction in this commit moves no milestone marker.**
     The plan now carries a private nonserialized entry-thread witness through locked role/Watchdog
     signatures, confines tag-2 thread evidence to `DispatchWatchdog`, preserves later Probe control
-    records, separates role framing from thread evidence into F3a/F3b microcommits, and reconciles
-    the existing three-commit F5 phase for eleven planned fixture commits. This is documentation
+    records, separates scenario binding, role framing, and thread evidence into F3a/F3b/F3c
+    microcommits, and reconciles the existing three-commit F5 phase for twelve planned fixture
+    commits. This is documentation
     only; production remains dark and M3 remains `[partial]`.
 
     **Native signal fixture scenario-binding correction in this commit moves no milestone
     marker.** The plan now requires the launcher to match each decoded tag-2 scenario to the
     requested argv scenario and return a typed mismatch before exposing the report. It also makes
-    F3b replace F3a's temporary zero-marker codec assertion with exact same/different marker
-    evidence while the unchanged F3a integration regression stays green. This is documentation
+    F3c replace F3a's temporary zero-marker codec assertion with exact same/different marker
+    evidence while the unchanged F3b integration regression stays green. This is documentation
     only; production remains dark and M3 remains `[partial]`.
+
+    **Native signal fixture causal-boundary correction in this commit moves no milestone marker.**
+    The plan now isolates pure tag-2 scenario binding, dedicated binary role dispatch, and opaque
+    entry-thread evidence as F3a/F3b/F3c, respectively, for twelve planned fixture microcommits.
+    Each subcommit carries its own RED/GREEN proof and milestone evidence before F4 begins. This is
+    documentation only; production remains dark and M3 remains `[partial]`.
 
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
