@@ -1059,6 +1059,8 @@ acceptance evidence, so every marker remains unchanged.
 
     Native signal fixtures now retain distinct collision-safe PTY scratch descriptors above the stable-fd ceiling with checked target overflow; stable normalization is still pending, production remains dark, and M3 remains [partial].
 
+    **Native signal fixture scratch-fd proof hardening in this commit moves no milestone marker.** The F4e follow-up explicitly consumes the preserved protocol-error payload so cfg(test) builds are warning-free and locks the returned master/slave scratch ordering without changing allocator behavior; no F4f PTY normalization or process behavior is introduced, production remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

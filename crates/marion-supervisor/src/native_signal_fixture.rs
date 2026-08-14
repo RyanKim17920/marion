@@ -94,9 +94,12 @@ pub(super) fn main() -> ! {
     match run_role(role, scenario, &entry_thread) {
         Ok(()) => std::process::exit(0),
         Err(FixtureError::InvalidRole) => std::process::exit(64),
+        Err(FixtureError::Protocol(_error)) => {
+            let _read_protocol_payload = _error;
+            std::process::exit(70);
+        }
         Err(
-            FixtureError::Protocol(_)
-            | FixtureError::InvalidPtyTargets { .. }
+            FixtureError::InvalidPtyTargets { .. }
             | FixtureError::StableFdOverflow { .. }
             | FixtureError::InvalidScratchFd { .. }
             | FixtureError::PtyOperation { .. },
@@ -783,6 +786,10 @@ mod tests {
         assert_eq!(minimums.as_slice(), &[66, 66]);
         assert_eq!(scratch.as_slice(), &[66, 67]);
         let [master_scratch, slave_scratch] = result.expect("collision-safe scratch pair");
+        assert_eq!(
+            [master_scratch.as_raw_fd(), slave_scratch.as_raw_fd()],
+            [66, 67]
+        );
 
         assert!(master_scratch.as_raw_fd() >= 66);
         assert!(slave_scratch.as_raw_fd() >= 66);
