@@ -1,7 +1,9 @@
 use std::io::Read;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::os::fd::AsFd;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
 const PROTOCOL_MAGIC: [u8; 4] = *b"MSF1";
@@ -10,6 +12,8 @@ const SCENARIO_REPORT_TAG: u8 = 2;
 const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
 const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
+const MAX_CAPTURE_BYTES: usize = HEADER_BYTES + MAX_RECORD_BYTES + 1;
+const MAX_DRAIN_READS_PER_TICK: usize = 16;
 const OUTER_BOUND: Duration = Duration::from_secs(13);
 
 #[allow(dead_code)]
@@ -92,37 +96,124 @@ enum FixtureLaunchError {
     Spawn(std::io::Error),
     Wait(std::io::Error),
     Capture(std::io::Error),
+    CaptureTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
     Timeout,
+    Cleanup {
+        primary: Box<FixtureLaunchError>,
+        wait: std::io::Error,
+    },
     NonSuccess(ExitStatus),
     MissingStdoutEof,
     BadMagic,
     UnsupportedVersion(u8),
     ExpectedOneRecord,
     UnexpectedTag(u8),
-    RecordTooLarge { bytes: usize, limit: usize },
+    RecordTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
     Truncated,
-    TrailingBytes { bytes: usize },
+    TrailingBytes {
+        bytes: usize,
+    },
     UnsupportedScenario(u8),
     UnknownRole(u8),
     UnsupportedScenarioReport,
 }
 
-fn drain_stdout(stdout: &mut ChildStdout, bytes: &mut Vec<u8>) -> Result<bool, std::io::Error> {
+#[derive(Debug, PartialEq, Eq)]
+enum DrainState {
+    Eof,
+    WouldBlock,
+    Yielded,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    Deadline,
+}
+
+fn drain_stdout<R: Read>(
+    stdout: &mut R,
+    bytes: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<DrainState, FixtureLaunchError> {
     let mut buffer = [0; 1024];
-    loop {
-        match stdout.read(&mut buffer) {
-            Ok(0) => return Ok(true),
-            Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+    for _ in 0..MAX_DRAIN_READS_PER_TICK {
+        if Instant::now() >= deadline {
+            return Err(FixtureLaunchError::Timeout);
+        }
+
+        let remaining = MAX_CAPTURE_BYTES.saturating_sub(bytes.len());
+        let read_buffer = if remaining == 0 {
+            &mut buffer[..1]
+        } else {
+            let read_len = remaining.min(buffer.len());
+            &mut buffer[..read_len]
+        };
+        match stdout.read(read_buffer) {
+            Ok(0) => return Ok(DrainState::Eof),
+            Ok(read) => {
+                if Instant::now() >= deadline {
+                    return Err(FixtureLaunchError::Timeout);
+                }
+                if remaining == 0 {
+                    return Err(FixtureLaunchError::CaptureTooLarge {
+                        bytes: MAX_CAPTURE_BYTES + read,
+                        limit: MAX_CAPTURE_BYTES,
+                    });
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-            Err(error) => return Err(error),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(DrainState::WouldBlock);
+            }
+            Err(error) => return Err(FixtureLaunchError::Capture(error)),
+        }
+    }
+    Ok(DrainState::Yielded)
+}
+
+fn wait_readable(stdout: &impl AsFd, deadline: Instant) -> Result<Readiness, std::io::Error> {
+    loop {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            return Ok(Readiness::Deadline);
+        };
+        let timeout = Timespec {
+            tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: remaining.subsec_nanos().into(),
+        };
+        let mut fds = [PollFd::new(stdout, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return Ok(Readiness::Deadline),
+            Ok(_) => return Ok(Readiness::Ready),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
         }
     }
 }
 
-fn kill_and_wait_once(child: &mut Child) {
+fn compose_cleanup_error(primary: FixtureLaunchError, wait: std::io::Error) -> FixtureLaunchError {
+    FixtureLaunchError::Cleanup {
+        primary: Box::new(primary),
+        wait,
+    }
+}
+
+fn kill_and_wait_once(child: &mut Child, primary: FixtureLaunchError) -> FixtureLaunchError {
     let _ = child.kill();
-    let _ = child.wait();
+    match child.wait() {
+        Ok(_) => primary,
+        Err(wait) => compose_cleanup_error(primary, wait),
+    }
 }
 
 fn capture_bounded(
@@ -133,13 +224,17 @@ fn capture_bounded(
     let stdout_flags = match fcntl_getfl(&stdout) {
         Ok(flags) => flags,
         Err(error) => {
-            kill_and_wait_once(&mut child);
-            return Err(FixtureLaunchError::Capture(error.into()));
+            return Err(kill_and_wait_once(
+                &mut child,
+                FixtureLaunchError::Capture(error.into()),
+            ));
         }
     };
     if let Err(error) = fcntl_setfl(&stdout, stdout_flags | OFlags::NONBLOCK) {
-        kill_and_wait_once(&mut child);
-        return Err(FixtureLaunchError::Capture(error.into()));
+        return Err(kill_and_wait_once(
+            &mut child,
+            FixtureLaunchError::Capture(error.into()),
+        ));
     }
 
     let mut stdout_bytes = Vec::new();
@@ -148,11 +243,11 @@ fn capture_bounded(
 
     loop {
         if !stdout_eof {
-            match drain_stdout(&mut stdout, &mut stdout_bytes) {
-                Ok(observed_eof) => stdout_eof = observed_eof,
-                Err(error) => {
-                    kill_and_wait_once(&mut child);
-                    return Err(FixtureLaunchError::Capture(error));
+            match drain_stdout(&mut stdout, &mut stdout_bytes, deadline) {
+                Ok(DrainState::Eof) => stdout_eof = true,
+                Ok(DrainState::WouldBlock | DrainState::Yielded) => {}
+                Err(primary) => {
+                    return Err(kill_and_wait_once(&mut child, primary));
                 }
             }
         }
@@ -160,8 +255,10 @@ fn capture_bounded(
             match child.try_wait() {
                 Ok(status) => child_exited = status.is_some(),
                 Err(error) => {
-                    kill_and_wait_once(&mut child);
-                    return Err(FixtureLaunchError::Wait(error));
+                    return Err(kill_and_wait_once(
+                        &mut child,
+                        FixtureLaunchError::Wait(error),
+                    ));
                 }
             }
         }
@@ -169,10 +266,20 @@ fn capture_bounded(
             break;
         }
         if Instant::now() >= deadline {
-            kill_and_wait_once(&mut child);
-            return Err(FixtureLaunchError::Timeout);
+            return Err(kill_and_wait_once(&mut child, FixtureLaunchError::Timeout));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        match wait_readable(&stdout, deadline) {
+            Ok(Readiness::Ready) => {}
+            Ok(Readiness::Deadline) => {
+                return Err(kill_and_wait_once(&mut child, FixtureLaunchError::Timeout));
+            }
+            Err(error) => {
+                return Err(kill_and_wait_once(
+                    &mut child,
+                    FixtureLaunchError::Capture(error),
+                ));
+            }
+        }
     }
 
     let status = child.wait().map_err(FixtureLaunchError::Wait)?;
@@ -297,4 +404,147 @@ fn binary_entry_dispatches_watchdog_without_libtest() {
     assert!(report.terminal_bytes.is_empty());
     assert!(!report.probe_control_eof);
     assert!(!report.supervisor_status_eof);
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use std::io::{self, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    struct FiniteReadableBurst {
+        remaining: usize,
+        reads: usize,
+    }
+
+    impl FiniteReadableBurst {
+        fn new(reads: usize) -> Self {
+            Self {
+                remaining: reads,
+                reads: 0,
+            }
+        }
+    }
+
+    impl Read for FiniteReadableBurst {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.remaining -= 1;
+            self.reads += 1;
+            buffer[0] = 0xa5;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn drain_tick_yields_while_a_source_remains_continuously_readable() {
+        let mut source = FiniteReadableBurst::new(MAX_DRAIN_READS_PER_TICK + 1);
+        let mut bytes = Vec::new();
+
+        let state = drain_stdout(
+            &mut source,
+            &mut bytes,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect("bounded synthetic reads succeed");
+
+        assert_eq!(state, DrainState::Yielded);
+        assert_eq!(source.reads, MAX_DRAIN_READS_PER_TICK);
+        assert_eq!(bytes.len(), MAX_DRAIN_READS_PER_TICK);
+    }
+
+    #[test]
+    fn drain_rejects_total_capture_before_growing_past_its_limit() {
+        let mut source = FiniteReadableBurst::new(1);
+        let mut bytes = vec![0; MAX_CAPTURE_BYTES];
+
+        let error = drain_stdout(
+            &mut source,
+            &mut bytes,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect_err("one byte beyond the total capture bound is rejected");
+
+        assert!(matches!(
+            error,
+            FixtureLaunchError::CaptureTooLarge {
+                bytes,
+                limit: MAX_CAPTURE_BYTES,
+            } if bytes == MAX_CAPTURE_BYTES + 1
+        ));
+        assert_eq!(bytes.len(), MAX_CAPTURE_BYTES);
+    }
+
+    #[test]
+    fn drain_checks_the_absolute_deadline_before_each_read() {
+        let mut source = FiniteReadableBurst::new(1);
+        let mut bytes = Vec::new();
+
+        let error = drain_stdout(&mut source, &mut bytes, Instant::now())
+            .expect_err("an expired capture performs no read");
+
+        assert!(matches!(error, FixtureLaunchError::Timeout));
+        assert_eq!(source.reads, 0);
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn readiness_uses_one_absolute_deadline_without_timing_sleeps() {
+        let (mut writer, reader) = UnixStream::pair().expect("local readiness pair");
+
+        assert_eq!(
+            wait_readable(&reader, Instant::now()).expect("expired readiness is observable"),
+            Readiness::Deadline
+        );
+        assert_eq!(
+            wait_readable(&reader, Instant::now() + Duration::from_millis(20))
+                .expect("quiet readiness expires"),
+            Readiness::Deadline
+        );
+
+        writer.write_all(b"x").expect("make reader ready");
+        assert_eq!(
+            wait_readable(&reader, Instant::now() + Duration::from_secs(1))
+                .expect("written readiness is observable"),
+            Readiness::Ready
+        );
+    }
+
+    #[test]
+    fn cleanup_composes_wait_failure_with_the_primary_error() {
+        let timeout_error = compose_cleanup_error(
+            FixtureLaunchError::Timeout,
+            io::Error::other("injected timeout wait failure"),
+        );
+
+        match timeout_error {
+            FixtureLaunchError::Cleanup { primary, wait } => {
+                assert!(matches!(*primary, FixtureLaunchError::Timeout));
+                assert_eq!(wait.to_string(), "injected timeout wait failure");
+            }
+            other => panic!("wait failure was discarded instead of composed: {other:?}"),
+        }
+
+        let capture_error = compose_cleanup_error(
+            FixtureLaunchError::Capture(io::Error::other("primary capture failure")),
+            io::Error::other("injected capture wait failure"),
+        );
+
+        match capture_error {
+            FixtureLaunchError::Cleanup { primary, wait } => {
+                match *primary {
+                    FixtureLaunchError::Capture(error) => {
+                        assert_eq!(error.to_string(), "primary capture failure");
+                    }
+                    other => panic!("capture failure was not preserved: {other:?}"),
+                }
+                assert_eq!(wait.to_string(), "injected capture wait failure");
+            }
+            other => panic!("wait failure was discarded instead of composed: {other:?}"),
+        }
+    }
 }

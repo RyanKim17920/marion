@@ -970,6 +970,11 @@ acceptance evidence, so every marker remains unchanged.
 
     Native signal fixtures now provide a required-feature one-statement binary entry and a bounded Watchdog launch that accepts one decoded stdout report; scenario comparison and thread evidence are not yet present, production remains dark, and M3 remains [partial].
 
+    **Native signal fixture capture bounding corrections move no milestone marker.** The integration
+    runner now caps per-readiness work and total stdout before growth, uses absolute-deadline poll
+    readiness without timing sleeps, and preserves a primary failure alongside a failed sole child
+    reap. Production remains dark and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
