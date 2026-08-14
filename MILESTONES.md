@@ -1010,6 +1010,16 @@ acceptance evidence, so every marker remains unchanged.
     twenty-eight implementation microcommits, and F5 is gated on reviewed F4p. This docs-only repair
     changes no executable behavior; production remains dark and M3 remains `[partial]`.
 
+    **Native signal fixture F4 lifecycle-proof round-3 isolation in this commit moves no milestone
+    marker.** This explicitly supersedes the immediately preceding F4a-F4p/twenty-eight-commit
+    plan without rewriting that historical record. The authoritative plan now separates exact-PID
+    WNOHANG child waiting from fd-8 release EOF, separates the real nested Probe chain from the
+    Supervisor-status EOF drain, admits both Probe-control EOF booleans for the genuine
+    Watchdog-only RED, and lists the general capped runner's `run.rs` in both Task 1 file maps. F4
+    is F4a-F4r, the eight fixture phases total thirty implementation microcommits, and F5 is gated
+    on reviewed F4r. This docs-only repair changes no executable behavior; production remains dark
+    and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
