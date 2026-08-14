@@ -391,7 +391,7 @@ Cleanup append order is the enum order above; do not sort strings. `CleanupCoord
 
 The component dossiers below are not permission to execute in file order. The implementation ledger must dispatch and commit exactly this dependency chain, with one fresh RED/GREEN microcommit per independent behavior:
 
-1. Dedicated fixture F1-F8, with F3 split into F3a/F3b/F3c/F3d and F5 retaining its three already-required causal commits.
+1. Dedicated fixture F1-F8, with F3 split into F3a/F3b/F3c/F3d, F4 split into F4a/F4b/F4c, and F5 retaining its three required causal commits.
 2. Passive terminal ownership (current terminal dossier).
 3. `open_attached` typestate only: Ready at baseline, no lifecycle/signal/keyboard activation.
 4. Client-thread lifecycle reservation and production spawn routing.
@@ -407,7 +407,7 @@ The component dossiers below are not permission to execute in file order. The im
 
 The attach dossier is therefore two commits: step 3 lands `Attached/open_attached` before lifecycle; step 7 lands activation only after lifecycle, signals, and keyboard are GREEN. No worker may combine or reorder these dependencies.
 
-### Task 1: Build the dedicated single-thread signal fixture in eight phases and thirteen causal microcommits
+### Task 1: Build the dedicated single-thread signal fixture in eight phases and fifteen causal microcommits
 
 **Files:**
 - Modify `crates/marion-supervisor/Cargo.toml`
@@ -428,7 +428,7 @@ The attach dossier is therefore two commits: step 3 lands `Attached/open_attache
 - Black-box E2E is exactly the required-feature integration target locked in F3b; Cargo sets `CARGO_BIN_EXE_marion-native-signal-fixture` at compile time. Unit tests never assume that variable exists.
 - Produces every process-fixture API used later; later tasks may add scenario enum variants and binary record payloads but may not create another subprocess runner or libtest reexec path.
 - Changes test infrastructure only; it does not introduce signal ownership or activate production.
-- This task is deliberately eight numbered phases and thirteen commits: F1 dependency/feature manifest, F2 pure record codec, F3a tag-2 ScenarioReport codec, F3b binary entry/targets/stdout role dispatch plus the capture-reducer baseline, F3c integration-local scenario binding, F3d entry-thread evidence, F4 prepared exec, F5a sole-writer EOF, F5b control/PTY separation, F5c session/foreground-group topology, F6 job-control containment, F7 migrate old probes, and F8 private pure adapters. The dependency edge is exactly `F2 -> F3a -> F3b -> F3c -> F3d -> F4`; no commit may be folded into an adjacent phase or subphase.
+- This task is deliberately eight numbered phases and fifteen commits: F1 dependency/feature manifest, F2 pure record codec, F3a tag-2 ScenarioReport codec, F3b binary entry/targets/stdout role dispatch plus the capture-reducer baseline, F3c integration-local scenario binding, F3d entry-thread evidence, F4a exec-error report codec, F4b pure prepared-exec maps/storage contract, F4c child syscall body plus live exec-error EOF topology and bounded-runner migration, F5a sole-writer EOF, F5b control/PTY separation, F5c session/foreground-group topology, F6 job-control containment, F7 migrate old probes, and F8 private pure adapters. The dependency edge is exactly `F2 -> F3a -> F3b -> F3c -> F3d -> F4a -> F4b -> F4c -> F5a -> F5b -> F5c -> F6`; no commit may be folded into an adjacent phase or subphase, and F5 cannot begin before reviewed F4c.
 
 ```rust
 pub(crate) const PTY_MASTER_FD: libc::c_int = 3;          // Watchdog only
@@ -449,6 +449,7 @@ const PROTOCOL_VERSION: u8 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FixtureScenario {
     DispatchWatchdog,
+    ExecErrorEof,
     FdTopology,
     FixtureSuccess,
     FixtureHang,
@@ -591,40 +592,54 @@ struct PreparedExec {
     argv_ptrs: Vec<*const libc::c_char>, // trailing null included
     env: Vec<CString>,
     env_ptrs: Vec<*const libc::c_char>,  // trailing null included
+    setup: ChildSetup,
     mappings: Vec<FdMapping>,
     close_after_map: Vec<libc::c_int>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FdMapping { source: libc::c_int, target: libc::c_int }
 
-#[derive(Clone, Copy)]
-enum ChildSetup {
-    SessionSupervisor {
-        slave_source: libc::c_int,
-        status_write_source: libc::c_int,
-        exec_error_write_source: libc::c_int,
-    },
-    Probe {
-        slave_source: libc::c_int,
-        control_write_source: libc::c_int,
-        exec_error_write_source: libc::c_int,
-    },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionSupervisorFds {
+    slave_source: libc::c_int,
+    status_write_source: libc::c_int,
+    exec_error_write_source: libc::c_int,
+    status_read: libc::c_int,
+    exec_error_read: libc::c_int,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeFds {
+    slave_source: libc::c_int,
+    control_write_source: libc::c_int,
+    exec_error_write_source: libc::c_int,
+    control_read: libc::c_int,
+    exec_error_read: libc::c_int,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildSetup {
+    SessionSupervisor(SessionSupervisorFds),
+    Probe(ProbeFds),
+}
+
+fn duplicate_source_above_stable(
+    source: BorrowedFd<'_>,
+) -> Result<OwnedFd, FixtureError>;
 
 impl PreparedExec {
     fn for_role(
         executable: &Path,
         role: FixtureRole,
         scenario: FixtureScenario,
-        mappings: &[FdMapping],
-        close_after_map: &[libc::c_int],
+        setup: ChildSetup,
     ) -> Result<Self, FixtureError>;
 
     /// # Safety
-    /// Called only in the raw-fork child. It invokes only the fixed libc calls
-    /// listed in Task 1 F4 and never returns or unwinds.
-    unsafe fn exec_in_child(&self, setup: ChildSetup) -> !;
+    /// Called only in the raw-fork child. All storage and pointer arrays were
+    /// completed before fork; it never returns or unwinds.
+    unsafe fn exec_in_child(&self) -> !;
 }
 
 const MAX_RECORD_BYTES: usize = 4096;
@@ -718,7 +733,7 @@ pub(crate) struct CurrentRelayObservation {
 
 ```
 
-`FixtureError` has exact variants `InvalidArgv`, `InvalidRole`, `InvalidScenario`, `Spawn(io::Error)`, `Protocol(ProtocolError)`, `RecordTooLarge { bytes: usize, limit: usize }`, `PhaseDeadline { phase: &'static str, topology: Option<Topology> }`, `SupervisorTimeout { topology: Option<Topology> }`, `Waitpid(io::Error)`, `CatastrophicSupervisorLoss { topology: Option<Topology> }`, and `UnexpectedState { expected: &'static str, actual: ProbeState, topology: Topology }`. Role/scenario selectors are total ASCII argv mappings. F3c adds the integration-local launch error `ScenarioMismatch { expected: FixtureScenario, actual: FixtureScenario }`; it never makes a fixture decoder, binder, record, report, role, or scenario type public.
+`FixtureError` has exact variants `InvalidArgv`, `InvalidRole`, `InvalidScenario`, `Spawn(io::Error)`, `Protocol(ProtocolError)`, `RecordTooLarge { bytes: usize, limit: usize }`, `PhaseDeadline { phase: &'static str, topology: Option<Topology> }`, `SupervisorTimeout { topology: Option<Topology> }`, `Waitpid(io::Error)`, `CatastrophicSupervisorLoss { primary: Box<FixtureError>, topology: Option<Topology> }`, and `UnexpectedState { expected: &'static str, actual: ProbeState, topology: Topology }`. The catastrophic variant preserves the primary failure while classifying incomplete Supervisor cleanup. Role/scenario selectors are total ASCII argv mappings. F3c adds the integration-local launch error `ScenarioMismatch { expected: FixtureScenario, actual: FixtureScenario }`; F4a adds mirrored `InvalidBoolean { field: &'static str, value: u8 }` protocol/launch errors. No phase makes a fixture decoder, binder, record, report, role, or scenario type public.
 
 The dedicated binary is locked to this compile-valid entry:
 
@@ -734,7 +749,15 @@ All fixture communication uses a binary record stream, never PTY parsing. The st
 
 The tag-2 `DispatchWatchdog` shape and `entry-thread=*` control record are strictly F3a-F3d evidence, not a global restriction on `ScenarioReport`. F4 and later causal commits extend tag 2 with their own `FixtureScenario` discriminator and exact payload fields. Those scenarios preserve relayed Probe control records verbatim, including F5's required `control_records == ["PROBE visible"]`; they neither rewrite those records as thread evidence nor apply `InvalidThreadEvidence` outside `DispatchWatchdog`. Probe writes control; Supervisor relays status; Watchdog alone reads PTY master. Only Watchdog stdout carries the final framed ScenarioReport to Outer; stderr is diagnostics, and descendant stdout is closed.
 
-All sources are duplicated with `F_DUPFD_CLOEXEC` above `STABLE_FD_CEILING`. SessionSupervisor child order is exact: apply slave/status/exec-error `dup2` mappings; set `FD_CLOEXEC` on stable exec-error; close master/original/opposite/unintended fds; call `setsid`; call `TIOCSCTTY` on stable slave; `execve`. This preserves mapped error reporting for setsid/ioctl failures. Probe order is `setpgid(0,0)`, mappings, exec-error CLOEXEC, exact closes, exec. `fcntl` is permitted post-fork. Only exec-error closes on successful exec; a pre-exec failure writes fixed errno and `_exit(127)`.
+F4a assigns `ExecErrorEof` selector `exec-error-eof` and scenario byte `0x02`; `DispatchWatchdog` remains `0x01`, and `0x03` is reserved for `FdTopology`. Its tag-2 payload is exactly `[02][role=Watchdog=01][all_exec_error_eof bool][probe_control_eof bool][supervisor_status_eof bool]`. Boolean bytes are only `0` or `1`. The exact GREEN frame is `MSF1 01 02 00000005 02 01 01 00 01`; its causal RED differs only at the exec byte: `MSF1 01 02 00000005 02 01 00 00 01`.
+
+Tag-2 decoding reads the scenario byte first and then applies only that scenario's layout. For `0x02`, fewer than five payload bytes are `ProtocolError::Truncated`, more than five are `ProtocolError::TrailingBytes`, an unknown role is the existing `UnknownRole(u8)`, and every boolean outside `0..=1` is `ProtocolError::InvalidBoolean { field: &'static str, value: u8 }` with field exactly `all_exec_error_eof`, `probe_control_eof`, or `supervisor_status_eof`. The integration decoder mirrors that typed boolean error while retaining its existing unknown-scenario/unknown-role variants. Exec `1` decodes to `states = vec![ProbeState::Phase(Phase::ExecStarted)]`; exec `0` decodes to an empty state vector. Both EOF bytes map to their existing fields; topology is `None`, terminal/control vectors are empty, and role is Watchdog. Encoding admits exactly those two state shapes with `probe_control_eof == false` and `supervisor_status_eof == true`; every other F4 shape is `UnsupportedScenarioReport`.
+
+F4a also reserves the internal records used by the live reducer. `FixtureRecord::Role` is tag `3` with payload `[role]`, so `Role(Probe)` is `MSF1 01 03 00000001 03`. `FixtureRecord::ProbeState` is tag `4`; F4 admits only `[kind=Phase=01][phase=ExecStarted=01]`, so the exact record is `MSF1 01 04 00000002 01 01`. Zero-length payloads are `Truncated`, extra bytes are `TrailingBytes`, unknown roles retain `UnknownRole`, and unassigned state bytes use `ProtocolError::UnsupportedProbeState { kind: u8, value: u8 }`. Exec-error pipes are not framed: zero bytes followed by EOF means exec success, while child failure writes exactly `(errno as i32).to_be_bytes()` and the parent decodes exactly four bytes with `i32::from_be_bytes`.
+
+Before fork, every transient pipe end and every mapping source is duplicated with `fcntl(F_DUPFD_CLOEXEC, STABLE_FD_CEILING + 1)`, so every retained transient raw fd is strictly above `7`. Original transient pipe ends are closed after normalization; the stable PTY slave remains owned by its parent while one duplicate above `7` is the child mapping source. Parent read ends are normalized too, preventing an opposite end from colliding with a later `dup2` target. Probe stdin/stdout share one duplicated slave source. SessionSupervisor mappings are exactly slave -> `4`, status writer -> `5`, and exec-error writer -> `7`; its close list is stdin `0`, stdout `1`, master `3`, the three duplicated sources, status read, and exec-error read. Probe mappings are exactly slave -> `0`, the same slave -> `1`, control writer -> `6`, and exec-error writer -> `7`; its close list is slave `4`, inherited Supervisor status writer `5`, the three duplicated sources, control read, and exec-error read. Stderr `2` remains available for diagnostics; no stable target appears in its own close list.
+
+`PreparedExec::for_role` prebuilds all C strings, the complete environment as `key=value`, exact mapping/close vectors, and null-terminated argv/env pointer vectors. SessionSupervisor child order is exact: `dup2` mappings; `fcntl(EXEC_ERROR_FD, F_SETFD, FD_CLOEXEC)`; close the exact list; `setsid`; `ioctl(TIOCSCTTY, PTY_SLAVE_FD)`; `execve`. Mapping the error pipe before the fallible session/TTY calls is intentional. Probe order is `setpgid(0,0)`; mappings; exec-error CLOEXEC; exact closes; `execve`. On the first failing libc call, the child captures errno, performs one fixed four-byte libc write of its signed big-endian value to fd `7`, and calls `_exit(127)` regardless of the write result. After raw fork there is no allocation, formatting, locking, environment iteration, Vec mutation, Drop, panic, unwind, or Rust I/O; immutable traversal of the prebuilt storage and the listed libc calls are the complete program.
 
 | Role | Retains after spawn/exec | Closes immediately | Never inherits |
 | --- | --- | --- | --- |
@@ -744,6 +767,12 @@ All sources are duplicated with `F_DUPFD_CLOEXEC` above `STABLE_FD_CEILING`. Ses
 | Probe | stdin/stdout duplicated from the slave; `PROBE_CONTROL_FD` as sole control writer; `EXEC_ERROR_FD` only until successful exec | original slave source and control/exec-error sources after mapping | PTY master, `PTY_SLAVE_FD`, `SUPERVISOR_STATUS_FD`, all read ends |
 
 Watchdog opens the PTY and supervisor-status/exec-error CLOEXEC pipes. It retains the master as the sole reader (normalizing it to `PTY_MASTER_FD` if needed), while `PreparedExec` maps only slave/status-writer/exec-error-writer for SessionSupervisor. SessionSupervisor creates fresh CLOEXEC Probe control and exec-error pipes, retains each read end, and maps the Probe's control writer, exec-error writer, and slave stdin/stdout. Probe explicitly closes inherited `SUPERVISOR_STATUS_FD`; SessionSupervisor never inherits the PTY master. Consequently Probe control EOF is observable as soon as the sole Probe writer exits, Supervisor status EOF is observable as soon as the sole Supervisor writer exits, and no unintended writer can hold either pipe open.
+
+F4c's minimum chain does not claim F5's EOF/topology result. Probe verifies `getpid() == getpgrp()`, writes the typed `Role(Probe)` record, retains its control writer, and emits no PTY or string marker. SessionSupervisor always drains Probe exec-error before Probe control in a readiness tick; only zero-byte EOF followed by the typed Role produces internal `ProbeState::Phase(ExecStarted)`. It snapshots `probe_control_eof = false` at that Role, then cleans up its child. Watchdog always drains Supervisor exec-error before status; it maps ExecStarted to the external state only when Supervisor exec-error EOF preceded that first status record. EOF caused later by child exit cannot retroactively satisfy either proof. Watchdog then consumes status EOF, directly reaps Supervisor, and alone writes the final frame. This ordering makes omitted CLOEXEC a deterministic false exec byte rather than a timeout.
+
+Every role captures one start instant and derives non-resetting `2/4/7/10/13` second phase, Probe, Supervisor, Watchdog, and Outer ceilings; progress never creates a new deadline. SessionSupervisor calls `killpg(probe_pgid, SIGKILL)` only after verifying `getpgid(probe_pid) == probe_pid`, otherwise it calls `kill(probe_pid, SIGKILL)`, and it alone performs the EINTR-aware bounded direct wait. On abnormal Watchdog cleanup, call the existing `crate::run::kill_process_tree` while Supervisor ancestry exists, then directly wait only Supervisor. Do not copy the ancestry sweep or wait the grandchild. Incomplete cleanup returns `CatastrophicSupervisorLoss` with the boxed primary preserved. F5 owns `tcsetpgrp`, temporary `SIGTTOU` masking, foreground-group proof, and control/PTY separation; F6 owns the parked-tree containment proof.
+
+Outer uses the already-public `marion_supervisor::run::run_bounded` and its public `CommandOutput { stdout, stderr, code, signal, timed_out, capture_truncated }`. The sole integration-local `accept_fixture_capture` rejects, before decode and in order, `timed_out`, any signal, `code != Some(0)`, then `capture_truncated`; those variants retain lossy stderr diagnostics. Complete capture is the EOF proof. Remove the manual `Command::spawn`/direct-child capture traits and loops; add no wrapper, copied tree sweep, or second acceptance helper. Synthetic regressions prove nonzero outcome wins over truncated capture and truncation wins over malformed bytes, preserving F3b's status-first/EOF-second/decode-last contract.
 
 - [ ] **F1: Add direct `libc` and the empty non-default helper feature, then commit.**
 
@@ -858,11 +887,130 @@ git add crates/marion-supervisor/src/native_signal_fixture.rs crates/marion-supe
 git commit -m "test: prove native fixture entry-thread dispatch"
 ```
 
-- [ ] **F4: Add allocation-free prepared exec and exact exec-error semantics.**
+- [ ] **F4a: Lock the exec-error report and internal typed records.**
 
-Begin only after the reviewed F3d commit. First omit `FD_CLOEXEC` on mapped `EXEC_ERROR_FD`. Outer invokes only `protocol-v1 watchdog exec-error-eof`; Watchdog creates and owns the minimal Supervisor-to-Probe chain, aggregates exec-error EOF plus Probe-control liveness into its sole stdout `ScenarioReport`, and reaps its direct child. `successful_exec_closes_only_the_exec_error_writer` asserts that report; Outer never launches Probe or reads a child pipe directly.
+Begin only after reviewed F3d. Add `ExecErrorEof`, selector `exec-error-eof`, scenario `0x02`, reserved `FdTopology = 0x03`, tag `3` Role, tag `4` ProbeState, scenario-first tag-2 decoding, the typed invalid-boolean errors, and exact encoder predicates defined above. Change no role dispatcher, process, PTY, fork, launcher, or public surface.
 
-Run: `cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e successful_exec_closes_only_the_exec_error_writer -- --exact --nocapture --test-threads=1`. Expected RED: compilation succeeds, exactly one test reaches the assertion, and the report says exec-error EOF is false while Probe control is live; timeout, direct Probe output/result, or zero tests is invalid. GREEN uses the sole locked order: SessionSupervisor `dup2 stable mappings -> fcntl exec-error CLOEXEC -> close master/original/unintended -> setsid -> TIOCSCTTY(stable slave) -> execve`; Probe `setpgid -> mappings -> fcntl -> closes -> execve`. Rerun unchanged for exactly one pass. A helper-free unit test asserts the complete mapping/close arrays. Commit module, integration test, and milestone.
+For RED, add the complete pure tuple test and a compiling minimal F4 encoder branch that deliberately writes exec byte `0` for the otherwise exact GREEN report. The single final tuple assertion compares literal Role, ExecStarted, and tag-2 frames and differs only at the report's exec byte; compile errors, an earlier error, or a different byte are invalid.
+
+Run RED and GREEN unchanged:
+
+```bash
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::exec_error_eof_protocol_uses_locked_external_and_internal_frames -- --exact --nocapture
+```
+
+GREEN derives the exec byte from exactly empty states versus `[Phase(ExecStarted)]`, adds exact decode/malformed matrices, and removes the falsifying constant. Add the integration-local mirror test with the current synthetic successful `FixtureCapture` and observed stdout EOF; it calls the sole acceptance reducer, launches no process, and asserts exact report mapping plus all three `InvalidBoolean` fields. F4c converts this same synthetic evidence to `CommandOutput` when it removes the manual capture type.
+
+```bash
+cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e launcher_acceptance_decodes_exec_error_eof_report -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests -- --test-threads=1
+```
+
+Append exactly: `Native signal fixtures now frame the exact exec-error EOF report plus typed Role and ExecStarted records with scenario-first boolean validation; no process topology changed, production remains dark, and M3 remains [partial].`
+
+```bash
+git add crates/marion-supervisor/src/native_signal_fixture.rs crates/marion-supervisor/tests/native_signal_e2e.rs MILESTONES.md
+git commit -m "test: frame native fixture exec-error reports"
+```
+
+Freeze and obtain both reviews before F4b.
+
+- [ ] **F4b: Prebuild exact argv/env, mapping/close, and errno storage without forking.**
+
+Add the fixed constants, `FdMapping`, `SessionSupervisorFds`, `ProbeFds`, `ChildSetup`, `PreparedExec`, `duplicate_source_above_stable`, `PreparedExec::for_role`, and pure signed-errno byte helper. `for_role` constructs the literal mappings/close lists, complete `key=value` environment, and null-terminated retained pointer arrays. It rejects every setup fd at or below `7`; all transient source and opposite ends must be normalized first. F4b locks the unsafe `exec_in_child(&self) -> !` signature and exact syscall sequence in this plan but does not add its body or any raw-fork call site; F4c adds both under its live causal RED.
+
+For RED, add the complete helper-free unit test and a compiling builder skeleton whose Probe mapping omits only `FdMapping { source: exec_error_write_source, target: EXEC_ERROR_FD }`. The test makes one final tuple comparison over both mapping/close lists, argv/env pointer termination, and signed errno bytes; it fails only at that Probe mapping. It does not fork, open a PTY, invoke the binary, or read `CARGO_BIN_EXE_*`.
+
+Run RED and GREEN unchanged:
+
+```bash
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::prepared_exec_prebuilds_exact_argv_env_mappings_closes_and_errno -- --exact --nocapture
+```
+
+GREEN installs the exact four-entry Probe map plus exact lists/order above and removes the skeleton omission. Confirm source duplicates are strictly above `7`, pointer tails are null, and the prepared storage requires no child-time construction. Unsafe child-call review belongs to F4c because F4b executes no post-fork code.
+
+Append exactly: `Native signal fixtures now prebuild null-terminated exec storage, exact stable-fd mappings and close sets, and signed big-endian errno bytes for the locked child order; no child body or live fork path exists yet, production remains dark, and M3 remains [partial].`
+
+```bash
+git add crates/marion-supervisor/src/native_signal_fixture.rs MILESTONES.md
+git commit -m "test: prebuild native fixture exec mappings"
+```
+
+Freeze and obtain both reviews before F4c.
+
+- [ ] **F4c: Prove live exec-error EOF and migrate Outer to the existing bounded runner.**
+
+Add the exact `ExecErrorEof` role dispatch and minimum Outer -> Watchdog -> SessionSupervisor -> Probe chain described above. Probe provides liveness only with typed `Role(Probe)` while retaining its control writer. SessionSupervisor and Watchdog use exec-error-first reducer order, internal ExecStarted status, the non-resetting bounds, verified Probe group cleanup, direct-child waits, and boxed-primary catastrophic cleanup. External topology remains `None`; terminal/control vectors remain empty. Add the matching negative `compile_error!` gate to the required-feature integration source so unsupported hosts cannot report zero passing tests. Keep the helper binary's exact three-line no-logic body; on an unsupported host it cannot resolve the cfg-hidden doc-hidden entry, so that target also fails compilation rather than passing. Do not add F5 foreground/PTY separation or F6 parked-tree evidence.
+
+```rust
+#[cfg(not(all(
+    feature = "native-signal-fixture",
+    target_has_atomic = "32",
+    any(
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")),
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+    ),
+))]
+compile_error!(
+    "native-signal-fixture requires atomic32 on macOS/Linux aarch64/x86_64"
+);
+```
+
+Replace the integration target's manual command/capture/cleanup implementation with the public `run_bounded(&mut command, OUTER_BOUND)` call. The existing `accept_fixture_capture` consumes `CommandOutput` directly, remains the only acceptance reducer, preserves status-before-completeness-before-decode ordering, and retains stderr diagnostics for timeout/signal/nonzero/truncation. Delete the superseded manual capture traits/tests and replace their reviewed ordering coverage with synthetic `CommandOutput` reducer cases.
+
+```rust
+fn accept_fixture_capture(
+    requested: FixtureScenario,
+    output: marion_supervisor::run::CommandOutput,
+) -> Result<ScenarioReport, FixtureLaunchError>;
+
+let output = marion_supervisor::run::run_bounded(&mut command, OUTER_BOUND)
+    .map_err(FixtureLaunchError::Run)?;
+accept_fixture_capture(requested, output)
+```
+
+Replace the obsolete spawn/capture/wait variants with these outcome variants while retaining the
+existing frame/scenario/role variants:
+
+```rust
+Run(marion_supervisor::spawn::SpawnError),
+TimedOut { stderr: String },
+Signaled { signal: i32, stderr: String },
+NonSuccess { code: Option<i32>, stderr: String },
+CaptureTruncated { stderr: String },
+InvalidBoolean { field: &'static str, value: u8 },
+```
+
+For RED, add the unsafe `exec_in_child` body and connect the live chain while deliberately omitting only `fcntl(EXEC_ERROR_FD, F_SETFD, FD_CLOEXEC)` in both prepared child branches. The exact test must receive the valid causal frame `MSF1 01 02 00000005 02 01 00 00 01`, pass typed Role, status EOF, report framing, process outcome, and direct-reap checks, and fail solely at its final expected ExecStarted assertion. Timeout, malformed output, early child failure, direct Probe output, a missing Role, or zero tests is invalid.
+
+Run RED and GREEN unchanged:
+
+```bash
+cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e successful_exec_closes_only_the_exec_error_writer -- --exact --nocapture --test-threads=1
+```
+
+GREEN adds only the locked CLOEXEC call after mappings and before closes in each branch; the exact output becomes `MSF1 01 02 00000005 02 01 01 00 01` and exactly one test passes. Then run every F3 regression, full codec/F4 pure suite, checks, formatting, and diff gates:
+
+```bash
+cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e binary_entry_marks_watchdog_dispatch_on_entry_thread -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e launcher_acceptance_rejects_mismatched_scenario -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e binary_entry_dispatches_watchdog_without_libtest -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::scenario_report_codec_round_trips_dispatch_watchdog -- --exact --nocapture
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests -- --test-threads=1
+cargo check -p marion-supervisor --locked --features native-signal-fixture --lib
+cargo check -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e
+cargo fmt --all -- --check
+git diff --check
+```
+
+Append exactly: `Native signal fixtures now prove successful Supervisor and Probe exec through immediate exec-error EOF, typed Probe liveness, direct-parent reap ownership, and the existing public bounded tree runner; production remains dark and M3 remains [partial].`
+
+```bash
+git add crates/marion-supervisor/src/native_signal_fixture.rs crates/marion-supervisor/tests/native_signal_e2e.rs MILESTONES.md
+git commit -m "test: prove native fixture exec-error eof"
+```
+
+Freeze F4c, obtain both clean reviews, rerun its focused command at reviewed HEAD, and only then begin F5a.
 
 - [ ] **F5: Implement the exact four-role parent/session/PTY topology in three causal microcommits.**
 
@@ -1968,6 +2116,9 @@ Only after archived logs show all four exact jobs green may a separate evidence-
 
 | v5 requirement | Task | Required causal evidence |
 | --- | ---: | --- |
+| Exact fixture framing and typed report binding | 1 F4a | literal tag-2/tag-3/tag-4 bytes, scenario-first lengths, typed booleans, exact admitted shapes |
+| Allocation-free raw-child preparation | 1 F4b | null-terminated retained argv/env, exact mapping/close arrays, signed i32 big-endian errno |
+| Bounded live exec/ownership proof | 1 F4c | exec EOF before typed records, public `run_bounded`, direct-parent reaps, exact RED/GREEN frame |
 | Source-controlled sole coordinator; no OS enumeration | 2 | one mint before bootstrap, wrong-thread rejection, one-shot move, both types `!Send + !Sync` |
 | Baseline through Ready; raw/worker only after permit | 3, 5 | dual-OFD PTY snapshot and post-Ready barrier |
 | Direct libc, default-only policy, custom refusal | 4 | full policy table in bounded children, exact masks/actions |
@@ -1984,6 +2135,9 @@ After every task, dispatch two fresh reviewers: first checks spec conformance an
 ## Final Verification Record
 
 - [ ] Confirm each behavioral RED compiled, reached its intended assertion, and was captured before production changes for that behavior.
+- [ ] Confirm F4a/F4b/F4c are three frozen commits with exact subjects, milestone evidence, literal RED/GREEN bytes, reviewed dependency edges, and no F5 behavior before reviewed F4c.
+- [ ] Confirm F4 uses only public `run_bounded`, one integration acceptance reducer, exact feature/atomic/OS/arch gates with unsupported-host compile failure, and no manual/copy containment path.
+- [ ] Confirm every raw-fork source is above fd 7, argv/env pointer arrays are retained/null-terminated, child calls follow the locked order, and no forbidden post-fork Rust operation exists.
 - [ ] Confirm every commit contains exactly one logical slice plus `MILESTONES.md`, with M3 still `[partial]`.
 - [ ] Confirm all process owners reap their direct children and every real-stop path has an absolute watchdog.
 - [ ] Confirm exact terminal and OFD restoration on success, primary failure, flush failure, action failure, reblock failure, detach, termination, and stop/resume.
