@@ -1067,6 +1067,8 @@ acceptance evidence, so every marker remains unchanged.
 
     Native signal fixtures now open and normalize a portable blocking CLOEXEC PTY pair pre-fork without colliding with stable targets; transactional cleanup remains pending, production remains dark, and M3 remains [partial].
 
+    **Native signal fixture openpty-failure authority correction in this commit moves no milestone marker.** The approved F4f contract now treats failed `openpty` outputs as unowned observations and locks outer-preflight and syscall-trace proof without introducing transactional cleanup or process behavior; production remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

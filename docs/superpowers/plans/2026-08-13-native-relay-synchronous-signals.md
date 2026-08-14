@@ -612,6 +612,46 @@ struct FdIdentity {
     rdevice: u64,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ObservedPtyCall {
+    Dup2 {
+        operation: &'static str,
+        source: libc::c_int,
+        target: libc::c_int,
+    },
+    FcntlGet {
+        operation: &'static str,
+        fd: libc::c_int,
+        command: libc::c_int,
+    },
+    FcntlSet {
+        operation: &'static str,
+        fd: libc::c_int,
+        command: libc::c_int,
+        value: libc::c_int,
+    },
+    Isatty {
+        operation: &'static str,
+        fd: libc::c_int,
+    },
+}
+
+#[cfg(test)]
+struct PtyCallProbe {
+    calls: Vec<ObservedPtyCall>,
+    fail_at: Option<usize>,
+}
+
+#[cfg(test)]
+struct PtyCallProbeGuard;
+
+#[cfg(test)]
+std::thread_local! {
+    static PTY_CALL_PROBE: std::cell::RefCell<Option<PtyCallProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 struct PreparedArgvEnv {
     executable: CString,
     argv: Vec<CString>,
@@ -820,15 +860,31 @@ fn pty_targets(
     slave_target: libc::c_int,
 ) -> Result<PtyTargets, FixtureError>;
 
-// SAFETY: every nonnegative argument is a uniquely transferred owned fd;
-// master == slave denotes one transferred owner, never two.
+// SAFETY: on Success, the caller transfers each distinct nonnegative descriptor represented by
+// master/slave; on Failure, neither integer conveys ownership.
 unsafe fn adopt_openpty_outputs(
     outcome: OpenPtyOutcome,
     master: libc::c_int,
     slave: libc::c_int,
 ) -> Result<Option<[OwnedFd; 2]>, FixtureError>;
 
+fn open_raw_pty_with<O>(open: O) -> Result<[OwnedFd; 2], FixtureError>
+where
+    O: FnOnce(
+        &mut libc::c_int,
+        &mut libc::c_int,
+    ) -> Result<(), std::io::Error>;
+
 fn open_raw_pty() -> Result<[OwnedFd; 2], FixtureError>;
+
+#[cfg(test)]
+fn record_pty_call(call: ObservedPtyCall) -> Result<(), std::io::Error>;
+
+#[cfg(test)]
+fn with_pty_call_probe<T>(
+    fail_at: Option<usize>,
+    run: impl FnOnce() -> T,
+) -> (T, Vec<ObservedPtyCall>);
 
 fn dup2_to_owned(
     source: libc::c_int,
@@ -1125,19 +1181,88 @@ fds are never accepted as stable sources: successful raw master/slave are always
 path on explicitly relinquished disposable fds and a pure scratch-result validator; `PtyFdOps` does
 not enter source until F4g, when the retained future replacement interface becomes active.
 
-F4f alone opens and normalizes one portable PTY pair. `open_raw_pty` initializes raw master and
-slave outputs to `-1`, then calls admitted-target
-`libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut())` before any raw fork.
-On a negative return, its first post-call statement snapshots `last_os_error`; it then calls
-`adopt_openpty_outputs(OpenPtyOutcome::Failure, master, slave)`, but no cleanup result may replace
-that snapshot, and returns `FixtureError::PtyOperation { operation: "openpty", fd: None,
-source: snapshot }`. Failure adoption creates and drops the master owner iff nonnegative and then
-the slave owner iff nonnegative and unequal, exactly once per distinct output and never for `-1`,
-then returns `Ok(None)`. On a successful call, adoption returns ordered owners only for two
-distinct nonnegative outputs. A negative or equal successful output first closes each distinct
-nonnegative transferred output exactly once and then returns the exact
-`FixtureError::InvalidPtyOutput { master, slave }` without inventing an errno. This variant joins
-the existing fixture-main exit-70 group so the match remains total.
+F4f alone opens and normalizes one portable PTY pair. `open_raw_pty_with` initializes raw master and
+slave integers to `-1` before invoking its injected opener. A failed foreign call does not transfer
+ownership of either output: both integers are opaque, unowned, untrusted observations even when
+nonnegative, equal, or distinct. The `OpenPtyOutcome::Failure` branch must therefore be literally
+first and return before inspecting either integer:
+
+```rust
+if outcome == OpenPtyOutcome::Failure {
+    return Ok(None);
+}
+```
+
+On `Err(source)`, `open_raw_pty_with` invokes only that no-op Failure branch so it stays reachable in
+production, ignores its infallible `Ok(None)`, and immediately returns
+`FixtureError::PtyOperation { operation: "openpty", fd: None, source }`. It never branches on,
+validates, reports, adopts, closes, or probes either output integer. On `Ok(())`, Success alone
+transfers ownership: adoption returns ordered owners only for two distinct nonnegative outputs. A
+negative or equal successful output first adopts and drops each distinct nonnegative successfully
+transferred output exactly once and then returns exact
+`FixtureError::InvalidPtyOutput { master, slave }` without inventing an errno. This variant remains
+in the existing fixture-main exit-70 group so the match stays total.
+
+`open_raw_pty` forwards through `open_raw_pty_with`. Its real closure calls admitted-target
+`libc::openpty(master, slave, null_mut(), null_mut(), null_mut())` before any raw fork. If the
+result is negative, its first post-call action snapshots `std::io::Error::last_os_error()` and
+returns `Err(source)` before any other libc or library call; otherwise it returns `Ok(())`. Both
+output integers remain unowned and uninspected before and after that snapshot; there is no cleanup
+operation on them.
+
+The compile-exact forwarding shape is:
+
+```rust
+fn open_raw_pty_with<O>(open: O) -> Result<[OwnedFd; 2], FixtureError>
+where
+    O: FnOnce(
+        &mut libc::c_int,
+        &mut libc::c_int,
+    ) -> Result<(), std::io::Error>,
+{
+    let mut master = -1;
+    let mut slave = -1;
+    match open(&mut master, &mut slave) {
+        Ok(()) => {
+            // SAFETY: Success transfers both outputs to this call site.
+            let adopted = unsafe {
+                adopt_openpty_outputs(OpenPtyOutcome::Success, master, slave)
+            }?;
+            Ok(adopted.expect("successful openpty adoption returns an owned pair"))
+        }
+        Err(source) => {
+            // SAFETY: Failure conveys no ownership; the callee ignores both integers.
+            let _ = unsafe {
+                adopt_openpty_outputs(OpenPtyOutcome::Failure, master, slave)
+            };
+            Err(FixtureError::PtyOperation {
+                operation: "openpty",
+                fd: None,
+                source,
+            })
+        }
+    }
+}
+
+fn open_raw_pty() -> Result<[OwnedFd; 2], FixtureError> {
+    open_raw_pty_with(|master, slave| {
+        let result = unsafe {
+            libc::openpty(
+                master,
+                slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if result < 0 {
+            let source = std::io::Error::last_os_error();
+            return Err(source);
+        }
+        Ok(())
+    })
+}
+```
 
 `open_pty_at_with` performs target preflight before invoking its opener; the fixed body above then
 passes the opener's owned raw pair to `normalize_pty_pair_with`. `open_pty_at` remains exactly the
@@ -1156,7 +1281,7 @@ The separately retained F4g-only declarations remain documentary future authorit
 not implement or compile them alongside its provisional opener-plus-duplicator seam.
 
 The exact F4f error precedence is invalid/equal/overflow target preflight with zero opener or
-duplicate calls, `openpty` OS primary with partial-output RAII cleanup unable to replace it,
+duplicate calls, the immediate `openpty` OS primary with both opaque failure outputs ignored,
 successful-call `InvalidPtyOutput`, existing scratch duplication/validation, `dup2-master`,
 `dup2-slave`, the explicit master flag/readback sequence, the explicit slave sequence, and finally
 `isatty-slave`. The exact new operation labels and `fd` meanings are:
@@ -1178,7 +1303,74 @@ loop, or `normalize_stable_end` helper. Per end the order is `F_GETFL`,
 `F_SETFL(old & !O_NONBLOCK)`, `F_GETFD`, `F_SETFD(old | FD_CLOEXEC)`, `F_GETFL` readback, then
 `F_GETFD` readback. Runtime readback returns the actual values and fabricates no mismatch errno;
 the persistent test compares their semantics. `checked_isatty(fd, "isatty-slave")` freezes slave
-validation. The Watchdog is a non-session-leader process-group leader created by
+validation.
+
+Only under `cfg(test)`, instrument the entry of `dup2_to_owned`, `fcntl_get`, `fcntl_set`, and
+`checked_isatty` with the fixed `ObservedPtyCall` vocabulary above. `record_pty_call` returns
+`Ok(())` while disabled. While enabled it computes the zero-based ordinal from `calls.len()`, pushes
+the attempted call, and returns `EIO` before libc when `fail_at == Some(ordinal)`; otherwise the
+wrapper continues normally. Each wrapper maps an injected error to its existing exact
+`FixtureError::PtyOperation` label and `fd` meaning. There is no production ops trait, label helper,
+loop, state, or branch after cfg removal.
+
+The test-only runner is exactly non-nesting and panic-clearing:
+
+```rust
+#[cfg(test)]
+impl Drop for PtyCallProbeGuard {
+    fn drop(&mut self) {
+        PTY_CALL_PROBE.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+    }
+}
+
+#[cfg(test)]
+fn record_pty_call(call: ObservedPtyCall) -> Result<(), std::io::Error> {
+    PTY_CALL_PROBE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(probe) = slot.as_mut() else {
+            return Ok(());
+        };
+        let ordinal = probe.calls.len();
+        probe.calls.push(call);
+        if probe.fail_at == Some(ordinal) {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+fn with_pty_call_probe<T>(
+    fail_at: Option<usize>,
+    run: impl FnOnce() -> T,
+) -> (T, Vec<ObservedPtyCall>) {
+    PTY_CALL_PROBE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(slot.is_none(), "PTY call probes may not nest");
+        *slot = Some(PtyCallProbe {
+            calls: Vec::new(),
+            fail_at,
+        });
+    });
+    let guard = PtyCallProbeGuard;
+    let result = run();
+    let calls = PTY_CALL_PROBE.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .expect("PTY call probe remains installed")
+            .calls
+    });
+    drop(guard);
+    (result, calls)
+}
+```
+
+Nesting is rejected before replacement. If `run` panics, the guard clears the installed probe and
+the panic propagates unchanged. Add no `catch_unwind`, `UnwindSafe` bound, suppression, mutex,
+global cross-thread state, or public helper. The Watchdog is a non-session-leader process-group leader created by
 `run_bounded_capped`, so open cannot grant it a controlling terminal; only the later
 SessionSupervisor `setsid`/`TIOCSCTTY` sequence may do that. The F4f real tests use controlled
 targets `64/65`, never libtest's unrelated fd `3/4`; the production wrapper passes exactly `3/4`.
@@ -1786,37 +1978,81 @@ Freeze and obtain both reviews before F4f.
 
 - [ ] **F4f: Normalize the portable PTY pair as blocking and CLOEXEC.**
 
-Begin only from the frozen, independently reviewed F4f authority-correction commit. That docs-only
-correction remains outside Task 1's thirty-one implementation-microcommit count, and F4f remains
-one causal implementation microcommit.
+The original F4f implementation remains the one counted Task 1 slice with exact subject
+`test: normalize native fixture pty fds`; Task 1 remains thirty-one implementation microcommits.
+Commit `c900b3f` is not READY because its failed-`openpty` ownership assumption and call-site proof
+need this reviewed safety repair. Begin the repair only from the frozen docs-authority correction
+based on that exact commit. Both the docs correction and the source-fix follow-up are corrections
+outside the already-frozen implementation count; neither creates another F4 phase.
+The docs-only correction uses exact subject
+`docs: correct native fixture openpty failure ownership`; it changes only this plan and
+`MILESTONES.md`, moves no marker, and must be frozen and independently reviewed before source work.
 
 The separately fixed future F4g-only replacement block is not F4f implementation scope. At F4f
 HEAD only the provisional opener-plus-duplicator seams below and the `FixtureError`-returning
 `open_pty_at` exist in source; no `PtyFdOps`, `open_pty_at_with_ops`, `FixtureFailure`-returning
 `open_pty_at`, cleanup ledger, or F4g behavior enters early.
 
-Implement only the fixed private F4f surface above: `StablePty`, `OpenPtyOutcome`,
-`InvalidPtyOutput`, `adopt_openpty_outputs`, `open_raw_pty`, the direct `dup2`/`fcntl`/`isatty`
-wrappers, `normalize_pty_pair_with`, `open_pty_at_with`, and the exact one-expression
-`open_pty_at`. Retain the existing `#[cfg_attr(not(test), allow(dead_code))]` on `FixtureError` and
-add that exact attribute immediately only to `StablePty` and unused-until-later `open_pty_at`.
-`FdIdentity` and the reservation helper below are `#[cfg(test)]`. Add no module-wide
+Repair only the fixed private F4f surface above: keep `StablePty`, `OpenPtyOutcome`,
+`InvalidPtyOutput`, successful `adopt_openpty_outputs`, direct `dup2`/`fcntl`/`isatty` wrappers,
+`normalize_pty_pair_with`, `open_pty_at_with`, and the exact one-expression `open_pty_at`; add only
+the failure-no-op adopter branch, `open_raw_pty_with`, and private cfg(test) call probe. Retain the
+existing `#[cfg_attr(not(test), allow(dead_code))]` only where already authorized. `FdIdentity`,
+`ObservedPtyCall`, probe state/guard/injector/runner, and reservation helpers are `#[cfg(test)]`.
+Add no module-wide
 `allow`/`expect`, test suppression, Cargo or `lib.rs` cfg change, design-spec edit, or public item;
 the fixture stays private under its existing admitted macOS/Linux, architecture,
 `target_has_atomic`, and feature gate.
 
-First make the one persistent helper-free test
-`portable_pty_pair_is_blocking_cloexec_and_normalized` lock adoption and direct error wrappers.
-Transfer real `OwnedFd`s into `adopt_openpty_outputs` with `IntoRawFd`. Exercise failure rows
-`(-1,-1)`, `(valid,-1)`, `(-1,valid)`, two distinct valid outputs, and the same valid output twice;
-after each row every distinct transferred nonnegative fd must be `EBADF`. A valid success returns
-ordered, still-open owners and those fds become `EBADF` only after the returned owners drop. A
-successful call with either negative output or equal outputs returns exact
-`InvalidPtyOutput { master, slave }` after closing each distinct nonnegative output. Directly call
+Keep the single persistent test
+`portable_pty_pair_is_blocking_cloexec_and_normalized`; the source-module test count remains 19.
+Its causal safety rows call `adopt_openpty_outputs(OpenPtyOutcome::Failure, ...)` with exactly
+`(-1,-1)`, `(master_fd,-1)`, `(-1,slave_fd)`, two distinct nonnegative fds, and one equal
+nonnegative fd. Create each nonnegative sentinel as a real `/dev/null` `File` and transfer only its
+integer with `IntoRawFd`. Require `Ok(None)`, then immediately prove every distinct sentinel remains
+open with `F_GETFD`. Only after that proof reconstruct exactly one owner per distinct fd with
+`File::from_raw_fd` and drop it; never reconstruct `-1`, and reconstruct the equal row once.
+
+Preserve every existing Success row. A valid success returns ordered, still-open owners and those
+fds become `EBADF` only after the returned owners drop. A successful call with either negative
+output or equal outputs returns exact `InvalidPtyOutput { master, slave }` after adopting and
+closing each distinct nonnegative successfully transferred output once. Directly call
 `dup2_to_owned(-1, 64, operation)` for `dup2-master` and `dup2-slave`, `fcntl_get`/`fcntl_set` on
 fd `-1` for all twelve initial/readback labels, and
 `checked_isatty(-1, "isatty-slave")`; every row must preserve the exact label, `fd: Some(-1)`, and
 `source.raw_os_error() == Some(libc::EBADF)`.
+
+The safety repair's causal order is fixed. First land and review this docs-only authority
+correction. In the later source fix, change only the five Failure expectations above and run the
+ordinary focused command against unchanged `c900b3f` production. A credible RED selects exactly one
+test and reports `0 passed; 1 failed` because at least the master-only sentinel is `EBADF`/closed
+where the corrected contract requires it open. Do not add `open_raw_pty_with` injection, outer-
+preflight counters, the call probe, or trace rows before capturing that RED.
+
+Minimal GREEN changes the adopter's Failure path to the immediate `Ok(None)` branch and adds only
+the `open_raw_pty_with` forwarding required to keep the real error route compile-readable and the
+Failure branch production-reachable. Run both focused commands and require `1 passed; 0 failed`:
+
+```bash
+cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::portable_pty_pair_is_blocking_cloexec_and_normalized -- --exact --nocapture --test-threads=1
+env RUSTFLAGS="-D warnings" cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::portable_pty_pair_is_blocking_cloexec_and_normalized -- --exact --nocapture --test-threads=1
+```
+
+After GREEN, exercise the real error route through `open_raw_pty_with`. Its injected opener writes
+two distinct real `/dev/null` sentinel raw fds into the mutable outputs, then returns
+`Err(std::io::Error::from_raw_os_error(libc::EIO))`. Require exact
+`PtyOperation { operation: "openpty", fd: None, source }` with
+`source.raw_os_error() == Some(libc::EIO)`, prove both sentinels remain open, then reconstruct/drop
+each exactly once. Together with the five direct rows this proves the production error route ignores
+empty, one-sided, distinct, and equal failure shapes while preserving the `openpty` primary.
+
+Also mirror the F4e target table through outer `open_pty_at_with`, not only the scratch allocator.
+Invalid rows `(-1,65)`, `(64,-1)`, `(64,64)`, `(-1,c_int::MAX)`, and
+`(c_int::MAX,c_int::MAX)` must return exact `InvalidPtyTargets`; overflow rows
+`(c_int::MAX,65)` and `(64,c_int::MAX)` must return exact `StableFdOverflow` with ceiling
+`STABLE_FD_CEILING`. In all seven rows the opener count and duplicator count remain zero; each
+closure increments its counter and then panics if reached. This locks `pty_targets` before either
+side effect.
 
 Use this test-only identity shape and obtain it only from a successful `libc::fstat`; cast the
 observed `st_dev`, `st_ino`, and `st_rdev` into the fields rather than hard-coding platform values:
@@ -1874,19 +2110,130 @@ CLOEXEC last, is:
 )
 ```
 
-Drop the returned `StablePty` and prove fds `64/65` are `EBADF`. For the one compile-qualified RED,
-implement every F4f call except the explicit slave line
-`fcntl_set(slave, libc::F_SETFD, old | libc::FD_CLOEXEC, "fcntl(F_SETFD)-slave")`. The exact test
-must compile with cfg(test) warning denial, pass every adopter/error/ownership/identity/status row,
-reach the final tuple, and fail only because its last value is `false`, not `true`:
+Drop the returned `StablePty` and prove fds `64/65` are `EBADF`. Preserve the original F4f causal
+slave-CLOEXEC RED/GREEN evidence and its complete final tuple; this safety follow-up does not replay
+or replace that already-counted implementation slice.
 
-```bash
-env RUSTFLAGS="-D warnings" cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::portable_pty_pair_is_blocking_cloexec_and_normalized -- --exact --nocapture --test-threads=1
+After the safety GREEN, install `with_pty_call_probe(None, ...)` around the existing fresh-real-PTY
+forced-alias normalization row. Preserve its identity/blocking/CLOEXEC/isatty and raw/scratch/stable
+close assertions, and additionally require exactly this 15-attempt vector with no extra call:
+
+```rust
+[
+    ObservedPtyCall::Dup2 {
+        operation: "dup2-master",
+        source: 66,
+        target: 64,
+    },
+    ObservedPtyCall::Dup2 {
+        operation: "dup2-slave",
+        source: 67,
+        target: 65,
+    },
+    ObservedPtyCall::FcntlGet {
+        operation: "fcntl(F_GETFL)-master",
+        fd: 64,
+        command: libc::F_GETFL,
+    },
+    ObservedPtyCall::FcntlSet {
+        operation: "fcntl(F_SETFL)-master",
+        fd: 64,
+        command: libc::F_SETFL,
+        value: forced_flags[0] & !libc::O_NONBLOCK,
+    },
+    ObservedPtyCall::FcntlGet {
+        operation: "fcntl(F_GETFD)-master",
+        fd: 64,
+        command: libc::F_GETFD,
+    },
+    ObservedPtyCall::FcntlSet {
+        operation: "fcntl(F_SETFD)-master",
+        fd: 64,
+        command: libc::F_SETFD,
+        value: libc::FD_CLOEXEC,
+    },
+    ObservedPtyCall::FcntlGet {
+        operation: "fcntl(F_GETFL)-master-readback",
+        fd: 64,
+        command: libc::F_GETFL,
+    },
+    ObservedPtyCall::FcntlGet {
+        operation: "fcntl(F_GETFD)-master-readback",
+        fd: 64,
+        command: libc::F_GETFD,
+    },
+    ObservedPtyCall::FcntlGet {
+        operation: "fcntl(F_GETFL)-slave",
+        fd: 65,
+        command: libc::F_GETFL,
+    },
+    ObservedPtyCall::FcntlSet {
+        operation: "fcntl(F_SETFL)-slave",
+        fd: 65,
+        command: libc::F_SETFL,
+        value: forced_flags[1] & !libc::O_NONBLOCK,
+    },
+    ObservedPtyCall::FcntlGet {
+        operation: "fcntl(F_GETFD)-slave",
+        fd: 65,
+        command: libc::F_GETFD,
+    },
+    ObservedPtyCall::FcntlSet {
+        operation: "fcntl(F_SETFD)-slave",
+        fd: 65,
+        command: libc::F_SETFD,
+        value: libc::FD_CLOEXEC,
+    },
+    ObservedPtyCall::FcntlGet {
+        operation: "fcntl(F_GETFL)-slave-readback",
+        fd: 65,
+        command: libc::F_GETFL,
+    },
+    ObservedPtyCall::FcntlGet {
+        operation: "fcntl(F_GETFD)-slave-readback",
+        fd: 65,
+        command: libc::F_GETFD,
+    },
+    ObservedPtyCall::Isatty {
+        operation: "isatty-slave",
+        fd: 65,
+    },
+]
 ```
 
-GREEN adds exactly that one slave `F_SETFD` line and reruns the unchanged command for exactly
-`1 passed; 0 failed`. A compile error, warning, earlier assertion, zero selected tests, missing real
-alias collision, or failure other than the final slave-CLOEXEC boolean is invalid RED evidence.
+The two `dup2` targets are distinct, so their pre-`F_SETFD` descriptor flags are zero and both
+exact set values are `libc::FD_CLOEXEC`. Rerun the ordinary and warning-focused commands after this
+success-trace block and require `1 passed; 0 failed` each.
+
+Then run 15 fresh real-PTY forced-alias rows, one per `fail_at` ordinal `0..=14`. Before each real
+open, reserve `64..=67` so raw outputs cannot occupy the deterministic range; release reservations,
+create exact `64/65` aliases and exact `66/67` scratches as in the causal row, and normalize under
+the probe. Every row must return the existing `PtyOperation` with `EIO`, record exactly the literal
+success-trace prefix through and including the failing attempt (`ordinal + 1` calls), execute no
+later attempt, and leave fds `64`, `65`, `66`, and `67` as `EBADF` after RAII unwind. Any separately
+retained raw source or scratch integer is also closed exactly once. The exact ordinal map is:
+
+| Ordinal | Exact operation | Exact `fd` |
+| ---: | --- | --- |
+| 0 | `dup2-master` | `Some(66)` |
+| 1 | `dup2-slave` | `Some(67)` |
+| 2 | `fcntl(F_GETFL)-master` | `Some(64)` |
+| 3 | `fcntl(F_SETFL)-master` | `Some(64)` |
+| 4 | `fcntl(F_GETFD)-master` | `Some(64)` |
+| 5 | `fcntl(F_SETFD)-master` | `Some(64)` |
+| 6 | `fcntl(F_GETFL)-master-readback` | `Some(64)` |
+| 7 | `fcntl(F_GETFD)-master-readback` | `Some(64)` |
+| 8 | `fcntl(F_GETFL)-slave` | `Some(65)` |
+| 9 | `fcntl(F_SETFL)-slave` | `Some(65)` |
+| 10 | `fcntl(F_GETFD)-slave` | `Some(65)` |
+| 11 | `fcntl(F_SETFD)-slave` | `Some(65)` |
+| 12 | `fcntl(F_GETFL)-slave-readback` | `Some(65)` |
+| 13 | `fcntl(F_GETFD)-slave-readback` | `Some(65)` |
+| 14 | `isatty-slave` | `Some(65)` |
+
+For every ordinal require `source.raw_os_error() == Some(libc::EIO)`. Preserve the direct invalid-
+fd `EBADF` table: it proves wrapper errno mapping independently, while the success/fault traces
+prove every actual normalization call site and first-error stop.
 
 After GREEN, add the separate composition proof. Again hold reservations `64..=67` across one real
 `open_raw_pty`, capture the ordered raw fds and identities, and only then drop the reservations.
@@ -1915,15 +2262,33 @@ Drop the stable pair and prove `64/65` are `EBADF`. Source review separately con
 `open_pty_at` remains the exact forwarding expression and the reservations remain live across each
 real open; those two source-order facts are not replaced by a false mutation claim.
 
-Run each of these mutations against the unchanged one-test command, require a failing assertion,
-restore the source immediately, and rerun for `1 passed; 0 failed`: skip either partial-output
-adoption; accept an invalid successful output; alter any exact label, fd meaning, or captured errno;
-make the opener return `[raw_slave, raw_master]`; make `open_pty_at_with` skip its opener or
-duplicator, bypass scratch, or map raw fds directly; drop raw owners only after stable mapping; swap
-scratch targets or returned `StablePty` fields; retain either scratch; preserve or set
-`O_NONBLOCK`; omit master CLOEXEC; or omit slave CLOEXEC. The persistent ownership/identity/error
-rows, causal alias row, and post-GREEN composition row must each kill their corresponding real
-producer mutation. F4f adds no cleanup aggregation or process behavior; F4g alone activates
+Run every mutation below under the unchanged cfg(test) warning command. Each mutation must compile,
+fail at its intended assertion, be restored immediately, and return the focused test to
+`1 passed; 0 failed`:
+
+1. Re-add master failure-output adoption/close.
+2. Independently re-add slave failure-output adoption/close.
+3. Move `open()` before `pty_targets`.
+4. Mutate the `dup2-master` label, source, or target.
+5. Mutate the `dup2-slave` label, source, or target.
+6. Mutate each master initial `F_GETFL`/`F_SETFL`/`F_GETFD`/`F_SETFD` label, fd, command, or value.
+7. Delete the master `F_GETFL` readback.
+8. Delete the master `F_GETFD` readback.
+9. Mutate each corresponding slave initial call.
+10. Delete the slave `F_GETFL` readback.
+11. Delete the slave `F_GETFD` readback.
+12. Swap adjacent normalization attempts, including master/slave ordering and each readback pair.
+13. Swallow or continue after one injected wrapper `EIO`.
+14. Mutate the `isatty-slave` label or fd.
+15. Bypass any one wrapper with direct libc.
+16. Swap raw master/slave or bypass scratch normalization.
+
+The five sentinel rows kill mutations 1/2; seven zero-call rows kill 3; the literal trace kills
+4-12 and 14-16; ordinal `EIO` rows kill swallowed-error/error-fd/precedence changes. Reservation
+lifetime remains source-reviewed supporting evidence, not a required mutation. Preserve the
+existing success/composition tuple that kills raw-order and scratch-bypass changes. Successful-call
+`InvalidPtyOutput`, errno capture, owner-drop order, blocking/CLOEXEC, stable-field order, and
+scratch-release evidence from the original F4f authority remain required. F4f adds no cleanup aggregation or process behavior; F4g alone activates
 the retained `PtyFdOps`/`FixtureFailure` replacement interface, the armed transactional ledger, and
 setup-primary preservation, while F4h alone promotes a progression-close failure. F4g removes the
 provisional F4f seams when it activates that interface; the two versions never coexist.
@@ -1956,16 +2321,22 @@ git diff --cached --check
 Expected final counts are exactly `19 passed; 0 failed; 681 filtered out` for the private source
 module and `13 passed; 0 failed` for `native-signal-e2e`. Do not claim all-target Clippy or check
 cleanliness; the known unrelated base failures remain outside F4f. Inspect the final diff for exact
-source-plus-milestone scope, every literal unsafe/result convention, the ordered owner transitions,
-and absence of F4g/F4h behavior.
+source-plus-milestone scope; opaque/unowned failure outputs; success-only transfer and exact
+`InvalidPtyOutput` cleanup; immediate real errno snapshot; seven-row outer preflight; private
+cfg(test)-only probe/guard/injector; exact 15-call success trace and 15 `EIO` prefixes; every prior
+owner/identity/blocking/CLOEXEC/isatty assertion; and absence of F4g/F4h behavior.
 
-Append exactly: `Native signal fixtures now open and normalize a portable blocking CLOEXEC PTY pair
-pre-fork without colliding with stable targets; transactional cleanup remains pending, production
-remains dark, and M3 remains [partial].`
+The counted F4f commit retains its exact historical milestone sentence and subject
+`test: normalize native fixture pty fds`; do not rewrite either. For this safety repair append
+exactly:
+
+```text
+**Native signal fixture PTY ownership-proof hardening in this commit moves no milestone marker.** Failed openpty outputs are now ignored rather than adopted, and test-only counters plus fault traces lock outer preflight and every normalization attempt without transactional cleanup or process behavior; production remains dark, and M3 remains `[partial]`.
+```
 
 ```bash
 git add crates/marion-supervisor/src/native_signal_fixture.rs MILESTONES.md
-git commit -m "test: normalize native fixture pty fds"
+git commit -m "fix: harden native fixture pty ownership proof"
 ```
 
 Freeze and obtain both reviews before F4g.
@@ -3693,7 +4064,7 @@ Only after archived logs show all four exact jobs green may a separate evidence-
 | Internal Probe-control EOF record | 1 F4c | exact false/true tag-5 frames, total one-byte length/value errors, tag-6 precedence regression, and no status-EOF record |
 | ExecErrorEof report framing and mirror | 1 F4d | exact five-byte tag-2 payload, scenario-first decode, typed booleans, both Probe-control EOF values, exact admitted shapes |
 | Collision-safe PTY scratch allocation | 1 F4e | targets 64/65, minima 66/66, retained scratch 66/67, out-of-range rejection, zero-op overflow |
-| Portable PTY stable normalization | 1 F4f | partial-output adoption, exact target/open/scratch/map/flag/isatty error precedence, alias-safe raw-scratch-stable ownership, forced-alias slave-CLOEXEC RED/GREEN, and post-GREEN opener/duplicator composition proof without cleanup aggregation |
+| Portable PTY stable normalization | 1 F4f | opaque/unowned failed-`openpty` outputs, success-only adoption, seven-row outer zero-op preflight, exact 15-call success trace and 15 ordinal `EIO` prefixes, alias-safe raw-scratch-stable ownership, forced-alias blocking/CLOEXEC/isatty proof, and opener/duplicator composition without cleanup aggregation |
 | Existing PTY setup-primary preservation | 1 F4g | replace the provisional F4f opener/duplicator generic seams with the retained exact `PtyFdOps`/`open_pty_at_with_ops`/`FixtureFailure` interface; armed-ledger exact-once close matrix retains setup primary and appends all close failures |
 | First PTY progression-close promotion | 1 F4h | first failed progression close becomes primary and every later failure remains ordered cleanup |
 | Retained null-terminated argv/environment | 1 F4i | pointer identity/count/null tails and interior-NUL rejection without a child body |
@@ -3734,11 +4105,15 @@ After every task, dispatch two fresh reviewers: first checks spec conformance an
 - [ ] Confirm every raw-fork source/opposite is above fd 8, argv/env pointer arrays are
       retained/null-terminated, fd 7 alone gains CLOEXEC while fd 6/8 survive, child calls follow
       the locked order, and no forbidden post-fork Rust operation exists.
-- [ ] Confirm F4f snapshots the `openpty` primary before partial-output adoption, owns every
-      distinct nonnegative output exactly once, preserves the exact target/open/scratch/map/flag/
-      isatty error order and labels, keeps `open_pty_at` to its one forwarding expression, proves
-      raw-scratch-stable alias safety in both the causal and post-GREEN composition rows, and lands
-      no F4g/F4h cleanup behavior.
+- [ ] Confirm F4f treats every failed-`openpty` output as opaque, unowned, untrusted, and ignored;
+      snapshots the real primary immediately; transfers ownership only on Success; closes each
+      distinct nonnegative invalid-success output once; and preserves the exact target/open/scratch/
+      map/flag/isatty error order and labels.
+- [ ] Confirm the five sentinel rows leave every nonnegative failure observation open, all seven
+      rejected targets call neither opener nor duplicator, the success trace is exactly 15 attempts,
+      every ordinal `EIO` stops at its exact prefix with exact label/fd and full RAII unwind,
+      `open_pty_at` remains one forwarding expression, and no probe state or F4g/F4h behavior enters
+      non-test production.
 - [ ] Confirm the exact future F4g-only `PtyFdOps`, `open_pty_at_with_ops`, and
       `open_pty_at -> Result<StablePty, FixtureFailure>` declarations remain fixed, F4f compiles
       only its provisional opener-plus-duplicator seams, and F4g replaces those seams rather than
