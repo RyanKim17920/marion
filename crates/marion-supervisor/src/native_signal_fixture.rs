@@ -1,12 +1,41 @@
 const PROTOCOL_MAGIC: [u8; 4] = *b"MSF1";
 const PROTOCOL_VERSION: u8 = 1;
 const TERMINAL_BYTES_TAG: u8 = 1;
+const SCENARIO_REPORT_TAG: u8 = 2;
+const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
 const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 enum FixtureRecord {
     TerminalBytes(Vec<u8>),
+    ScenarioReport {
+        scenario: FixtureScenario,
+        report: ScenarioReport,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixtureScenario {
+    DispatchWatchdog,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixtureRole {
+    Watchdog,
+    SessionSupervisor,
+    Probe,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ScenarioReport {
+    role: FixtureRole,
+    topology: Option<()>,
+    states: Vec<()>,
+    terminal_bytes: Vec<u8>,
+    control_records: Vec<String>,
+    probe_control_eof: bool,
+    supervisor_status_eof: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,24 +46,51 @@ enum ProtocolError {
     UnknownTag(u8),
     RecordTooLarge { bytes: usize, limit: usize },
     TrailingBytes { bytes: usize },
+    UnknownRole(u8),
+    UnsupportedScenarioReport,
 }
 
 fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
-    let FixtureRecord::TerminalBytes(payload) = record;
-    let declared_len = payload.len();
-    if declared_len > MAX_RECORD_BYTES {
-        return Err(ProtocolError::RecordTooLarge {
-            bytes: declared_len,
-            limit: MAX_RECORD_BYTES,
-        });
+    match record {
+        FixtureRecord::TerminalBytes(payload) => {
+            let declared_len = payload.len();
+            if declared_len > MAX_RECORD_BYTES {
+                return Err(ProtocolError::RecordTooLarge {
+                    bytes: declared_len,
+                    limit: MAX_RECORD_BYTES,
+                });
+            }
+            let mut encoded = Vec::with_capacity(HEADER_BYTES + payload.len());
+            encoded.extend_from_slice(&PROTOCOL_MAGIC);
+            encoded.push(PROTOCOL_VERSION);
+            encoded.push(TERMINAL_BYTES_TAG);
+            encoded.extend_from_slice(&(declared_len as u32).to_be_bytes());
+            encoded.extend_from_slice(payload);
+            Ok(encoded)
+        }
+        FixtureRecord::ScenarioReport { scenario, report }
+            if *scenario == FixtureScenario::DispatchWatchdog
+                && report.topology.is_none()
+                && report.states.is_empty()
+                && report.terminal_bytes.is_empty()
+                && report.control_records.is_empty()
+                && !report.probe_control_eof
+                && !report.supervisor_status_eof =>
+        {
+            let role = match report.role {
+                FixtureRole::Watchdog => 1,
+                FixtureRole::SessionSupervisor => 2,
+                FixtureRole::Probe => 3,
+            };
+            Ok([
+                b"MSF1".as_slice(),
+                &[PROTOCOL_VERSION, SCENARIO_REPORT_TAG, 0, 0, 0, 4],
+                &[DISPATCH_WATCHDOG_SCENARIO, role, 0, 0],
+            ]
+            .concat())
+        }
+        FixtureRecord::ScenarioReport { .. } => Err(ProtocolError::UnsupportedScenarioReport),
     }
-    let mut encoded = Vec::with_capacity(HEADER_BYTES + payload.len());
-    encoded.extend_from_slice(&PROTOCOL_MAGIC);
-    encoded.push(PROTOCOL_VERSION);
-    encoded.push(TERMINAL_BYTES_TAG);
-    encoded.extend_from_slice(&(declared_len as u32).to_be_bytes());
-    encoded.extend_from_slice(payload);
-    Ok(encoded)
 }
 
 fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
@@ -46,9 +102,6 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
     }
     if encoded[4] != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion(encoded[4]));
-    }
-    if encoded[5] != TERMINAL_BYTES_TAG {
-        return Err(ProtocolError::UnknownTag(encoded[5]));
     }
     let payload_len = u32::from_be_bytes(encoded[6..10].try_into().expect("fixed-size header"));
     let payload_len = usize::try_from(payload_len).expect("u32 fits usize on supported targets");
@@ -66,9 +119,46 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
             bytes: encoded.len() - HEADER_BYTES - payload_len,
         });
     }
-    Ok(FixtureRecord::TerminalBytes(
-        encoded[HEADER_BYTES..HEADER_BYTES + payload_len].to_vec(),
-    ))
+    let payload = &encoded[HEADER_BYTES..HEADER_BYTES + payload_len];
+    match encoded[5] {
+        TERMINAL_BYTES_TAG => Ok(FixtureRecord::TerminalBytes(payload.to_vec())),
+        SCENARIO_REPORT_TAG => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            if payload[0] != DISPATCH_WATCHDOG_SCENARIO {
+                return Err(ProtocolError::UnsupportedScenarioReport);
+            }
+            let role = match payload[1] {
+                1 => FixtureRole::Watchdog,
+                2 => FixtureRole::SessionSupervisor,
+                3 => FixtureRole::Probe,
+                role => return Err(ProtocolError::UnknownRole(role)),
+            };
+            let marker_len = u16::from_be_bytes([payload[2], payload[3]]);
+            if marker_len != 0 {
+                return Err(ProtocolError::UnsupportedScenarioReport);
+            }
+            if payload.len() > 4 {
+                return Err(ProtocolError::TrailingBytes {
+                    bytes: payload.len() - 4,
+                });
+            }
+            Ok(FixtureRecord::ScenarioReport {
+                scenario: FixtureScenario::DispatchWatchdog,
+                report: ScenarioReport {
+                    role,
+                    topology: None,
+                    states: vec![],
+                    terminal_bytes: vec![],
+                    control_records: vec![],
+                    probe_control_eof: false,
+                    supervisor_status_eof: false,
+                },
+            })
+        }
+        tag => Err(ProtocolError::UnknownTag(tag)),
+    }
 }
 
 #[cfg(test)]
@@ -88,6 +178,70 @@ mod tests {
 
         let truncated = [b"MSF1".as_slice(), &[1, 1, 0, 0, 0, 2], &[0]].concat();
         assert_eq!(decode_record(&truncated), Err(ProtocolError::Truncated));
+    }
+
+    #[test]
+    fn scenario_report_codec_round_trips_dispatch_watchdog() {
+        let watchdog = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::DispatchWatchdog,
+            report: ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: None,
+                states: vec![],
+                terminal_bytes: vec![],
+                control_records: vec![],
+                probe_control_eof: false,
+                supervisor_status_eof: false,
+            },
+        };
+        let watchdog_encoded = encode_record(&watchdog).expect("role-only report encodes");
+        assert_eq!(
+            watchdog_encoded,
+            b"MSF1\x01\x02\x00\x00\x00\x04\x01\x01\x00\x00"
+        );
+        assert_eq!(decode_record(&watchdog_encoded), Ok(watchdog));
+
+        let session_supervisor = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::DispatchWatchdog,
+            report: ScenarioReport {
+                role: FixtureRole::SessionSupervisor,
+                topology: None,
+                states: vec![],
+                terminal_bytes: vec![],
+                control_records: vec![],
+                probe_control_eof: false,
+                supervisor_status_eof: false,
+            },
+        };
+        let session_supervisor_encoded =
+            encode_record(&session_supervisor).expect("role-only report encodes");
+        assert_eq!(
+            session_supervisor_encoded,
+            b"MSF1\x01\x02\x00\x00\x00\x04\x01\x02\x00\x00"
+        );
+        assert_eq!(
+            decode_record(&session_supervisor_encoded),
+            Ok(session_supervisor)
+        );
+
+        let probe = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::DispatchWatchdog,
+            report: ScenarioReport {
+                role: FixtureRole::Probe,
+                topology: None,
+                states: vec![],
+                terminal_bytes: vec![],
+                control_records: vec![],
+                probe_control_eof: false,
+                supervisor_status_eof: false,
+            },
+        };
+        let probe_encoded = encode_record(&probe).expect("role-only report encodes");
+        assert_eq!(
+            probe_encoded,
+            b"MSF1\x01\x02\x00\x00\x00\x04\x01\x03\x00\x00"
+        );
+        assert_eq!(decode_record(&probe_encoded), Ok(probe));
     }
 
     #[test]
@@ -122,10 +276,10 @@ mod tests {
         );
 
         let mut unknown_tag = valid.clone();
-        unknown_tag[5] = 2;
+        unknown_tag[5] = 3;
         assert_eq!(
             decode_record(&unknown_tag),
-            Err(ProtocolError::UnknownTag(2))
+            Err(ProtocolError::UnknownTag(3))
         );
 
         let oversized = [b"MSF1".as_slice(), &[1, 1, 0, 0, 0x10, 1]].concat();

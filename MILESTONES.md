@@ -887,6 +887,8 @@ acceptance evidence, so every marker remains unchanged.
     `FixtureRecord` name and all framing, malformed-input, and 4096-byte boundary behavior remain
     unchanged. Production remains dark and M3 remains `[partial]`.
 
+    Native signal fixtures now frame and decode the role-only tag-2 DispatchWatchdog scenario report; no fixture process or public helper exists, production remains dark, and M3 remains [partial].
+
     **Native signal fixture thread-evidence specification in this commit moves no milestone
     marker.** The F3 plan now fixes an in-child opaque thread-ID comparison, serializes only a
     stable same/different marker through the existing report, and narrows the proof to the Watchdog
