@@ -895,6 +895,10 @@ acceptance evidence, so every marker remains unchanged.
     coverage. No fixture target, process, public helper, scenario binding, thread evidence, or
     production dispatch exists; production remains dark and M3 remains `[partial]`.
 
+    **Native signal fixture role-only encoder coverage moves no milestone marker.** A table-driven
+    private test rejects every currently unadmitted scenario-report shape before tag-2 encoding;
+    production remains dark and M3 remains `[partial]`.
+
     **Native signal fixture thread-evidence specification in this commit moves no milestone
     marker.** The F3 plan now fixes an in-child opaque thread-ID comparison, serializes only a
     stable same/different marker through the existing report, and narrows the proof to the Watchdog

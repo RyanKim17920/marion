@@ -333,6 +333,132 @@ mod tests {
     }
 
     #[test]
+    fn scenario_report_encoding_rejects_every_non_role_only_shape() {
+        let cases = [
+            (
+                "unadmitted scenario",
+                FixtureRecord::ScenarioReport {
+                    scenario: FixtureScenario::FdTopology,
+                    report: ScenarioReport {
+                        role: FixtureRole::Watchdog,
+                        topology: None,
+                        states: vec![],
+                        terminal_bytes: vec![],
+                        control_records: vec![],
+                        probe_control_eof: false,
+                        supervisor_status_eof: false,
+                    },
+                },
+            ),
+            (
+                "topology",
+                FixtureRecord::ScenarioReport {
+                    scenario: FixtureScenario::DispatchWatchdog,
+                    report: ScenarioReport {
+                        role: FixtureRole::Watchdog,
+                        topology: Some(Topology {
+                            supervisor_pid: 11,
+                            probe_pid: 12,
+                            sid: 13,
+                            supervisor_pgid: 14,
+                            probe_pgid: 15,
+                            foreground_pgid: 16,
+                        }),
+                        states: vec![],
+                        terminal_bytes: vec![],
+                        control_records: vec![],
+                        probe_control_eof: false,
+                        supervisor_status_eof: false,
+                    },
+                },
+            ),
+            (
+                "probe state",
+                FixtureRecord::ScenarioReport {
+                    scenario: FixtureScenario::DispatchWatchdog,
+                    report: ScenarioReport {
+                        role: FixtureRole::Watchdog,
+                        topology: None,
+                        states: vec![ProbeState::Phase(Phase::ExecStarted)],
+                        terminal_bytes: vec![],
+                        control_records: vec![],
+                        probe_control_eof: false,
+                        supervisor_status_eof: false,
+                    },
+                },
+            ),
+            (
+                "terminal byte",
+                FixtureRecord::ScenarioReport {
+                    scenario: FixtureScenario::DispatchWatchdog,
+                    report: ScenarioReport {
+                        role: FixtureRole::Watchdog,
+                        topology: None,
+                        states: vec![],
+                        terminal_bytes: vec![0xa5],
+                        control_records: vec![],
+                        probe_control_eof: false,
+                        supervisor_status_eof: false,
+                    },
+                },
+            ),
+            (
+                "control record",
+                FixtureRecord::ScenarioReport {
+                    scenario: FixtureScenario::DispatchWatchdog,
+                    report: ScenarioReport {
+                        role: FixtureRole::Watchdog,
+                        topology: None,
+                        states: vec![],
+                        terminal_bytes: vec![],
+                        control_records: vec!["PROBE visible".to_owned()],
+                        probe_control_eof: false,
+                        supervisor_status_eof: false,
+                    },
+                },
+            ),
+            (
+                "probe control eof",
+                FixtureRecord::ScenarioReport {
+                    scenario: FixtureScenario::DispatchWatchdog,
+                    report: ScenarioReport {
+                        role: FixtureRole::Watchdog,
+                        topology: None,
+                        states: vec![],
+                        terminal_bytes: vec![],
+                        control_records: vec![],
+                        probe_control_eof: true,
+                        supervisor_status_eof: false,
+                    },
+                },
+            ),
+            (
+                "supervisor status eof",
+                FixtureRecord::ScenarioReport {
+                    scenario: FixtureScenario::DispatchWatchdog,
+                    report: ScenarioReport {
+                        role: FixtureRole::Watchdog,
+                        topology: None,
+                        states: vec![],
+                        terminal_bytes: vec![],
+                        control_records: vec![],
+                        probe_control_eof: false,
+                        supervisor_status_eof: true,
+                    },
+                },
+            ),
+        ];
+
+        for (case, record) in cases {
+            assert_eq!(
+                encode_record(&record),
+                Err(ProtocolError::UnsupportedScenarioReport),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn scenario_report_decoding_rejects_a_short_payload() {
         let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 3], &[1, 1, 0]].concat();
 
