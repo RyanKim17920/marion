@@ -1063,6 +1063,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Native signal fixture PTY-normalization authority correction in this commit moves no milestone marker.** The approved F4f contract now fixes partial openpty-output adoption, alias-safe raw/scratch/stable ownership, and exact blocking/CLOEXEC/error proof without introducing transactional cleanup or process behavior; production remains dark, and M3 remains `[partial]`.
 
+    **Native signal fixture F4g interface-restoration correction in this commit moves no milestone marker.** The approved plan now retains the exact future `PtyFdOps` and `open_pty_at_with_ops` contracts while keeping F4f's provisional opener/duplicator seam isolated; production remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

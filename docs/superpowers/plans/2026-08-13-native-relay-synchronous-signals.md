@@ -737,6 +737,7 @@ struct WatchdogChildren {
     supervisor: SupervisorProcess,
 }
 
+// Future F4g-only fixed carrier; absent from F4f source.
 #[derive(Debug)]
 struct FixtureFailure {
     primary: FixtureError,
@@ -976,15 +977,68 @@ pub(crate) struct CurrentRelayObservation {
 }
 ```
 
+### Future F4g-only PTY replacement interface
+
+The following exact declarations are retained authority for F4g only. They do not coexist with the
+provisional F4f PTY surface in the fixed-interface block above. F4f implements only
+`normalize_pty_pair_with`, the opener-plus-duplicator `open_pty_at_with`, and its exact
+`FixtureError`-returning one-expression `open_pty_at`. F4g removes those provisional seams and
+replaces them with the already-fixed `FixtureFailure` type plus the exact `PtyFdOps`,
+`open_pty_at_with_ops`, and `FixtureFailure`-returning `open_pty_at` declarations below. The shared
+`open_pty_at` name is a staged replacement, never a Rust overload; no declaration or implementation
+from this future block enters F4f source.
+
+```rust
+trait PtyFdOps {
+    fn openpty(
+        &mut self,
+        raw_master: &mut libc::c_int,
+        raw_slave: &mut libc::c_int,
+    ) -> Result<(), std::io::Error>;
+    fn duplicate_cloexec(
+        &mut self,
+        source: libc::c_int,
+        minimum: libc::c_int,
+    ) -> Result<libc::c_int, std::io::Error>;
+    fn dup2(&mut self, source: libc::c_int, target: libc::c_int)
+        -> Result<(), std::io::Error>;
+    fn get_status_flags(&mut self, fd: libc::c_int) -> Result<libc::c_int, std::io::Error>;
+    fn set_status_flags(
+        &mut self,
+        fd: libc::c_int,
+        flags: libc::c_int,
+    ) -> Result<(), std::io::Error>;
+    fn get_descriptor_flags(&mut self, fd: libc::c_int)
+        -> Result<libc::c_int, std::io::Error>;
+    fn set_descriptor_flags(
+        &mut self,
+        fd: libc::c_int,
+        flags: libc::c_int,
+    ) -> Result<(), std::io::Error>;
+    fn close(&mut self, fd: libc::c_int) -> Result<(), std::io::Error>;
+}
+
+fn open_pty_at_with_ops<O: PtyFdOps>(
+    master_target: libc::c_int,
+    slave_target: libc::c_int,
+    ops: &mut O,
+) -> Result<StablePty, FixtureFailure>;
+
+fn open_pty_at(
+    master_target: libc::c_int,
+    slave_target: libc::c_int,
+) -> Result<StablePty, FixtureFailure>;
+```
+
 There is deliberately no declaration-only `PreparedExec::exec_in_child` in the fixed interface or
 in F4i/F4j. F4p adds the complete compile-valid
 `unsafe fn PreparedExec::exec_in_child(&self) -> !` body in the same microcommit that executes and
 tests its child-failure path. No prior commit contains an empty, extern-like, `unimplemented!`,
 `todo!`, or panic body for it.
 
-F4g introduces `FixtureFailure` as the one private primary-plus-cleanup carrier for transactional
-PTY setup. F4h reuses it for progression-close promotion; F4o extends its stage/error vocabulary
-for child ownership instead of declaring a second carrier. Its `primary` is never replaced by a
+F4g activates the fixed `FixtureFailure` type as the one private primary-plus-cleanup carrier for
+transactional PTY setup. F4h reuses it for progression-close promotion; F4o extends its stage/error
+vocabulary for child ownership instead of declaring a second carrier. Its `primary` is never replaced by a
 cleanup failure, and cleanup failures append in execution order. If Watchdog cannot confirm its
 direct Supervisor was reaped, it replaces only the classification of the primary with
 `FixtureError::CatastrophicSupervisorLoss { primary: Box<FixtureError>, topology }` and retains the
@@ -1069,7 +1123,7 @@ not equal to its source or either target; reject an injected out-of-range result
 fds are never accepted as stable sources: successful raw master/slave are always copied with
 `F_DUPFD_CLOEXEC` at that minimum before later normalization. F4e uses the real serialized fcntl
 path on explicitly relinquished disposable fds and a pure scratch-result validator; `PtyFdOps` does
-not exist until F4g.
+not enter source until F4g, when the retained future replacement interface becomes active.
 
 F4f alone opens and normalizes one portable PTY pair. `open_raw_pty` initializes raw master and
 slave outputs to `-1`, then calls admitted-target
@@ -1098,6 +1152,8 @@ reads back the master, normalizes and reads back the slave, validates the slave 
 moves both stable owners into `StablePty`. Every failure unwinds the owners already acquired by
 RAII; F4f has no numeric close, stale or duplicate owner, `ManuallyDrop`, `mem::forget`, close-error
 report, ledger, `PtyFdOps`, `FixtureFailure`, raw fork, helper process, or process behavior.
+The separately retained F4g-only declarations remain documentary future authority here: F4f does
+not implement or compile them alongside its provisional opener-plus-duplicator seam.
 
 The exact F4f error precedence is invalid/equal/overflow target preflight with zero opener or
 duplicate calls, `openpty` OS primary with partial-output RAII cleanup unable to replace it,
@@ -1127,7 +1183,9 @@ validation. The Watchdog is a non-session-leader process-group leader created by
 SessionSupervisor `setsid`/`TIOCSCTTY` sequence may do that. The F4f real tests use controlled
 targets `64/65`, never libtest's unrelated fd `3/4`; the production wrapper passes exactly `3/4`.
 
-F4g replaces the provisional duplication callback with `PtyFdOps` and introduces
+F4g replaces—not coexists with—the provisional F4f opener-plus-duplicator seam and
+`FixtureError`-returning `open_pty_at` with the retained exact `PtyFdOps`,
+`open_pty_at_with_ops`, and `FixtureFailure`-returning `open_pty_at` interface. It activates
 `FixtureFailure`, PTY cleanup stages, and an armed ledger. Ledger acquisition order is exactly raw
 master, raw slave, master scratch, slave scratch, stable master, stable slave. Before each close
 attempt, disarm that one entry; call close exactly once, including on `EINTR`; continue every still-armed entry in
@@ -1707,8 +1765,9 @@ and both return `66`; the test reaches its final observation and differs only at
 `scratch == [66, 66]` versus `[66, 67]`. GREEN retains the first scratch through the second call.
 The same final table locks minima `[66, 66]`, feeds injected returned value `65` only through the
 pure validator and rejects it before `dup2`, rejects negative/equal targets, and records
-`c_int::MAX` as typed overflow before any fd operation. `PtyFdOps` and `FixtureFailure` do not exist
-until F4g; this slice does not set stable flags or run a raw child.
+`c_int::MAX` as typed overflow before any fd operation. The retained future `PtyFdOps` and
+`FixtureFailure` authority does not enter source until F4g; this slice does not set stable flags or
+run a raw child.
 
 ```bash
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_scratch_allocation_avoids_targets_and_stable_ceiling -- --exact --nocapture --test-threads=1
@@ -1730,6 +1789,11 @@ Freeze and obtain both reviews before F4f.
 Begin only from the frozen, independently reviewed F4f authority-correction commit. That docs-only
 correction remains outside Task 1's thirty-one implementation-microcommit count, and F4f remains
 one causal implementation microcommit.
+
+The separately fixed future F4g-only replacement block is not F4f implementation scope. At F4f
+HEAD only the provisional opener-plus-duplicator seams below and the `FixtureError`-returning
+`open_pty_at` exist in source; no `PtyFdOps`, `open_pty_at_with_ops`, `FixtureFailure`-returning
+`open_pty_at`, cleanup ledger, or F4g behavior enters early.
 
 Implement only the fixed private F4f surface above: `StablePty`, `OpenPtyOutcome`,
 `InvalidPtyOutput`, `adopt_openpty_outputs`, `open_raw_pty`, the direct `dup2`/`fcntl`/`isatty`
@@ -1859,9 +1923,10 @@ duplicator, bypass scratch, or map raw fds directly; drop raw owners only after 
 scratch targets or returned `StablePty` fields; retain either scratch; preserve or set
 `O_NONBLOCK`; omit master CLOEXEC; or omit slave CLOEXEC. The persistent ownership/identity/error
 rows, causal alias row, and post-GREEN composition row must each kill their corresponding real
-producer mutation. F4f adds no cleanup aggregation or process behavior; F4g alone introduces
-`PtyFdOps`, `FixtureFailure`, the armed transactional ledger, and setup-primary preservation, while
-F4h alone promotes a progression-close failure.
+producer mutation. F4f adds no cleanup aggregation or process behavior; F4g alone activates
+the retained `PtyFdOps`/`FixtureFailure` replacement interface, the armed transactional ledger, and
+setup-primary preservation, while F4h alone promotes a progression-close failure. F4g removes the
+provisional F4f seams when it activates that interface; the two versions never coexist.
 
 From the final milestone-edited tree, run the ordinary focused command as well as the warning form,
 the unchanged F4e scratch proof, all exact F4a-F4d/protocol regressions, the full source and
@@ -1907,9 +1972,16 @@ Freeze and obtain both reviews before F4g.
 
 - [ ] **F4g: Preserve an existing PTY setup primary while appending every close failure.**
 
-Introduce `FixtureFailure`, PTY cleanup stages/errors, `PtyFdOps`, and the armed acquisition ledger
-only now. The compiling RED deliberately replaces an injected setup primary with the first close
-failure. One table-valued test reaches its final aggregate assertion and fails only because the
+Only now replace the provisional F4f `normalize_pty_pair_with` duplicator seam,
+`open_pty_at_with` opener-plus-duplicator seam, and
+`open_pty_at -> Result<StablePty, FixtureError>` with the retained exact future F4g-only
+`PtyFdOps`, `open_pty_at_with_ops`, and
+`open_pty_at -> Result<StablePty, FixtureFailure>` interface. Activate the fixed
+`FixtureFailure` carrier, PTY cleanup stages/errors, and the armed acquisition ledger in the same
+phase; do not retain any provisional F4f seam as a coexisting overload or adapter. No part
+of this interface enters F4f source. The compiling RED deliberately replaces an injected setup
+primary with the first close failure. One table-valued test reaches its final aggregate assertion
+and fails only because the
 primary is `FixtureError::Close { fd: raw_master, .. }` rather than the original
 `FixtureError::PtyOperation { operation: "dup2-slave", .. }`; all scripted
 close failures are otherwise present. GREEN preserves the setup primary and appends every failed
@@ -3622,7 +3694,7 @@ Only after archived logs show all four exact jobs green may a separate evidence-
 | ExecErrorEof report framing and mirror | 1 F4d | exact five-byte tag-2 payload, scenario-first decode, typed booleans, both Probe-control EOF values, exact admitted shapes |
 | Collision-safe PTY scratch allocation | 1 F4e | targets 64/65, minima 66/66, retained scratch 66/67, out-of-range rejection, zero-op overflow |
 | Portable PTY stable normalization | 1 F4f | partial-output adoption, exact target/open/scratch/map/flag/isatty error precedence, alias-safe raw-scratch-stable ownership, forced-alias slave-CLOEXEC RED/GREEN, and post-GREEN opener/duplicator composition proof without cleanup aggregation |
-| Existing PTY setup-primary preservation | 1 F4g | armed-ledger exact-once close matrix retains setup primary and appends all close failures |
+| Existing PTY setup-primary preservation | 1 F4g | replace the provisional F4f opener/duplicator generic seams with the retained exact `PtyFdOps`/`open_pty_at_with_ops`/`FixtureFailure` interface; armed-ledger exact-once close matrix retains setup primary and appends all close failures |
 | First PTY progression-close promotion | 1 F4h | first failed progression close becomes primary and every later failure remains ordered cleanup |
 | Retained null-terminated argv/environment | 1 F4i | pointer identity/count/null tails and interior-NUL rejection without a child body |
 | Error-first maps, close sets, and release pipe | 1 F4j | literal arrays, every source/opposite above fd 8, fd-8 release, original-source failure sink |
@@ -3667,6 +3739,10 @@ After every task, dispatch two fresh reviewers: first checks spec conformance an
       isatty error order and labels, keeps `open_pty_at` to its one forwarding expression, proves
       raw-scratch-stable alias safety in both the causal and post-GREEN composition rows, and lands
       no F4g/F4h cleanup behavior.
+- [ ] Confirm the exact future F4g-only `PtyFdOps`, `open_pty_at_with_ops`, and
+      `open_pty_at -> Result<StablePty, FixtureFailure>` declarations remain fixed, F4f compiles
+      only its provisional opener-plus-duplicator seams, and F4g replaces those seams rather than
+      coexisting with or introducing them early.
 - [ ] Confirm the feature-only exact errno 0.3.14 direct edge is absent from normal/default targets,
       its Unix allocation-free body was re-audited, and Marion declares no errno ABI symbol.
 - [ ] Confirm every commit contains exactly one logical slice plus `MILESTONES.md`, with M3 still `[partial]`.
