@@ -764,6 +764,30 @@ mod tests {
             );
         }
 
+        let invalid_role_and_boole = b"MSF1\x01\x02\x00\x00\x00\x05\x02\x04\x02\x03\x04";
+        assert_eq!(
+            decode_record(invalid_role_and_boole),
+            Err(ProtocolError::UnknownRole(4))
+        );
+
+        let three_invalid_boole = b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x02\x03\x04";
+        assert_eq!(
+            decode_record(three_invalid_boole),
+            Err(ProtocolError::InvalidBoolean {
+                field: "all_exec_error_eof",
+                value: 2,
+            })
+        );
+
+        let two_invalid_eof_boole = b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x00\x03\x04";
+        assert_eq!(
+            decode_record(two_invalid_eof_boole),
+            Err(ProtocolError::InvalidBoolean {
+                field: "probe_control_eof",
+                value: 3,
+            })
+        );
+
         for (field_index, field) in [
             (2, "all_exec_error_eof"),
             (3, "probe_control_eof"),

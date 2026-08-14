@@ -599,45 +599,44 @@ fn launcher_acceptance_decodes_exec_error_eof_report() {
 
     assert_eq!(FixtureScenario::ExecErrorEof.selector(), "exec-error-eof");
 
-    let capture = FixtureCapture {
-        status: ExitStatus::from_raw(0),
-        stdout: b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x01\x00\x01".to_vec(),
-        stdout_eof: true,
-    };
-    let report = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
-        .expect("synthetic ExecErrorEof report decodes");
-    assert_eq!(
-        report,
-        ScenarioReport {
-            role: FixtureRole::Watchdog,
-            topology: None,
-            states: vec![ProbeState::Phase(Phase::ExecStarted)],
-            terminal_bytes: vec![],
-            control_records: vec![],
-            probe_control_eof: false,
-            supervisor_status_eof: true,
-        }
-    );
-
-    let capture = FixtureCapture {
-        status: ExitStatus::from_raw(0),
-        stdout: b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x00\x01\x00".to_vec(),
-        stdout_eof: true,
-    };
-    let report = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
-        .expect("synthetic ExecErrorEof report decodes");
-    assert_eq!(
-        report,
-        ScenarioReport {
-            role: FixtureRole::Watchdog,
-            topology: None,
-            states: vec![],
-            terminal_bytes: vec![],
-            control_records: vec![],
-            probe_control_eof: true,
-            supervisor_status_eof: false,
-        }
-    );
+    let admitted = [
+        ([2, 1, 0, 0, 0], false, false, false),
+        ([2, 1, 0, 0, 1], false, false, true),
+        ([2, 1, 0, 1, 0], false, true, false),
+        ([2, 1, 0, 1, 1], false, true, true),
+        ([2, 1, 1, 0, 0], true, false, false),
+        ([2, 1, 1, 0, 1], true, false, true),
+        ([2, 1, 1, 1, 0], true, true, false),
+        ([2, 1, 1, 1, 1], true, true, true),
+    ];
+    for (payload, all_exec_error_eof, probe_control_eof, supervisor_status_eof) in admitted {
+        let stdout = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], payload.as_slice()].concat();
+        let capture = FixtureCapture {
+            status: ExitStatus::from_raw(0),
+            stdout,
+            stdout_eof: true,
+        };
+        let report = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+            .expect("synthetic ExecErrorEof report decodes");
+        let states = if all_exec_error_eof {
+            vec![ProbeState::Phase(Phase::ExecStarted)]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            report,
+            ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: None,
+                states,
+                terminal_bytes: vec![],
+                control_records: vec![],
+                probe_control_eof,
+                supervisor_status_eof,
+            },
+            "payload {payload:?}"
+        );
+    }
 
     let capture = FixtureCapture {
         status: ExitStatus::from_raw(0),
@@ -769,6 +768,54 @@ fn launcher_acceptance_decodes_exec_error_eof_report() {
             "role {role}"
         );
     }
+
+    let capture = FixtureCapture {
+        status: ExitStatus::from_raw(0),
+        stdout: b"MSF1\x01\x02\x00\x00\x00\x05\x02\x04\x02\x03\x04".to_vec(),
+        stdout_eof: true,
+    };
+    let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+        .expect_err("role validation precedes every boolean");
+    assert!(
+        matches!(&error, FixtureLaunchError::UnknownRole(4)),
+        "{error:?}"
+    );
+
+    let capture = FixtureCapture {
+        status: ExitStatus::from_raw(0),
+        stdout: b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x02\x03\x04".to_vec(),
+        stdout_eof: true,
+    };
+    let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+        .expect_err("exec boolean precedes both EOF booleans");
+    assert!(
+        matches!(
+            &error,
+            FixtureLaunchError::InvalidBoolean {
+                field: "all_exec_error_eof",
+                value: 2,
+            }
+        ),
+        "{error:?}"
+    );
+
+    let capture = FixtureCapture {
+        status: ExitStatus::from_raw(0),
+        stdout: b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x00\x03\x04".to_vec(),
+        stdout_eof: true,
+    };
+    let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+        .expect_err("Probe-control boolean precedes Supervisor-status boolean");
+    assert!(
+        matches!(
+            &error,
+            FixtureLaunchError::InvalidBoolean {
+                field: "probe_control_eof",
+                value: 3,
+            }
+        ),
+        "{error:?}"
+    );
 
     for (field_index, field) in [
         (2, "all_exec_error_eof"),
