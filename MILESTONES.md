@@ -1057,6 +1057,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Native signal fixture ExecErrorEof test-strength correction in this commit moves no milestone marker.** Both private decoder matrices now preserve collision rows for role-first and left-to-right boolean precedence, and the synthetic integration mirror covers all eight boolean combinations; production behavior is unchanged, production remains dark, and M3 remains `[partial]`.
 
+    Native signal fixtures now retain distinct collision-safe PTY scratch descriptors above the stable-fd ceiling with checked target overflow; stable normalization is still pending, production remains dark, and M3 remains [partial].
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

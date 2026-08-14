@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::io::Write;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 const PROTOCOL_SELECTOR: &str = "protocol-v1";
 const PROTOCOL_MAGIC: [u8; 4] = *b"MSF1";
@@ -17,6 +18,8 @@ const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
 const ENTRY_THREAD_SAME: &str = "entry-thread=same";
 const ENTRY_THREAD_DIFFERENT: &str = "entry-thread=different";
+pub(crate) const PROBE_RELEASE_FD: libc::c_int = 8;
+pub(crate) const STABLE_FD_CEILING: libc::c_int = PROBE_RELEASE_FD;
 
 struct EntryThreadWitness {
     id: std::thread::ThreadId,
@@ -38,8 +41,35 @@ impl EntryThreadWitness {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PtyTargets {
+    master: libc::c_int,
+    slave: libc::c_int,
+    scratch_min: libc::c_int,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
 enum FixtureError {
     InvalidRole,
+    InvalidPtyTargets {
+        master: libc::c_int,
+        slave: libc::c_int,
+    },
+    StableFdOverflow {
+        ceiling: libc::c_int,
+        master: libc::c_int,
+        slave: libc::c_int,
+    },
+    InvalidScratchFd {
+        fd: libc::c_int,
+        minimum: libc::c_int,
+    },
+    PtyOperation {
+        operation: &'static str,
+        fd: Option<libc::c_int>,
+        source: std::io::Error,
+    },
     Protocol(ProtocolError),
 }
 
@@ -64,7 +94,13 @@ pub(super) fn main() -> ! {
     match run_role(role, scenario, &entry_thread) {
         Ok(()) => std::process::exit(0),
         Err(FixtureError::InvalidRole) => std::process::exit(64),
-        Err(FixtureError::Protocol(_error)) => std::process::exit(70),
+        Err(
+            FixtureError::Protocol(_)
+            | FixtureError::InvalidPtyTargets { .. }
+            | FixtureError::StableFdOverflow { .. }
+            | FixtureError::InvalidScratchFd { .. }
+            | FixtureError::PtyOperation { .. },
+        ) => std::process::exit(70),
     }
 }
 
@@ -99,6 +135,96 @@ fn parse_scenario(selector: &OsStr) -> Option<FixtureScenario> {
     } else {
         None
     }
+}
+
+fn pty_targets(
+    master_target: libc::c_int,
+    slave_target: libc::c_int,
+) -> Result<PtyTargets, FixtureError> {
+    if master_target < 0 || slave_target < 0 || master_target == slave_target {
+        return Err(FixtureError::InvalidPtyTargets {
+            master: master_target,
+            slave: slave_target,
+        });
+    }
+
+    let scratch_min = STABLE_FD_CEILING
+        .max(master_target)
+        .max(slave_target)
+        .checked_add(1)
+        .ok_or(FixtureError::StableFdOverflow {
+            ceiling: STABLE_FD_CEILING,
+            master: master_target,
+            slave: slave_target,
+        })?;
+
+    Ok(PtyTargets {
+        master: master_target,
+        slave: slave_target,
+        scratch_min,
+    })
+}
+
+fn validate_scratch_fd(
+    fd: libc::c_int,
+    source: libc::c_int,
+    targets: PtyTargets,
+    retained: Option<libc::c_int>,
+) -> Result<(), FixtureError> {
+    if fd < targets.scratch_min
+        || fd <= targets.master
+        || fd <= targets.slave
+        || fd == source
+        || retained == Some(fd)
+    {
+        return Err(FixtureError::InvalidScratchFd {
+            fd,
+            minimum: targets.scratch_min,
+        });
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn duplicate_cloexec(source: libc::c_int, minimum: libc::c_int) -> Result<OwnedFd, FixtureError> {
+    let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, minimum) };
+    if fd < 0 {
+        return Err(FixtureError::PtyOperation {
+            operation: "fcntl(F_DUPFD_CLOEXEC)",
+            fd: Some(source),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+
+    // SAFETY: a successful F_DUPFD_CLOEXEC returns a new owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn allocate_pty_scratch_with<D>(
+    master_source: BorrowedFd<'_>,
+    slave_source: BorrowedFd<'_>,
+    master_target: libc::c_int,
+    slave_target: libc::c_int,
+    mut duplicate: D,
+) -> Result<[OwnedFd; 2], FixtureError>
+where
+    D: FnMut(libc::c_int, libc::c_int) -> Result<OwnedFd, FixtureError>,
+{
+    let targets = pty_targets(master_target, slave_target)?;
+    let master_scratch = duplicate(master_source.as_raw_fd(), targets.scratch_min)?;
+    let master_fd = master_scratch.as_raw_fd();
+    validate_scratch_fd(master_fd, master_source.as_raw_fd(), targets, None)?;
+
+    let slave_scratch = duplicate(slave_source.as_raw_fd(), targets.scratch_min)?;
+    validate_scratch_fd(
+        slave_scratch.as_raw_fd(),
+        slave_source.as_raw_fd(),
+        targets,
+        Some(master_fd),
+    )?;
+
+    Ok([master_scratch, slave_scratch])
 }
 
 fn watchdog_main(
@@ -553,6 +679,283 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_scratch_allocation_avoids_targets_and_stable_ceiling() {
+        use std::os::fd::AsFd as _;
+
+        fn assert_invalid_targets(
+            error: FixtureError,
+            expected_master: libc::c_int,
+            expected_slave: libc::c_int,
+        ) {
+            match error {
+                FixtureError::InvalidPtyTargets { master, slave } => {
+                    assert_eq!((master, slave), (expected_master, expected_slave));
+                }
+                other => panic!("expected InvalidPtyTargets, got {other:?}"),
+            }
+        }
+
+        fn assert_overflow(
+            error: FixtureError,
+            expected_master: libc::c_int,
+            expected_slave: libc::c_int,
+        ) {
+            match error {
+                FixtureError::StableFdOverflow {
+                    ceiling,
+                    master,
+                    slave,
+                } => {
+                    assert_eq!(ceiling, 8);
+                    assert_eq!((master, slave), (expected_master, expected_slave));
+                }
+                other => panic!("expected StableFdOverflow, got {other:?}"),
+            }
+        }
+
+        fn assert_invalid_scratch(
+            error: FixtureError,
+            expected_fd: libc::c_int,
+            expected_minimum: libc::c_int,
+        ) {
+            match error {
+                FixtureError::InvalidScratchFd { fd, minimum } => {
+                    assert_eq!((fd, minimum), (expected_fd, expected_minimum));
+                }
+                other => panic!("expected InvalidScratchFd, got {other:?}"),
+            }
+        }
+
+        fn rejected_preflight(
+            master_source: BorrowedFd<'_>,
+            slave_source: BorrowedFd<'_>,
+            master: libc::c_int,
+            slave: libc::c_int,
+        ) -> (FixtureError, usize) {
+            let mut calls = 0;
+            let error = allocate_pty_scratch_with(
+                master_source,
+                slave_source,
+                master,
+                slave,
+                |_, _| -> Result<OwnedFd, FixtureError> {
+                    calls += 1;
+                    panic!("invalid PTY targets reached fd duplication")
+                },
+            )
+            .expect_err("preflight must reject the targets");
+            (error, calls)
+        }
+
+        let master_source = std::fs::File::open("/dev/null").expect("open master source");
+        let slave_source = std::fs::File::open("/dev/null").expect("open slave source");
+        assert_ne!(master_source.as_raw_fd(), slave_source.as_raw_fd());
+
+        let mut disposable = Vec::new();
+        for expected in 64..=67 {
+            let duplicate = duplicate_cloexec(master_source.as_raw_fd(), expected)
+                .expect("reserve disposable scratch descriptor");
+            assert_eq!(
+                duplicate.as_raw_fd(),
+                expected,
+                "ambient descriptor occupied the causal 64..=67 range"
+            );
+            disposable.push(duplicate);
+        }
+        drop(disposable);
+
+        let mut minimums = Vec::new();
+        let mut scratch = Vec::new();
+        let result = allocate_pty_scratch_with(
+            master_source.as_fd(),
+            slave_source.as_fd(),
+            64,
+            65,
+            |source, minimum| {
+                minimums.push(minimum);
+                let duplicate = duplicate_cloexec(source, minimum)?;
+                scratch.push(duplicate.as_raw_fd());
+                Ok(duplicate)
+            },
+        );
+        assert_eq!(minimums.as_slice(), &[66, 66]);
+        assert_eq!(scratch.as_slice(), &[66, 67]);
+        let [master_scratch, slave_scratch] = result.expect("collision-safe scratch pair");
+
+        assert!(master_scratch.as_raw_fd() >= 66);
+        assert!(slave_scratch.as_raw_fd() >= 66);
+        assert!(master_scratch.as_raw_fd() > 64);
+        assert!(master_scratch.as_raw_fd() > 65);
+        assert!(slave_scratch.as_raw_fd() > 64);
+        assert!(slave_scratch.as_raw_fd() > 65);
+        assert_ne!(master_scratch.as_raw_fd(), master_source.as_raw_fd());
+        assert_ne!(slave_scratch.as_raw_fd(), slave_source.as_raw_fd());
+        assert_ne!(master_scratch.as_raw_fd(), slave_scratch.as_raw_fd());
+        for scratch_fd in [&master_scratch, &slave_scratch] {
+            let flags = unsafe { libc::fcntl(scratch_fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0, "F_GETFD must succeed for retained scratch");
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
+        drop([master_scratch, slave_scratch]);
+
+        assert_eq!(
+            pty_targets(3, 4).expect("low targets"),
+            PtyTargets {
+                master: 3,
+                slave: 4,
+                scratch_min: 9,
+            }
+        );
+        assert_eq!(
+            pty_targets(64, 65).expect("high targets"),
+            PtyTargets {
+                master: 64,
+                slave: 65,
+                scratch_min: 66,
+            }
+        );
+
+        for (master, slave) in [
+            (-1, 65),
+            (64, -1),
+            (64, 64),
+            (-1, libc::c_int::MAX),
+            (libc::c_int::MAX, libc::c_int::MAX),
+        ] {
+            let (error, calls) =
+                rejected_preflight(master_source.as_fd(), slave_source.as_fd(), master, slave);
+            assert_eq!(calls, 0);
+            assert_invalid_targets(error, master, slave);
+        }
+
+        for (master, slave) in [(libc::c_int::MAX, 65), (64, libc::c_int::MAX)] {
+            let (error, calls) =
+                rejected_preflight(master_source.as_fd(), slave_source.as_fd(), master, slave);
+            assert_eq!(calls, 0);
+            assert_overflow(error, master, slave);
+        }
+
+        let targets = PtyTargets {
+            master: 64,
+            slave: 65,
+            scratch_min: 66,
+        };
+        for (fd, source, retained) in [
+            (65, 10, None),
+            (64, 10, None),
+            (66, 66, None),
+            (66, 10, Some(66)),
+        ] {
+            let error = validate_scratch_fd(fd, source, targets, retained)
+                .expect_err("invalid scratch candidate must be rejected");
+            assert_invalid_scratch(error, fd, 66);
+        }
+        validate_scratch_fd(66, 10, targets, None).expect("minimum candidate is valid");
+        validate_scratch_fd(67, 11, targets, Some(66)).expect("distinct second candidate is valid");
+
+        let low_targets = PtyTargets {
+            master: 3,
+            slave: 4,
+            scratch_min: 9,
+        };
+        let below_ceiling_floor = validate_scratch_fd(8, 10, low_targets, None)
+            .expect_err("stable-ceiling floor must reject fd 8");
+        assert_invalid_scratch(below_ceiling_floor, 8, 9);
+        validate_scratch_fd(9, 10, low_targets, None)
+            .expect("candidate below its source remains valid when otherwise admissible");
+
+        let direct_failure =
+            duplicate_cloexec(-1, 66).expect_err("invalid source must fail direct fcntl");
+        match direct_failure {
+            FixtureError::PtyOperation {
+                operation,
+                fd,
+                source,
+            } => {
+                assert_eq!(operation, "fcntl(F_DUPFD_CLOEXEC)");
+                assert_eq!(fd, Some(-1));
+                assert_eq!(source.raw_os_error(), Some(libc::EBADF));
+            }
+            other => panic!("expected direct PtyOperation, got {other:?}"),
+        }
+
+        let mut first_failure_calls = 0;
+        let first_failure = allocate_pty_scratch_with(
+            master_source.as_fd(),
+            slave_source.as_fd(),
+            64,
+            65,
+            |source, _| -> Result<OwnedFd, FixtureError> {
+                first_failure_calls += 1;
+                Err(FixtureError::PtyOperation {
+                    operation: "fcntl(F_DUPFD_CLOEXEC)",
+                    fd: Some(source),
+                    source: std::io::Error::from_raw_os_error(libc::EMFILE),
+                })
+            },
+        )
+        .expect_err("first duplicate failure must be returned");
+        assert_eq!(first_failure_calls, 1);
+        match first_failure {
+            FixtureError::PtyOperation {
+                operation,
+                fd,
+                source,
+            } => {
+                assert_eq!(operation, "fcntl(F_DUPFD_CLOEXEC)");
+                assert_eq!(fd, Some(master_source.as_raw_fd()));
+                assert_eq!(source.raw_os_error(), Some(libc::EMFILE));
+            }
+            other => panic!("expected first PtyOperation, got {other:?}"),
+        }
+
+        let mut second_failure_calls = 0;
+        let mut first_raw = None;
+        let second_failure = allocate_pty_scratch_with(
+            master_source.as_fd(),
+            slave_source.as_fd(),
+            64,
+            65,
+            |source, minimum| {
+                second_failure_calls += 1;
+                if second_failure_calls == 1 {
+                    let duplicate = duplicate_cloexec(source, minimum)?;
+                    first_raw = Some(duplicate.as_raw_fd());
+                    Ok(duplicate)
+                } else {
+                    Err(FixtureError::PtyOperation {
+                        operation: "fcntl(F_DUPFD_CLOEXEC)",
+                        fd: Some(source),
+                        source: std::io::Error::from_raw_os_error(libc::EMFILE),
+                    })
+                }
+            },
+        )
+        .expect_err("second duplicate failure must be returned");
+        assert_eq!(second_failure_calls, 2);
+        let first_raw = first_raw.expect("first callback returned an owned descriptor");
+        assert_eq!(unsafe { libc::fcntl(first_raw, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        assert!(unsafe { libc::fcntl(master_source.as_raw_fd(), libc::F_GETFD) } >= 0);
+        assert!(unsafe { libc::fcntl(slave_source.as_raw_fd(), libc::F_GETFD) } >= 0);
+        match second_failure {
+            FixtureError::PtyOperation {
+                operation,
+                fd,
+                source,
+            } => {
+                assert_eq!(operation, "fcntl(F_DUPFD_CLOEXEC)");
+                assert_eq!(fd, Some(slave_source.as_raw_fd()));
+                assert_eq!(source.raw_os_error(), Some(libc::EMFILE));
+            }
+            other => panic!("expected second PtyOperation, got {other:?}"),
+        }
+    }
 
     #[test]
     fn binary_protocol_round_trips_opaque_terminal_bytes() {
