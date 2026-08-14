@@ -391,7 +391,7 @@ Cleanup append order is the enum order above; do not sort strings. `CleanupCoord
 
 The component dossiers below are not permission to execute in file order. The implementation ledger must dispatch and commit exactly this dependency chain, with one fresh RED/GREEN microcommit per independent behavior:
 
-1. Dedicated fixture F1-F8.
+1. Dedicated fixture F1-F8, with F3 split into F3a/F3b and F5 retaining its three already-required causal commits.
 2. Passive terminal ownership (current terminal dossier).
 3. `open_attached` typestate only: Ready at baseline, no lifecycle/signal/keyboard activation.
 4. Client-thread lifecycle reservation and production spawn routing.
@@ -407,7 +407,7 @@ The component dossiers below are not permission to execute in file order. The im
 
 The attach dossier is therefore two commits: step 3 lands `Attached/open_attached` before lifecycle; step 7 lands activation only after lifecycle, signals, and keyboard are GREEN. No worker may combine or reorder these dependencies.
 
-### Task 1: Build the dedicated single-thread signal fixture in eight causal microcommits
+### Task 1: Build the dedicated single-thread signal fixture in eight phases and eleven causal microcommits
 
 **Files:**
 - Modify `crates/marion-supervisor/Cargo.toml`
@@ -421,13 +421,13 @@ The attach dossier is therefore two commits: step 3 lands `Attached/open_attache
 - Modify `MILESTONES.md` under the current M3 evidence block
 
 **Interfaces:**
-- F1 adds the locked direct `libc` dependency and `native-signal-fixture = []` outside `default`, but declares no absent target path. F3 adds the required-feature helper `[[bin]]` and integration `[[test]]` declarations in the same working change that creates both source paths. Normal `cargo build/test` never compiles or launches the helper.
+- F1 adds the locked direct `libc` dependency and `native-signal-fixture = []` outside `default`, but declares no absent target path. F3a adds the required-feature helper `[[bin]]` and integration `[[test]]` declarations in the same working change that creates both source paths. Normal `cargo build/test` never compiles or launches the helper.
 - Keeps `mod native_signal_fixture` private and exposes only `#[cfg(feature = "native-signal-fixture")] #[doc(hidden)] pub fn __native_signal_fixture_main() -> !`. That entry parses `std::env::args_os()` as `marion-native-signal-fixture protocol-v1 <watchdog|session-supervisor|probe> <scenario>` and delegates; every other arity/value exits 64 before output/thread creation. It exports no fixture type, production facade, relay `run`, token, or signal owner.
 - The binary contains only `fn main() { marion_supervisor::__native_signal_fixture_main() }`.
-- Black-box E2E is exactly the required-feature integration target locked in F3; Cargo sets `CARGO_BIN_EXE_marion-native-signal-fixture` at compile time. Unit tests never assume that variable exists.
+- Black-box E2E is exactly the required-feature integration target locked in F3a; Cargo sets `CARGO_BIN_EXE_marion-native-signal-fixture` at compile time. Unit tests never assume that variable exists.
 - Produces every process-fixture API used later; later tasks may add scenario enum variants and binary record payloads but may not create another subprocess runner or libtest reexec path.
 - Changes test infrastructure only; it does not introduce signal ownership or activate production.
-- This task is deliberately eight commits: F1 dependency/feature manifest, F2 pure record codec, F3 binary entry/targets/stdout dispatch, F4 prepared exec, F5 PTY/fd ownership, F6 job-control containment, F7 migrate old probes, F8 private pure adapters. No later commit may be folded into an earlier one.
+- This task is deliberately eight numbered phases and eleven commits: F1 dependency/feature manifest, F2 pure record codec, F3a binary entry/targets/stdout dispatch, F3b entry-thread evidence, F4 prepared exec, F5a sole-writer EOF, F5b control/PTY separation, F5c session/foreground-group topology, F6 job-control containment, F7 migrate old probes, and F8 private pure adapters. No commit may be folded into an adjacent phase or subphase.
 
 ```rust
 pub(crate) const PTY_MASTER_FD: libc::c_int = 3;          // Watchdog only
@@ -511,10 +511,35 @@ enum FixtureRecord {
     Topology(Topology),
     ProbeState(ProbeState),
     TerminalBytes(Vec<u8>),
-    ScenarioReport(ScenarioReport),
+    ScenarioReport {
+        scenario: FixtureScenario,
+        report: ScenarioReport,
+    },
     ProbeControlEof,
     SupervisorStatusEof,
     Error { role: FixtureRole, code: u32 },
+}
+
+/// Private process-local proof captured only after exact argv validation.
+/// Its opaque ID is compared in-process and is never serialized.
+struct EntryThreadWitness {
+    id: std::thread::ThreadId,
+}
+
+impl EntryThreadWitness {
+    fn capture_after_argv_parse() -> Self {
+        Self {
+            id: std::thread::current().id(),
+        }
+    }
+
+    fn evidence_on_current_thread(&self) -> &'static str {
+        if self.id == std::thread::current().id() {
+            "entry-thread=same"
+        } else {
+            "entry-thread=different"
+        }
+    }
 }
 
 struct SupervisorProcess {
@@ -597,7 +622,7 @@ impl PreparedExec {
 
     /// # Safety
     /// Called only in the raw-fork child. It invokes only the fixed libc calls
-    /// listed in Task 1 F3 and never returns or unwinds.
+    /// listed in Task 1 F4 and never returns or unwinds.
     unsafe fn exec_in_child(&self, setup: ChildSetup) -> !;
 }
 
@@ -606,11 +631,15 @@ const MAX_RECORD_BYTES: usize = 4096;
 fn run_role(
     role: FixtureRole,
     scenario: FixtureScenario,
+    entry_thread: &EntryThreadWitness,
 ) -> Result<(), FixtureError>;
 fn write_record(fd: BorrowedFd<'_>, record: &FixtureRecord) -> Result<(), FixtureError>;
 fn read_record(fd: BorrowedFd<'_>, deadline: Instant)
     -> Result<Option<FixtureRecord>, FixtureError>;
-fn watchdog_main(scenario: FixtureScenario) -> Result<(), FixtureError>;
+fn watchdog_main(
+    scenario: FixtureScenario,
+    entry_thread: &EntryThreadWitness,
+) -> Result<(), FixtureError>;
 fn spawn_session_supervisor(
     executable: &Path,
     scenario: FixtureScenario,
@@ -696,9 +725,11 @@ The dedicated binary is locked to this compile-valid entry:
 fn main() { marion_supervisor::__native_signal_fixture_main() }
 ```
 
-The doc-hidden entry parses exact argv `protocol-v1 ROLE SCENARIO` before output/thread/runtime work. Immediately after the complete argv tuple is validated and before role dispatch, it captures the opaque `std::thread::ThreadId`. Report construction compares that captured value with `std::thread::current().id()` inside the child and stores exactly one stable marker, `entry-thread=same` or `entry-thread=different`, in the existing `ScenarioReport.control_records`. Raw thread IDs are never formatted, hashed, cast, or serialized, and no report field is added. The integration test obtains the executable with `env!("CARGO_BIN_EXE_marion-native-signal-fixture")`; each nested role execs it with one exact argv tuple. Recursion is fixed: integration-test Outer -> Watchdog -> SessionSupervisor -> Probe. Probe never invokes a parent. Invalid argv exits 64 silently. Default-delivery Probe branches die naturally and never return through `main`.
+The doc-hidden entry parses exact argv `protocol-v1 ROLE SCENARIO` before output/thread/runtime work. Immediately after the complete argv tuple is validated and before role dispatch, it constructs the private process-local `EntryThreadWitness { id: std::thread::current().id() }` and passes `&EntryThreadWitness` through the locked `run_role` and `watchdog_main` signatures. Beginning in F3b, `DispatchWatchdog` report construction calls `evidence_on_current_thread`, which compares the opaque ID inside the child and returns exactly `entry-thread=same` or `entry-thread=different` for the existing `ScenarioReport.control_records`; F3a only carries the witness. The witness and raw ID never enter `FixtureRecord`: raw thread IDs are never formatted, hashed, cast, or serialized, the witness implements no formatting/serialization trait, and no report field is added. The integration test obtains the executable with `env!("CARGO_BIN_EXE_marion-native-signal-fixture")`; each nested role execs it with one exact argv tuple. Recursion is fixed: integration-test Outer -> Watchdog -> SessionSupervisor -> Probe. Probe never invokes a parent. Invalid argv exits 64 silently. Default-delivery Probe branches die naturally and never return through `main`.
 
-All fixture communication uses a binary record stream, never PTY parsing. The stream starts `MSF1`, version 1; each record is `[u8 tag][u32 BE len][payload]`, len <=4096 before allocation. F2's `TerminalBytes` tag remains `1`. F3 adds `FixtureRecord::ScenarioReport` as tag `2`; its ordinary-Watchdog payload is exactly `[u8 role][u16 BE marker_len][marker ASCII bytes]`, with role bytes `Watchdog = 1`, `SessionSupervisor = 2`, and `Probe = 3`. For F3, `marker` is exactly `entry-thread=same` or `entry-thread=different`. Decoding constructs the existing `ScenarioReport` with that role, `topology = None`, empty `states` and `terminal_bytes`, `control_records = vec![marker]`, and both EOF booleans false. Encoding rejects any other F3 report shape as `ProtocolError::UnsupportedScenarioReport`; decoding rejects an unknown role as `ProtocolError::UnknownRole(u8)`, a non-ASCII or unrecognized marker as `ProtocolError::InvalidThreadEvidence`, a short declared marker as `ProtocolError::Truncated`, and bytes beyond the declared marker as `ProtocolError::TrailingBytes`. The outer 4096-byte bound remains authoritative before allocation or copying. Probe writes control; Supervisor relays status; Watchdog alone reads PTY master. Only Watchdog stdout carries the final framed ScenarioReport to Outer; stderr is diagnostics, and descendant stdout is closed.
+All fixture communication uses a binary record stream, never PTY parsing. The stream starts `MSF1`, version 1; each record is `[u8 tag][u32 BE len][payload]`, len <=4096 before allocation. F2's `TerminalBytes` tag remains `1`. F3a adds `FixtureRecord::ScenarioReport { scenario, report }` as tag `2`, initially only for `FixtureScenario::DispatchWatchdog`; its role-only payload is `[u8 scenario = 1][u8 role][u16 BE marker_len = 0]`, with role bytes `Watchdog = 1`, `SessionSupervisor = 2`, and `Probe = 3`, and decoding constructs the existing otherwise-empty report. F3b keeps that tag and extends only the `DispatchWatchdog` payload to `[u8 scenario = 1][u8 role][u16 BE marker_len][marker ASCII bytes]`, where `marker` is exactly `entry-thread=same` or `entry-thread=different`; decoding stores exactly that one value in `control_records` while `topology = None`, `states` and `terminal_bytes` are empty, and both EOF booleans are false. Encoding rejects any other `DispatchWatchdog` report shape as `ProtocolError::UnsupportedScenarioReport`; decoding rejects an unassigned scenario byte or a scenario payload not yet admitted by the current phase as `ProtocolError::UnsupportedScenarioReport`, an unknown role as `ProtocolError::UnknownRole(u8)`, a non-ASCII or unrecognized marker as `ProtocolError::InvalidThreadEvidence`, a short declared marker as `ProtocolError::Truncated`, and bytes beyond the declared marker as `ProtocolError::TrailingBytes`. The outer 4096-byte bound remains authoritative before allocation or copying.
+
+The tag-2 `DispatchWatchdog` shape and `entry-thread=*` control record are strictly F3a/F3b evidence, not a global restriction on `ScenarioReport`. F4 and later causal commits extend tag 2 with their own `FixtureScenario` discriminator and exact payload fields. Those scenarios preserve relayed Probe control records verbatim, including F5's required `control_records == ["PROBE visible"]`; they neither rewrite those records as thread evidence nor apply `InvalidThreadEvidence` outside `DispatchWatchdog`. Probe writes control; Supervisor relays status; Watchdog alone reads PTY master. Only Watchdog stdout carries the final framed ScenarioReport to Outer; stderr is diagnostics, and descendant stdout is closed.
 
 All sources are duplicated with `F_DUPFD_CLOEXEC` above `STABLE_FD_CEILING`. SessionSupervisor child order is exact: apply slave/status/exec-error `dup2` mappings; set `FD_CLOEXEC` on stable exec-error; close master/original/opposite/unintended fds; call `setsid`; call `TIOCSCTTY` on stable slave; `execve`. This preserves mapped error reporting for setsid/ioctl failures. Probe order is `setpgid(0,0)`, mappings, exec-error CLOEXEC, exact closes, exec. `fcntl` is permitted post-fork. Only exec-error closes on successful exec; a pre-exec failure writes fixed errno and `_exit(127)`.
 
@@ -741,7 +772,7 @@ Create only the private feature module and its helper-free codec unit test. Firs
 
 Qualified RED: compilation succeeds, exactly one unit test fails on the declared-length assertion, and no process starts; compile error, panic before the assertion, or zero tests is invalid. GREEN implements every tag/order/size rule above, rejects lengths greater than 4096 before allocation, and reruns the unchanged command for `1 passed; 0 failed`. Append the marker-unchanged milestone sentence and commit the module, `lib.rs`, and `MILESTONES.md` as `test: frame native signal fixture records`.
 
-- [ ] **F3: Prove the dedicated Watchdog entry and stdout report channel, then commit.**
+- [ ] **F3a: Prove the dedicated Watchdog entry and role/report framing, then commit.**
 
 Create the sole doc-hidden entry, dedicated binary, and integration source. In that same working change—never in an earlier commit and never while either path is absent—add these exact Cargo targets:
 
@@ -760,17 +791,30 @@ path = "tests/native_signal_e2e.rs"
 required-features = ["native-signal-fixture"]
 ```
 
-Every integration helper calls one `launch_fixture` that invokes only argv `protocol-v1 watchdog <scenario>` through the bounded runner, captures Watchdog stdout to EOF, and accepts exactly one framed `ScenarioReport`; it rejects timeout, truncation, nonzero/signal exit, malformed/trailing bytes, or missing EOF. Supervisor and Probe roles are not launched yet. Add `binary_entry_dispatches_watchdog_on_entry_thread_without_libtest`. For the first RED, the Watchdog `DispatchWatchdog` stub deliberately emits `ScenarioReport { role: FixtureRole::Probe, topology: None, control_records: vec!["entry-thread=same".into()], ..empty }`; assert `FixtureRole::Watchdog` before asserting the control record.
+Every integration helper calls one `launch_fixture` that invokes only argv `protocol-v1 watchdog <scenario>` through the bounded runner, captures Watchdog stdout to EOF, and accepts exactly one framed `ScenarioReport`; it rejects timeout, truncation, nonzero/signal exit, malformed/trailing bytes, a second report, or missing EOF. Supervisor and Probe roles are not launched yet. Add `binary_entry_dispatches_watchdog_without_libtest`. The F3a tag-2 record is restricted to `DispatchWatchdog`, uses the exact role-only payload `[scenario = 1][role][marker_len = 0]`, and reconstructs the other existing report fields as empty/false. Its integration test asserts role, framing, EOF/status, topology, states, terminal bytes, and EOF booleans, but deliberately leaves `control_records` to F3b's independent test so the F3a regression remains GREEN after the causal marker extension. A helper-free F3a codec test separately locks the zero marker length. For RED, the Watchdog stub deliberately emits `ScenarioReport { role: FixtureRole::Probe, topology: None, control_records: vec![], ..empty }`; assert `FixtureRole::Watchdog`.
 
-`cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e binary_entry_dispatches_watchdog_on_entry_thread_without_libtest -- --exact --nocapture --test-threads=1`
+`cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e binary_entry_dispatches_watchdog_without_libtest -- --exact --nocapture --test-threads=1`
 
-First qualified RED: compilation succeeds, both newly declared paths exist, exactly one integration test reaches the role assertion and fails on `Probe != Watchdog`; timeout, stderr parsing, direct Probe launch, missing `CARGO_BIN_EXE`, absent-target discovery failure, or zero tests is invalid. Change the role to Watchdog and require the unchanged command to pass before beginning the thread-evidence cycle.
-
-For the second causal RED, temporarily construct the otherwise-normal Watchdog report on a joined `std::thread::spawn` worker. The worker compares its current opaque ID with the captured entry ID and returns `control_records = vec!["entry-thread=different"]`; the original entry thread remains the sole frame writer and emits the valid tag-2 report, closes stdout, and exits zero. The unchanged integration test must pass the role/framing/EOF/status assertions and fail specifically on `entry-thread=different != entry-thread=same`. A timeout, malformed report, worker-written stdout, raw serialized ID, or earlier assertion is invalid evidence. Remove the falsifying spawn, construct the report synchronously on the entry thread, and rerun the unchanged command for exactly `1 passed; 0 failed`; the final report contains only `entry-thread=same`. Then run `cargo fmt --all --check` and require GREEN. This proves the Watchdog dispatch/report-construction path ran on the entry thread; it does not claim that no unrelated thread ever existed in the process.
+Qualified RED: compilation succeeds, both newly declared paths exist, exactly one integration test reaches the role assertion and fails on `Probe != Watchdog`; timeout, stderr parsing, direct Probe launch, missing `CARGO_BIN_EXE`, absent-target discovery failure, or zero tests is invalid. F3a creates the private `EntryThreadWitness`, captures it only after exact argv validation, and carries `&EntryThreadWitness` through the locked `run_role`/`watchdog_main` signatures, but does not yet call `evidence_on_current_thread` or serialize a marker. GREEN changes only the role to Watchdog, keeps `control_records` empty, writes exactly one correct tag-2 frame from the entry thread, closes stdout, and exits zero. Rerun the unchanged command for exactly `1 passed; 0 failed`, then run `cargo fmt --all --check` and require GREEN. Append a marker-unchanged milestone sentence claiming only the required-feature entry, role dispatch, and one framed stdout report; production remains dark and M3 remains `[partial]`.
 
 ```bash
 git add crates/marion-supervisor/Cargo.toml crates/marion-supervisor/src/native_signal_fixture.rs crates/marion-supervisor/src/bin/marion-native-signal-fixture.rs crates/marion-supervisor/tests/native_signal_e2e.rs crates/marion-supervisor/src/lib.rs MILESTONES.md
 git commit -m "test: isolate native signal fixture entry"
+```
+
+- [ ] **F3b: Prove Watchdog report construction remains on the captured entry thread, then commit.**
+
+Use F3a's private `EntryThreadWitness` and locked `run_role`/`watchdog_main` reference path. Extend only the `DispatchWatchdog` tag-2 payload from the F3a zero-length marker to the exact `entry-thread=same|different` encoding; no raw ID or new report field crosses the wire. Add the separate integration test `binary_entry_marks_watchdog_dispatch_on_entry_thread`, which invokes the existing `launch_fixture`, requires a valid Watchdog role/frame/EOF/zero status, and then asserts `control_records == ["entry-thread=same"]`.
+
+For its causal RED implementation, construct the otherwise-normal Watchdog report on a joined scoped worker created by `std::thread::scope(|scope| scope.spawn(...).join()...)`. The worker borrows `&EntryThreadWitness`, calls `evidence_on_current_thread`, and returns `control_records = vec!["entry-thread=different"]`; the original entry thread remains the sole frame writer and emits the valid tag-2 report, closes stdout, and exits zero. Run:
+
+`cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e binary_entry_marks_watchdog_dispatch_on_entry_thread -- --exact --nocapture --test-threads=1`
+
+Qualified RED: exactly one compiled integration test passes the role/framing/EOF/status assertions and fails specifically on `entry-thread=different != entry-thread=same`. A timeout, malformed report, worker-written stdout, raw serialized ID, ordinary unscoped lifetime workaround, or earlier assertion is invalid evidence. GREEN removes the falsifying scoped spawn, constructs the report synchronously on the entry thread, and keeps the one-line binary entry unchanged. Rerun the exact command unchanged for `1 passed; 0 failed`; rerun F3a's exact test for `1 passed; 0 failed`; then run `cargo fmt --all --check`. Append a separate marker-unchanged milestone sentence claiming only that the Watchdog dispatch/report-construction path compared equal to the captured entry thread; it does not claim no unrelated thread existed. Production remains dark and M3 remains `[partial]`.
+
+```bash
+git add crates/marion-supervisor/src/native_signal_fixture.rs crates/marion-supervisor/tests/native_signal_e2e.rs MILESTONES.md
+git commit -m "test: prove native fixture entry-thread dispatch"
 ```
 
 - [ ] **F4: Add allocation-free prepared exec and exact exec-error semantics.**
@@ -779,7 +823,7 @@ First omit `FD_CLOEXEC` on mapped `EXEC_ERROR_FD`. Outer invokes only `protocol-
 
 Run: `cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e successful_exec_closes_only_the_exec_error_writer -- --exact --nocapture --test-threads=1`. Expected RED: compilation succeeds, exactly one test reaches the assertion, and the report says exec-error EOF is false while Probe control is live; timeout, direct Probe output/result, or zero tests is invalid. GREEN uses the sole locked order: SessionSupervisor `dup2 stable mappings -> fcntl exec-error CLOEXEC -> close master/original/unintended -> setsid -> TIOCSCTTY(stable slave) -> execve`; Probe `setpgid -> mappings -> fcntl -> closes -> execve`. Rerun unchanged for exactly one pass. A helper-free unit test asserts the complete mapping/close arrays. Commit module, integration test, and milestone.
 
-- [ ] **F5: Implement the exact four-role parent/session/PTY topology and commit.**
+- [ ] **F5: Implement the exact four-role parent/session/PTY topology in three causal microcommits.**
 
 The integration-test Outer launches the dedicated Watchdog binary through the existing bounded command runner. Watchdog stdout is the sole length-framed semantic result stream; stderr is diagnostics. Supervisor and Probe close stdout before exec and cannot write it. Outer rejects timeout, truncated capture, signal, nonzero status, malformed/trailing result, or missing EOF before accepting a report. It never waits Supervisor or Probe. Watchdog becomes a process-group leader but never calls `setsid`.
 
@@ -793,7 +837,7 @@ All supervisor reads use `poll` and absolute deadlines. On ordinary timeout it k
 
 On Watchdog timeout, it first writes the fixed terminate request and grants a bounded grace for SessionSupervisor to continue/kill/directly-reap Probe. If Supervisor is irrecoverably stuck, Watchdog kills the verified Probe group and Supervisor, directly reaps only its owned Supervisor, and returns `CatastrophicSupervisorLoss`; it cannot directly reap its grandchild and must not claim otherwise. No Supervisor operation after Probe spawn is unbounded.
 
-Use two independent causal cycles. First deliberately retain the Supervisor's Probe-control writer; `probe_control_eof_follows_the_sole_probe_writer` requires the Role record and bounded EOF. Second deliberately route a control record to PTY output; `control_records_never_cross_into_terminal_bytes` asserts exact Role plus exact terminal bytes. Each command is exactly `cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e <name> -- --exact --nocapture --test-threads=1`, with one RED, one GREEN, its integration test staged, and its own milestone-bearing microcommit.
+Use two independent causal cycles before the topology commit. F5a deliberately retains the Supervisor's Probe-control writer; `probe_control_eof_follows_the_sole_probe_writer` requires the Role record and bounded EOF. F5b deliberately routes a control record to PTY output; `control_records_never_cross_into_terminal_bytes` asserts exact Role plus exact terminal bytes. Each command is exactly `cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e <name> -- --exact --nocapture --test-threads=1`, with one RED and one GREEN. F5a then appends `Native signal fixtures now expose Probe-control EOF when the sole Probe writer exits; production remains dark and M3 remains [partial].`, stages `crates/marion-supervisor/src/native_signal_fixture.rs`, `crates/marion-supervisor/tests/native_signal_e2e.rs`, and `MILESTONES.md`, and commits `test: close native fixture control writers`. F5b appends `Native signal fixtures now keep Probe control records separate from PTY terminal bytes; production remains dark and M3 remains [partial].`, stages those same three exact paths, and commits `test: isolate native fixture control from pty`. Freeze and review each commit before advancing.
 
 ```rust
 let report = launch_fixture(&["protocol-v1", "watchdog", "fd-topology"]).unwrap();
@@ -808,7 +852,7 @@ Run: `cargo test -p marion-supervisor --locked --features native-signal-fixture 
 
 Next make `FixtureSuccess` temporarily report `probe_pgid == supervisor_pgid`. Add `fixture_builds_a_non_orphaned_foreground_probe_group`, asserting same SID, distinct nonzero PGIDs, and `foreground_pgid == probe_pgid`. Run `cargo test -p marion-supervisor --locked --features native-signal-fixture --test native-signal-e2e fixture_builds_a_non_orphaned_foreground_probe_group -- --exact --nocapture --test-threads=1`; require exactly one assertion-failing RED at distinct PGID, then implement the real topology and require `1 passed; 0 failed`. Neither temporary test-only mutation survives the commit.
 
-Append exactly: `Native signal fixtures now create a session supervisor and a distinct non-orphaned foreground probe group on a controlling PTY with control bytes isolated from terminal bytes; production remains dark.`
+Append exactly: `Native signal fixtures now create a session supervisor and a distinct non-orphaned foreground probe group on a controlling PTY with control bytes isolated from terminal bytes; production remains dark and M3 remains [partial].`
 
 ```bash
 git add crates/marion-supervisor/src/native_signal_fixture.rs crates/marion-supervisor/tests/native_signal_e2e.rs MILESTONES.md
