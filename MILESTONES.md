@@ -975,6 +975,12 @@ acceptance evidence, so every marker remains unchanged.
     readiness without timing sleeps, and preserves a primary failure alongside a failed sole child
     reap. Production remains dark and M3 remains `[partial]`.
 
+    **Native signal fixture completion classification corrections move no milestone marker.** At
+    the absolute ceiling the integration runner now rechecks and retains direct-child status, so an
+    exited child reaches the sole status-first, stdout-EOF-second reducer while only a still-running
+    child is timed out and reaped. The production cleanup seam is covered for exactly one wait and
+    composed primary/wait failures. Production remains dark and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

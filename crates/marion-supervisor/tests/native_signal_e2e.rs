@@ -208,11 +208,59 @@ fn compose_cleanup_error(primary: FixtureLaunchError, wait: std::io::Error) -> F
     }
 }
 
-fn kill_and_wait_once(child: &mut Child, primary: FixtureLaunchError) -> FixtureLaunchError {
+trait ChildOps {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>>;
+    fn kill(&mut self) -> std::io::Result<()>;
+    fn wait(&mut self) -> std::io::Result<ExitStatus>;
+}
+
+impl ChildOps for Child {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        Child::wait(self)
+    }
+}
+
+fn kill_and_wait_once(
+    child: &mut impl ChildOps,
+    primary: FixtureLaunchError,
+) -> FixtureLaunchError {
     let _ = child.kill();
     match child.wait() {
         Ok(_) => primary,
         Err(wait) => compose_cleanup_error(primary, wait),
+    }
+}
+
+fn finish_capture_at_deadline(
+    child: &mut impl ChildOps,
+    status: &mut Option<ExitStatus>,
+    stdout: &mut Vec<u8>,
+    stdout_eof: bool,
+) -> Result<FixtureCapture, FixtureLaunchError> {
+    if status.is_none() {
+        match child.try_wait() {
+            Ok(observed) => *status = observed,
+            Err(error) => {
+                return Err(kill_and_wait_once(child, FixtureLaunchError::Wait(error)));
+            }
+        }
+    }
+
+    match status.take() {
+        Some(status) => Ok(FixtureCapture {
+            status,
+            stdout: std::mem::take(stdout),
+            stdout_eof,
+        }),
+        None => Err(kill_and_wait_once(child, FixtureLaunchError::Timeout)),
     }
 }
 
@@ -239,21 +287,29 @@ fn capture_bounded(
 
     let mut stdout_bytes = Vec::new();
     let mut stdout_eof = false;
-    let mut child_exited = false;
+    let mut child_status = None;
 
     loop {
         if !stdout_eof {
             match drain_stdout(&mut stdout, &mut stdout_bytes, deadline) {
                 Ok(DrainState::Eof) => stdout_eof = true,
                 Ok(DrainState::WouldBlock | DrainState::Yielded) => {}
+                Err(FixtureLaunchError::Timeout) => {
+                    return finish_capture_at_deadline(
+                        &mut child,
+                        &mut child_status,
+                        &mut stdout_bytes,
+                        stdout_eof,
+                    );
+                }
                 Err(primary) => {
                     return Err(kill_and_wait_once(&mut child, primary));
                 }
             }
         }
-        if !child_exited {
+        if child_status.is_none() {
             match child.try_wait() {
-                Ok(status) => child_exited = status.is_some(),
+                Ok(status) => child_status = status,
                 Err(error) => {
                     return Err(kill_and_wait_once(
                         &mut child,
@@ -262,16 +318,32 @@ fn capture_bounded(
                 }
             }
         }
-        if child_exited && stdout_eof {
-            break;
+        if stdout_eof {
+            if let Some(status) = child_status.take() {
+                return Ok(FixtureCapture {
+                    status,
+                    stdout: stdout_bytes,
+                    stdout_eof,
+                });
+            }
         }
         if Instant::now() >= deadline {
-            return Err(kill_and_wait_once(&mut child, FixtureLaunchError::Timeout));
+            return finish_capture_at_deadline(
+                &mut child,
+                &mut child_status,
+                &mut stdout_bytes,
+                stdout_eof,
+            );
         }
         match wait_readable(&stdout, deadline) {
             Ok(Readiness::Ready) => {}
             Ok(Readiness::Deadline) => {
-                return Err(kill_and_wait_once(&mut child, FixtureLaunchError::Timeout));
+                return finish_capture_at_deadline(
+                    &mut child,
+                    &mut child_status,
+                    &mut stdout_bytes,
+                    stdout_eof,
+                );
             }
             Err(error) => {
                 return Err(kill_and_wait_once(
@@ -281,13 +353,6 @@ fn capture_bounded(
             }
         }
     }
-
-    let status = child.wait().map_err(FixtureLaunchError::Wait)?;
-    Ok(FixtureCapture {
-        status,
-        stdout: stdout_bytes,
-        stdout_eof,
-    })
 }
 
 fn accept_fixture_capture(
@@ -410,6 +475,7 @@ fn binary_entry_dispatches_watchdog_without_libtest() {
 mod capture_tests {
     use std::io::{self, Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -438,6 +504,119 @@ mod capture_tests {
             buffer[0] = 0xa5;
             Ok(1)
         }
+    }
+
+    struct InjectedChildOps {
+        try_wait_result: Option<io::Result<Option<ExitStatus>>>,
+        wait_result: Option<io::Result<ExitStatus>>,
+        try_wait_calls: usize,
+        kill_calls: usize,
+        wait_calls: usize,
+    }
+
+    impl InjectedChildOps {
+        fn exited(code: i32) -> Self {
+            Self {
+                try_wait_result: Some(Ok(Some(ExitStatus::from_raw(code << 8)))),
+                wait_result: Some(Ok(ExitStatus::from_raw(code << 8))),
+                try_wait_calls: 0,
+                kill_calls: 0,
+                wait_calls: 0,
+            }
+        }
+
+        fn running() -> Self {
+            Self {
+                try_wait_result: Some(Ok(None)),
+                wait_result: Some(Ok(ExitStatus::from_raw(0))),
+                try_wait_calls: 0,
+                kill_calls: 0,
+                wait_calls: 0,
+            }
+        }
+
+        fn failing_cleanup(message: &'static str) -> Self {
+            Self {
+                try_wait_result: None,
+                wait_result: Some(Err(io::Error::other(message))),
+                try_wait_calls: 0,
+                kill_calls: 0,
+                wait_calls: 0,
+            }
+        }
+    }
+
+    impl ChildOps for InjectedChildOps {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.try_wait_calls += 1;
+            self.try_wait_result
+                .take()
+                .expect("unexpected second try_wait")
+        }
+
+        fn kill(&mut self) -> io::Result<()> {
+            self.kill_calls += 1;
+            Ok(())
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.wait_calls += 1;
+            self.wait_result.take().expect("unexpected second wait")
+        }
+    }
+
+    #[test]
+    fn exited_non_success_at_deadline_reaches_status_before_missing_eof() {
+        let mut child = InjectedChildOps::exited(7);
+        let mut status = None;
+        let mut stdout = Vec::new();
+
+        let capture = finish_capture_at_deadline(&mut child, &mut status, &mut stdout, false)
+            .expect("an exited direct child returns its typed capture at the deadline");
+        let error = accept_fixture_capture(FixtureScenario::DispatchWatchdog, capture)
+            .expect_err("non-success is classified before missing stdout EOF");
+
+        assert!(matches!(
+            error,
+            FixtureLaunchError::NonSuccess(status) if status.code() == Some(7)
+        ));
+        assert_eq!(child.try_wait_calls, 1);
+        assert_eq!(child.kill_calls, 0);
+        assert_eq!(child.wait_calls, 0);
+    }
+
+    #[test]
+    fn exited_success_at_deadline_reaches_missing_eof() {
+        let mut child = InjectedChildOps::exited(0);
+        let mut status = None;
+        let mut stdout = Vec::new();
+
+        let capture = finish_capture_at_deadline(&mut child, &mut status, &mut stdout, false)
+            .expect("an exited direct child returns its typed capture at the deadline");
+        let error = accept_fixture_capture(FixtureScenario::DispatchWatchdog, capture)
+            .expect_err("a successful child with an open writer is missing stdout EOF");
+
+        assert!(matches!(error, FixtureLaunchError::MissingStdoutEof));
+        assert_eq!(child.try_wait_calls, 1);
+        assert_eq!(child.kill_calls, 0);
+        assert_eq!(child.wait_calls, 0);
+    }
+
+    #[test]
+    fn still_running_child_at_deadline_is_timed_out_and_reaped_once() {
+        let mut child = InjectedChildOps::running();
+        let mut status = None;
+        let mut stdout = Vec::new();
+
+        let error = match finish_capture_at_deadline(&mut child, &mut status, &mut stdout, false) {
+            Ok(_) => panic!("a still-running direct child returned a capture"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, FixtureLaunchError::Timeout));
+        assert_eq!(child.try_wait_calls, 1);
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.wait_calls, 1);
     }
 
     #[test]
@@ -515,11 +694,9 @@ mod capture_tests {
     }
 
     #[test]
-    fn cleanup_composes_wait_failure_with_the_primary_error() {
-        let timeout_error = compose_cleanup_error(
-            FixtureLaunchError::Timeout,
-            io::Error::other("injected timeout wait failure"),
-        );
+    fn cleanup_waits_once_and_composes_timeout_with_wait_failure() {
+        let mut child = InjectedChildOps::failing_cleanup("injected timeout wait failure");
+        let timeout_error = kill_and_wait_once(&mut child, FixtureLaunchError::Timeout);
 
         match timeout_error {
             FixtureLaunchError::Cleanup { primary, wait } => {
@@ -529,9 +706,17 @@ mod capture_tests {
             other => panic!("wait failure was discarded instead of composed: {other:?}"),
         }
 
-        let capture_error = compose_cleanup_error(
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.wait_calls, 1);
+        assert_eq!(child.try_wait_calls, 0);
+    }
+
+    #[test]
+    fn cleanup_waits_once_and_composes_capture_with_wait_failure() {
+        let mut child = InjectedChildOps::failing_cleanup("injected capture wait failure");
+        let capture_error = kill_and_wait_once(
+            &mut child,
             FixtureLaunchError::Capture(io::Error::other("primary capture failure")),
-            io::Error::other("injected capture wait failure"),
         );
 
         match capture_error {
@@ -546,5 +731,9 @@ mod capture_tests {
             }
             other => panic!("wait failure was discarded instead of composed: {other:?}"),
         }
+
+        assert_eq!(child.kill_calls, 1);
+        assert_eq!(child.wait_calls, 1);
+        assert_eq!(child.try_wait_calls, 0);
     }
 }
