@@ -887,6 +887,12 @@ acceptance evidence, so every marker remains unchanged.
     `FixtureRecord` name and all framing, malformed-input, and 4096-byte boundary behavior remain
     unchanged. Production remains dark and M3 remains `[partial]`.
 
+    **Native signal fixture thread-evidence specification in this commit moves no milestone
+    marker.** The F3 plan now fixes an in-child opaque thread-ID comparison, serializes only a
+    stable same/different marker through the existing report, and narrows the proof to the Watchdog
+    dispatch/report-construction path. This is documentation only; production remains dark and M3
+    remains `[partial]`.
+
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
     pre-create both lifecycle and claimed-connection workers behind abortable gates before the
