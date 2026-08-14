@@ -990,13 +990,15 @@ acceptance evidence, so every marker remains unchanged.
     error, while stdout write failures retain their direct exit-74 path. Observable fixture behavior
     is unchanged, production remains dark, and M3 remains `[partial]`.
 
-    **Native signal fixture F4 contract correction in this commit moves no milestone marker.** The
-    plan now separates exact exec-error report framing, pure prepared-exec mapping/storage, and the
-    live bounded EOF/ownership proof into F4a/F4b/F4c, superseding the earlier count and bringing
-    the eight fixture phases to fifteen implementation microcommits. It locks public `run_bounded`
-    reuse, direct-parent reap ownership,
-    exact fd/argv/env/post-fork rules, and the F5 start gate without changing executable behavior;
-    production remains dark and M3 remains `[partial]`.
+    **Native signal fixture executable F4 contract correction in this commit moves no milestone
+    marker.** The plan now separates Role and ProbeState codecs, exact ExecErrorEof framing,
+    portable PTY normalization, argv/environment preparation, fd maps, capped capture, reducer
+    migration, bounded waits, cleanup aggregation, first-error child execution, the live chain, and
+    final CLOEXEC EOF into F4a-F4m. This supersedes the three-part F4 contract and brings the eight
+    fixture phases to twenty-five implementation microcommits. It preserves existing public
+    `run_bounded` behavior while adding a general capped sibling, locks exact direct-parent cleanup
+    and allocation-free post-fork behavior, and gates F5 on reviewed F4m without changing executable
+    behavior; production remains dark and M3 remains `[partial]`.
 
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
