@@ -61,6 +61,46 @@ enum OpenPtyOutcome {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ObservedPtyCall {
+    Dup2 {
+        operation: &'static str,
+        source: libc::c_int,
+        target: libc::c_int,
+    },
+    FcntlGet {
+        operation: &'static str,
+        fd: libc::c_int,
+        command: libc::c_int,
+    },
+    FcntlSet {
+        operation: &'static str,
+        fd: libc::c_int,
+        command: libc::c_int,
+        value: libc::c_int,
+    },
+    Isatty {
+        operation: &'static str,
+        fd: libc::c_int,
+    },
+}
+
+#[cfg(test)]
+struct PtyCallProbe {
+    calls: Vec<ObservedPtyCall>,
+    fail_at: Option<usize>,
+}
+
+#[cfg(test)]
+struct PtyCallProbeGuard;
+
+#[cfg(test)]
+std::thread_local! {
+    static PTY_CALL_PROBE: std::cell::RefCell<Option<PtyCallProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FdIdentity {
     device: u64,
@@ -255,22 +295,14 @@ where
     Ok([master_scratch, slave_scratch])
 }
 
-// SAFETY: every nonnegative argument is a uniquely transferred owned fd;
-// master == slave denotes one transferred owner, never two.
+// SAFETY: on Success, the caller transfers each distinct nonnegative descriptor represented by
+// master/slave; on Failure, neither integer conveys ownership.
 unsafe fn adopt_openpty_outputs(
     outcome: OpenPtyOutcome,
     master: libc::c_int,
     slave: libc::c_int,
 ) -> Result<Option<[OwnedFd; 2]>, FixtureError> {
     if outcome == OpenPtyOutcome::Failure {
-        if master >= 0 {
-            // SAFETY: the caller transfers ownership of every nonnegative output.
-            drop(unsafe { OwnedFd::from_raw_fd(master) });
-        }
-        if slave >= 0 && slave != master {
-            // SAFETY: the caller transfers ownership of every distinct nonnegative output.
-            drop(unsafe { OwnedFd::from_raw_fd(slave) });
-        }
         return Ok(None);
     }
 
@@ -292,32 +324,104 @@ unsafe fn adopt_openpty_outputs(
     }]))
 }
 
-fn open_raw_pty() -> Result<[OwnedFd; 2], FixtureError> {
+// SAFETY: if `open` returns `Ok(())`, it uniquely transfers every distinct nonnegative output for
+// adoption; if `open` returns `Err(_)`, its outputs transfer no ownership and are ignored.
+unsafe fn open_raw_pty_with<O>(open: O) -> Result<[OwnedFd; 2], FixtureError>
+where
+    O: FnOnce(&mut libc::c_int, &mut libc::c_int) -> Result<(), std::io::Error>,
+{
     let mut master = -1;
     let mut slave = -1;
-    let result = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
+    match open(&mut master, &mut slave) {
+        Ok(()) => {
+            // SAFETY: Success transfers both outputs to this call site.
+            let adopted = unsafe { adopt_openpty_outputs(OpenPtyOutcome::Success, master, slave) }?;
+            Ok(adopted.expect("successful openpty adoption returns an owned pair"))
+        }
+        Err(source) => {
+            // SAFETY: Failure conveys no ownership; the callee ignores both integers.
+            let _ = unsafe { adopt_openpty_outputs(OpenPtyOutcome::Failure, master, slave) };
+            Err(FixtureError::PtyOperation {
+                operation: "openpty",
+                fd: None,
+                source,
+            })
+        }
+    }
+}
+
+fn open_raw_pty() -> Result<[OwnedFd; 2], FixtureError> {
+    let open = |master: &mut libc::c_int, slave: &mut libc::c_int| {
+        // SAFETY: openpty receives valid writable output pointers and null optional parameters.
+        let result = unsafe {
+            libc::openpty(
+                master,
+                slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if result < 0 {
+            let source = std::io::Error::last_os_error();
+            return Err(source);
+        }
+        Ok(())
     };
-    if result < 0 {
-        let source = std::io::Error::last_os_error();
-        // SAFETY: openpty transfers any nonnegative partial outputs to this call site.
-        let _ = unsafe { adopt_openpty_outputs(OpenPtyOutcome::Failure, master, slave) };
-        return Err(FixtureError::PtyOperation {
-            operation: "openpty",
-            fd: None,
-            source,
+    // SAFETY: a successful libc::openpty call transfers every distinct nonnegative output to this
+    // closure; on failure the closure returns Err and both outputs transfer no ownership.
+    unsafe { open_raw_pty_with(open) }
+}
+
+#[cfg(test)]
+impl Drop for PtyCallProbeGuard {
+    fn drop(&mut self) {
+        PTY_CALL_PROBE.with(|slot| {
+            let _ = slot.borrow_mut().take();
         });
     }
+}
 
-    // SAFETY: a successful openpty call transfers both raw outputs to this call site.
-    let adopted = unsafe { adopt_openpty_outputs(OpenPtyOutcome::Success, master, slave) }?;
-    Ok(adopted.expect("successful openpty adoption returns an owned pair"))
+#[cfg(test)]
+fn record_pty_call(call: ObservedPtyCall) -> Result<(), std::io::Error> {
+    PTY_CALL_PROBE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(probe) = slot.as_mut() else {
+            return Ok(());
+        };
+        let ordinal = probe.calls.len();
+        probe.calls.push(call);
+        if probe.fail_at == Some(ordinal) {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+fn with_pty_call_probe<T>(
+    fail_at: Option<usize>,
+    run: impl FnOnce() -> T,
+) -> (T, Vec<ObservedPtyCall>) {
+    PTY_CALL_PROBE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(slot.is_none(), "PTY call probes may not nest");
+        *slot = Some(PtyCallProbe {
+            calls: Vec::new(),
+            fail_at,
+        });
+    });
+    let guard = PtyCallProbeGuard;
+    let result = run();
+    let calls = PTY_CALL_PROBE.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .expect("PTY call probe remains installed")
+            .calls
+    });
+    drop(guard);
+    (result, calls)
 }
 
 fn dup2_to_owned(
@@ -325,6 +429,18 @@ fn dup2_to_owned(
     target: libc::c_int,
     operation: &'static str,
 ) -> Result<OwnedFd, FixtureError> {
+    #[cfg(test)]
+    if let Err(source_error) = record_pty_call(ObservedPtyCall::Dup2 {
+        operation,
+        source,
+        target,
+    }) {
+        return Err(FixtureError::PtyOperation {
+            operation,
+            fd: Some(source),
+            source: source_error,
+        });
+    }
     let fd = unsafe { libc::dup2(source, target) };
     if fd < 0 {
         return Err(FixtureError::PtyOperation {
@@ -343,6 +459,18 @@ fn fcntl_get(
     command: libc::c_int,
     operation: &'static str,
 ) -> Result<libc::c_int, FixtureError> {
+    #[cfg(test)]
+    if let Err(source) = record_pty_call(ObservedPtyCall::FcntlGet {
+        operation,
+        fd,
+        command,
+    }) {
+        return Err(FixtureError::PtyOperation {
+            operation,
+            fd: Some(fd),
+            source,
+        });
+    }
     let value = unsafe { libc::fcntl(fd, command) };
     if value < 0 {
         return Err(FixtureError::PtyOperation {
@@ -360,6 +488,19 @@ fn fcntl_set(
     value: libc::c_int,
     operation: &'static str,
 ) -> Result<(), FixtureError> {
+    #[cfg(test)]
+    if let Err(source) = record_pty_call(ObservedPtyCall::FcntlSet {
+        operation,
+        fd,
+        command,
+        value,
+    }) {
+        return Err(FixtureError::PtyOperation {
+            operation,
+            fd: Some(fd),
+            source,
+        });
+    }
     let result = unsafe { libc::fcntl(fd, command, value) };
     if result < 0 {
         return Err(FixtureError::PtyOperation {
@@ -372,6 +513,14 @@ fn fcntl_set(
 }
 
 fn checked_isatty(fd: libc::c_int, operation: &'static str) -> Result<libc::c_int, FixtureError> {
+    #[cfg(test)]
+    if let Err(source) = record_pty_call(ObservedPtyCall::Isatty { operation, fd }) {
+        return Err(FixtureError::PtyOperation {
+            operation,
+            fd: Some(fd),
+            source,
+        });
+    }
     let result = unsafe { libc::isatty(fd) };
     if result == 0 {
         return Err(FixtureError::PtyOperation {
@@ -1012,7 +1161,75 @@ mod tests {
             }
         }
 
-        // SAFETY: no nonnegative descriptors are transferred in this row.
+        for (master, slave) in [
+            (-1, 65),
+            (64, -1),
+            (64, 64),
+            (-1, libc::c_int::MAX),
+            (libc::c_int::MAX, libc::c_int::MAX),
+        ] {
+            let opener_calls = std::cell::Cell::new(0usize);
+            let duplicate_calls = std::cell::Cell::new(0usize);
+            let error = match open_pty_at_with(
+                master,
+                slave,
+                || {
+                    opener_calls.set(opener_calls.get() + 1);
+                    panic!("invalid target reached PTY opener")
+                },
+                |_, _| {
+                    duplicate_calls.set(duplicate_calls.get() + 1);
+                    panic!("invalid target reached PTY duplicator")
+                },
+            ) {
+                Ok(_) => panic!("invalid target unexpectedly opened a PTY"),
+                Err(error) => error,
+            };
+            match error {
+                FixtureError::InvalidPtyTargets {
+                    master: actual_master,
+                    slave: actual_slave,
+                } => assert_eq!((actual_master, actual_slave), (master, slave)),
+                other => panic!("expected InvalidPtyTargets, got {other:?}"),
+            }
+            assert_eq!(opener_calls.get(), 0);
+            assert_eq!(duplicate_calls.get(), 0);
+        }
+
+        for (master, slave) in [(libc::c_int::MAX, 65), (64, libc::c_int::MAX)] {
+            let opener_calls = std::cell::Cell::new(0usize);
+            let duplicate_calls = std::cell::Cell::new(0usize);
+            let error = match open_pty_at_with(
+                master,
+                slave,
+                || {
+                    opener_calls.set(opener_calls.get() + 1);
+                    panic!("overflow target reached PTY opener")
+                },
+                |_, _| {
+                    duplicate_calls.set(duplicate_calls.get() + 1);
+                    panic!("overflow target reached PTY duplicator")
+                },
+            ) {
+                Ok(_) => panic!("overflow target unexpectedly opened a PTY"),
+                Err(error) => error,
+            };
+            match error {
+                FixtureError::StableFdOverflow {
+                    ceiling,
+                    master: actual_master,
+                    slave: actual_slave,
+                } => assert_eq!(
+                    (ceiling, actual_master, actual_slave),
+                    (STABLE_FD_CEILING, master, slave)
+                ),
+                other => panic!("expected StableFdOverflow, got {other:?}"),
+            }
+            assert_eq!(opener_calls.get(), 0);
+            assert_eq!(duplicate_calls.get(), 0);
+        }
+
+        // SAFETY: Failure conveys no ownership, and there are no nonnegative observations.
         let failure = unsafe { adopt_openpty_outputs(OpenPtyOutcome::Failure, -1, -1) }
             .expect("empty failure adoption");
         assert!(failure.is_none());
@@ -1020,19 +1237,25 @@ mod tests {
         let master_only = std::fs::File::open("/dev/null")
             .expect("open master-only transfer")
             .into_raw_fd();
-        // SAFETY: master_only is transferred exactly once.
+        // SAFETY: Failure conveys no ownership, so master_only remains caller-owned.
         let failure = unsafe { adopt_openpty_outputs(OpenPtyOutcome::Failure, master_only, -1) }
             .expect("master-only failure adoption");
         assert!(failure.is_none());
+        assert!(unsafe { libc::fcntl(master_only, libc::F_GETFD) } >= 0);
+        // SAFETY: master_only remains the one caller-owned descriptor after Failure.
+        drop(unsafe { std::fs::File::from_raw_fd(master_only) });
         assert_ebadf(master_only);
 
         let slave_only = std::fs::File::open("/dev/null")
             .expect("open slave-only transfer")
             .into_raw_fd();
-        // SAFETY: slave_only is transferred exactly once.
+        // SAFETY: Failure conveys no ownership, so slave_only remains caller-owned.
         let failure = unsafe { adopt_openpty_outputs(OpenPtyOutcome::Failure, -1, slave_only) }
             .expect("slave-only failure adoption");
         assert!(failure.is_none());
+        assert!(unsafe { libc::fcntl(slave_only, libc::F_GETFD) } >= 0);
+        // SAFETY: slave_only remains the one caller-owned descriptor after Failure.
+        drop(unsafe { std::fs::File::from_raw_fd(slave_only) });
         assert_ebadf(slave_only);
 
         let distinct_master = std::fs::File::open("/dev/null")
@@ -1042,23 +1265,58 @@ mod tests {
             .expect("open distinct slave transfer")
             .into_raw_fd();
         assert_ne!(distinct_master, distinct_slave);
-        // SAFETY: both distinct descriptors are transferred exactly once.
+        // SAFETY: Failure conveys no ownership, so both distinct descriptors remain caller-owned.
         let failure = unsafe {
             adopt_openpty_outputs(OpenPtyOutcome::Failure, distinct_master, distinct_slave)
         }
         .expect("distinct failure adoption");
         assert!(failure.is_none());
+        assert!(unsafe { libc::fcntl(distinct_master, libc::F_GETFD) } >= 0);
+        assert!(unsafe { libc::fcntl(distinct_slave, libc::F_GETFD) } >= 0);
+        // SAFETY: both distinct descriptors remain separately caller-owned after Failure.
+        drop(unsafe { std::fs::File::from_raw_fd(distinct_master) });
+        // SAFETY: both distinct descriptors remain separately caller-owned after Failure.
+        drop(unsafe { std::fs::File::from_raw_fd(distinct_slave) });
         assert_ebadf(distinct_master);
         assert_ebadf(distinct_slave);
 
         let same = std::fs::File::open("/dev/null")
             .expect("open aliased failure transfer")
             .into_raw_fd();
-        // SAFETY: equal outputs denote one transferred owner.
+        // SAFETY: Failure conveys no ownership, so the equal observation remains one caller owner.
         let failure = unsafe { adopt_openpty_outputs(OpenPtyOutcome::Failure, same, same) }
             .expect("aliased failure adoption");
         assert!(failure.is_none());
+        assert!(unsafe { libc::fcntl(same, libc::F_GETFD) } >= 0);
+        // SAFETY: the equal observation remains exactly one caller-owned descriptor after Failure.
+        drop(unsafe { std::fs::File::from_raw_fd(same) });
         assert_ebadf(same);
+
+        let injected_master = std::fs::File::open("/dev/null")
+            .expect("open injected master observation")
+            .into_raw_fd();
+        let injected_slave = std::fs::File::open("/dev/null")
+            .expect("open injected slave observation")
+            .into_raw_fd();
+        assert_ne!(injected_master, injected_slave);
+        // SAFETY: this opener returns Err, so neither written sentinel transfers ownership.
+        let injected_error = unsafe {
+            open_raw_pty_with(|master, slave| {
+                *master = injected_master;
+                *slave = injected_slave;
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            })
+        }
+        .expect_err("injected openpty failure");
+        assert_pty_operation(injected_error, "openpty", None, libc::EIO);
+        assert!(unsafe { libc::fcntl(injected_master, libc::F_GETFD) } >= 0);
+        assert!(unsafe { libc::fcntl(injected_slave, libc::F_GETFD) } >= 0);
+        // SAFETY: the injected Err transferred no ownership; this remains the sole master owner.
+        drop(unsafe { std::fs::File::from_raw_fd(injected_master) });
+        // SAFETY: the injected Err transferred no ownership; this remains the sole slave owner.
+        drop(unsafe { std::fs::File::from_raw_fd(injected_slave) });
+        assert_ebadf(injected_master);
+        assert_ebadf(injected_slave);
 
         let success_master = std::fs::File::open("/dev/null")
             .expect("open success master transfer")
@@ -1144,6 +1402,27 @@ mod tests {
         let isatty_error = checked_isatty(-1, "isatty-slave").expect_err("invalid isatty fd");
         assert_pty_operation(isatty_error, "isatty-slave", Some(-1), libc::EBADF);
 
+        let nested_probe = std::panic::catch_unwind(|| {
+            let _ = with_pty_call_probe(None, || {
+                let _ = with_pty_call_probe(None, || ());
+            });
+        });
+        assert!(nested_probe.is_err(), "nested PTY call probe must panic");
+        let (after_nested, after_nested_calls) = with_pty_call_probe(None, || 41usize);
+        assert_eq!(after_nested, 41);
+        assert!(after_nested_calls.is_empty());
+
+        let propagated_panic = std::panic::catch_unwind(|| {
+            let _ = with_pty_call_probe(None, || panic!("propagated PTY probe panic"));
+        });
+        assert!(
+            propagated_panic.is_err(),
+            "PTY call probe must not catch closure panics"
+        );
+        let (after_panic, after_panic_calls) = with_pty_call_probe(None, || 42usize);
+        assert_eq!(after_panic, 42);
+        assert!(after_panic_calls.is_empty());
+
         let (_reservation_source, reservations) = reserve_64_through_67();
         let [raw_master, raw_slave] = open_raw_pty().expect("open raw PTY for alias row");
         let raw_master_fd = raw_master.as_raw_fd();
@@ -1178,7 +1457,7 @@ mod tests {
         let mut scratches = Vec::new();
         let mut forced_flags = Vec::new();
         let mut forced_identities = Vec::new();
-        let stable =
+        let (stable_result, observed_calls) = with_pty_call_probe(None, || {
             normalize_pty_pair_with([master_alias, slave_alias], targets, |source, minimum| {
                 sources.push(source);
                 minima.push(minimum);
@@ -1193,7 +1472,8 @@ mod tests {
                 scratches.push(scratch.as_raw_fd());
                 Ok(scratch)
             })
-            .expect("normalize forced-alias PTY pair");
+        });
+        let stable = stable_result.expect("normalize forced-alias PTY pair");
 
         assert_eq!(sources.as_slice(), &[64, 65]);
         assert_eq!(minima.as_slice(), &[66, 66]);
@@ -1202,6 +1482,87 @@ mod tests {
             forced_identities.as_slice(),
             &[raw_master_identity, raw_slave_identity]
         );
+        let expected_calls = vec![
+            ObservedPtyCall::Dup2 {
+                operation: "dup2-master",
+                source: 66,
+                target: 64,
+            },
+            ObservedPtyCall::Dup2 {
+                operation: "dup2-slave",
+                source: 67,
+                target: 65,
+            },
+            ObservedPtyCall::FcntlGet {
+                operation: "fcntl(F_GETFL)-master",
+                fd: 64,
+                command: libc::F_GETFL,
+            },
+            ObservedPtyCall::FcntlSet {
+                operation: "fcntl(F_SETFL)-master",
+                fd: 64,
+                command: libc::F_SETFL,
+                value: forced_flags[0] & !libc::O_NONBLOCK,
+            },
+            ObservedPtyCall::FcntlGet {
+                operation: "fcntl(F_GETFD)-master",
+                fd: 64,
+                command: libc::F_GETFD,
+            },
+            ObservedPtyCall::FcntlSet {
+                operation: "fcntl(F_SETFD)-master",
+                fd: 64,
+                command: libc::F_SETFD,
+                value: libc::FD_CLOEXEC,
+            },
+            ObservedPtyCall::FcntlGet {
+                operation: "fcntl(F_GETFL)-master-readback",
+                fd: 64,
+                command: libc::F_GETFL,
+            },
+            ObservedPtyCall::FcntlGet {
+                operation: "fcntl(F_GETFD)-master-readback",
+                fd: 64,
+                command: libc::F_GETFD,
+            },
+            ObservedPtyCall::FcntlGet {
+                operation: "fcntl(F_GETFL)-slave",
+                fd: 65,
+                command: libc::F_GETFL,
+            },
+            ObservedPtyCall::FcntlSet {
+                operation: "fcntl(F_SETFL)-slave",
+                fd: 65,
+                command: libc::F_SETFL,
+                value: forced_flags[1] & !libc::O_NONBLOCK,
+            },
+            ObservedPtyCall::FcntlGet {
+                operation: "fcntl(F_GETFD)-slave",
+                fd: 65,
+                command: libc::F_GETFD,
+            },
+            ObservedPtyCall::FcntlSet {
+                operation: "fcntl(F_SETFD)-slave",
+                fd: 65,
+                command: libc::F_SETFD,
+                value: libc::FD_CLOEXEC,
+            },
+            ObservedPtyCall::FcntlGet {
+                operation: "fcntl(F_GETFL)-slave-readback",
+                fd: 65,
+                command: libc::F_GETFL,
+            },
+            ObservedPtyCall::FcntlGet {
+                operation: "fcntl(F_GETFD)-slave-readback",
+                fd: 65,
+                command: libc::F_GETFD,
+            },
+            ObservedPtyCall::Isatty {
+                operation: "isatty-slave",
+                fd: 65,
+            },
+        ];
+        assert_eq!(observed_calls, expected_calls);
         for scratch in &scratches {
             assert_ebadf(*scratch);
         }
@@ -1245,6 +1606,122 @@ mod tests {
         drop(stable);
         assert_ebadf(64);
         assert_ebadf(65);
+
+        let expected_faults = [
+            ("dup2-master", Some(66)),
+            ("dup2-slave", Some(67)),
+            ("fcntl(F_GETFL)-master", Some(64)),
+            ("fcntl(F_SETFL)-master", Some(64)),
+            ("fcntl(F_GETFD)-master", Some(64)),
+            ("fcntl(F_SETFD)-master", Some(64)),
+            ("fcntl(F_GETFL)-master-readback", Some(64)),
+            ("fcntl(F_GETFD)-master-readback", Some(64)),
+            ("fcntl(F_GETFL)-slave", Some(65)),
+            ("fcntl(F_SETFL)-slave", Some(65)),
+            ("fcntl(F_GETFD)-slave", Some(65)),
+            ("fcntl(F_SETFD)-slave", Some(65)),
+            ("fcntl(F_GETFL)-slave-readback", Some(65)),
+            ("fcntl(F_GETFD)-slave-readback", Some(65)),
+            ("isatty-slave", Some(65)),
+        ];
+
+        for (ordinal, (expected_operation, expected_fd)) in expected_faults.into_iter().enumerate()
+        {
+            let (_fault_reservation_source, fault_reservations) = reserve_64_through_67();
+            let [fault_raw_master, fault_raw_slave] =
+                open_raw_pty().expect("open raw PTY for ordinal fault row");
+            let fault_raw_master_fd = fault_raw_master.as_raw_fd();
+            let fault_raw_slave_fd = fault_raw_slave.as_raw_fd();
+            assert_ne!(fault_raw_master_fd, fault_raw_slave_fd);
+            assert!(!(64..=67).contains(&fault_raw_master_fd));
+            assert!(!(64..=67).contains(&fault_raw_slave_fd));
+            let fault_raw_master_identity = fd_identity(fault_raw_master_fd);
+            let fault_raw_slave_identity = fd_identity(fault_raw_slave_fd);
+            assert_ne!(fault_raw_master_identity, fault_raw_slave_identity);
+
+            drop(fault_reservations);
+            let fault_master_alias = duplicate_cloexec(fault_raw_master_fd, 64)
+                .expect("alias ordinal raw master at fd 64");
+            let fault_slave_alias = duplicate_cloexec(fault_raw_slave_fd, 65)
+                .expect("alias ordinal raw slave at fd 65");
+            assert_eq!(
+                [
+                    fault_master_alias.as_raw_fd(),
+                    fault_slave_alias.as_raw_fd()
+                ],
+                [64, 65]
+            );
+            assert_eq!(
+                [
+                    fd_identity(fault_master_alias.as_raw_fd()),
+                    fd_identity(fault_slave_alias.as_raw_fd()),
+                ],
+                [fault_raw_master_identity, fault_raw_slave_identity]
+            );
+            drop(fault_raw_master);
+            drop(fault_raw_slave);
+
+            let fault_targets = pty_targets(64, 65).expect("valid ordinal fault targets");
+            let mut fault_sources = Vec::new();
+            let mut fault_minima = Vec::new();
+            let mut fault_scratches = Vec::new();
+            let mut fault_forced_flags = Vec::new();
+            let mut fault_forced_identities = Vec::new();
+            let (fault_result, fault_calls) = with_pty_call_probe(Some(ordinal), || {
+                normalize_pty_pair_with(
+                    [fault_master_alias, fault_slave_alias],
+                    fault_targets,
+                    |source, minimum| {
+                        fault_sources.push(source);
+                        fault_minima.push(minimum);
+                        let old = unsafe { libc::fcntl(source, libc::F_GETFL) };
+                        assert!(old >= 0, "read ordinal source status flags");
+                        let forced = old | libc::O_NONBLOCK;
+                        let result = unsafe { libc::fcntl(source, libc::F_SETFL, forced) };
+                        assert_eq!(result, 0, "force ordinal source O_NONBLOCK");
+                        fault_forced_flags.push(forced);
+                        fault_forced_identities.push(fd_identity(source));
+                        let scratch = duplicate_cloexec(source, minimum)?;
+                        fault_scratches.push(scratch.as_raw_fd());
+                        Ok(scratch)
+                    },
+                )
+            });
+            let fault_error = match fault_result {
+                Ok(stable) => {
+                    drop(stable);
+                    panic!("ordinal {ordinal} unexpectedly completed normalization")
+                }
+                Err(error) => error,
+            };
+
+            assert_eq!(fault_sources.as_slice(), &[64, 65]);
+            assert_eq!(fault_minima.as_slice(), &[66, 66]);
+            assert_eq!(fault_scratches.as_slice(), &[66, 67]);
+            assert_eq!(
+                fault_forced_identities.as_slice(),
+                &[fault_raw_master_identity, fault_raw_slave_identity]
+            );
+            assert_eq!(
+                [
+                    fault_forced_flags[0] & !libc::O_NONBLOCK,
+                    fault_forced_flags[1] & !libc::O_NONBLOCK,
+                ],
+                [
+                    forced_flags[0] & !libc::O_NONBLOCK,
+                    forced_flags[1] & !libc::O_NONBLOCK,
+                ]
+            );
+            assert_eq!(fault_calls.len(), ordinal + 1);
+            assert_eq!(fault_calls.as_slice(), &expected_calls[..=ordinal]);
+            assert_pty_operation(fault_error, expected_operation, expected_fd, libc::EIO);
+
+            assert_ebadf(fault_raw_master_fd);
+            assert_ebadf(fault_raw_slave_fd);
+            for fd in [64, 65, 66, 67] {
+                assert_ebadf(fd);
+            }
+        }
 
         let (_composition_reservation_source, composition_reservations) = reserve_64_through_67();
         let composition_raw = open_raw_pty().expect("open raw PTY for composition row");
