@@ -963,6 +963,11 @@ acceptance evidence, so every marker remains unchanged.
     pre-injection open/lock failure. The root cause remains unconfirmed, production behavior is
     unchanged, and M3 remains `[partial]` pending C1's recorded manual session.
 
+    **Native signal fixture entry formatting correction in this commit moves no milestone marker.**
+    The plan now requires the helper binary's exact rustfmt-normalized three-line, one-statement,
+    no-logic `main` instead of the formatter-incompatible literal one-line spelling. This is
+    documentation only; production remains dark and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
