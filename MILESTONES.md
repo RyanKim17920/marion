@@ -894,25 +894,32 @@ acceptance evidence, so every marker remains unchanged.
     remains `[partial]`.
 
     **Native signal fixture entry-boundary correction in this commit moves no milestone marker.**
-    The plan now carries a private nonserialized entry-thread witness through locked role/Watchdog
-    signatures, confines tag-2 thread evidence to `DispatchWatchdog`, preserves later Probe control
-    records, separates scenario binding, role framing, and thread evidence into F3a/F3b/F3c
-    microcommits, and reconciles the existing three-commit F5 phase for twelve planned fixture
-    commits. This is documentation
-    only; production remains dark and M3 remains `[partial]`.
+    At that revision the plan carried a private nonserialized entry-thread witness through locked
+    role/Watchdog signatures, confined tag-2 thread evidence to `DispatchWatchdog`, preserved later
+    Probe control records, and used a then-current F3a/F3b/F3c split with twelve planned fixture
+    commits; the later entry-microcommit correction below supersedes that split and count. This is
+    documentation only; production remains dark and M3 remains `[partial]`.
 
     **Native signal fixture scenario-binding correction in this commit moves no milestone
-    marker.** The plan now requires the launcher to match each decoded tag-2 scenario to the
-    requested argv scenario and return a typed mismatch before exposing the report. It also makes
-    F3c replace F3a's temporary zero-marker codec assertion with exact same/different marker
-    evidence while the unchanged F3b integration regression stays green. This is documentation
-    only; production remains dark and M3 remains `[partial]`.
+    marker.** At that revision the plan required the launcher to match each decoded tag-2 scenario
+    to the requested argv scenario and return a typed mismatch before exposing the report. It also
+    assigned zero-marker replacement to the then-named F3c; the later entry-microcommit correction
+    below supersedes that assignment. This is documentation only; production remains dark and M3
+    remains `[partial]`.
 
     **Native signal fixture causal-boundary correction in this commit moves no milestone marker.**
-    The plan now isolates pure tag-2 scenario binding, dedicated binary role dispatch, and opaque
-    entry-thread evidence as F3a/F3b/F3c, respectively, for twelve planned fixture microcommits.
-    Each subcommit carries its own RED/GREEN proof and milestone evidence before F4 begins. This is
-    documentation only; production remains dark and M3 remains `[partial]`.
+    At that revision the plan isolated pure tag-2 scenario binding, dedicated binary role dispatch,
+    and opaque entry-thread evidence as F3a/F3b/F3c for twelve planned fixture microcommits; the
+    later entry-microcommit correction below supersedes that split and count. Each subcommit carried
+    its own RED/GREEN proof and milestone evidence before F4. This is documentation only; production
+    remains dark and M3 remains `[partial]`.
+
+    **Native signal fixture entry-microcommit ordering in this commit moves no milestone marker.**
+    The plan now separates the pure tag-2 codec, atomic target/source entry creation, exact
+    integration-local scenario binding, and opaque synchronous entry-thread proof into
+    F3a/F3b/F3c/F3d, respectively, for eight phases and thirteen planned fixture microcommits. F4
+    begins only after reviewed F3d; later Probe control records and production-dark M3 status are
+    unchanged. This is documentation only; production remains dark and M3 remains `[partial]`.
 
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
