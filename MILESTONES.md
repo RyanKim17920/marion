@@ -900,6 +900,13 @@ acceptance evidence, so every marker remains unchanged.
     the existing three-commit F5 phase for eleven planned fixture commits. This is documentation
     only; production remains dark and M3 remains `[partial]`.
 
+    **Native signal fixture scenario-binding correction in this commit moves no milestone
+    marker.** The plan now requires the launcher to match each decoded tag-2 scenario to the
+    requested argv scenario and return a typed mismatch before exposing the report. It also makes
+    F3b replace F3a's temporary zero-marker codec assertion with exact same/different marker
+    evidence while the unchanged F3a integration regression stays green. This is documentation
+    only; production remains dark and M3 remains `[partial]`.
+
     **Authenticated native command lifecycle in this commit moves no milestone marker.** Native
     selection can now launch a supervisor-owned PTY process, reserve its exact pending writer, and
     pre-create both lifecycle and claimed-connection workers behind abortable gates before the
