@@ -7,6 +7,7 @@ const PROTOCOL_VERSION: u8 = 1;
 const TERMINAL_BYTES_TAG: u8 = 1;
 const SCENARIO_REPORT_TAG: u8 = 2;
 const ROLE_TAG: u8 = 3;
+#[cfg(test)]
 const UNKNOWN_TAG_SENTINEL: u8 = 6;
 const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
 const HEADER_BYTES: usize = 10;

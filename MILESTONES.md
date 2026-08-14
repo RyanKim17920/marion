@@ -1045,6 +1045,8 @@ acceptance evidence, so every marker remains unchanged.
 
     Native signal fixtures now encode and decode typed Role records at tag 3 after moving every unknown-tag sentinel to unassigned tag 6; production remains dark and M3 remains [partial].
 
+    Native signal fixture unknown-tag sentinel data now compiles only in tests, keeping the feature-enabled non-test library warning-free without changing wire behavior; production remains dark and M3 remains [partial].
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
