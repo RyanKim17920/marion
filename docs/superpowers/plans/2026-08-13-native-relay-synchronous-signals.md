@@ -868,7 +868,9 @@ unsafe fn adopt_openpty_outputs(
     slave: libc::c_int,
 ) -> Result<Option<[OwnedFd; 2]>, FixtureError>;
 
-fn open_raw_pty_with<O>(open: O) -> Result<[OwnedFd; 2], FixtureError>
+// SAFETY: if `open` returns `Ok(())`, it uniquely transfers every distinct nonnegative output for
+// adoption; if `open` returns `Err(_)`, its outputs transfer no ownership and are ignored.
+unsafe fn open_raw_pty_with<O>(open: O) -> Result<[OwnedFd; 2], FixtureError>
 where
     O: FnOnce(
         &mut libc::c_int,
@@ -1181,11 +1183,15 @@ fds are never accepted as stable sources: successful raw master/slave are always
 path on explicitly relinquished disposable fds and a pure scratch-result validator; `PtyFdOps` does
 not enter source until F4g, when the retained future replacement interface becomes active.
 
-F4f alone opens and normalizes one portable PTY pair. `open_raw_pty_with` initializes raw master and
-slave integers to `-1` before invoking its injected opener. A failed foreign call does not transfer
-ownership of either output: both integers are opaque, unowned, untrusted observations even when
-nonnegative, equal, or distinct. The `OpenPtyOutcome::Failure` branch must therefore be literally
-first and return before inspecting either integer:
+F4f alone opens and normalizes one portable PTY pair. Unsafe `open_raw_pty_with` initializes raw
+master and slave integers to `-1` before invoking its injected opener. Its exact conditional SAFETY
+contract is: if the opener returns `Ok(())`, it uniquely transfers every distinct nonnegative
+output for adoption; if it returns `Err(_)`, its outputs transfer no ownership and are ignored.
+Every production, test, and injected-shim call is an explicit unsafe block with a local
+justification for that conditional contract. A failed foreign call therefore leaves both integers
+as opaque, unowned, untrusted observations even when nonnegative, equal, or distinct. The
+`OpenPtyOutcome::Failure` branch must be literally first and return before inspecting either
+integer:
 
 ```rust
 if outcome == OpenPtyOutcome::Failure {
@@ -1193,8 +1199,8 @@ if outcome == OpenPtyOutcome::Failure {
 }
 ```
 
-On `Err(source)`, `open_raw_pty_with` invokes only that no-op Failure branch so it stays reachable in
-production, ignores its infallible `Ok(None)`, and immediately returns
+On `Err(source)`, unsafe `open_raw_pty_with` invokes only that no-op Failure branch so it stays
+reachable in production, ignores its infallible `Ok(None)`, and immediately returns
 `FixtureError::PtyOperation { operation: "openpty", fd: None, source }`. It never branches on,
 validates, reports, adopts, closes, or probes either output integer. On `Ok(())`, Success alone
 transfers ownership: adoption returns ordered owners only for two distinct nonnegative outputs. A
@@ -1203,17 +1209,20 @@ transferred output exactly once and then returns exact
 `FixtureError::InvalidPtyOutput { master, slave }` without inventing an errno. This variant remains
 in the existing fixture-main exit-70 group so the match stays total.
 
-`open_raw_pty` forwards through `open_raw_pty_with`. Its real closure calls admitted-target
+`open_raw_pty` forwards through unsafe `open_raw_pty_with` in the explicit justified unsafe block
+below. Its real closure calls admitted-target
 `libc::openpty(master, slave, null_mut(), null_mut(), null_mut())` before any raw fork. If the
 result is negative, its first post-call action snapshots `std::io::Error::last_os_error()` and
 returns `Err(source)` before any other libc or library call; otherwise it returns `Ok(())`. Both
 output integers remain unowned and uninspected before and after that snapshot; there is no cleanup
 operation on them.
 
-The compile-exact forwarding shape is:
+The compile-exact unsafe forwarding shape is:
 
 ```rust
-fn open_raw_pty_with<O>(open: O) -> Result<[OwnedFd; 2], FixtureError>
+// SAFETY: if `open` returns `Ok(())`, it uniquely transfers every distinct nonnegative output for
+// adoption; if `open` returns `Err(_)`, its outputs transfer no ownership and are ignored.
+unsafe fn open_raw_pty_with<O>(open: O) -> Result<[OwnedFd; 2], FixtureError>
 where
     O: FnOnce(
         &mut libc::c_int,
@@ -1245,7 +1254,8 @@ where
 }
 
 fn open_raw_pty() -> Result<[OwnedFd; 2], FixtureError> {
-    open_raw_pty_with(|master, slave| {
+    let open = |master: &mut libc::c_int, slave: &mut libc::c_int| {
+        // SAFETY: openpty receives valid writable output pointers and null optional parameters.
         let result = unsafe {
             libc::openpty(
                 master,
@@ -1260,7 +1270,10 @@ fn open_raw_pty() -> Result<[OwnedFd; 2], FixtureError> {
             return Err(source);
         }
         Ok(())
-    })
+    };
+    // SAFETY: a successful libc::openpty call transfers every distinct nonnegative output to this
+    // closure; on failure the closure returns Err and both outputs transfer no ownership.
+    unsafe { open_raw_pty_with(open) }
 }
 ```
 
@@ -1982,11 +1995,14 @@ The original F4f implementation remains the one counted Task 1 slice with exact 
 `test: normalize native fixture pty fds`; Task 1 remains thirty-one implementation microcommits.
 Commit `c900b3f` is not READY because its failed-`openpty` ownership assumption and call-site proof
 need this reviewed safety repair. Begin the repair only from the frozen docs-authority correction
-based on that exact commit. Both the docs correction and the source-fix follow-up are corrections
-outside the already-frozen implementation count; neither creates another F4 phase.
-The docs-only correction uses exact subject
+based on that exact commit. Both docs corrections and the source-fix follow-up are corrections
+outside the already-frozen implementation count; none creates another F4 phase.
+The first docs-only correction uses exact subject
 `docs: correct native fixture openpty failure ownership`; it changes only this plan and
-`MILESTONES.md`, moves no marker, and must be frozen and independently reviewed before source work.
+`MILESTONES.md` and moves no marker. Its opener-seam safety correction uses exact subject
+`docs: mark native fixture PTY opener seam unsafe`, again changes only this plan and
+`MILESTONES.md`, and moves no marker. Both must be frozen and independently reviewed before source
+work.
 
 The separately fixed future F4g-only replacement block is not F4f implementation scope. At F4f
 HEAD only the provisional opener-plus-duplicator seams below and the `FixtureError`-returning
@@ -1996,8 +2012,8 @@ HEAD only the provisional opener-plus-duplicator seams below and the `FixtureErr
 Repair only the fixed private F4f surface above: keep `StablePty`, `OpenPtyOutcome`,
 `InvalidPtyOutput`, successful `adopt_openpty_outputs`, direct `dup2`/`fcntl`/`isatty` wrappers,
 `normalize_pty_pair_with`, `open_pty_at_with`, and the exact one-expression `open_pty_at`; add only
-the failure-no-op adopter branch, `open_raw_pty_with`, and private cfg(test) call probe. Retain the
-existing `#[cfg_attr(not(test), allow(dead_code))]` only where already authorized. `FdIdentity`,
+the failure-no-op adopter branch, unsafe `open_raw_pty_with`, and private cfg(test) call probe.
+Retain the existing `#[cfg_attr(not(test), allow(dead_code))]` only where already authorized. `FdIdentity`,
 `ObservedPtyCall`, probe state/guard/injector/runner, and reservation helpers are `#[cfg(test)]`.
 Add no module-wide
 `allow`/`expect`, test suppression, Cargo or `lib.rs` cfg change, design-spec edit, or public item;
@@ -2026,21 +2042,24 @@ The safety repair's causal order is fixed. First land and review this docs-only 
 correction. In the later source fix, change only the five Failure expectations above and run the
 ordinary focused command against unchanged `c900b3f` production. A credible RED selects exactly one
 test and reports `0 passed; 1 failed` because at least the master-only sentinel is `EBADF`/closed
-where the corrected contract requires it open. Do not add `open_raw_pty_with` injection, outer-
+where the corrected contract requires it open. Do not add unsafe `open_raw_pty_with` injection, outer-
 preflight counters, the call probe, or trace rows before capturing that RED.
 
 Minimal GREEN changes the adopter's Failure path to the immediate `Ok(None)` branch and adds only
-the `open_raw_pty_with` forwarding required to keep the real error route compile-readable and the
-Failure branch production-reachable. Run both focused commands and require `1 passed; 0 failed`:
+the unsafe `open_raw_pty_with` forwarding required to keep the real error route compile-readable
+and the Failure branch production-reachable. Run both focused commands and require
+`1 passed; 0 failed`:
 
 ```bash
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::portable_pty_pair_is_blocking_cloexec_and_normalized -- --exact --nocapture --test-threads=1
 env RUSTFLAGS="-D warnings" cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::portable_pty_pair_is_blocking_cloexec_and_normalized -- --exact --nocapture --test-threads=1
 ```
 
-After GREEN, exercise the real error route through `open_raw_pty_with`. Its injected opener writes
-two distinct real `/dev/null` sentinel raw fds into the mutable outputs, then returns
-`Err(std::io::Error::from_raw_os_error(libc::EIO))`. Require exact
+After GREEN, exercise the real error route through an explicit
+`unsafe { open_raw_pty_with(...) }` call. Its local SAFETY justification states that this injected
+opener returns `Err`, so neither written sentinel transfers ownership and both outputs are ignored.
+The opener writes two distinct real `/dev/null` sentinel raw fds into the mutable outputs, then
+returns `Err(std::io::Error::from_raw_os_error(libc::EIO))`. Require exact
 `PtyOperation { operation: "openpty", fd: None, source }` with
 `source.raw_os_error() == Some(libc::EIO)`, prove both sentinels remain open, then reconstruct/drop
 each exactly once. Together with the five direct rows this proves the production error route ignores
@@ -4064,7 +4083,7 @@ Only after archived logs show all four exact jobs green may a separate evidence-
 | Internal Probe-control EOF record | 1 F4c | exact false/true tag-5 frames, total one-byte length/value errors, tag-6 precedence regression, and no status-EOF record |
 | ExecErrorEof report framing and mirror | 1 F4d | exact five-byte tag-2 payload, scenario-first decode, typed booleans, both Probe-control EOF values, exact admitted shapes |
 | Collision-safe PTY scratch allocation | 1 F4e | targets 64/65, minima 66/66, retained scratch 66/67, out-of-range rejection, zero-op overflow |
-| Portable PTY stable normalization | 1 F4f | opaque/unowned failed-`openpty` outputs, success-only adoption, seven-row outer zero-op preflight, exact 15-call success trace and 15 ordinal `EIO` prefixes, alias-safe raw-scratch-stable ownership, forced-alias blocking/CLOEXEC/isatty proof, and opener/duplicator composition without cleanup aggregation |
+| Portable PTY stable normalization | 1 F4f | unsafe conditional raw-opener seam with explicit justified calls, opaque/unowned failed-`openpty` outputs, success-only adoption, seven-row outer zero-op preflight, exact 15-call success trace and 15 ordinal `EIO` prefixes, alias-safe raw-scratch-stable ownership, forced-alias blocking/CLOEXEC/isatty proof, and opener/duplicator composition without cleanup aggregation |
 | Existing PTY setup-primary preservation | 1 F4g | replace the provisional F4f opener/duplicator generic seams with the retained exact `PtyFdOps`/`open_pty_at_with_ops`/`FixtureFailure` interface; armed-ledger exact-once close matrix retains setup primary and appends all close failures |
 | First PTY progression-close promotion | 1 F4h | first failed progression close becomes primary and every later failure remains ordered cleanup |
 | Retained null-terminated argv/environment | 1 F4i | pointer identity/count/null tails and interior-NUL rejection without a child body |
@@ -4109,6 +4128,10 @@ After every task, dispatch two fresh reviewers: first checks spec conformance an
       snapshots the real primary immediately; transfers ownership only on Success; closes each
       distinct nonnegative invalid-success output once; and preserves the exact target/open/scratch/
       map/flag/isatty error order and labels.
+- [ ] Confirm `open_raw_pty_with` is an unsafe fn everywhere with the exact conditional
+      `Ok`-transfers-distinct-nonnegative/`Err`-transfers-nothing contract, and every production,
+      test, and injected-shim call is an explicit unsafe block with its local ownership
+      justification.
 - [ ] Confirm the five sentinel rows leave every nonnegative failure observation open, all seven
       rejected targets call neither opener nor duplicator, the success trace is exactly 15 attempts,
       every ordinal `EIO` stops at its exact prefix with exact label/fd and full RAII unwind,

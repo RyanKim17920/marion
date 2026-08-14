@@ -1069,6 +1069,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Native signal fixture openpty-failure authority correction in this commit moves no milestone marker.** The approved F4f contract now treats failed `openpty` outputs as unowned observations and locks outer-preflight and syscall-trace proof without introducing transactional cleanup or process behavior; production remains dark, and M3 remains `[partial]`.
 
+    **Native signal fixture opener-seam safety correction in this commit moves no milestone marker.** The approved F4f test seam now makes successful raw-fd ownership transfer an explicit unsafe precondition while failure outputs remain unowned and ignored; production remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
