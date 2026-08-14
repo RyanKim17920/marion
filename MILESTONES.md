@@ -981,6 +981,8 @@ acceptance evidence, so every marker remains unchanged.
     child is timed out and reaped. The production cleanup seam is covered for exactly one wait and
     composed primary/wait failures. Production remains dark and M3 remains `[partial]`.
 
+    Native signal fixture launch acceptance now rejects a valid decoded report whose scenario differs from the requested argv scenario; production remains dark and M3 remains [partial].
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

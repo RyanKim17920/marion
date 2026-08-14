@@ -120,6 +120,10 @@ enum FixtureLaunchError {
         bytes: usize,
     },
     UnsupportedScenario(u8),
+    ScenarioMismatch {
+        expected: FixtureScenario,
+        actual: FixtureScenario,
+    },
     UnknownRole(u8),
     UnsupportedScenarioReport,
 }
@@ -359,7 +363,6 @@ fn accept_fixture_capture(
     requested: FixtureScenario,
     capture: FixtureCapture,
 ) -> Result<ScenarioReport, FixtureLaunchError> {
-    let _ = requested;
     if !capture.status.success() {
         return Err(FixtureLaunchError::NonSuccess(capture.status));
     }
@@ -415,7 +418,6 @@ fn accept_fixture_capture(
         DISPATCH_WATCHDOG_SCENARIO => FixtureScenario::DispatchWatchdog,
         scenario => return Err(FixtureLaunchError::UnsupportedScenario(scenario)),
     };
-    let _ = decoded_scenario;
     let role = match payload[1] {
         1 => FixtureRole::Watchdog,
         2 => FixtureRole::SessionSupervisor,
@@ -433,6 +435,12 @@ fn accept_fixture_capture(
     }
     if marker_len != 0 {
         return Err(FixtureLaunchError::UnsupportedScenarioReport);
+    }
+    if decoded_scenario != requested {
+        return Err(FixtureLaunchError::ScenarioMismatch {
+            expected: requested,
+            actual: decoded_scenario,
+        });
     }
 
     Ok(ScenarioReport {
@@ -469,6 +477,28 @@ fn binary_entry_dispatches_watchdog_without_libtest() {
     assert!(report.terminal_bytes.is_empty());
     assert!(!report.probe_control_eof);
     assert!(!report.supervisor_status_eof);
+}
+
+#[test]
+fn launcher_acceptance_rejects_mismatched_scenario() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let capture = FixtureCapture {
+        status: ExitStatus::from_raw(0),
+        stdout: b"MSF1\x01\x02\x00\x00\x00\x04\x01\x01\x00\x00".to_vec(),
+        stdout_eof: true,
+    };
+
+    let error = accept_fixture_capture(FixtureScenario::FdTopology, capture)
+        .expect_err("a decoded DispatchWatchdog report must not satisfy FdTopology");
+
+    assert!(matches!(
+        error,
+        FixtureLaunchError::ScenarioMismatch {
+            expected: FixtureScenario::FdTopology,
+            actual: FixtureScenario::DispatchWatchdog,
+        }
+    ));
 }
 
 #[cfg(test)]
