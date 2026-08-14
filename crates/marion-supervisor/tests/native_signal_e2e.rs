@@ -10,6 +10,7 @@ const PROTOCOL_MAGIC: [u8; 4] = *b"MSF1";
 const PROTOCOL_VERSION: u8 = 1;
 const SCENARIO_REPORT_TAG: u8 = 2;
 const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
+const EXEC_ERROR_EOF_SCENARIO: u8 = 2;
 const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
 const MAX_CAPTURE_BYTES: usize = HEADER_BYTES + MAX_RECORD_BYTES + 1;
@@ -22,6 +23,7 @@ const ENTRY_THREAD_DIFFERENT: &str = "entry-thread=different";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FixtureScenario {
     DispatchWatchdog,
+    ExecErrorEof,
     FdTopology,
 }
 
@@ -29,6 +31,7 @@ impl FixtureScenario {
     fn selector(self) -> &'static str {
         match self {
             Self::DispatchWatchdog => "dispatch-watchdog",
+            Self::ExecErrorEof => "exec-error-eof",
             Self::FdTopology => "fd-topology",
         }
     }
@@ -128,6 +131,10 @@ enum FixtureLaunchError {
     },
     UnknownRole(u8),
     UnsupportedScenarioReport,
+    InvalidBoolean {
+        field: &'static str,
+        value: u8,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -324,14 +331,12 @@ fn capture_bounded(
                 }
             }
         }
-        if stdout_eof {
-            if let Some(status) = child_status.take() {
-                return Ok(FixtureCapture {
-                    status,
-                    stdout: stdout_bytes,
-                    stdout_eof,
-                });
-            }
+        if stdout_eof && let Some(status) = child_status.take() {
+            return Ok(FixtureCapture {
+                status,
+                stdout: stdout_bytes,
+                stdout_eof,
+            });
         }
         if Instant::now() >= deadline {
             return finish_capture_at_deadline(
@@ -413,36 +418,114 @@ fn accept_fixture_capture(
     }
 
     let payload = &capture.stdout[HEADER_BYTES..record_len];
-    if payload.len() < 4 {
+    if payload.is_empty() {
         return Err(FixtureLaunchError::Truncated);
     }
-    let decoded_scenario = match payload[0] {
-        DISPATCH_WATCHDOG_SCENARIO => FixtureScenario::DispatchWatchdog,
+    let (decoded_scenario, report) = match payload[0] {
+        DISPATCH_WATCHDOG_SCENARIO => {
+            if payload.len() < 4 {
+                return Err(FixtureLaunchError::Truncated);
+            }
+            let role = match payload[1] {
+                1 => FixtureRole::Watchdog,
+                2 => FixtureRole::SessionSupervisor,
+                3 => FixtureRole::Probe,
+                role => return Err(FixtureLaunchError::UnknownRole(role)),
+            };
+            let marker_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+            if payload.len() < 4 + marker_len {
+                return Err(FixtureLaunchError::Truncated);
+            }
+            if payload.len() > 4 + marker_len {
+                return Err(FixtureLaunchError::TrailingBytes {
+                    bytes: payload.len() - 4 - marker_len,
+                });
+            }
+            let marker_bytes = &payload[4..];
+            if !marker_bytes.is_ascii() {
+                return Err(FixtureLaunchError::UnsupportedScenarioReport);
+            }
+            let marker = std::str::from_utf8(marker_bytes).expect("ASCII is valid UTF-8");
+            if !matches!(marker, ENTRY_THREAD_SAME | ENTRY_THREAD_DIFFERENT) {
+                return Err(FixtureLaunchError::UnsupportedScenarioReport);
+            }
+            (
+                FixtureScenario::DispatchWatchdog,
+                ScenarioReport {
+                    role,
+                    topology: None,
+                    states: vec![],
+                    terminal_bytes: vec![],
+                    control_records: vec![marker.to_owned()],
+                    probe_control_eof: false,
+                    supervisor_status_eof: false,
+                },
+            )
+        }
+        EXEC_ERROR_EOF_SCENARIO => {
+            if payload.len() < 5 {
+                return Err(FixtureLaunchError::Truncated);
+            }
+            if payload.len() > 5 {
+                return Err(FixtureLaunchError::TrailingBytes {
+                    bytes: payload.len() - 5,
+                });
+            }
+            let role = match payload[1] {
+                1 => FixtureRole::Watchdog,
+                2 | 3 => return Err(FixtureLaunchError::UnsupportedScenarioReport),
+                role => return Err(FixtureLaunchError::UnknownRole(role)),
+            };
+            let all_exec_error_eof = match payload[2] {
+                0 => false,
+                1 => true,
+                value => {
+                    return Err(FixtureLaunchError::InvalidBoolean {
+                        field: "all_exec_error_eof",
+                        value,
+                    });
+                }
+            };
+            let probe_control_eof = match payload[3] {
+                0 => false,
+                1 => true,
+                value => {
+                    return Err(FixtureLaunchError::InvalidBoolean {
+                        field: "probe_control_eof",
+                        value,
+                    });
+                }
+            };
+            let supervisor_status_eof = match payload[4] {
+                0 => false,
+                1 => true,
+                value => {
+                    return Err(FixtureLaunchError::InvalidBoolean {
+                        field: "supervisor_status_eof",
+                        value,
+                    });
+                }
+            };
+            let states = if all_exec_error_eof {
+                vec![ProbeState::Phase(Phase::ExecStarted)]
+            } else {
+                vec![]
+            };
+            (
+                FixtureScenario::ExecErrorEof,
+                ScenarioReport {
+                    role,
+                    topology: None,
+                    states,
+                    terminal_bytes: vec![],
+                    control_records: vec![],
+                    probe_control_eof,
+                    supervisor_status_eof,
+                },
+            )
+        }
         scenario => return Err(FixtureLaunchError::UnsupportedScenario(scenario)),
     };
-    let role = match payload[1] {
-        1 => FixtureRole::Watchdog,
-        2 => FixtureRole::SessionSupervisor,
-        3 => FixtureRole::Probe,
-        role => return Err(FixtureLaunchError::UnknownRole(role)),
-    };
-    let marker_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
-    if payload.len() < 4 + marker_len {
-        return Err(FixtureLaunchError::Truncated);
-    }
-    if payload.len() > 4 + marker_len {
-        return Err(FixtureLaunchError::TrailingBytes {
-            bytes: payload.len() - 4 - marker_len,
-        });
-    }
-    let marker_bytes = &payload[4..];
-    if !marker_bytes.is_ascii() {
-        return Err(FixtureLaunchError::UnsupportedScenarioReport);
-    }
-    let marker = std::str::from_utf8(marker_bytes).expect("ASCII is valid UTF-8");
-    if !matches!(marker, ENTRY_THREAD_SAME | ENTRY_THREAD_DIFFERENT) {
-        return Err(FixtureLaunchError::UnsupportedScenarioReport);
-    }
     if decoded_scenario != requested {
         return Err(FixtureLaunchError::ScenarioMismatch {
             expected: requested,
@@ -450,15 +533,7 @@ fn accept_fixture_capture(
         });
     }
 
-    Ok(ScenarioReport {
-        role,
-        topology: None,
-        states: vec![],
-        terminal_bytes: vec![],
-        control_records: vec![marker.to_owned()],
-        probe_control_eof: false,
-        supervisor_status_eof: false,
-    })
+    Ok(report)
 }
 
 fn launch_fixture(requested: FixtureScenario) -> Result<ScenarioReport, FixtureLaunchError> {
@@ -516,6 +591,213 @@ fn launcher_acceptance_rejects_mismatched_scenario() {
             actual: FixtureScenario::DispatchWatchdog,
         }
     ));
+}
+
+#[test]
+fn launcher_acceptance_decodes_exec_error_eof_report() {
+    use std::os::unix::process::ExitStatusExt;
+
+    assert_eq!(FixtureScenario::ExecErrorEof.selector(), "exec-error-eof");
+
+    let capture = FixtureCapture {
+        status: ExitStatus::from_raw(0),
+        stdout: b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x01\x00\x01".to_vec(),
+        stdout_eof: true,
+    };
+    let report = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+        .expect("synthetic ExecErrorEof report decodes");
+    assert_eq!(
+        report,
+        ScenarioReport {
+            role: FixtureRole::Watchdog,
+            topology: None,
+            states: vec![ProbeState::Phase(Phase::ExecStarted)],
+            terminal_bytes: vec![],
+            control_records: vec![],
+            probe_control_eof: false,
+            supervisor_status_eof: true,
+        }
+    );
+
+    let capture = FixtureCapture {
+        status: ExitStatus::from_raw(0),
+        stdout: b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x00\x01\x00".to_vec(),
+        stdout_eof: true,
+    };
+    let report = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+        .expect("synthetic ExecErrorEof report decodes");
+    assert_eq!(
+        report,
+        ScenarioReport {
+            role: FixtureRole::Watchdog,
+            topology: None,
+            states: vec![],
+            terminal_bytes: vec![],
+            control_records: vec![],
+            probe_control_eof: true,
+            supervisor_status_eof: false,
+        }
+    );
+
+    let capture = FixtureCapture {
+        status: ExitStatus::from_raw(0),
+        stdout: b"MSF1\x01\x02\x00\x00\x00\x00".to_vec(),
+        stdout_eof: true,
+    };
+    let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+        .expect_err("empty tag-2 payload is truncated");
+    assert!(matches!(error, FixtureLaunchError::Truncated));
+
+    for payload_len in 1..=4 {
+        let mut payload = vec![0; payload_len];
+        payload[0] = EXEC_ERROR_EOF_SCENARIO;
+        let mut stdout = Vec::with_capacity(HEADER_BYTES + payload_len);
+        stdout.extend_from_slice(b"MSF1");
+        stdout.push(1);
+        stdout.push(2);
+        stdout.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        stdout.extend_from_slice(&payload);
+        let capture = FixtureCapture {
+            status: ExitStatus::from_raw(0),
+            stdout,
+            stdout_eof: true,
+        };
+        let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+            .expect_err("short ExecErrorEof payload is truncated");
+        assert!(
+            matches!(error, FixtureLaunchError::Truncated),
+            "payload length {payload_len}"
+        );
+    }
+
+    for payload_len in 6..=MAX_RECORD_BYTES {
+        let mut payload = vec![0; payload_len];
+        payload[0] = EXEC_ERROR_EOF_SCENARIO;
+        let mut stdout = Vec::with_capacity(HEADER_BYTES + payload_len);
+        stdout.extend_from_slice(b"MSF1");
+        stdout.push(1);
+        stdout.push(2);
+        stdout.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        stdout.extend_from_slice(&payload);
+        let capture = FixtureCapture {
+            status: ExitStatus::from_raw(0),
+            stdout,
+            stdout_eof: true,
+        };
+        let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+            .expect_err("extra ExecErrorEof payload bytes are rejected");
+        assert!(
+            matches!(
+                error,
+                FixtureLaunchError::TrailingBytes { bytes }
+                    if bytes == payload_len - 5
+            ),
+            "payload length {payload_len}"
+        );
+    }
+
+    let capture = FixtureCapture {
+        status: ExitStatus::from_raw(0),
+        stdout: b"MSF1\x01\x02\x00\x00\x10\x01".to_vec(),
+        stdout_eof: true,
+    };
+    let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+        .expect_err("oversized declaration is rejected before payload availability");
+    assert!(matches!(
+        error,
+        FixtureLaunchError::RecordTooLarge {
+            bytes,
+            limit: MAX_RECORD_BYTES,
+        } if bytes == MAX_RECORD_BYTES + 1
+    ));
+
+    for scenario in 0..=u8::MAX {
+        if matches!(
+            scenario,
+            DISPATCH_WATCHDOG_SCENARIO | EXEC_ERROR_EOF_SCENARIO
+        ) {
+            continue;
+        }
+        let stdout = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 1], &[scenario]].concat();
+        let capture = FixtureCapture {
+            status: ExitStatus::from_raw(0),
+            stdout,
+            stdout_eof: true,
+        };
+        let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+            .expect_err("unknown scenario is rejected before scenario-specific layout");
+        assert!(
+            matches!(
+                error,
+                FixtureLaunchError::UnsupportedScenario(value) if value == scenario
+            ),
+            "scenario {scenario}"
+        );
+    }
+
+    for role in 0..=u8::MAX {
+        if matches!(role, 1..=3) {
+            continue;
+        }
+        let payload = [EXEC_ERROR_EOF_SCENARIO, role, 0, 0, 0];
+        let stdout = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], payload.as_slice()].concat();
+        let capture = FixtureCapture {
+            status: ExitStatus::from_raw(0),
+            stdout,
+            stdout_eof: true,
+        };
+        let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+            .expect_err("unknown role is rejected");
+        assert!(
+            matches!(error, FixtureLaunchError::UnknownRole(value) if value == role),
+            "role {role}"
+        );
+    }
+
+    for role in [2, 3] {
+        let payload = [EXEC_ERROR_EOF_SCENARIO, role, 0, 0, 0];
+        let stdout = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], payload.as_slice()].concat();
+        let capture = FixtureCapture {
+            status: ExitStatus::from_raw(0),
+            stdout,
+            stdout_eof: true,
+        };
+        let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+            .expect_err("recognized non-Watchdog role is unsupported");
+        assert!(
+            matches!(error, FixtureLaunchError::UnsupportedScenarioReport),
+            "role {role}"
+        );
+    }
+
+    for (field_index, field) in [
+        (2, "all_exec_error_eof"),
+        (3, "probe_control_eof"),
+        (4, "supervisor_status_eof"),
+    ] {
+        for value in 2..=u8::MAX {
+            let mut payload = [EXEC_ERROR_EOF_SCENARIO, 1, 0, 0, 0];
+            payload[field_index] = value;
+            let stdout = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], payload.as_slice()].concat();
+            let capture = FixtureCapture {
+                status: ExitStatus::from_raw(0),
+                stdout,
+                stdout_eof: true,
+            };
+            let error = accept_fixture_capture(FixtureScenario::ExecErrorEof, capture)
+                .expect_err("invalid boolean is rejected");
+            assert!(
+                matches!(
+                    error,
+                    FixtureLaunchError::InvalidBoolean {
+                        field: actual_field,
+                        value: actual_value,
+                    } if actual_field == field && actual_value == value
+                ),
+                "field {field} value {value}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

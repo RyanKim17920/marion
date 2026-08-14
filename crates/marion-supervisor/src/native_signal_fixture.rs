@@ -12,6 +12,7 @@ const PROBE_CONTROL_EOF_TAG: u8 = 5;
 #[cfg(test)]
 const UNKNOWN_TAG_SENTINEL: u8 = 6;
 const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
+const EXEC_ERROR_EOF_SCENARIO: u8 = 2;
 const HEADER_BYTES: usize = 10;
 const MAX_RECORD_BYTES: usize = 4096;
 const ENTRY_THREAD_SAME: &str = "entry-thread=same";
@@ -91,7 +92,13 @@ fn parse_role(selector: &OsStr) -> Option<FixtureRole> {
 }
 
 fn parse_scenario(selector: &OsStr) -> Option<FixtureScenario> {
-    (selector == OsStr::new("dispatch-watchdog")).then_some(FixtureScenario::DispatchWatchdog)
+    if selector == OsStr::new("dispatch-watchdog") {
+        Some(FixtureScenario::DispatchWatchdog)
+    } else if selector == OsStr::new("exec-error-eof") {
+        Some(FixtureScenario::ExecErrorEof)
+    } else {
+        None
+    }
 }
 
 fn watchdog_main(
@@ -138,6 +145,7 @@ enum FixtureRecord {
 #[allow(dead_code)]
 enum FixtureScenario {
     DispatchWatchdog,
+    ExecErrorEof,
     FdTopology,
     FixtureSuccess,
     FixtureHang,
@@ -269,6 +277,37 @@ fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
             encoded.extend_from_slice(marker.as_bytes());
             Ok(encoded)
         }
+        FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::ExecErrorEof,
+            report,
+        } => {
+            if report.role != FixtureRole::Watchdog
+                || report.topology.is_some()
+                || !report.terminal_bytes.is_empty()
+                || !report.control_records.is_empty()
+            {
+                return Err(ProtocolError::UnsupportedScenarioReport);
+            }
+            let all_exec_error_eof = match report.states.as_slice() {
+                [] => 0,
+                [ProbeState::Phase(Phase::ExecStarted)] => 1,
+                _ => return Err(ProtocolError::UnsupportedScenarioReport),
+            };
+            let payload = [
+                EXEC_ERROR_EOF_SCENARIO,
+                1,
+                all_exec_error_eof,
+                u8::from(report.probe_control_eof),
+                u8::from(report.supervisor_status_eof),
+            ];
+            let mut encoded = Vec::with_capacity(HEADER_BYTES + payload.len());
+            encoded.extend_from_slice(&PROTOCOL_MAGIC);
+            encoded.push(PROTOCOL_VERSION);
+            encoded.push(SCENARIO_REPORT_TAG);
+            encoded.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            encoded.extend_from_slice(&payload);
+            Ok(encoded)
+        }
         FixtureRecord::ScenarioReport { .. } => Err(ProtocolError::UnsupportedScenarioReport),
         FixtureRecord::Role(role) => {
             let role = match role {
@@ -347,47 +386,114 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
     match encoded[5] {
         TERMINAL_BYTES_TAG => Ok(FixtureRecord::TerminalBytes(payload.to_vec())),
         SCENARIO_REPORT_TAG => {
-            if payload.len() < 4 {
+            if payload.is_empty() {
                 return Err(ProtocolError::Truncated);
             }
-            if payload[0] != DISPATCH_WATCHDOG_SCENARIO {
-                return Err(ProtocolError::UnsupportedScenarioReport);
+            match payload[0] {
+                DISPATCH_WATCHDOG_SCENARIO => {
+                    if payload.len() < 4 {
+                        return Err(ProtocolError::Truncated);
+                    }
+                    let role = match payload[1] {
+                        1 => FixtureRole::Watchdog,
+                        2 => FixtureRole::SessionSupervisor,
+                        3 => FixtureRole::Probe,
+                        role => return Err(ProtocolError::UnknownRole(role)),
+                    };
+                    let marker_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+                    if payload.len() < 4 + marker_len {
+                        return Err(ProtocolError::Truncated);
+                    }
+                    if payload.len() > 4 + marker_len {
+                        return Err(ProtocolError::TrailingBytes {
+                            bytes: payload.len() - 4 - marker_len,
+                        });
+                    }
+                    let marker_bytes = &payload[4..];
+                    if !marker_bytes.is_ascii() {
+                        return Err(ProtocolError::InvalidThreadEvidence);
+                    }
+                    let marker = std::str::from_utf8(marker_bytes).expect("ASCII is valid UTF-8");
+                    if !matches!(marker, ENTRY_THREAD_SAME | ENTRY_THREAD_DIFFERENT) {
+                        return Err(ProtocolError::InvalidThreadEvidence);
+                    }
+                    Ok(FixtureRecord::ScenarioReport {
+                        scenario: FixtureScenario::DispatchWatchdog,
+                        report: ScenarioReport {
+                            role,
+                            topology: None,
+                            states: vec![],
+                            terminal_bytes: vec![],
+                            control_records: vec![marker.to_owned()],
+                            probe_control_eof: false,
+                            supervisor_status_eof: false,
+                        },
+                    })
+                }
+                EXEC_ERROR_EOF_SCENARIO => {
+                    if payload.len() < 5 {
+                        return Err(ProtocolError::Truncated);
+                    }
+                    if payload.len() > 5 {
+                        return Err(ProtocolError::TrailingBytes {
+                            bytes: payload.len() - 5,
+                        });
+                    }
+                    let role = match payload[1] {
+                        1 => FixtureRole::Watchdog,
+                        2 | 3 => return Err(ProtocolError::UnsupportedScenarioReport),
+                        role => return Err(ProtocolError::UnknownRole(role)),
+                    };
+                    let all_exec_error_eof = match payload[2] {
+                        0 => false,
+                        1 => true,
+                        value => {
+                            return Err(ProtocolError::InvalidBoolean {
+                                field: "all_exec_error_eof",
+                                value,
+                            });
+                        }
+                    };
+                    let probe_control_eof = match payload[3] {
+                        0 => false,
+                        1 => true,
+                        value => {
+                            return Err(ProtocolError::InvalidBoolean {
+                                field: "probe_control_eof",
+                                value,
+                            });
+                        }
+                    };
+                    let supervisor_status_eof = match payload[4] {
+                        0 => false,
+                        1 => true,
+                        value => {
+                            return Err(ProtocolError::InvalidBoolean {
+                                field: "supervisor_status_eof",
+                                value,
+                            });
+                        }
+                    };
+                    let states = if all_exec_error_eof {
+                        vec![ProbeState::Phase(Phase::ExecStarted)]
+                    } else {
+                        vec![]
+                    };
+                    Ok(FixtureRecord::ScenarioReport {
+                        scenario: FixtureScenario::ExecErrorEof,
+                        report: ScenarioReport {
+                            role,
+                            topology: None,
+                            states,
+                            terminal_bytes: vec![],
+                            control_records: vec![],
+                            probe_control_eof,
+                            supervisor_status_eof,
+                        },
+                    })
+                }
+                _ => Err(ProtocolError::UnsupportedScenarioReport),
             }
-            let role = match payload[1] {
-                1 => FixtureRole::Watchdog,
-                2 => FixtureRole::SessionSupervisor,
-                3 => FixtureRole::Probe,
-                role => return Err(ProtocolError::UnknownRole(role)),
-            };
-            let marker_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
-            if payload.len() < 4 + marker_len {
-                return Err(ProtocolError::Truncated);
-            }
-            if payload.len() > 4 + marker_len {
-                return Err(ProtocolError::TrailingBytes {
-                    bytes: payload.len() - 4 - marker_len,
-                });
-            }
-            let marker_bytes = &payload[4..];
-            if !marker_bytes.is_ascii() {
-                return Err(ProtocolError::InvalidThreadEvidence);
-            }
-            let marker = std::str::from_utf8(marker_bytes).expect("ASCII is valid UTF-8");
-            if !matches!(marker, ENTRY_THREAD_SAME | ENTRY_THREAD_DIFFERENT) {
-                return Err(ProtocolError::InvalidThreadEvidence);
-            }
-            Ok(FixtureRecord::ScenarioReport {
-                scenario: FixtureScenario::DispatchWatchdog,
-                report: ScenarioReport {
-                    role,
-                    topology: None,
-                    states: vec![],
-                    terminal_bytes: vec![],
-                    control_records: vec![marker.to_owned()],
-                    probe_control_eof: false,
-                    supervisor_status_eof: false,
-                },
-            })
         }
         ROLE_TAG => {
             if payload.is_empty() {
@@ -549,6 +655,333 @@ mod tests {
             b"MSF1\x01\x02\x00\x00\x00\x15\x01\x03\x00\x11entry-thread=same"
         );
         assert_eq!(decode_record(&probe_encoded), Ok(probe));
+    }
+
+    #[test]
+    fn exec_error_eof_report_codec_uses_exact_five_byte_payload() {
+        let record = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::ExecErrorEof,
+            report: ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: None,
+                states: vec![ProbeState::Phase(Phase::ExecStarted)],
+                terminal_bytes: vec![],
+                control_records: vec![],
+                probe_control_eof: false,
+                supervisor_status_eof: true,
+            },
+        };
+        let encoded = encode_record(&record).expect("exact ExecErrorEof report encodes");
+
+        assert_eq!(encoded, b"MSF1\x01\x02\x00\x00\x00\x05\x02\x01\x01\x00\x01");
+
+        assert_eq!(
+            parse_scenario(OsStr::new("exec-error-eof")),
+            Some(FixtureScenario::ExecErrorEof)
+        );
+
+        let zero_length = b"MSF1\x01\x02\x00\x00\x00\x00";
+        assert_eq!(decode_record(zero_length), Err(ProtocolError::Truncated));
+
+        for payload_len in 1..=4 {
+            let mut payload = vec![0; payload_len];
+            payload[0] = EXEC_ERROR_EOF_SCENARIO;
+            let mut frame = Vec::with_capacity(HEADER_BYTES + payload_len);
+            frame.extend_from_slice(b"MSF1");
+            frame.push(1);
+            frame.push(2);
+            frame.extend_from_slice(&(payload_len as u32).to_be_bytes());
+            frame.extend_from_slice(&payload);
+            assert_eq!(
+                decode_record(&frame),
+                Err(ProtocolError::Truncated),
+                "payload length {payload_len}"
+            );
+        }
+
+        for payload_len in 6..=MAX_RECORD_BYTES {
+            let mut payload = vec![0; payload_len];
+            payload[0] = EXEC_ERROR_EOF_SCENARIO;
+            let mut frame = Vec::with_capacity(HEADER_BYTES + payload_len);
+            frame.extend_from_slice(b"MSF1");
+            frame.push(1);
+            frame.push(2);
+            frame.extend_from_slice(&(payload_len as u32).to_be_bytes());
+            frame.extend_from_slice(&payload);
+            assert_eq!(
+                decode_record(&frame),
+                Err(ProtocolError::TrailingBytes {
+                    bytes: payload_len - 5,
+                }),
+                "payload length {payload_len}"
+            );
+        }
+
+        let oversized = b"MSF1\x01\x02\x00\x00\x10\x01";
+        assert_eq!(
+            decode_record(oversized),
+            Err(ProtocolError::RecordTooLarge {
+                bytes: MAX_RECORD_BYTES + 1,
+                limit: MAX_RECORD_BYTES,
+            })
+        );
+
+        for scenario in 0..=u8::MAX {
+            if matches!(
+                scenario,
+                DISPATCH_WATCHDOG_SCENARIO | EXEC_ERROR_EOF_SCENARIO
+            ) {
+                continue;
+            }
+            let frame = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 1], &[scenario]].concat();
+            assert_eq!(
+                decode_record(&frame),
+                Err(ProtocolError::UnsupportedScenarioReport),
+                "scenario {scenario}"
+            );
+        }
+
+        for role in 0..=u8::MAX {
+            if matches!(role, 1..=3) {
+                continue;
+            }
+            let payload = [EXEC_ERROR_EOF_SCENARIO, role, 0, 0, 0];
+            let frame = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], payload.as_slice()].concat();
+            assert_eq!(
+                decode_record(&frame),
+                Err(ProtocolError::UnknownRole(role)),
+                "role {role}"
+            );
+        }
+
+        for role in [2, 3] {
+            let payload = [EXEC_ERROR_EOF_SCENARIO, role, 0, 0, 0];
+            let frame = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], payload.as_slice()].concat();
+            assert_eq!(
+                decode_record(&frame),
+                Err(ProtocolError::UnsupportedScenarioReport),
+                "recognized non-Watchdog role {role}"
+            );
+        }
+
+        for (field_index, field) in [
+            (2, "all_exec_error_eof"),
+            (3, "probe_control_eof"),
+            (4, "supervisor_status_eof"),
+        ] {
+            for value in 2..=u8::MAX {
+                let mut payload = [EXEC_ERROR_EOF_SCENARIO, 1, 0, 0, 0];
+                payload[field_index] = value;
+                let frame = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], payload.as_slice()].concat();
+                assert_eq!(
+                    decode_record(&frame),
+                    Err(ProtocolError::InvalidBoolean { field, value }),
+                    "field {field} value {value}"
+                );
+            }
+        }
+
+        let admitted = [
+            ([2, 1, 0, 0, 0], false, false, false),
+            ([2, 1, 0, 0, 1], false, false, true),
+            ([2, 1, 0, 1, 0], false, true, false),
+            ([2, 1, 0, 1, 1], false, true, true),
+            ([2, 1, 1, 0, 0], true, false, false),
+            ([2, 1, 1, 0, 1], true, false, true),
+            ([2, 1, 1, 1, 0], true, true, false),
+            ([2, 1, 1, 1, 1], true, true, true),
+        ];
+        for (payload, all_exec_error_eof, probe_control_eof, supervisor_status_eof) in admitted {
+            let states = if all_exec_error_eof {
+                vec![ProbeState::Phase(Phase::ExecStarted)]
+            } else {
+                vec![]
+            };
+            let record = FixtureRecord::ScenarioReport {
+                scenario: FixtureScenario::ExecErrorEof,
+                report: ScenarioReport {
+                    role: FixtureRole::Watchdog,
+                    topology: None,
+                    states,
+                    terminal_bytes: vec![],
+                    control_records: vec![],
+                    probe_control_eof,
+                    supervisor_status_eof,
+                },
+            };
+            let frame = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 5], payload.as_slice()].concat();
+            assert_eq!(
+                encode_record(&record),
+                Ok(frame.clone()),
+                "payload {payload:?}"
+            );
+            assert_eq!(decode_record(&frame), Ok(record), "payload {payload:?}");
+        }
+
+        for role in [FixtureRole::SessionSupervisor, FixtureRole::Probe] {
+            let record = FixtureRecord::ScenarioReport {
+                scenario: FixtureScenario::ExecErrorEof,
+                report: ScenarioReport {
+                    role,
+                    topology: None,
+                    states: vec![ProbeState::Phase(Phase::ExecStarted)],
+                    terminal_bytes: vec![],
+                    control_records: vec![],
+                    probe_control_eof: false,
+                    supervisor_status_eof: true,
+                },
+            };
+            assert_eq!(
+                encode_record(&record),
+                Err(ProtocolError::UnsupportedScenarioReport),
+                "role {role:?}"
+            );
+        }
+
+        let topology = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::ExecErrorEof,
+            report: ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: Some(Topology {
+                    supervisor_pid: 1,
+                    probe_pid: 2,
+                    sid: 3,
+                    supervisor_pgid: 4,
+                    probe_pgid: 5,
+                    foreground_pgid: 6,
+                }),
+                states: vec![ProbeState::Phase(Phase::ExecStarted)],
+                terminal_bytes: vec![],
+                control_records: vec![],
+                probe_control_eof: false,
+                supervisor_status_eof: true,
+            },
+        };
+        assert_eq!(
+            encode_record(&topology),
+            Err(ProtocolError::UnsupportedScenarioReport)
+        );
+
+        let invalid_states = [
+            ProbeState::Phase(Phase::TopologyReady),
+            ProbeState::Phase(Phase::AttachedReady),
+            ProbeState::Phase(Phase::Active),
+            ProbeState::Phase(Phase::SocketShutdown),
+            ProbeState::Phase(Phase::KeyboardJoined),
+            ProbeState::Phase(Phase::TerminalRestored),
+            ProbeState::Phase(Phase::ActionsRestored),
+            ProbeState::Phase(Phase::Finished),
+            ProbeState::Stopped(0),
+            ProbeState::Continued,
+            ProbeState::Exited(0),
+            ProbeState::Signaled(0),
+        ];
+        for state in invalid_states {
+            let record = FixtureRecord::ScenarioReport {
+                scenario: FixtureScenario::ExecErrorEof,
+                report: ScenarioReport {
+                    role: FixtureRole::Watchdog,
+                    topology: None,
+                    states: vec![state],
+                    terminal_bytes: vec![],
+                    control_records: vec![],
+                    probe_control_eof: false,
+                    supervisor_status_eof: true,
+                },
+            };
+            assert_eq!(
+                encode_record(&record),
+                Err(ProtocolError::UnsupportedScenarioReport),
+                "state {state:?}"
+            );
+        }
+
+        let duplicate_exec = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::ExecErrorEof,
+            report: ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: None,
+                states: vec![
+                    ProbeState::Phase(Phase::ExecStarted),
+                    ProbeState::Phase(Phase::ExecStarted),
+                ],
+                terminal_bytes: vec![],
+                control_records: vec![],
+                probe_control_eof: false,
+                supervisor_status_eof: true,
+            },
+        };
+        assert_eq!(
+            encode_record(&duplicate_exec),
+            Err(ProtocolError::UnsupportedScenarioReport)
+        );
+
+        let terminal_byte = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::ExecErrorEof,
+            report: ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: None,
+                states: vec![ProbeState::Phase(Phase::ExecStarted)],
+                terminal_bytes: vec![0xa5],
+                control_records: vec![],
+                probe_control_eof: false,
+                supervisor_status_eof: true,
+            },
+        };
+        assert_eq!(
+            encode_record(&terminal_byte),
+            Err(ProtocolError::UnsupportedScenarioReport)
+        );
+
+        let control_record = FixtureRecord::ScenarioReport {
+            scenario: FixtureScenario::ExecErrorEof,
+            report: ScenarioReport {
+                role: FixtureRole::Watchdog,
+                topology: None,
+                states: vec![ProbeState::Phase(Phase::ExecStarted)],
+                terminal_bytes: vec![],
+                control_records: vec!["PROBE visible".to_owned()],
+                probe_control_eof: false,
+                supervisor_status_eof: true,
+            },
+        };
+        assert_eq!(
+            encode_record(&control_record),
+            Err(ProtocolError::UnsupportedScenarioReport)
+        );
+
+        let unadmitted_scenarios = [
+            FixtureScenario::DispatchWatchdog,
+            FixtureScenario::FdTopology,
+            FixtureScenario::FixtureSuccess,
+            FixtureScenario::FixtureHang,
+            FixtureScenario::CustomDisposition,
+            FixtureScenario::DefaultTerminate(0),
+            FixtureScenario::DefaultStopResume,
+            FixtureScenario::StopCancelled,
+            FixtureScenario::LateTerminate(0),
+            FixtureScenario::ProductionReconnect(0),
+            FixtureScenario::ParkedProcessTree,
+        ];
+        for scenario in unadmitted_scenarios {
+            let record = FixtureRecord::ScenarioReport {
+                scenario,
+                report: ScenarioReport {
+                    role: FixtureRole::Watchdog,
+                    topology: None,
+                    states: vec![ProbeState::Phase(Phase::ExecStarted)],
+                    terminal_bytes: vec![],
+                    control_records: vec![],
+                    probe_control_eof: false,
+                    supervisor_status_eof: true,
+                },
+            };
+            assert_eq!(
+                encode_record(&record),
+                Err(ProtocolError::UnsupportedScenarioReport),
+                "scenario {scenario:?}"
+            );
+        }
     }
 
     #[test]
@@ -902,7 +1335,7 @@ mod tests {
 
     #[test]
     fn scenario_report_decoding_rejects_an_unknown_scenario() {
-        let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 4], &[2, 1, 0, 0]].concat();
+        let encoded = [b"MSF1".as_slice(), &[1, 2, 0, 0, 0, 4], &[3, 1, 0, 0]].concat();
 
         assert_eq!(
             decode_record(&encoded),

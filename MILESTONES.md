@@ -1053,6 +1053,8 @@ acceptance evidence, so every marker remains unchanged.
 
     Native signal fixtures now frame both Probe-control EOF values as a total one-byte tag-5 internal record after moving the unknown sentinel to tag 6; Supervisor-status EOF remains a local fd-5 observation, production remains dark, and M3 remains [partial].
 
+    Native signal fixtures now frame the exact five-byte ExecErrorEof report with scenario-first typed boolean validation; no process topology changed, production remains dark, and M3 remains [partial].
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
