@@ -421,7 +421,7 @@ The component dossiers below are not permission to execute in file order. The im
 
 The attach dossier is therefore two commits: step 3 lands `Attached/open_attached` before lifecycle; step 7 lands activation only after lifecycle, signals, and keyboard are GREEN. No worker may combine or reorder these dependencies.
 
-### Task 1: Build the dedicated single-thread signal fixture in eight phases and thirty-one causal microcommits
+### Task 1: Build the dedicated single-thread signal fixture in eight phases and thirty-one causal implementation microcommits
 
 **Files:**
 - Modify `crates/marion-supervisor/Cargo.toml`
@@ -450,7 +450,7 @@ The attach dossier is therefore two commits: step 3 lands `Attached/open_attache
 - Black-box E2E is exactly the required-feature integration target locked in F3b; Cargo sets `CARGO_BIN_EXE_marion-native-signal-fixture` at compile time. Unit tests never assume that variable exists.
 - Produces every process-fixture API used later; later tasks may add scenario enum variants and binary record payloads but may not create another subprocess runner or libtest reexec path.
 - Changes test infrastructure only; it does not introduce signal ownership or activate production.
-- This task is deliberately eight numbered phases and thirty-one commits: F1 dependency/feature
+- This task is deliberately eight numbered phases and thirty-one implementation microcommits: F1 dependency/feature
   manifest; F2 pure record codec; F3a tag-2 ScenarioReport codec; F3b binary
   entry/targets/stdout role dispatch plus the capture-reducer baseline; F3c integration-local
   scenario binding; F3d entry-thread evidence; F4a Role codec and explicit unknown-sentinel
@@ -468,7 +468,9 @@ The attach dossier is therefore two commits: step 3 lands `Attached/open_attache
   control/PTY separation; F5c foreground handoff; F6 job-control containment; F7 old-probe
   migration; and F8 private pure adapters. The dependency edge is exactly
   `F2 -> F3a -> F3b -> F3c -> F3d -> F4a -> F4b -> F4c -> F4d -> F4e -> F4f -> F4g -> F4h -> F4i -> F4j -> F4k -> F4l -> F4m -> F4n -> F4o -> F4p -> F4q -> F4r -> F4s -> F5a -> F5b -> F5c -> F6`;
-  no commit may be folded into an adjacent subphase, and F5 cannot begin before reviewed F4s.
+  no implementation commit may be folded into an adjacent subphase, and F5 cannot begin before
+  reviewed F4s. Documentation-only authority corrections are outside that implementation-
+  microcommit count.
 
 ```rust
 pub(crate) const PTY_MASTER_FD: libc::c_int = 3;          // Watchdog only
@@ -992,9 +994,14 @@ Tag-2 decoding reads the scenario byte first and then applies only that scenario
 `MSF1 01 03 00000001 03`. Length zero is `Truncated`, length greater than one is `TrailingBytes`,
 and an unknown role remains `UnknownRole(u8)`. `FixtureRecord::ProbeState` is tag `4`; F4 admits
 only `[kind=Phase=01][phase=ExecStarted=01]`, so the exact record is
-`MSF1 01 04 00000002 01 01`. Length below two is `Truncated`, length above two is
-`TrailingBytes`, and an unassigned kind or phase is
-`ProtocolError::UnsupportedProbeState { kind: u8, value: u8 }`.
+`MSF1 01 04 00000002 01 01`. A payload shorter than two bytes is
+`ProtocolError::Truncated`; a payload longer than two bytes is
+`ProtocolError::TrailingBytes { bytes: payload_len - 2 }`. Decoding an unassigned kind or phase
+returns `ProtocolError::UnsupportedProbeState { kind: u8, value: u8 }`, echoing only the two
+received payload bytes. Encoding any already-declared `ProbeState` other than
+`ProbeState::Phase(Phase::ExecStarted)` returns the code-less
+`ProtocolError::UnsupportedProbeStateEncoding`; encoder rejection assigns no wire kind or value
+to any later state or phase.
 
 `FixtureRecord::ProbeControlEof(bool)` is tag `5` with exactly one boolean payload byte. False is
 `MSF1 01 05 00000001 00`; true is `MSF1 01 05 00000001 01`. Both values encode and decode. A
@@ -1485,7 +1492,10 @@ Add tag `4` and `probe_state_record_codec_uses_tag_four`; do not add ExecErrorEo
 or process behavior. The compiling RED branch encodes phase byte `0`; the test reaches its literal
 frame assertion and fails only on `MSF1 01 04 00000002 01 00` versus final byte `01`. GREEN admits
 only `ProbeState::Phase(Phase::ExecStarted)`, adds exact short/extra/unsupported-kind/unsupported-
-phase rows, and removes the falsifying byte.
+phase decoder rows, exhaustively rejects the eight other declared `Phase` values plus `Stopped`,
+`Continued`, `Exited`, and `Signaled` on encode with
+`ProtocolError::UnsupportedProbeStateEncoding`, and removes the falsifying byte without assigning
+any future wire discriminant.
 
 ```bash
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::probe_state_record_codec_uses_tag_four -- --exact --nocapture
@@ -3365,7 +3375,7 @@ Only after archived logs show all four exact jobs green may a separate evidence-
 | v5 requirement | Task | Required causal evidence |
 | --- | ---: | --- |
 | Unknown-sentinel migration and typed Role record | 1 F4a | every former tag-3 sentinel moves to unassigned tag 6 before literal Role tag-3 RED/GREEN |
-| Typed ExecStarted record | 1 F4b | literal tag-4 bytes and exact length/kind/phase rejection matrix |
+| Typed ExecStarted record | 1 F4b | literal tag-4 bytes, exact length/kind/phase decoder rejection matrix, and exhaustive code-less encoder rejection for every unadmitted Rust-side ProbeState |
 | Internal Probe-control EOF record | 1 F4c | exact false/true tag-5 frames, total one-byte length/value errors, tag-6 precedence regression, and no status-EOF record |
 | ExecErrorEof report framing and mirror | 1 F4d | exact five-byte tag-2 payload, scenario-first decode, typed booleans, both Probe-control EOF values, exact admitted shapes |
 | Collision-safe PTY scratch allocation | 1 F4e | targets 64/65, minima 66/66, retained scratch 66/67, out-of-range rejection, zero-op overflow |
