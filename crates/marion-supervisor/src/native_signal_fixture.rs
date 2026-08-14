@@ -8,6 +8,7 @@ const TERMINAL_BYTES_TAG: u8 = 1;
 const SCENARIO_REPORT_TAG: u8 = 2;
 const ROLE_TAG: u8 = 3;
 const PROBE_STATE_TAG: u8 = 4;
+const PROBE_CONTROL_EOF_TAG: u8 = 5;
 #[cfg(test)]
 const UNKNOWN_TAG_SENTINEL: u8 = 6;
 const DISPATCH_WATCHDOG_SCENARIO: u8 = 1;
@@ -130,6 +131,7 @@ enum FixtureRecord {
     },
     Role(FixtureRole),
     ProbeState(ProbeState),
+    ProbeControlEof(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +216,7 @@ enum ProtocolError {
     UnsupportedScenarioReport,
     UnsupportedProbeStateEncoding,
     UnsupportedProbeState { kind: u8, value: u8 },
+    InvalidBoolean { field: &'static str, value: u8 },
 }
 
 fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
@@ -291,6 +294,15 @@ fn encode_record(record: &FixtureRecord) -> Result<Vec<u8>, ProtocolError> {
             Ok(encoded)
         }
         FixtureRecord::ProbeState(_) => Err(ProtocolError::UnsupportedProbeStateEncoding),
+        FixtureRecord::ProbeControlEof(eof) => {
+            let mut encoded = Vec::with_capacity(HEADER_BYTES + 1);
+            encoded.extend_from_slice(&PROTOCOL_MAGIC);
+            encoded.push(PROTOCOL_VERSION);
+            encoded.push(PROBE_CONTROL_EOF_TAG);
+            encoded.extend_from_slice(&1_u32.to_be_bytes());
+            encoded.push(u8::from(*eof));
+            Ok(encoded)
+        }
     }
 }
 
@@ -307,7 +319,11 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
     }
     if !matches!(
         encoded[5],
-        TERMINAL_BYTES_TAG | SCENARIO_REPORT_TAG | ROLE_TAG | PROBE_STATE_TAG
+        TERMINAL_BYTES_TAG
+            | SCENARIO_REPORT_TAG
+            | ROLE_TAG
+            | PROBE_STATE_TAG
+            | PROBE_CONTROL_EOF_TAG
     ) {
         return Err(ProtocolError::UnknownTag(encoded[5]));
     }
@@ -404,6 +420,24 @@ fn decode_record(encoded: &[u8]) -> Result<FixtureRecord, ProtocolError> {
                     Phase::ExecStarted,
                 ))),
                 (kind, value) => Err(ProtocolError::UnsupportedProbeState { kind, value }),
+            }
+        }
+        PROBE_CONTROL_EOF_TAG => {
+            if payload.is_empty() {
+                return Err(ProtocolError::Truncated);
+            }
+            if payload.len() > 1 {
+                return Err(ProtocolError::TrailingBytes {
+                    bytes: payload.len() - 1,
+                });
+            }
+            match payload[0] {
+                0 => Ok(FixtureRecord::ProbeControlEof(false)),
+                1 => Ok(FixtureRecord::ProbeControlEof(true)),
+                value => Err(ProtocolError::InvalidBoolean {
+                    field: "probe_control_eof",
+                    value,
+                }),
             }
         }
         tag => Err(ProtocolError::UnknownTag(tag)),
@@ -637,6 +671,71 @@ mod tests {
         assert_eq!(
             decode_record(unsupported_phase),
             Err(ProtocolError::UnsupportedProbeState { kind: 1, value: 0 })
+        );
+    }
+
+    #[test]
+    fn internal_probe_control_eof_records_use_tag_five_and_one_boolean_byte() {
+        let zero_length = b"MSF1\x01\x05\x00\x00\x00\x00";
+        assert_eq!(decode_record(zero_length), Err(ProtocolError::Truncated));
+
+        for payload_len in 2..=MAX_RECORD_BYTES {
+            let mut frame = Vec::with_capacity(HEADER_BYTES + payload_len);
+            frame.extend_from_slice(b"MSF1");
+            frame.push(1);
+            frame.push(5);
+            frame.extend_from_slice(&(payload_len as u32).to_be_bytes());
+            frame.resize(HEADER_BYTES + payload_len, 0);
+            assert_eq!(
+                decode_record(&frame),
+                Err(ProtocolError::TrailingBytes {
+                    bytes: payload_len - 1,
+                }),
+                "payload length {payload_len}"
+            );
+        }
+
+        for value in 2..=u8::MAX {
+            let frame = [b"MSF1".as_slice(), &[1, 5, 0, 0, 0, 1], &[value]].concat();
+            assert_eq!(
+                decode_record(&frame),
+                Err(ProtocolError::InvalidBoolean {
+                    field: "probe_control_eof",
+                    value,
+                }),
+                "boolean value {value}"
+            );
+        }
+
+        let oversized = [b"MSF1".as_slice(), &[1, 5, 0, 0, 0x10, 1]].concat();
+        assert_eq!(
+            decode_record(&oversized),
+            Err(ProtocolError::RecordTooLarge {
+                bytes: MAX_RECORD_BYTES + 1,
+                limit: MAX_RECORD_BYTES,
+            })
+        );
+
+        let false_frame = b"MSF1\x01\x05\x00\x00\x00\x01\x00";
+        let true_frame = b"MSF1\x01\x05\x00\x00\x00\x01\x01";
+        assert_eq!(
+            decode_record(false_frame),
+            Ok(FixtureRecord::ProbeControlEof(false))
+        );
+        assert_eq!(
+            decode_record(true_frame),
+            Ok(FixtureRecord::ProbeControlEof(true))
+        );
+
+        let false_record = FixtureRecord::ProbeControlEof(false);
+        let true_record = FixtureRecord::ProbeControlEof(true);
+        let false_encoded = encode_record(&false_record).expect("false Probe-control EOF encodes");
+        let true_encoded = encode_record(&true_record).expect("true Probe-control EOF encodes");
+        assert_eq!(decode_record(&false_encoded), Ok(false_record));
+        assert_eq!(decode_record(&true_encoded), Ok(true_record));
+        assert_eq!(
+            (false_encoded, true_encoded),
+            (false_frame.to_vec(), true_frame.to_vec())
         );
     }
 
