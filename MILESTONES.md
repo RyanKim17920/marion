@@ -1075,6 +1075,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Native signal fixture PTY-cleanup authority correction in this commit moves no milestone marker.** The approved F4g/F4h contract now makes descriptor and target-slot ownership explicit, preserves every close failure through a provisional last-primary partition, and uses reachable rollback evidence without changing the implementation count; production remains dark, and M3 remains `[partial]`.
 
+    **Native signal fixture PTY-cleanup proof correction in this commit moves no milestone marker.** The approved F4g contract now stages cleanup variants without warning leakage, routes malformed successful openpty outputs through typed close aggregation, and separates unsafe-interface compile gates from ownership-valid runtime mutations; production remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
