@@ -784,15 +784,17 @@ struct FixtureFailure {
     cleanup: Vec<FixtureCleanupFailure>,
 }
 
-// Exact F4g/F4h vocabulary. F4o extends this enum in place with its five process stages.
+// Exact F4g/F4h vocabulary. These six names have no common prefix or suffix. F4o extends this
+// enum in place with its five process stages; neither the six-name nor eleven-name enum may use
+// an allow/expect for clippy::enum_variant_names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FixtureCleanupStage {
-    PtyRawMasterClose,
-    PtyRawSlaveClose,
-    PtyMasterScratchClose,
-    PtySlaveScratchClose,
-    PtyStableMasterClose,
-    PtyStableSlaveClose,
+    RawMaster,
+    RawSlave,
+    MasterScratch,
+    SlaveScratch,
+    StableMaster,
+    StableSlave,
 }
 
 #[derive(Debug)]
@@ -848,6 +850,9 @@ enum FixtureError {
         topology: Topology,
     },
 }
+
+fn fixture_error_exit_code(error: FixtureError) -> i32;
+fn fixture_failure_exit_code(failure: FixtureFailure) -> i32;
 
 fn pty_targets(
     master_target: libc::c_int,
@@ -1170,6 +1175,33 @@ fn aggregate_pty_failure(
     cleanup: Vec<FixtureCleanupFailure>,
 ) -> Option<FixtureFailure>;
 
+fn fixture_error_exit_code(error: FixtureError) -> i32 {
+    match error {
+        FixtureError::InvalidRole => 64,
+        FixtureError::Protocol(_error) => {
+            let _read_protocol_payload = _error;
+            70
+        }
+        FixtureError::InvalidPtyTargets { .. }
+        | FixtureError::StableFdOverflow { .. }
+        | FixtureError::InvalidScratchFd { .. }
+        | FixtureError::InvalidPtyOutput { .. }
+        | FixtureError::PtyOperation { .. }
+        | FixtureError::Close { .. } => 70,
+    }
+}
+
+fn fixture_failure_exit_code(failure: FixtureFailure) -> i32 {
+    let FixtureFailure { primary, cleanup } = failure;
+    for FixtureCleanupFailure { stage: _stage, source } in cleanup {
+        let FixtureCleanupError::Close {
+            fd: _fd,
+            source: _source,
+        } = source;
+    }
+    fixture_error_exit_code(primary)
+}
+
 // SAFETY: for inputs accepted by `pty_targets`, the caller exclusively relinquishes both target
 // slots before this call. No live owner or alias may later close either target descriptor.
 unsafe fn open_pty_at_with_ops<O: PtyFdOps>(
@@ -1190,6 +1222,31 @@ unsafe fn open_pty_at(
     unsafe { open_pty_at_with_ops(master_target, slave_target, &mut ops) }
 }
 ```
+
+The two classifier bodies above are exact F4g source, not pseudocode. The `Close` arm is the sole
+new primary variant added to the current inline entry mapping: `InvalidRole` remains exit `64`,
+while `Protocol`, PTY preflight/setup/operation, and promoted PTY close primaries remain exit `70`.
+At F4g, move that inline primary match out of `main` into `fixture_error_exit_code` exactly as
+shown. Change the private `run_role` and `watchdog_main` result types to
+`Result<(), FixtureFailure>` and wrap their existing primary-only error paths with an empty cleanup
+vector; do not add a second carrier or classifier. After the unchanged malformed-argv early exit,
+the dispatch tail is exactly:
+
+```rust
+match run_role(role, scenario, &entry_thread) {
+    Ok(()) => std::process::exit(0),
+    Err(failure) => std::process::exit(fixture_failure_exit_code(failure)),
+}
+```
+
+Malformed argv still exits `64` silently before entry-thread/runtime/output work, successful role
+dispatch still exits `0`, and the existing Watchdog stdout write-or-flush failure still exits `74`
+at its current site. The doc-hidden wrapper and three-line helper binary remain byte-for-byte
+unchanged. `fixture_failure_exit_code` consumes every cleanup field only to keep the private
+cfg(test) and non-test builds warning-clean, then classifies only `primary`; cleanup changes no
+output, logging, diagnostics, or exit status and is never suppressed with `allow` or `expect`.
+Later tasks extend `fixture_error_exit_code` exhaustively only when they introduce their already-
+fixed `FixtureError` variants, without changing these existing classifications.
 
 `PtyFdLedger::new` starts with `[None; 6]` and `len == 0`. `arm` appends each actual acquisition at
 `entries[len]`, returns that dense slot, and rejects only capacity or an occupied append slot; it
@@ -1242,7 +1299,7 @@ let (raw_master, raw_slave) = match ledger.ops_mut().openpty() {
 let raw_master_slot = if raw_master >= 0 {
     // SAFETY: successful openpty transferred this actual unique master owner.
     Some(unsafe {
-        ledger.arm(FixtureCleanupStage::PtyRawMasterClose, raw_master)
+        ledger.arm(FixtureCleanupStage::RawMaster, raw_master)
     })
 } else {
     None
@@ -1250,7 +1307,7 @@ let raw_master_slot = if raw_master >= 0 {
 let raw_slave_slot = if raw_slave >= 0 && raw_slave != raw_master {
     // SAFETY: successful openpty transferred this distinct actual slave owner.
     Some(unsafe {
-        ledger.arm(FixtureCleanupStage::PtyRawSlaveClose, raw_slave)
+        ledger.arm(FixtureCleanupStage::RawSlave, raw_slave)
     })
 } else {
     None
@@ -1354,7 +1411,9 @@ F4g activates the fixed `FixtureFailure` type as the one private primary-plus-cl
 transactional PTY setup. F4h reuses it for progression-close promotion; F4o extends its stage/error
 vocabulary for child ownership instead of declaring a second carrier. Until F4o the vocabulary is
 exactly six PTY stages and solely Close; F4o appends exactly five process stages and three process
-errors and updates the PTY selector's now-refutable destructure exhaustively. Its `primary` is never
+errors and replaces both then-refutable Close destructures exhaustively: PTY aggregation uses an
+explicit no-wildcard match whose non-PTY arms are unreachable, while exit classification consumes
+all four error shapes without panicking and still classifies only `primary`. Its `primary` is never
 replaced by a cleanup failure, and cleanup failures append in execution order. If Watchdog cannot confirm its
 direct Supervisor was reaped, it replaces only the classification of the primary with
 `FixtureError::CatastrophicSupervisorLoss { primary: Box<FixtureError>, topology }` and retains the
@@ -1651,7 +1710,10 @@ F4g replaces—not coexists with—the provisional F4f opener-plus-duplicator se
 `PtyFdLedger`, unsafe `open_pty_at_with_ops`, and unsafe `FixtureFailure`-returning `open_pty_at`
 interface. Both raw-target entry functions require exclusive caller relinquishment, and every real
 or test adapter is an `unsafe impl` of the per-method transfer contract. F4g activates
-`FixtureFailure`, exactly six PTY cleanup stages, and the armed ledger. The ledger densely appends
+`FixtureFailure`, exactly six PTY cleanup stages named `RawMaster`, `RawSlave`, `MasterScratch`,
+`SlaveScratch`, `StableMaster`, and `StableSlave`, and the armed ledger. The six names share no
+common prefix or suffix, and neither this enum nor F4o's eleven-stage extension may use an
+`allow`/`expect` for `clippy::enum_variant_names`. The ledger densely appends
 actual owners: returned nonnegative master, distinct nonnegative slave, master scratch, slave
 scratch, stable master, then stable slave, omitting any nonexistent observation before malformed-
 Ok validation stops setup. Each entry carries its stage, so slave-only may be slot zero and equal
@@ -1700,9 +1762,12 @@ F4h adds one all-six, no-setup-primary test. At frozen F4g HEAD, its exact aggre
 close as primary plus the earlier five failures as cleanup. The test expects raw-master close as
 primary plus the later five failures as cleanup, so the RED compares both the wrong primary and the
 wrong cleanup partition. GREEN changes only the selector from last to first; it does not change
-ledger acquisition, close attempts, continuation, or setup-primary precedence. Together F4g/F4h
-cover setup failure, progression-close promotion, every armed-ledger mutation, and close-error
-continuation; they never retry close or silently discard a cleanup failure.
+ledger acquisition, close attempts, continuation, or setup-primary precedence. F4g runtime proof
+is limited to its enumerated setup-primary, stage-label, operation-order, continuation, trace, and
+cleanup-vector mutations; its two setup-primary rows cannot kill a no-primary selector. F4h alone
+owns causal runtime proof of the no-primary selector, promoted-entry removal, and changed primary
+plus cleanup partition. Together the two slices prove those enumerated behaviors; neither retries
+close or silently discards a cleanup failure.
 
 Before fork, every transient pipe end and every mapping source is duplicated with
 `fcntl(F_DUPFD_CLOEXEC, STABLE_FD_CEILING + 1)`, so every retained transient raw fd is strictly
@@ -2676,8 +2741,23 @@ and armed acquisition ledger in this same phase; do not retain a provisional F4f
 overload, adapter, or suppression. Preserve `#[cfg_attr(not(test), allow(dead_code))]` immediately
 on the unused-until-later unsafe `open_pty_at`, keep every other item private, and add no Cargo/lib
 cfg or public surface. Through both F4g and F4h, `FixtureCleanupStage` has exactly the six PTY
-variants and `FixtureCleanupError` has solely `Close { fd, source }`; F4o alone adds process
-vocabulary.
+variants `RawMaster`, `RawSlave`, `MasterScratch`, `SlaveScratch`, `StableMaster`, and
+`StableSlave`, and `FixtureCleanupError` has solely `Close { fd, source }`; F4o alone adds process
+vocabulary. Those six stage names have no common prefix or suffix. Source and exact-diff review
+plus the feature-library Clippy `-D warnings` gate must reject any
+`clippy::enum_variant_names` diagnostic; do not add an `allow` or `expect` for that lint.
+
+In this same F4g slice, move the current inline `FixtureError` exit match into the retained exact
+`fixture_error_exit_code(error: FixtureError) -> i32` body, including the consumed Protocol
+payload and the new `Close` arm in the exit-70 group. Add the exact
+`fixture_failure_exit_code(failure: FixtureFailure) -> i32` body from the future-interface block,
+change `run_role` and `watchdog_main` to `Result<(), FixtureFailure>`, and wrap each pre-existing
+primary-only role error with an empty cleanup vector. The post-validation `main` match calls
+`fixture_failure_exit_code(failure)` on `Err`; invalid argv remains a silent pre-dispatch exit 64,
+`Ok(())` remains exit 0, and Watchdog write/flush failure remains its immediate exit 74. The helper
+binary and doc-hidden wrapper do not change. Cleanup is exhaustively consumed only for private
+field-use/warning cleanliness and has no output, log, diagnostic, or exit-code influence; add no
+suppression.
 
 Migrate every assertion in the existing
 `portable_pty_pair_is_blocking_cloexec_and_normalized` test explicitly through the replacement
@@ -2728,9 +2808,9 @@ both succeed before the first map; `dup2-master` succeeds and arms stable-master
 exactly these three ordered entries, with one attempted real close each:
 
 ```text
-PtyMasterScratchClose fd 66 EIO
-PtySlaveScratchClose  fd 67 EINTR
-PtyStableMasterClose  fd 64 EIO
+MasterScratch fd 66 EIO
+SlaveScratch  fd 67 EINTR
+StableMaster  fd 64 EIO
 ```
 
 The compiling RED deliberately routes nonempty cleanup through the first-close promotion even when
@@ -2750,12 +2830,12 @@ closes both armed stable slots. Require this exact six-stage failure order, with
 values captured from the row and deterministic scratch/stable values:
 
 ```text
-PtyRawMasterClose      raw_master EIO
-PtyRawSlaveClose       raw_slave  EINTR
-PtyMasterScratchClose  66         EIO
-PtySlaveScratchClose   67         EINTR
-PtyStableMasterClose   64         EIO
-PtyStableSlaveClose    65         EINTR
+RawMaster      raw_master EIO
+RawSlave       raw_slave  EINTR
+MasterScratch  66         EIO
+SlaveScratch   67         EINTR
+StableMaster   64         EIO
+StableSlave    65         EINTR
 ```
 
 Row B expects the exact master-GETFL setup primary plus all six cleanup failures. It proves raw
@@ -2766,6 +2846,15 @@ vectors, one close call per stage, no retry after `EINTR`, continuation after ev
 raw close attempts before the first map, stable-slave absence in row A, stable-slave presence in
 row B, and no owner left in the ledger. `Drop` is source-reviewed as panic-only fallback and is not
 used to produce normal-path evidence.
+
+Keep the implementation count fixed by adding classifier assertions inside that same persistent
+test, not another `#[test]`. Table-test the exact F4g `FixtureError` set: `InvalidRole` maps to
+`64`; `Protocol`, `InvalidPtyTargets`, `StableFdOverflow`, `InvalidScratchFd`, `InvalidPtyOutput`,
+`PtyOperation`, and `Close` each map to `70`. For separate consumed `FixtureFailure` values, prove
+that empty versus nonempty typed PTY cleanup leaves the primary's exit code unchanged, including
+an `InvalidRole` primary with cleanup still returning `64` and a PTY setup primary with cleanup
+still returning `70`. Source/diff review confirms the cleanup loop has no output, logging,
+diagnostic, exit-code branch, wildcard, or lint suppression.
 
 The F4g GREEN must also install the deliberately provisional no-setup-primary partition in the
 fixed authority: no failures returns `None`; otherwise exact lines
@@ -2793,17 +2882,20 @@ The proof inventory is split exhaustively by evidence class:
   dense append and stage identity stored in each entry, the Err branch before any failed local-
   output observation, actual outputs armed before validation with equal values deduplicated, every
   `into_raw_fd` only inside an Ok-returning branch with no retained owner, stable targets armed only
-  after successful `dup2`, disarm-before-one-close with no retry, and Drop as fallback only.
+  after successful `dup2`, disarm-before-one-close with no retry, Drop as fallback only, and the
+  exact provisional `let promoted = cleanup.pop()?;` plus irrefutable Close destructure. Rows A/B
+  both supply setup primaries, so neither is runtime evidence for the no-primary selector.
   Function-pointer coercion, an Err-output read, arm safety, and retained-owner checks are not
   runtime behavioral mutations.
-- **Runtime mutations:** use only ownership-valid real descriptors. Mislabel a stage while still
-  closing its owner once; move raw closes after the first map while still consuming each owner
-  once; stop explicit draining or aggregation after a close failure; alter an outer operation
-  label/fd/order/readback or swallow its injected error; replace the setup primary; drop or reorder
-  cleanup entries; or alter provisional last/first selection in the matching F4g/F4h test. Each
+- **Runtime mutations:** this exhaustive F4g-owned list uses only ownership-valid real descriptors:
+  mislabel a stage while still closing its owner once; move raw closes after the first map while
+  still consuming each owner once; stop explicit draining or aggregation after a close failure;
+  alter an outer operation label/fd/order/readback or swallow its injected error; replace the
+  supplied setup primary; or drop/reorder cleanup entries in Rows A/B. Each
   mutation must compile under the warning-qualified focused command, use the real-owner row, reach
   and fail its named ownership/stage/trace/aggregate assertion, restore immediately, and return the
-  same exact command to `1 passed; 0 failed`.
+  same exact command to `1 passed; 0 failed`. F4g claims no selector, promoted-entry, or no-primary
+  partition runtime mutation; F4h alone owns those causal kills.
 
 Do not add fake-fd successes, retained aliases, unsafe-function-pointer-coercion claims, or
 read-only-Err behavioral mutations. Do not execute contract-invalid double-arm-equal,
@@ -2835,15 +2927,23 @@ git diff --check
 git diff --cached --check
 ```
 
+The focused `env RUSTFLAGS="-D warnings" cargo test ... --lib` command is the exact cfg(test)
+warning gate. The feature-library Clippy command is the non-test
+`clippy::enum_variant_names` gate, and the following feature/default library checks are separate
+non-test compile gates. Source review and the exact source-plus-milestone diff must show the six
+fixed stage names with no common prefix or suffix and no `allow`/`expect` for that lint; a warning
+or suppression fails F4g.
+
 Expected final counts are exactly `20 passed; 0 failed; 681 filtered out` for the private source
 module and unchanged `13 passed; 0 failed` for `native-signal-e2e`. Do not claim all-target Clippy
 or check cleanliness. Review the exact source-plus-milestone diff, unsafe contracts/call sites,
 real-descriptor transfer paths, dense six-slot acquisition ledger and per-entry stages, all four
 malformed successful-open ownership rows, both reachable setup-primary rows, provisional last
-selector without a passing no-primary test, migrated F4f evidence, privacy/cfg, and absence of
-F4h+ behavior before commit. Confirm the compile/source/runtime proof classes above separately and
-review both warning-qualified and ordinary command output for unused variants or dead helper
-leakage.
+selector without a passing no-primary test, exact classifier signatures/body/table, `run_role` and
+`watchdog_main` `FixtureFailure` returns, the `main` Err call, unchanged argv/Ok/write-flush exits,
+migrated F4f evidence, privacy/cfg, and absence of F4h+ behavior before commit. Confirm the
+compile/source/runtime proof classes above separately and review both warning-qualified and
+ordinary command output for unused variants, unread cleanup fields, or dead helper leakage.
 
 Append exactly: `Native signal fixture PTY rollback now preserves an existing setup primary and
 appends every exact-once close failure in acquisition order; production remains dark and M3
@@ -2885,11 +2985,12 @@ cargo test -p marion-supervisor --locked --features native-signal-fixture --lib 
 cargo test -p marion-supervisor --locked --features native-signal-fixture --lib native_signal_fixture::tests::pty_cleanup_preserves_setup_primary_and_appends_every_close_failure -- --exact --nocapture --test-threads=1
 ```
 
-Mutate last/first selection, fail to remove the promoted entry, remove a middle entry, reverse the
-five-entry cleanup suffix, retry `EINTR`, stop before stable-slave, or allow the no-primary path to
-replace a supplied setup primary. Each mutation must compile under the warning-qualified F4h
-command, fail the intended full aggregate or unchanged F4g assertion, restore immediately, and
-return both focused commands to `1 passed; 0 failed`.
+F4h alone owns the causal no-primary runtime mutations: mutate last/first selection, fail to remove
+the promoted entry, remove a middle entry, or reverse the five-entry cleanup suffix so the full
+primary-plus-cleanup partition differs. It also mutates retry of `EINTR`, stopping before
+stable-slave, or allowing the no-primary path to replace a supplied setup primary. Each mutation
+must compile under the warning-qualified F4h command, fail the intended full aggregate or unchanged
+F4g assertion, restore immediately, and return both focused commands to `1 passed; 0 failed`.
 
 From the final milestone-edited F4h tree, run:
 
@@ -3157,12 +3258,12 @@ place by appending exactly three variants, so the declarations become:
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FixtureCleanupStage {
-    PtyRawMasterClose,
-    PtyRawSlaveClose,
-    PtyMasterScratchClose,
-    PtySlaveScratchClose,
-    PtyStableMasterClose,
-    PtyStableSlaveClose,
+    RawMaster,
+    RawSlave,
+    MasterScratch,
+    SlaveScratch,
+    StableMaster,
+    StableSlave,
     ProbeKill,
     ProbeReleaseClose,
     ProbeWait,
@@ -3183,11 +3284,16 @@ The process owners must construct the exact matching stage/error pairs on their 
 paths: `ProbeKill`/`Kill`, `ProbeReleaseClose`/`Close`, `ProbeWait`/`Waitpid` or `ReapDeadline`,
 `SupervisorSweep`/`Kill`, and `SupervisorWait`/`Waitpid` or `ReapDeadline`. Exercise every new
 variant in the F4o unit table; do not predeclare one in F4g/F4h, add a wildcard, or use an
-`allow`/`expect` to hide an unused variant.
+`allow`/`expect` to hide an unused variant. The complete eleven-stage enum remains
+`clippy::enum_variant_names`-clean: the six PTY names have no common prefix or suffix, the five
+process names stay exactly as shown, and the full set has no common prefix or suffix. Source and
+exact-diff review plus feature-library Clippy `-D warnings` are mandatory; do not add an
+`allow`/`expect` for `enum_variant_names`.
 
-Because F4o makes the former Close destructure refutable, replace that one line in
-`aggregate_pty_failure` with this explicit exhaustive no-wildcard match while preserving F4h's
-first selector and all PTY behavior:
+Because F4o makes both former Close destructures refutable, replace the aggregator line with this
+explicit exhaustive no-wildcard match while preserving F4h's first selector and all PTY behavior.
+`aggregate_pty_failure` is PTY-only, so its three process-error arms remain explicit unreachable
+contract checks:
 
 ```rust
 let (fd, source) = match promoted.source {
@@ -3203,6 +3309,33 @@ let (fd, source) = match promoted.source {
     }
 };
 ```
+
+Replace the independent Close destructure in `fixture_failure_exit_code` with this non-panicking,
+exhaustive consumption. Every field uses an underscore binding, no wildcard or suppression hides a
+new variant, and classification still calls only `fixture_error_exit_code(primary)`:
+
+```rust
+fn fixture_failure_exit_code(failure: FixtureFailure) -> i32 {
+    let FixtureFailure { primary, cleanup } = failure;
+    for FixtureCleanupFailure { stage: _stage, source } in cleanup {
+        match source {
+            FixtureCleanupError::Close {
+                fd: _fd,
+                source: _source,
+            } => {}
+            FixtureCleanupError::Kill(_source) => {}
+            FixtureCleanupError::Waitpid(_source) => {}
+            FixtureCleanupError::ReapDeadline { pid: _pid } => {}
+        }
+    }
+    fixture_error_exit_code(primary)
+}
+```
+
+Extend the existing F4o unit table to pass `Close`, `Kill`, `Waitpid`, and `ReapDeadline` cleanup
+entries through this helper and assert that each returns the unchanged primary classification
+without panic. Cleanup still produces no output, log, diagnostic, or exit-code influence. This is
+coverage inside the existing F4o slice, not another task or public API.
 
 Add `SupervisorProcess`, `ProbeProcess`, `WatchdogChildren`, explicit Probe/Supervisor cleanup, and
 the fail-closed Drop reducer around F4m's already-compiled `DirectChild`. The compiling RED
@@ -3234,7 +3367,12 @@ git diff --cached --check
 The tests assert exact direct PID, `WNOHANG`, one kill, one successful reap at most, `reaped` false
 until exact success, primary identity, cleanup order, and catastrophic Supervisor wrapping. No live
 report field is added or asserted. Review warning-qualified and ordinary output for exhaustive use
-of all five new stages and all three new errors, and source-review the no-wildcard PTY match above.
+of all five new stages and all three new errors, and source-review both exhaustive matches above.
+The focused `env RUSTFLAGS="-D warnings" cargo test ... --lib` is the cfg(test) warning gate; the
+feature-library Clippy `-D warnings` command must remain clean of `enum_variant_names`; and the
+feature/default library checks are the separate non-test compile gates. Inspect source plus the
+exact source/milestone diff for all eleven names, both helper signatures, every explicit field
+binding, absence of lint suppression, and unchanged primary-only exit classification.
 The frozen F4g and F4h historical counts remain exactly
 `20 passed; 0 failed; 681 filtered out` and `21 passed; 0 failed; 681 filtered out`; the integration
 target remains unchanged at `13 passed; 0 failed`.
@@ -4665,15 +4803,15 @@ Only after archived logs show all four exact jobs green may a separate evidence-
 | ExecErrorEof report framing and mirror | 1 F4d | exact five-byte tag-2 payload, scenario-first decode, typed booleans, both Probe-control EOF values, exact admitted shapes |
 | Collision-safe PTY scratch allocation | 1 F4e | targets 64/65, minima 66/66, retained scratch 66/67, out-of-range rejection, zero-op overflow |
 | Portable PTY stable normalization | 1 F4f | unsafe conditional raw-opener seam with explicit justified calls, opaque/unowned failed-`openpty` outputs, success-only adoption, seven-row outer zero-op preflight, exact 15-call success trace and 15 ordinal `EIO` prefixes, alias-safe raw-scratch-stable ownership, forced-alias blocking/CLOEXEC/isatty proof, and opener/duplicator composition without cleanup aggregation |
-| Existing PTY setup-primary preservation | 1 F4g | exact tuple-returning unsafe `PtyFdOps::openpty`; unsafe target-slot relinquishment; Close-only six-stage, dense six-slot disarm-before-close ledger; ownership-valid both-negative/master-only/slave-only/equal malformed-Ok rows plus valid distinct pair; reachable pre-map and post-map setup-primary rows retain the exact setup error plus three/all-six ordered failures; exact compile/source/runtime proof split; no-primary partition provisionally selects last without a passing F4g regression |
-| First PTY progression-close promotion | 1 F4h | Close remains the sole error; all-six no-primary RED proves provisional stable-slave primary plus earlier-five cleanup; selector-only GREEN promotes raw-master and retains the later-five cleanup partition |
+| Existing PTY setup-primary preservation | 1 F4g | exact tuple-returning unsafe `PtyFdOps::openpty`; unsafe target-slot relinquishment; warning-clean exact six-stage, Close-only dense six-slot disarm-before-close ledger; ownership-valid both-negative/master-only/slave-only/equal malformed-Ok rows plus valid distinct pair; reachable pre-map and post-map setup-primary rows retain the exact setup error plus three/all-six ordered failures; private primary-only exit classifier consumes cleanup without influence; exact compile/source/enumerated-runtime proof split; no-primary `cleanup.pop()` is source-frozen without a passing F4g selector regression |
+| First PTY progression-close promotion | 1 F4h | Close remains the sole error; F4h alone owns the all-six no-primary last-vs-first RED, wrong stable-slave primary plus earlier-five cleanup, promoted-entry and partition mutations, and selector-only GREEN that promotes raw-master while retaining the later-five cleanup partition |
 | Retained null-terminated argv/environment | 1 F4i | pointer identity/count/null tails and interior-NUL rejection without a child body |
 | Error-first maps, close sets, and release pipe | 1 F4j | literal arrays, every source/opposite above fd 8, fd-8 release, original-source failure sink |
 | General capped bounded runner | 1 F4k | authoritative `run.rs` API, exact per-stream limits, discard-through-EOF, zero-limit and existing-runner regressions |
 | Sole integration runner/reducer migration | 1 F4l | exact 4107/4096 caps and timeout/signal/status/truncation/decode precedence runs |
 | Nonblocking direct-child waits | 1 F4m | compile-valid wait types, exact-PID WNOHANG/counters/nonempty-owner polling/one deadline |
 | Dedicated Probe release readiness | 1 F4n | positive-read RED, fd-8 EOF/error matrix, fd-6 typed control remains live |
-| Cleanup aggregation and fail-closed ownership | 1 F4o | extend F4g carrier in place with exactly five process stages and three process errors, replace the formerly irrefutable Close destructure with an exhaustive no-wildcard match, prove warning-clean variant use, one direct child, exact kill/release/wait counts, retained primary, abort decision |
+| Cleanup aggregation and fail-closed ownership | 1 F4o | extend F4g carrier in place to a warning-clean eleven-stage enum with exactly five process stages and three process errors; replace both formerly irrefutable Close destructures with the PTY-only exhaustive no-wildcard unreachable match and the non-panicking exhaustive exit-helper consumer; prove cleanup cannot influence classification, one direct child, exact kill/release/wait counts, retained primary, abort decision |
 | Allocation-free raw-child failure program | 1 F4p | full body first appears here; audited errno 0.3.14 cfg, signed i32 BE, partial/EINTR writes, original-source fallback |
 | Typed Probe subchain on live scaffold | 1 F4q | real read-zero true and retained-reader false travel only as exact tag-5 records before report construction; GREEN adds Probe Role/release/group/direct reap |
 | Real Supervisor-status EOF | 1 F4r | frozen live chain decodes tag 5; RED omits only bounded fd-5 read-zero and GREEN derives status EOF locally with no record |
@@ -4737,20 +4875,31 @@ After every task, dispatch two fresh reviewers: first checks spec conformance an
       owner; and uses only real descriptors for every transfer-success path.
 - [ ] Confirm the F4g proof inventory has exactly two compile-diagnostic classes (safe trait with
       unsafe impl; unsafe trait with safe impl), source-reviews both unsafe entry qualifiers/Err
-      no-read/arm safety/Ok-only owner transfer, and runs every behavioral mutation with valid real
-      owners through a named assertion and a restored `1 passed; 0 failed` command. Reject fake-fd,
-      retained-alias, function-pointer-coercion, and read-only-Err mutation claims.
+      no-read/arm safety/Ok-only owner transfer plus provisional `cleanup.pop()`, and runs only the
+      enumerated F4g-owned stage-label/order/continuation/trace/setup-primary/cleanup-vector
+      mutations with valid real owners through a named assertion and a restored
+      `1 passed; 0 failed` command. Reject F4g selector runtime claims, fake-fd, retained-alias,
+      function-pointer-coercion, and read-only-Err mutation claims.
 - [ ] Confirm F4g row A cannot name an already-closed raw stage, retains exact `dup2-slave` plus
       master-scratch/slave-scratch/stable-master failures, while row B retains master GETFL plus all
       six stages; stable slave is absent before failed dup2 and present only after successful map.
-- [ ] Confirm F4g's no-primary branch deliberately selects the last close and removes it from the
-      earlier cleanup partition without a passing F4g regression; F4h's sole selector change makes
-      raw-master primary and the later five cleanup, and the unchanged setup-primary test stays
-      GREEN.
-- [ ] Confirm F4g/F4h declare exactly six PTY cleanup stages and solely the Close cleanup error;
-      F4g uses exact `cleanup.pop()?` plus the irrefutable Close destructure; F4h changes only the
-      selector to first; and F4o alone appends the exact five process stages and three process
-      errors, then replaces that destructure with the explicit exhaustive no-wildcard match.
+- [ ] Confirm source review freezes F4g's last-close `cleanup.pop()` and earlier-cleanup partition
+      without a passing F4g selector regression; F4h alone runtime-kills last-vs-first selection,
+      promoted-entry removal, and both primary/cleanup partitions, makes raw-master primary with
+      the later five cleanup, and keeps the unchanged setup-primary test GREEN.
+- [ ] Confirm F4g/F4h declare exactly `RawMaster`, `RawSlave`, `MasterScratch`, `SlaveScratch`,
+      `StableMaster`, and `StableSlave` plus solely the Close cleanup error; the six names and F4o's
+      full eleven names have no common prefix/suffix and pass feature-library Clippy
+      `-D warnings` without an `enum_variant_names` allow/expect; F4g uses exact `cleanup.pop()?`
+      plus both irrefutable Close destructures; F4h changes only the selector to first; and F4o
+      appends the exact five process stages and three process errors, then replaces the aggregator
+      destructure with the exhaustive no-wildcard PTY match and the exit-helper destructure with
+      exhaustive non-panicking field consumption.
+- [ ] Confirm exact private `fixture_error_exit_code(FixtureError) -> i32` and
+      `fixture_failure_exit_code(FixtureFailure) -> i32` signatures and F4g bodies; `run_role` and
+      `watchdog_main` return `FixtureFailure`; `main` classifies Err through the companion helper;
+      cleanup has no output/log/diagnostic/exit influence; malformed argv/Ok/write-flush and the
+      wrapper/binary remain unchanged; F4o still calls `fixture_error_exit_code(primary)`.
 - [ ] Confirm the frozen F4g/F4h private-module counts are respectively exactly
       `20 passed; 0 failed; 681 filtered out` and `21 passed; 0 failed; 681 filtered out`, both keep
       integration at `13 passed; 0 failed`, F4g and F4h remain one implementation slice each, and
