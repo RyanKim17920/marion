@@ -1079,6 +1079,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Native signal fixture PTY-cleanup gate correction in this commit moves no milestone marker.** The approved F4g contract now uses warning-clean stage names and exit plumbing, while provisional selector mutation evidence remains owned by F4h; production remains dark, and M3 remains `[partial]`.
 
+    **Native signal fixture close-error consumption correction in this commit moves no milestone marker.** The approved F4g exit classifier now consumes typed close fields without changing primary-only exit behavior; production remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
