@@ -36,6 +36,11 @@ design record below. Freeze the implemented F4a-F4f private-fixture source and t
 do not add their planned `PtyFdOps`, six-slot cleanup ledger, failure carrier, selector mutation
 matrix, or exact-count gates. Downstream fixture phases that depend on F4g/F4h remain paused until
 a separate plan explicitly reauthorizes them. Exhaustive cleanup fault injection is deferred.
+The global `f5d0dca` worker-base pin above is historical and explicitly superseded for this slice:
+its production/source parent is exactly `6cb3f89db081d2c315cb5d465b6cf5344b721815`, and behavioral
+work starts only from the corrected docs HEAD recorded in the immutable review report for this
+section. Verify both identities before editing; never reset or reconstruct from `f5d0dca`, which
+would discard the frozen F4a-F4f foundation.
 
 The combined minimum PTY cleanup is the production path that already runs for a user:
 `PtyMaster` arms the master in `OwnedFd`, slave copies stay RAII-owned through `Stdio`, `PtyChild`
@@ -84,7 +89,9 @@ line, parse that exact base URL, and run Codex only inside a fresh scratch Git r
 
 ```bash
 cargo build -p marion-provider --locked --bin marion-canned
-cargo build -p marion-supervisor --locked --bin marion
+cargo build -p marion-supervisor --locked --bin marion --bin marion-supervisor
+(
+set -eu
 MARION_PANE_DEMO_DIR="$(mktemp -d /private/tmp/marion-pane-demo.XXXXXX)"
 mkdir "$MARION_PANE_DEMO_DIR/repo"
 git -C "$MARION_PANE_DEMO_DIR/repo" init -q
@@ -106,12 +113,14 @@ target/debug/marion run codex --pane --canned --base-url "$MARION_PANE_BASE_URL"
 MARION_PANE_AGENT_ID="$(sed -n 's/.*`marion attach \([^`]*\)`.*/\1/p' "$MARION_PANE_DEMO_DIR/run.log")"
 target/debug/marion attach "$MARION_PANE_AGENT_ID" --repo "$MARION_PANE_DEMO_DIR/repo" --state-dir "$MARION_PANE_DEMO_DIR/state"
 grep -F 'PANE-DEMO-READY' "$MARION_PANE_DEMO_DIR/requests.jsonl"
+)
 ```
 
 After the marker appears, enter Codex's `/quit`. Require attach to restore the terminal and exit
-zero before the node timeout, and require the unique marker in the canned request log; then let
-the trap reap the provider. This is the real canned terminal demo, not a substitute for the
-deterministic shim E2E.
+zero before the node timeout, and require the unique marker in the canned request log. The closing
+subshell then runs the EXIT trap and waits for the provider; pasting the complete block cannot
+leave cleanup armed in the operator's parent shell. This is the real canned terminal demo, not a
+substitute for the deterministic shim E2E.
 
 This docs-only authority correction modifies only this plan and `MILESTONES.md` and uses commit
 subject `docs: prioritize runnable pane vertical slice`. Native relay production dispatch remains

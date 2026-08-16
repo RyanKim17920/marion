@@ -1085,6 +1085,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Runnable pane lifecycle-state correction in this commit moves no milestone marker.** The natural-exit E2E now requires registry `state == Exited(Ok)` with `reap_state == Live`, because only the separate idle-node `ReapConfirmed` transition produces `ReapedIdle`; it issues no second test-side quit, and successful attach End, a gone shim PID, no scratch-path survivors, and eventual supervisor/socket/identity removal prove the original run's operating-system cleanup independently. The canned demo now parses an ephemeral provider endpoint, runs only in a scratch Git repository, and requires its unique prompt in the request log. Production behavior is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
+    **Runnable pane execution-pin correction in this commit moves no milestone marker.** This slice now supersedes the historical `f5d0dca` worker base with production parent `6cb3f89db081d2c315cb5d465b6cf5344b721815` plus the independently frozen corrected docs HEAD, preserving F4a-F4f. Its canned demo builds both shipped binaries and runs in a bounded subshell whose EXIT trap kill/waits the ephemeral provider. Production behavior is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
