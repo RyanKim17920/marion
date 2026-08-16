@@ -1081,6 +1081,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Native signal fixture close-error consumption correction in this commit moves no milestone marker.** The approved F4g exit classifier now consumes typed close fields without changing primary-only exit behavior; production remains dark, and M3 remains `[partial]`.
 
+    **Runnable pane vertical-slice priority correction in this commit moves no milestone marker.** The approved roadmap now freezes the completed F4a-F4f private-fixture foundation and supersedes F4g/F4h's proof-heavy cleanup sequence with the existing production `OwnedFd`/`PtyChild`/`PtyHost` shutdown funnel; the next behavioral slice is one deterministic user-facing run/attach natural-exit E2E, focused EOF and scoped quality gates, and a real canned terminal demo, with source changes only for a demonstrated production gap. Exhaustive fixture cleanup fault injection is deferred, native relay production dispatch remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

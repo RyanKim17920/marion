@@ -29,6 +29,75 @@ PTYs, macOS/Linux on native `x86_64` and `aarch64`.
 - Every implementation microcommit updates `MILESTONES.md` with an evidence-only, marker-unchanged sentence and uses `type: description` without attribution trailers.
 - Every independent behavior receives its own compile-qualified, assertion-failing RED, minimal GREEN, exact one-test rerun, reviewer gates, and microcommit. Test/config-only wiring may use a before/after GREEN only when it adds no behavior.
 
+## 2026-08-16 Runnable Pane Priority Correction (Authoritative)
+
+This section supersedes the execution authority for F4g and F4h without deleting their historical
+design record below. Freeze the implemented F4a-F4f private-fixture source and tests as foundation;
+do not add their planned `PtyFdOps`, six-slot cleanup ledger, failure carrier, selector mutation
+matrix, or exact-count gates. Downstream fixture phases that depend on F4g/F4h remain paused until
+a separate plan explicitly reauthorizes them. Exhaustive cleanup fault injection is deferred.
+
+The combined minimum PTY cleanup is the production path that already runs for a user:
+`PtyMaster` arms the master in `OwnedFd`, slave copies stay RAII-owned through `Stdio`, `PtyChild`
+owns the spawned process before callbacks and kill/reaps idempotently, and `PtyHost` plus the normal
+`launch_terminal` shutdown funnel kill/reap before joining the reader and retain End only after
+kernel EOF. Do not build a parallel private-fixture ownership system unless the user-facing slice
+below demonstrates a concrete defect in that path.
+
+The next behavioral microcommit changes only
+`crates/marion-supervisor/tests/pane_attach.rs` and `MILESTONES.md` when the unchanged production
+path is already green. Add one deterministic test named
+`a_user_can_run_codex_in_a_pane_attach_and_reach_natural_exit`: put a PATH-local executable
+`codex` shim ahead of system paths, answer `--version`, print a unique READY marker, wait for the
+attached operator to type `exit\n`, print a unique DONE marker, and exit zero. A redirected
+background timer must terminate the shim on a failed test without retaining the PTY slave. Drive
+the real `marion run codex --pane` and real `marion attach <id>` binaries; assert the run returned
+success and named the attach command, both markers crossed the real PTY, attach returned success
+on pane End, the node reached `Exited(Ok)` and `ReapedIdle`, and the shim, supervisor process,
+socket, and identity were gone before the cleanup guard ran. A unique repository and state root
+must ensure the detached supervisor inherits the shim PATH.
+
+Run the new test first against unchanged production. If it passes, this is an evidence-only test
+slice and no source file changes. If it fails, preserve that exact E2E and make one later minimal
+production fix only at the observed seam; do not edit the native-signal fixture to satisfy it.
+The behavioral slice's automated gates are exactly:
+
+```bash
+cargo test -p marion-supervisor --locked --test pane_attach a_user_can_run_codex_in_a_pane_attach_and_reach_natural_exit -- --exact --nocapture --test-threads=1
+cargo test -p marion-supervisor --locked --lib pty::tests::the_master_reaches_eof_once_the_child_exits -- --exact --nocapture
+cargo clippy -p marion-supervisor --locked --test pane_attach -- -D warnings
+cargo check -p marion-supervisor --locked --test pane_attach
+cargo fmt --all -- --check
+git diff --check
+git diff --cached --check
+```
+
+After those gates, run a real terminal acceptance with the built `marion-canned`, `marion`, and
+installed pinned `codex`: start `marion-canned` on port 8099 with a scratch request log, run
+`marion run codex --pane --canned --prompt "Print PANE-DEMO-READY, then wait."` with scratch state,
+attach to the printed ID, observe the marker, and enter Codex's `/quit`:
+
+```bash
+cargo build -p marion-provider --locked --bin marion-canned
+cargo build -p marion-supervisor --locked --bin marion
+MARION_PANE_DEMO_DIR="$(mktemp -d /private/tmp/marion-pane-demo.XXXXXX)"
+MARION_CANNED_PORT=8099 MARION_CANNED_REQLOG="$MARION_PANE_DEMO_DIR/requests.jsonl" target/debug/marion-canned >"$MARION_PANE_DEMO_DIR/provider.log" 2>&1 &
+MARION_PANE_CANNED_PID=$!
+trap 'kill "$MARION_PANE_CANNED_PID" 2>/dev/null; wait "$MARION_PANE_CANNED_PID" 2>/dev/null' EXIT
+target/debug/marion run codex --pane --canned --prompt "Print PANE-DEMO-READY, then wait." --repo "$PWD" --state-dir "$MARION_PANE_DEMO_DIR/state" --timeout 60 2>"$MARION_PANE_DEMO_DIR/run.log"
+MARION_PANE_AGENT_ID="$(sed -n 's/.*`marion attach \([^`]*\)`.*/\1/p' "$MARION_PANE_DEMO_DIR/run.log")"
+target/debug/marion attach "$MARION_PANE_AGENT_ID" --repo "$PWD" --state-dir "$MARION_PANE_DEMO_DIR/state"
+test -s "$MARION_PANE_DEMO_DIR/requests.jsonl"
+```
+
+Require attach to restore the terminal and exit zero before the node timeout, then let the trap
+reap the canned provider. This is the real canned terminal demo, not a substitute for the
+deterministic shim E2E.
+
+This docs-only authority correction modifies only this plan and `MILESTONES.md` and uses commit
+subject `docs: prioritize runnable pane vertical slice`. Native relay production dispatch remains
+dark and M3 remains `[partial]`.
+
 ## Locked File and Interface Map
 
 - Create `crates/marion-supervisor/src/native_signal.rs`: direct-`libc` wrappers, acquisition transaction, owner publication, atomic handler bits, pending inspection, selective masks, default delivery, and exact restoration.
