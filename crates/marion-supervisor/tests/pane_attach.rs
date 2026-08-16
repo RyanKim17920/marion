@@ -86,15 +86,18 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus as ProcessExitStatus};
 use std::time::{Duration, Instant};
 
-use marion_core::contract::AgentId;
+use marion_core::contract::{AgentId, ExitStatus};
+use marion_core::node::{NodeState, ReapState};
 use marion_proto::{Call, Frame, Method, MethodResult, Outcome, Request, RequestId};
 use marion_provider::{CannedServer, Config, Script};
 use marion_supervisor::pty::{PtyHost, PtyMaster, StdinPlan, WinSize, spawn_pty};
-use marion_supervisor::socket::{SocketPaths, socket_paths};
-use marion_testsupport::{fixture_repo, on_path, pinned_version, scratch, sweep};
+use marion_supervisor::socket::{SocketPaths, read_identity, socket_paths};
+use marion_testsupport::{
+    Liveness, alive, fixture_repo, liveness, on_path, pinned_version, scratch, survivors, sweep,
+};
 
 unsafe extern "C" {
     fn getuid() -> u32;
@@ -180,8 +183,10 @@ fn start_paned_run(
     repo: &Path,
     state: &Path,
     base_url: &str,
-) {
-    let out = Command::new(env!("CARGO_BIN_EXE_marion"))
+    path_env: Option<&str>,
+) -> AgentId {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_marion"));
+    command
         .args([
             "run",
             agent_type,
@@ -199,9 +204,13 @@ fn start_paned_run(
             "--timeout",
             ROOT_SECS,
         ])
-        .current_dir(dir)
-        .output()
-        .expect("marion run starts");
+        .current_dir(dir);
+    if let Some(path_env) = path_env {
+        // Command-local on purpose: tests in this binary run concurrently, and changing the
+        // process environment would let an unrelated real-harness test inherit this shim.
+        command.env("PATH", path_env);
+    }
+    let out = command.output().expect("marion run starts");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
@@ -214,6 +223,34 @@ fn start_paned_run(
         "a paned run must name the attach that reaches it, or the node it just started is \
          unreachable by anything but a `tree/subscribe`:\n{err}"
     );
+    let agent = paned_agent(&err);
+    let root_line = format!("marion: root {} (", agent.0);
+    assert!(
+        err.lines().any(|line| line.starts_with(&root_line)),
+        "the attach guidance named {agent:?}, but no successful root line named it:\n{err}"
+    );
+    agent
+}
+
+/// The one exact machine-readable token inside the otherwise human-facing run report.
+fn paned_agent(stderr: &str) -> AgentId {
+    const PREFIX: &str = "marion: attach with `marion attach ";
+    let mut found = stderr.lines().filter_map(|line| {
+        line.strip_prefix(PREFIX)
+            .and_then(|rest| rest.strip_suffix('`'))
+    });
+    let id = found
+        .next()
+        .unwrap_or_else(|| panic!("the run printed no exact attach command:\n{stderr}"));
+    assert!(
+        found.next().is_none(),
+        "the run printed more than one exact attach command:\n{stderr}"
+    );
+    assert!(
+        !id.is_empty() && id.split_whitespace().count() == 1 && !id.contains('`'),
+        "the attach command did not carry one opaque AgentId token: {id:?}"
+    );
+    AgentId(id.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -384,10 +421,20 @@ impl Operator {
     /// nothing else in this test ever waits on `marion attach` — so a liveness probe by signal
     /// would report a client that exited cleanly as still running, for ever.
     fn exited(&self) -> bool {
+        self.exit_status().is_some()
+    }
+
+    fn exit_status(&self) -> Option<ProcessExitStatus> {
+        if !self
+            .host
+            .poll_exited_unreaped()
+            .expect("polling the attaching client")
+        {
+            return None;
+        }
         self.host
-            .try_wait()
-            .expect("waiting on the attaching client")
-            .is_some()
+            .shutdown()
+            .expect("reaping the exited attaching client")
     }
 }
 
@@ -455,6 +502,365 @@ fn script() -> Script {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A user-facing natural exit
+// ---------------------------------------------------------------------------------------------
+
+const NATURAL_PROMPT: &str = "MARION-PANE-NATURAL-PROMPT-2d7f";
+const NATURAL_READY: &str = "MARION-PANE-NATURAL-READY-1a8c";
+const NATURAL_DONE: &str = "MARION-PANE-NATURAL-DONE-6e4b";
+const SHIM_WATCHDOG_SECS: u64 = 60;
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+struct MortalCodex {
+    path_env: String,
+    pid: PathBuf,
+    argv: PathBuf,
+    codex_home: PathBuf,
+    input: PathBuf,
+}
+
+/// A deterministic TUI-shaped external boundary, not a replacement for the production path.
+///
+/// Its watchdog owns no terminal descriptor: the whole subshell redirects all three standard
+/// streams before it forks `/bin/sleep`, and the main shim kills and waits it on every normal exit.
+fn mortal_codex(root: &Path) -> MortalCodex {
+    for dir in ["/usr/bin", "/bin"] {
+        assert!(
+            !Path::new(dir).join("codex").exists(),
+            "{dir} holds a `codex`, so a broken shim could fall through to a real harness"
+        );
+    }
+
+    let shim_dir = root.join("bin");
+    std::fs::create_dir_all(&shim_dir).expect("the shim directory");
+    let pid = root.join("shim.pid");
+    let argv = root.join("shim.argv");
+    let codex_home = root.join("shim.codex-home");
+    let input = root.join("shim.input");
+    let bin = shim_dir.join("codex");
+    let sleep_bin = shim_dir.join("marion-pane-sleep");
+    std::os::unix::fs::symlink("/bin/sleep", &sleep_bin)
+        .expect("the watchdog sleep has a scratch-visible argv[0]");
+    let body = format!(
+        r#"#!/bin/sh
+case "${{1-}}" in
+  --version) printf '%s\n' 'codex-cli 0.146.0-marion-pane-shim'; exit 0 ;;
+esac
+printf '%s\n' "$$" > {pid}
+printf '%s\n' "$@" > {argv}
+printf '%s\n' "${{CODEX_HOME-}}" > {codex_home}
+
+shim_pid=$$
+/bin/sh -c '
+  parent=$1
+  timer=
+  cleanup_watchdog() {{
+    if [ -n "${{timer-}}" ]; then
+      kill "$timer" 2>/dev/null || :
+      wait "$timer" 2>/dev/null || :
+    fi
+  }}
+  trap "cleanup_watchdog; exit 0" HUP INT TERM
+  {sleep_bin} {watchdog_secs} &
+  timer=$!
+  wait "$timer"
+  current=$(ps -o ppid= -p "$$")
+  if [ "$current" -eq "$parent" ] 2>/dev/null; then
+    kill -TERM "$parent"
+  fi
+' marion-pane-watchdog "$shim_pid" </dev/null >/dev/null 2>&1 &
+watchdog=$!
+cleanup() {{
+  kill "$watchdog" 2>/dev/null || :
+  wait "$watchdog" 2>/dev/null || :
+}}
+trap cleanup EXIT
+trap 'exit 124' HUP INT TERM
+
+printf '%s\n' '{ready}'
+line=
+if ! IFS= read -r line; then
+  exit 125
+fi
+printf '%s\n' "$line" > {input}
+if [ "$line" != exit ]; then
+  exit 126
+fi
+printf '%s\n' '{done}'
+exit 0
+"#,
+        pid = shell_quote(&pid),
+        argv = shell_quote(&argv),
+        codex_home = shell_quote(&codex_home),
+        input = shell_quote(&input),
+        sleep_bin = shell_quote(&sleep_bin),
+        watchdog_secs = SHIM_WATCHDOG_SECS,
+        ready = NATURAL_READY,
+        done = NATURAL_DONE,
+    );
+    std::fs::write(&bin, body).expect("the codex shim");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+        .expect("the codex shim is executable");
+
+    MortalCodex {
+        path_env: format!("{}:/usr/bin:/bin", shim_dir.to_string_lossy()),
+        pid,
+        argv,
+        codex_home,
+        input,
+    }
+}
+
+/// **A shipped-command/process-boundary proof of clean pane EOF and teardown.**
+///
+/// Mutations that must kill it: suppress the retained End, fail to forward the operator's input,
+/// classify exit zero as anything but `Exited(Ok)`, leave the PTY child waitable, or forget the
+/// original run's voluntary DetachAll/grace waiver. The fallback [`Leftovers`] guard runs only
+/// after every natural-disappearance assertion, so it cannot heal any of those verdicts.
+#[test]
+fn a_user_can_run_codex_in_a_pane_attach_and_reach_natural_exit() {
+    let dir = scratch("pane-natural-exit");
+    let root_dir = dir.to_path_buf();
+    // This preflight must precede `fixture_repo`'s first `git` child. A fallback real codex is a
+    // test that silently left its fixture, not a harmless environmental difference.
+    let shim = mortal_codex(&root_dir);
+    let repo = fixture_repo(&root_dir);
+    let state = root_dir.join("state");
+    let server = CannedServer::start(Config {
+        addr: ([127, 0, 0, 1], 0).into(),
+        reqlog: root_dir.join("provider-requests.jsonl"),
+        script: Script::default(),
+    })
+    .expect("the unused canned endpoint starts");
+    let needle = root_dir.display().to_string();
+    let _leftovers = Leftovers {
+        needle: needle.clone(),
+    };
+
+    let agent = start_paned_run(
+        "codex",
+        NATURAL_PROMPT,
+        &root_dir,
+        &repo,
+        &state,
+        &server.base_url(),
+        Some(&shim.path_env),
+    );
+    let paths = paths_for(&state, &repo);
+    assert!(
+        until(|| paths.socket().exists()),
+        "the user-facing run never left a serving supervisor socket"
+    );
+    let supervisor = read_identity(&paths).expect("a serving supervisor publishes its identity");
+    let mut client = Client::dial(&paths);
+    let mut root = None;
+    assert!(
+        until(|| {
+            root = client
+                .tree()
+                .into_iter()
+                .find(|node| node.agent_id == agent);
+            root.is_some()
+        }),
+        "the AgentId printed by `marion run --pane` never appeared in its supervisor tree"
+    );
+    let root = root.expect("just observed the printed root");
+    assert_eq!(root.depth, 0, "the printed pane must be the root");
+    assert!(
+        !root.state.is_exited(),
+        "the shim must still be waiting for its operator: {root:?}"
+    );
+    assert_eq!(root.reap_state, ReapState::Live);
+
+    let agent_dir = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    )
+    .agent(&agent);
+    let node_cast = agent_dir.pty_cast();
+    assert!(
+        until(|| node_cast.exists()),
+        "the paned root never opened its PTY recording at {}",
+        node_cast.display()
+    );
+
+    let op = Operator::attach(&root_dir, &repo, &state, &agent);
+    assert!(
+        until(|| op.screen().contains(NATURAL_READY)),
+        "the shim's READY marker never crossed the real pane and attach. Operator screen:\n{}",
+        op.screen()
+    );
+    assert!(
+        !op.seen().contains("read-only"),
+        "the real attach did not receive the pane's write lease:\n{}",
+        tail(&op.seen())
+    );
+
+    let shim_pid: i32 = std::fs::read_to_string(&shim.pid)
+        .expect("READY follows the shim pid record")
+        .trim()
+        .parse()
+        .expect("the shim recorded its numeric pid");
+    assert!(shim_pid > 1, "the shim recorded an invalid pid: {shim_pid}");
+    assert_eq!(
+        liveness(shim_pid),
+        Liveness::Alive,
+        "the process that printed READY must still be blocked on PTY input"
+    );
+    assert!(
+        until(|| {
+            let live = survivors(&needle);
+            live.iter()
+                .any(|(_, line)| line.contains("marion-pane-watchdog"))
+                && live
+                    .iter()
+                    .any(|(_, line)| line.contains("marion-pane-sleep"))
+        }),
+        "both failure-path helpers must carry the scratch needle so Leftovers can kill and poll \
+         them after a panic: {:?}",
+        survivors(&needle)
+    );
+    let argv_text = std::fs::read_to_string(&shim.argv).expect("the shim argv record");
+    let argv: Vec<&str> = argv_text.lines().collect();
+    let cwd = argv
+        .iter()
+        .position(|arg| *arg == "-C")
+        .expect("the production pane argv carries codex's working-root flag");
+    assert_eq!(
+        argv.get(cwd + 1).copied(),
+        Some(repo.to_string_lossy().as_ref()),
+        "codex's production pane argv must name the fixture repository: {argv:?}"
+    );
+    assert!(
+        argv.contains(&NATURAL_PROMPT),
+        "the user prompt did not reach codex's real pane argv: {argv:?}"
+    );
+    assert!(
+        !argv.contains(&"exec") && !argv.contains(&"--json"),
+        "a pane must launch the interactive shape, not headless codex: {argv:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shim.codex_home).expect("the CODEX_HOME record"),
+        format!("{}\n", agent_dir.config_dir().display()),
+        "the shim must inherit the isolated config directory production generated for this node"
+    );
+
+    op.type_in(b"exit\r");
+    // Opaque pane-v1 input deliberately carries byte-count evidence in `pty.stream`, not the
+    // compatibility cast's UTF-8 `i` record. The far end is the stronger oracle here: only the
+    // child reading one exact canonical line can create this file.
+    assert!(
+        until(|| std::fs::read_to_string(&shim.input).is_ok_and(|line| line == "exit\n")),
+        "the real attach never delivered one exact `exit` line to the shim's PTY stdin"
+    );
+    assert!(
+        until(|| op.seen().contains(NATURAL_DONE)),
+        "the shim's DONE marker was lost before terminal EOF reached attach. Operator bytes:\n{}",
+        tail(&op.seen())
+    );
+    assert!(
+        until(|| matches!(
+            cast_records(&node_cast).last(),
+            Some((code, status)) if code == "x" && status == "0"
+        )),
+        "the node cast never sealed with final x=0: {:?}",
+        cast_records(&node_cast).last()
+    );
+
+    let mut attach_status = None;
+    assert!(
+        until(|| {
+            attach_status = op.exit_status();
+            attach_status.is_some()
+        }),
+        "the real attach did not exit after the pane published terminal End"
+    );
+    assert!(
+        attach_status.expect("just reaped attach").success(),
+        "the real attach observed End but returned failure"
+    );
+
+    let mut exited = None;
+    assert!(
+        until(|| {
+            exited = client
+                .tree()
+                .into_iter()
+                .find(|node| node.agent_id == agent && node.state.is_exited());
+            exited.is_some()
+        }),
+        "the naturally ended pane never became terminal in the supervisor tree"
+    );
+    let exited = exited.expect("just observed the terminal pane");
+    assert_eq!(
+        exited.state,
+        NodeState::Exited(ExitStatus::Ok),
+        "a shim that returned zero must journal Exited(Ok)"
+    );
+    assert_eq!(
+        exited.reap_state,
+        ReapState::Live,
+        "natural process completion is not the separate idle-node ReapConfirmed transition"
+    );
+    assert!(
+        server
+            .requests()
+            .expect("the provider request log is readable")
+            .is_empty(),
+        "the PATH-local shim must not reach external auth or the canned model boundary"
+    );
+    assert!(
+        until(|| !alive(shim_pid)),
+        "the exited shim remained waitable after the tree recorded its exit: {:?}",
+        liveness(shim_pid)
+    );
+    assert_eq!(
+        liveness(shim_pid),
+        Liveness::Gone,
+        "the production PTY owner must reap the naturally exited shim"
+    );
+
+    // No second `session/quit`: the only voluntary departure was the original user-facing run's
+    // own SupervisorSession guard. The observer and the already-exited attach simply disappear.
+    drop(client);
+    drop(op);
+    drop(server);
+    assert!(
+        until(|| {
+            !alive(supervisor.pid)
+                && !paths.socket().exists()
+                && !paths.identity().exists()
+                && survivors(&needle).is_empty()
+        }),
+        "the original run's DetachAll/grace waiver did not finish natural cleanup: pid={:?}, \
+         socket={}, identity={}, survivors={:?}",
+        liveness(supervisor.pid),
+        paths.socket().exists(),
+        paths.identity().exists(),
+        survivors(&needle)
+    );
+    assert_eq!(
+        liveness(supervisor.pid),
+        Liveness::Gone,
+        "the empty supervisor must exit after its last observing client drops"
+    );
+    assert!(!paths.socket().exists(), "a clean exit removes the socket");
+    assert!(
+        !paths.identity().exists(),
+        "a clean exit removes the published identity"
+    );
+    let leaked = survivors(&needle);
+    assert!(
+        leaked.is_empty(),
+        "natural cleanup left scratch-path processes for the fallback guard: {leaked:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
 // C1
 // ---------------------------------------------------------------------------------------------
 
@@ -508,6 +914,7 @@ fn a_real_claude_runs_in_a_pane_a_client_attaches_types_resizes_and_detaches_wit
         &repo,
         &state,
         &server.base_url(),
+        None,
     );
     let paths = paths_for(&state, &repo);
 
@@ -926,6 +1333,7 @@ fn a_real_codex_tui_keeps_its_scrollback_across_a_resize_in_a_marion_pane() {
         &repo,
         &state,
         &server.base_url(),
+        None,
     );
     let paths = paths_for(&state, &repo);
     assert!(

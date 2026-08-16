@@ -1089,6 +1089,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Runnable pane acceptance-command correction in this commit moves no milestone marker.** The E2E now asserts that neither checked system directory contains `codex` and gives only the run command the complete `PATH=<shim>:/usr/bin:/bin`, never mutating process-global PATH. The portable terminal demo builds and runs the actual Cargo autobin `canned`, roots its scratch directory under `${TMPDIR:-/tmp}`, and makes both provider kill and wait total under `set -e`. Production behavior is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
+    **User-facing pane natural-exit proof in this commit moves no milestone marker.** A PATH-local mortal Codex shim now drives the shipped `marion run codex --pane` and real `marion attach` process boundary through READY, exact PTY input, DONE, clean EOF/End, final cast `x=0`, registry `Exited(Ok)` with `reap_state == Live`, child reaping, and supervisor/socket/identity disappearance without a second quit. Production code is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
