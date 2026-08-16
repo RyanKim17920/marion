@@ -51,7 +51,12 @@ below demonstrates a concrete defect in that path.
 
 The next behavioral microcommit changes only
 `crates/marion-supervisor/tests/pane_attach.rs` and `MILESTONES.md` when the unchanged production
-path is already green. Add one deterministic test named
+path is already green. Before spawning any child in that test, assert that neither
+`/usr/bin/codex` nor `/bin/codex` exists. Give the real run command exactly the complete,
+command-local `PATH=<shim>:/usr/bin:/bin` so the detached supervisor inherits it; never mutate the
+test process's global PATH.
+
+Add one deterministic test named
 `a_user_can_run_codex_in_a_pane_attach_and_reach_natural_exit`: put a PATH-local executable
 `codex` shim ahead of system paths, answer `--version`, print a unique READY marker, wait for the
 attached operator to type `exit\n`, print a unique DONE marker, and exit zero. A redirected
@@ -83,22 +88,22 @@ git diff --check
 git diff --cached --check
 ```
 
-After those gates, run a real terminal acceptance with the built `marion-canned`, `marion`, and
+After those gates, run a real terminal acceptance with the built `canned` provider, `marion`, and
 installed pinned `codex`. Bind the canned provider to an ephemeral port, wait for its readiness
 line, parse that exact base URL, and run Codex only inside a fresh scratch Git repository:
 
 ```bash
-cargo build -p marion-provider --locked --bin marion-canned
+cargo build -p marion-provider --locked --bin canned
 cargo build -p marion-supervisor --locked --bin marion --bin marion-supervisor
 (
 set -eu
-MARION_PANE_DEMO_DIR="$(mktemp -d /private/tmp/marion-pane-demo.XXXXXX)"
+MARION_PANE_DEMO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/marion-pane-demo.XXXXXX")"
 mkdir "$MARION_PANE_DEMO_DIR/repo"
 git -C "$MARION_PANE_DEMO_DIR/repo" init -q
 git -C "$MARION_PANE_DEMO_DIR/repo" -c user.name='Marion Demo' -c user.email='demo@invalid' commit --allow-empty -qm base
-MARION_CANNED_PORT=0 MARION_CANNED_REQLOG="$MARION_PANE_DEMO_DIR/requests.jsonl" target/debug/marion-canned >"$MARION_PANE_DEMO_DIR/provider.log" 2>&1 &
+MARION_CANNED_PORT=0 MARION_CANNED_REQLOG="$MARION_PANE_DEMO_DIR/requests.jsonl" target/debug/canned >"$MARION_PANE_DEMO_DIR/provider.log" 2>&1 &
 MARION_PANE_CANNED_PID=$!
-trap 'kill "$MARION_PANE_CANNED_PID" 2>/dev/null; wait "$MARION_PANE_CANNED_PID" 2>/dev/null' EXIT
+trap 'kill "$MARION_PANE_CANNED_PID" 2>/dev/null || :; wait "$MARION_PANE_CANNED_PID" 2>/dev/null || :' EXIT
 MARION_PANE_READY_TRIES=0
 MARION_PANE_BASE_URL=
 while [ "$MARION_PANE_READY_TRIES" -lt 100 ] && [ -z "$MARION_PANE_BASE_URL" ]; do
