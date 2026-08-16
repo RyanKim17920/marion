@@ -1083,6 +1083,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Runnable pane vertical-slice priority correction in this commit moves no milestone marker.** The approved roadmap now freezes the completed F4a-F4f private-fixture foundation and supersedes F4g/F4h's proof-heavy cleanup sequence with the existing production `OwnedFd`/`PtyChild`/`PtyHost` shutdown funnel; the next behavioral slice is one deterministic user-facing run/attach natural-exit E2E, focused EOF and scoped quality gates, and a real canned terminal demo, with source changes only for a demonstrated production gap. Exhaustive fixture cleanup fault injection is deferred, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
+    **Runnable pane lifecycle-state correction in this commit moves no milestone marker.** The natural-exit E2E now requires registry `state == Exited(Ok)` with `reap_state == Live`, because only the separate idle-node `ReapConfirmed` transition produces `ReapedIdle`; it issues no second test-side quit, and successful attach End, a gone shim PID, no scratch-path survivors, and eventual supervisor/socket/identity removal prove the original run's operating-system cleanup independently. The canned demo now parses an ephemeral provider endpoint, runs only in a scratch Git repository, and requires its unique prompt in the request log. Production behavior is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

@@ -53,9 +53,15 @@ attached operator to type `exit\n`, print a unique DONE marker, and exit zero. A
 background timer must terminate the shim on a failed test without retaining the PTY slave. Drive
 the real `marion run codex --pane` and real `marion attach <id>` binaries; assert the run returned
 success and named the attach command, both markers crossed the real PTY, attach returned success
-on pane End, the node reached `Exited(Ok)` and `ReapedIdle`, and the shim, supervisor process,
-socket, and identity were gone before the cleanup guard ran. A unique repository and state root
-must ensure the detached supervisor inherits the shim PATH.
+on pane End, and the registry reported `state == Exited(Ok)` with `reap_state == Live`. Natural
+completion writes `Exited`, not the separate idle-node `ReapConfirmed`. Prove operating-system
+reaping independently. Never call `Client::quit` or send a second `session/quit`: the real
+`marion run --pane` already issued the user-facing DetachAll that waived idle grace, and another
+quit would mask a regression in that path. After observing the terminal registry state, drop the
+observer `Client` and exited `Operator`; then require the captured shim PID, every scratch-path
+process survivor, the supervisor process, socket, and identity gone before `Leftovers::drop` can
+sweep them. A unique repository and state root must ensure the detached supervisor inherits the
+shim PATH.
 
 Run the new test first against unchanged production. If it passes, this is an evidence-only test
 slice and no source file changes. If it fails, preserve that exact E2E and make one later minimal
@@ -73,25 +79,38 @@ git diff --cached --check
 ```
 
 After those gates, run a real terminal acceptance with the built `marion-canned`, `marion`, and
-installed pinned `codex`: start `marion-canned` on port 8099 with a scratch request log, run
-`marion run codex --pane --canned --prompt "Print PANE-DEMO-READY, then wait."` with scratch state,
-attach to the printed ID, observe the marker, and enter Codex's `/quit`:
+installed pinned `codex`. Bind the canned provider to an ephemeral port, wait for its readiness
+line, parse that exact base URL, and run Codex only inside a fresh scratch Git repository:
 
 ```bash
 cargo build -p marion-provider --locked --bin marion-canned
 cargo build -p marion-supervisor --locked --bin marion
 MARION_PANE_DEMO_DIR="$(mktemp -d /private/tmp/marion-pane-demo.XXXXXX)"
-MARION_CANNED_PORT=8099 MARION_CANNED_REQLOG="$MARION_PANE_DEMO_DIR/requests.jsonl" target/debug/marion-canned >"$MARION_PANE_DEMO_DIR/provider.log" 2>&1 &
+mkdir "$MARION_PANE_DEMO_DIR/repo"
+git -C "$MARION_PANE_DEMO_DIR/repo" init -q
+git -C "$MARION_PANE_DEMO_DIR/repo" -c user.name='Marion Demo' -c user.email='demo@invalid' commit --allow-empty -qm base
+MARION_CANNED_PORT=0 MARION_CANNED_REQLOG="$MARION_PANE_DEMO_DIR/requests.jsonl" target/debug/marion-canned >"$MARION_PANE_DEMO_DIR/provider.log" 2>&1 &
 MARION_PANE_CANNED_PID=$!
 trap 'kill "$MARION_PANE_CANNED_PID" 2>/dev/null; wait "$MARION_PANE_CANNED_PID" 2>/dev/null' EXIT
-target/debug/marion run codex --pane --canned --prompt "Print PANE-DEMO-READY, then wait." --repo "$PWD" --state-dir "$MARION_PANE_DEMO_DIR/state" --timeout 60 2>"$MARION_PANE_DEMO_DIR/run.log"
+MARION_PANE_READY_TRIES=0
+MARION_PANE_BASE_URL=
+while [ "$MARION_PANE_READY_TRIES" -lt 100 ] && [ -z "$MARION_PANE_BASE_URL" ]; do
+  MARION_PANE_BASE_URL="$(sed -n 's/.*(base_url \(http[^)]*\)) reqlog .*/\1/p' "$MARION_PANE_DEMO_DIR/provider.log")"
+  [ -n "$MARION_PANE_BASE_URL" ] && break
+  kill -0 "$MARION_PANE_CANNED_PID" || { sed -n '1,120p' "$MARION_PANE_DEMO_DIR/provider.log"; exit 1; }
+  MARION_PANE_READY_TRIES=$((MARION_PANE_READY_TRIES + 1))
+  sleep 0.05
+done
+test -n "$MARION_PANE_BASE_URL"
+target/debug/marion run codex --pane --canned --base-url "$MARION_PANE_BASE_URL" --prompt "Print PANE-DEMO-READY, then wait." --repo "$MARION_PANE_DEMO_DIR/repo" --state-dir "$MARION_PANE_DEMO_DIR/state" --timeout 60 2>"$MARION_PANE_DEMO_DIR/run.log"
 MARION_PANE_AGENT_ID="$(sed -n 's/.*`marion attach \([^`]*\)`.*/\1/p' "$MARION_PANE_DEMO_DIR/run.log")"
-target/debug/marion attach "$MARION_PANE_AGENT_ID" --repo "$PWD" --state-dir "$MARION_PANE_DEMO_DIR/state"
-test -s "$MARION_PANE_DEMO_DIR/requests.jsonl"
+target/debug/marion attach "$MARION_PANE_AGENT_ID" --repo "$MARION_PANE_DEMO_DIR/repo" --state-dir "$MARION_PANE_DEMO_DIR/state"
+grep -F 'PANE-DEMO-READY' "$MARION_PANE_DEMO_DIR/requests.jsonl"
 ```
 
-Require attach to restore the terminal and exit zero before the node timeout, then let the trap
-reap the canned provider. This is the real canned terminal demo, not a substitute for the
+After the marker appears, enter Codex's `/quit`. Require attach to restore the terminal and exit
+zero before the node timeout, and require the unique marker in the canned request log; then let
+the trap reap the provider. This is the real canned terminal demo, not a substitute for the
 deterministic shim E2E.
 
 This docs-only authority correction modifies only this plan and `MILESTONES.md` and uses commit
