@@ -520,6 +520,8 @@ struct MortalCodex {
     argv: PathBuf,
     codex_home: PathBuf,
     input: PathBuf,
+    watchdog_pid: PathBuf,
+    timer_pid: PathBuf,
 }
 
 /// A deterministic TUI-shaped external boundary, not a replacement for the production path.
@@ -540,6 +542,8 @@ fn mortal_codex(root: &Path) -> MortalCodex {
     let argv = root.join("shim.argv");
     let codex_home = root.join("shim.codex-home");
     let input = root.join("shim.input");
+    let watchdog_pid = root.join("shim.watchdog.pid");
+    let timer_pid = root.join("shim.timer.pid");
     let bin = shim_dir.join("codex");
     let sleep_bin = shim_dir.join("marion-pane-sleep");
     std::os::unix::fs::symlink("/bin/sleep", &sleep_bin)
@@ -566,6 +570,7 @@ shim_pid=$$
   trap "cleanup_watchdog; exit 0" HUP INT TERM
   {sleep_bin} {watchdog_secs} &
   timer=$!
+  printf "%s\n" "$timer" > {timer_pid}
   wait "$timer"
   current=$(ps -o ppid= -p "$$")
   if [ "$current" -eq "$parent" ] 2>/dev/null; then
@@ -573,12 +578,20 @@ shim_pid=$$
   fi
 ' marion-pane-watchdog "$shim_pid" </dev/null >/dev/null 2>&1 &
 watchdog=$!
+printf '%s\n' "$watchdog" > {watchdog_pid}
 cleanup() {{
   kill "$watchdog" 2>/dev/null || :
   wait "$watchdog" 2>/dev/null || :
 }}
 trap cleanup EXIT
 trap 'exit 124' HUP INT TERM
+
+while [ ! -s {timer_pid} ]; do
+  if ! kill -0 "$watchdog" 2>/dev/null; then
+    wait "$watchdog" 2>/dev/null || :
+    exit 127
+  fi
+done
 
 printf '%s\n' '{ready}'
 line=
@@ -596,6 +609,8 @@ exit 0
         argv = shell_quote(&argv),
         codex_home = shell_quote(&codex_home),
         input = shell_quote(&input),
+        watchdog_pid = shell_quote(&watchdog_pid),
+        timer_pid = shell_quote(&timer_pid),
         sleep_bin = shell_quote(&sleep_bin),
         watchdog_secs = SHIM_WATCHDOG_SECS,
         ready = NATURAL_READY,
@@ -612,7 +627,19 @@ exit 0
         argv,
         codex_home,
         input,
+        watchdog_pid,
+        timer_pid,
     }
+}
+
+fn recorded_pid(path: &Path, owner: &str) -> i32 {
+    let pid = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("READY must follow the {owner} pid record: {error}"))
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| panic!("the {owner} recorded a non-numeric pid: {error}"));
+    assert!(pid > 1, "the {owner} recorded an invalid pid: {pid}");
+    pid
 }
 
 /// **A shipped-command/process-boundary proof of clean pane EOF and teardown.**
@@ -700,29 +727,28 @@ fn a_user_can_run_codex_in_a_pane_attach_and_reach_natural_exit() {
         tail(&op.seen())
     );
 
-    let shim_pid: i32 = std::fs::read_to_string(&shim.pid)
-        .expect("READY follows the shim pid record")
-        .trim()
-        .parse()
-        .expect("the shim recorded its numeric pid");
-    assert!(shim_pid > 1, "the shim recorded an invalid pid: {shim_pid}");
+    let shim_pid = recorded_pid(&shim.pid, "shim");
+    let watchdog_pid = recorded_pid(&shim.watchdog_pid, "watchdog");
+    let timer_pid = recorded_pid(&shim.timer_pid, "timer");
+    assert_ne!(
+        watchdog_pid, timer_pid,
+        "the watchdog and timer must be distinct processes"
+    );
     assert_eq!(
         liveness(shim_pid),
         Liveness::Alive,
         "the process that printed READY must still be blocked on PTY input"
     );
+    let live = survivors(&needle);
     assert!(
-        until(|| {
-            let live = survivors(&needle);
-            live.iter()
-                .any(|(_, line)| line.contains("marion-pane-watchdog"))
-                && live
-                    .iter()
-                    .any(|(_, line)| line.contains("marion-pane-sleep"))
-        }),
-        "both failure-path helpers must carry the scratch needle so Leftovers can kill and poll \
-         them after a panic: {:?}",
-        survivors(&needle)
+        live.iter()
+            .any(|(pid, line)| *pid == watchdog_pid && line.contains("marion-pane-watchdog")),
+        "the exact watchdog pid must carry its marker and scratch needle: {live:?}"
+    );
+    assert!(
+        live.iter()
+            .any(|(pid, line)| *pid == timer_pid && line.contains("marion-pane-sleep")),
+        "the distinct timer pid must carry its marker and scratch needle: {live:?}"
     );
     let argv_text = std::fs::read_to_string(&shim.argv).expect("the shim argv record");
     let argv: Vec<&str> = argv_text.lines().collect();
