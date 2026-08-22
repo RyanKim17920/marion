@@ -687,6 +687,12 @@ fn the_packaged_provider_drives_a_complete_shipped_codex_hop() {
             .count(),
         1
     );
+    assert!(
+        git(&evidence.repo, &["branch", "--list", "marion/*"])
+            .trim()
+            .is_empty(),
+        "successful child cleanup left a marion task branch"
+    );
 
     let tree = &evidence.replay;
     assert_eq!(tree.nodes().len(), 2);
@@ -985,6 +991,12 @@ fn the_packaged_provider_drives_recursive_delegation_through_three_real_harnesse
             .filter(|line| line.starts_with("worktree "))
             .count(),
         1
+    );
+    assert!(
+        git(&evidence.repo, &["branch", "--list", "marion/*"])
+            .trim()
+            .is_empty(),
+        "successful recursive cleanup left a marion task branch"
     );
 }
 

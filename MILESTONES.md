@@ -1237,6 +1237,16 @@ acceptance evidence, so every marker remains unchanged.
     OpenCode child and Gemini grandchild. This is one finite runnable scenario, not a general
     recursive-delegation or milestone-completion claim, so every marker remains unchanged.
 
+    **Successful worktree branch cleanup in this commit moves no milestone marker.** After a child
+    contract is durable, a worktree-isolated run now removes its linked worktree and atomically
+    deletes `refs/heads/marion/<task>` only if that ref still equals the base oid recorded when the
+    worktree was created. The public two-node and recursive three-harness smokes both require the
+    fixture repository to retain no `marion/*` refs; a focused real-child regression proves the
+    same task id can be reused, while a task branch advanced by a real commit is preserved.
+    `shared-cwd` performs no worktree cleanup. Crash and pre-success error-path reclamation, durable
+    reap intent/confirmation, and cross-process repository mutation races remain open; this narrow
+    successful-path repair claims none of them.
+
     **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
     immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is
     validated once at the supervisor ingress, and is written additively into each root or child
@@ -1887,8 +1897,9 @@ a `result_commits_omitted` count mirroring `changed_paths_omitted`, and **cleare
 (`crates/marion-core/src/cap.rs:163-165, 209-221`); either alone converges, so 5(d) is the graceful
 path and 6 is the guarantee. **A retraction belongs here:** an earlier claim that a child's work had
 no durable route was overstated. The work was never lost — `changed_paths` has a committed term,
-`diff` is against `<base_commit>`, and `workspace.branch` survives the reap still holding the
-commits. What was lost is the **immutable handle**, since a branch is a mutable ref and an oid is
+`diff` is against `<base_commit>`, and an advanced `workspace.branch` survives successful cleanup
+still holding the commits because cleanup compare-and-deletes only a ref equal to the recorded
+base. What was lost is the **immutable handle**, since a branch is a mutable ref and an oid is
 not. **And it is not yet exercised end to end:** no run produces a non-empty `result_commits` today.
 Every canned fixture that drives a real hop sends `[]` (`cross_product.rs:371`,
 `journal_wiring.rs:187`, `child_stream.rs:78`); the non-empty cases live only in unit tests of the
@@ -1913,10 +1924,11 @@ parameters **declared in the tool schema and silently dropped** — `background`
 `verification` — now refused by name (`77557e3`, design §11 item 23). The last is the same
 silent-failure family §12 catalogues in other people's tools, found in marion's own.
 
-**Also pinned, so it cannot regress quietly:** worktree reap is unwired and leaves branch residue,
-and a task id is single-use for the life of the repo (`1ff90d9`); auth declaration and the
-`--base-url` no-op are asserted per adapter (`c3e73ca`); the contract provably reaches the **root**
-on all four wires (`5fcfe75`).
+**Also pinned, so it cannot regress quietly:** worktree reap remains unjournalled, but successful
+cleanup now removes a task ref only while it equals its recorded base and makes that task id
+reusable; an advanced ref remains (`1ff90d9` plus the successful-path lifecycle regression). Crash
+and error-path recovery remain open. Auth declaration and the `--base-url` no-op are asserted per
+adapter (`c3e73ca`); the contract provably reaches the **root** on all four wires (`5fcfe75`).
 
 **`--base-url` is no longer a pinned no-op — it is refused (`b4283b4`).** `c3e73ca` pinned the drop
 so it could not regress quietly; `b4283b4` removed the drop instead. `resolve_base_url`

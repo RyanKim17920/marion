@@ -1,10 +1,9 @@
 //! **What a finished child leaves behind in the operator's repository.**
 //!
-//! Every assertion here is a *measurement of what marion does today*, and several of them pin
-//! behaviour that is wrong. Those are labelled `CURRENT BEHAVIOUR, NOT DESIRED` at the assertion,
-//! with the message stating what the right answer would look like — so a fix has a starting point,
-//! and so this file fails loudly when one lands rather than encoding the defect as correct and
-//! quietly outliving it.
+//! Every assertion here is a measurement of what marion does today. The remaining wrong behaviour
+//! is labelled `CURRENT BEHAVIOUR, NOT DESIRED` at the assertion, with the message stating what the
+//! right answer would look like — so a fix has a starting point rather than quietly encoding the
+//! defect as correct.
 //!
 //! Three things are measured, all against a real `codex` child driven by the in-process
 //! [`CannedServer`]:
@@ -13,9 +12,9 @@
 //!    record. `RecordKind::ReapIntent`/`ReapConfirmed` are defined in `marion-core` and applied by
 //!    `registry::apply`; the supervisor constructs neither, so §7.2's restart resolution has
 //!    nothing to resolve.
-//! 2. **The branch outlives the worktree.** `marion/<task_id>` is left pointing at `base_commit`,
-//!    holding none of the child's work, in the user's own repo, once per spawn — and it makes a
-//!    task id single-use, since `git worktree add -b` cannot recreate it.
+//! 2. **Successful cleanup owns only an unchanged task branch.** A `marion/<task_id>` ref still at
+//!    the recorded `base_commit` is removed after its worktree, so the id is reusable; a ref the
+//!    child advanced with a real commit is preserved by atomic compare-and-delete.
 //! 3. **The child's work survives only as the persisted contract's `diff`** — git holds none of it,
 //!    for a created file or a modified one. This is the one item that has already been fixed: it
 //!    originally recorded a *created* file's content being destroyed, because `spawn::diff_text`
@@ -86,6 +85,17 @@ struct Fixture {
 }
 
 fn fixture(root: &Path, patch: &str) -> Fixture {
+    fixture_with_script(
+        root,
+        Script {
+            child_narrative: NARRATIVE.into(),
+            child_patch: patch.to_string(),
+            ..Script::default()
+        },
+    )
+}
+
+fn fixture_with_script(root: &Path, script: Script) -> Fixture {
     let repo = fixture_repo(root);
     let state = root.join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -93,11 +103,7 @@ fn fixture(root: &Path, patch: &str) -> Fixture {
     let server = CannedServer::start(Config {
         addr: ([127, 0, 0, 1], 0).into(),
         reqlog: root.join("provider-requests.jsonl"),
-        script: Script {
-            child_narrative: NARRATIVE.into(),
-            child_patch: patch.to_string(),
-            ..Script::default()
-        },
+        script,
     })
     .expect("the canned provider binds");
 
@@ -336,70 +342,76 @@ fn the_reap_reaches_the_journal_as_no_record_at_all() {
 // 2. What is left in the operator's repository.
 // ---------------------------------------------------------------------------------------------
 
-/// **CURRENT BEHAVIOUR, NOT DESIRED.** The branch is created by `spawn::make_worktree` (`git
-/// worktree add -b marion/<task_id>`) and deleted by nothing, so one accrues per spawn — pointing
-/// at `base_commit`, holding none of the child's work, in the user's own repo.
+/// A branch that still points at the exact base recorded when marion created it carries no work and
+/// is safe to remove after its worktree has been removed.
 #[test]
-fn the_reap_leaves_an_empty_branch_behind_at_the_base_commit() {
+fn the_reap_deletes_a_task_branch_still_at_its_recorded_base() {
     require_codex();
     let _root = scratch("reap-branch");
     let fx = fixture(&_root, CREATE);
     let contract = spawn_one(&fx, "reap-branch").expect("the child runs");
     let (_, branch) = workspace_of(&contract);
-    let comp = contract
-        .completion
-        .as_ref()
-        .expect("a finished run completes");
-
-    let head = git_try(&fx.repo, &["rev-parse", &branch])
-        .unwrap_or_else(|e| panic!("the branch is expected to survive the reap, and did not: {e}"));
-    assert_eq!(
-        head.trim(),
-        contract
-            .base_commit
-            .clone()
-            .expect("a worktree child always has a base commit")
-            .0,
-        "CURRENT BEHAVIOUR, NOT DESIRED: `{branch}` survives the reap pointing at the base commit \
-         — it advanced nowhere, because the child committed nothing and marion commits nothing on \
-         its behalf"
-    );
-    assert_eq!(
-        git(&fx.repo, &["ls-tree", "-r", "--name-only", &branch])
-            .lines()
-            .collect::<Vec<_>>(),
-        vec!["src/keep.txt"],
-        "and its tree is the base tree: the branch is not a record of the work, it is residue. The \
-         contract meanwhile attests {:?}",
-        comp.changed_paths
+    assert!(
+        git_try(&fx.repo, &["rev-parse", "--verify", &branch]).is_err(),
+        "`{branch}` still points at the recorded base after its worktree was removed, so it is \
+         successful-run residue rather than a record of child work"
     );
 }
 
-/// The residue is not inert: a second spawn under the same `task_id` collides with the first one's
-/// leftover branch. Pinned so a fix is told which behaviour it changed.
+/// Successful cleanup makes a task id reusable: the second spawn may create the same task branch,
+/// complete, and remove it again.
 #[test]
-fn a_second_spawn_of_the_same_task_id_is_refused_by_the_first_ones_leftover_branch() {
+fn a_second_spawn_can_reuse_a_task_id_after_successful_cleanup() {
     require_codex();
     let _root = scratch("reap-twice");
     let fx = fixture(&_root, CREATE);
     spawn_one(&fx, "reap-twice").expect("the first child runs");
-    let branches = git(&fx.repo, &["branch", "--list", "marion/*"]);
+    spawn_one(&fx, "reap-twice")
+        .expect("the first successful run removes its base-tip branch, so the task id is reusable");
     assert!(
-        branches.contains("marion/reap-twice"),
-        "the first spawn's branch is still there when the second starts: {branches:?}"
+        git_try(&fx.repo, &["rev-parse", "--verify", "marion/reap-twice"]).is_err(),
+        "the second successful run removes its own base-tip branch too"
     );
+}
 
-    let second = spawn_one(&fx, "reap-twice");
-    let e = second.expect_err(
-        "CURRENT BEHAVIOUR, NOT DESIRED: `git worktree add -b marion/reap-twice` cannot create a \
-         branch that already exists, so the first run's residue must refuse the second — if this \
-         now succeeds, the branch is being cleaned up or reused and that is the fix landing",
+/// Cleanup must not turn its successful-run hygiene into ownership of a branch the child advanced.
+/// The canned child creates a real commit in its linked worktree before reporting; compare-and-
+/// delete must then fail safely and leave that commit reachable by the task branch.
+#[test]
+fn the_reap_preserves_a_task_branch_advanced_with_a_real_commit() {
+    require_codex();
+    let _root = scratch("reap-advanced-branch");
+    let fx = fixture_with_script(
+        &_root,
+        Script {
+            child_narrative: NARRATIVE.into(),
+            child_exec_js: Some(
+                "const commit = await tools.exec_command({cmd: \"git -c user.name=Marion \
+                 -c user.email=marion@example.invalid commit --allow-empty \
+                 -m marion-advanced-branch\", login: false});\ntext(JSON.stringify(commit));"
+                    .into(),
+            ),
+            ..Script::default()
+        },
     );
-    assert!(
-        e.contains("a branch named 'marion/reap-twice' already exists"),
-        "and it is the branch collision that refused it, not some other failure of the second run \
-         — the message is git's own, surfaced verbatim through `SpawnError`, and it is the only \
-         thing making this diagnosable from a parent's tool result: {e}"
+    let contract = spawn_one(&fx, "reap-advanced-branch").expect("the child runs and commits");
+    let (_, branch) = workspace_of(&contract);
+    let base = contract
+        .base_commit
+        .expect("a worktree child always records its creation base")
+        .0;
+    let tip = git_try(&fx.repo, &["rev-parse", "--verify", &branch])
+        .unwrap_or_else(|e| panic!("cleanup must preserve the child-advanced `{branch}`: {e}"));
+
+    assert_ne!(
+        tip.trim(),
+        base,
+        "the preserved branch must really have advanced beyond its recorded base"
+    );
+    assert_eq!(
+        git(&fx.repo, &["show", "-s", "--format=%s", tip.trim()]),
+        "marion-advanced-branch\n",
+        "the reachable tip is the real commit created by the child"
     );
 }
 
@@ -413,10 +425,9 @@ fn a_second_spawn_of_the_same_task_id_is_refused_by_the_first_ones_leftover_bran
 /// intent-to-add pass (`git diff <base> HEAD` is empty with nothing committed, and `git diff HEAD`
 /// cannot see an untracked file). The reap then took the only copy.
 ///
-/// Everything about the *reap* is unchanged and still asserted below — the worktree is gone, the
-/// branch holds the base tree, nothing is stashed, the reflog holds one line. What changed is the
-/// last line: the persisted contract now carries the bytes, so §6.7's audit record is
-/// self-sufficient and the work is recoverable from it as a patch.
+/// The worktree and its unchanged task branch are both gone and nothing is stashed. The persisted
+/// contract carries the bytes, so §6.7's audit record is self-sufficient and the work is
+/// recoverable from it as a patch.
 #[test]
 fn a_created_files_content_survives_the_reap_in_the_persisted_contracts_diff() {
     require_codex();
@@ -424,6 +435,10 @@ fn a_created_files_content_survives_the_reap_in_the_persisted_contracts_diff() {
     let fx = fixture(&_root, CREATE);
     let contract = spawn_one(&fx, "reap-created").expect("the child runs");
     let (wt, branch) = workspace_of(&contract);
+    let base = contract
+        .base_commit
+        .as_ref()
+        .expect("a worktree child always records its creation base");
     let comp = contract
         .completion
         .as_ref()
@@ -445,19 +460,17 @@ fn a_created_files_content_survives_the_reap_in_the_persisted_contracts_diff() {
     // Git holds none of it — unchanged by the diff fix, and the reason the contract has to.
     assert!(!wt.exists(), "the worktree is gone");
     assert!(
-        !git(&fx.repo, &["ls-tree", "-r", "--name-only", &branch]).contains("marion_m1.txt"),
-        "the branch does not hold it"
+        git_try(&fx.repo, &["rev-parse", "--verify", &branch]).is_err(),
+        "the unchanged task branch is gone too"
+    );
+    assert!(
+        !git(&fx.repo, &["ls-tree", "-r", "--name-only", &base.0]).contains("marion_m1.txt"),
+        "and the recorded base does not hold the created file"
     );
     assert_eq!(
         git(&fx.repo, &["stash", "list"]),
         "",
         "nothing was stashed on the way out"
-    );
-    let reflog = git_try(&fx.repo, &["reflog", "show", &branch]).unwrap_or_default();
-    assert!(
-        reflog.lines().count() <= 1,
-        "and the branch's reflog records only its creation, so there is no earlier tip to recover \
-         it from: {reflog}"
     );
 
     // And the contract does.
@@ -611,6 +624,10 @@ fn a_modified_tracked_files_content_survives_only_as_the_persisted_contracts_dif
     let fx = fixture(&_root, MODIFY);
     let contract = spawn_one(&fx, "reap-modified").expect("the child runs");
     let (wt, branch) = workspace_of(&contract);
+    let base = contract
+        .base_commit
+        .as_ref()
+        .expect("a worktree child always records its creation base");
     let comp = contract
         .completion
         .as_ref()
@@ -618,10 +635,14 @@ fn a_modified_tracked_files_content_survives_only_as_the_persisted_contracts_dif
 
     assert_eq!(comp.changed_paths, vec![PathBuf::from("src/keep.txt")]);
     assert!(!wt.exists(), "the worktree is gone here too");
+    assert!(
+        git_try(&fx.repo, &["rev-parse", "--verify", &branch]).is_err(),
+        "its unchanged task branch is gone here too"
+    );
     assert_eq!(
-        git(&fx.repo, &["show", &format!("{branch}:src/keep.txt")]),
+        git(&fx.repo, &["show", &format!("{}:src/keep.txt", base.0)]),
         "keep\n",
-        "and the branch still holds the base version, not the child's"
+        "and the recorded base still holds its original version, not the child's"
     );
 
     let diff = persisted_contract(&fx.state, "reap-modified")

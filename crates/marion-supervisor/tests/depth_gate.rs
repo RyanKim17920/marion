@@ -312,7 +312,8 @@ struct Evidence {
     spawn_result: Result<(), String>,
     contracts: usize,
     agent_dirs: Vec<String>,
-    /// `marion/*` branches left in the fixture repo — one per node that got as far as a worktree.
+    /// `marion/*` branches observed after the terminal node's cleanup — one per live ancestor with
+    /// a worktree, and none for the completed node.
     branches: Vec<String>,
     requests: Vec<Value>,
     leaked: Vec<String>,
@@ -593,6 +594,21 @@ fn drive(node: &Node) -> Evidence {
              on it",
             node.harness
         );
+
+        // `Exited` and contract persistence precede successful-path worktree cleanup. Branches are
+        // observed below, so wait on the cleanup's filesystem fact rather than sampling the race
+        // between that journal record and `git worktree remove`.
+        let completed_worktree = project.agent(&under_test.agent_id).worktree();
+        while std::fs::symlink_metadata(&completed_worktree).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}: the terminal node's worktree was not removed after its contract became \
+                 durable: {}",
+                node.harness,
+                completed_worktree.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     let spawn_result = spawn_result.map(|_| ()).map_err(|e| e.to_string());
 
@@ -762,8 +778,10 @@ fn assert_refused(node: &Node, ev: &Evidence) {
     // The expected numbers are derived from `DEFAULT_MAX_DEPTH` rather than written down, because
     // the chain's length is: a root at 0, children at 1..max_depth-1, and the node under test at
     // max_depth. Only the children get a worktree — a root runs in the operator's own checkout
-    // (§9) — so there is one fewer branch than agent directory.
+    // (§9) — and the completed node's base-tip branch is reaped with its worktree. The only refs
+    // still live at this observation point therefore belong to the chain's non-root children.
     let chain = DEFAULT_MAX_DEPTH as usize;
+    let live_ancestor_branches = chain - 1;
     assert_eq!(
         ev.agent_dirs.len(),
         chain + 1,
@@ -778,10 +796,11 @@ fn assert_refused(node: &Node, ev: &Evidence) {
     );
     assert_eq!(
         ev.branches.len(),
-        chain,
-        "{h}: one `marion/<task>` worktree branch per node marion made a worktree for — every node \
-         but the root — and a further one would mean the gate ran after `make_worktree` rather \
-         than before it: {:?}",
+        live_ancestor_branches,
+        "{h}: after the terminal node's worktree disappears, only the chain's \
+         {live_ancestor_branches} live non-root ancestors retain `marion/<task>` refs. Another \
+         would be either the completed node's base-tip residue or a grandchild made before the \
+         depth gate: {:?}",
         ev.branches
     );
 

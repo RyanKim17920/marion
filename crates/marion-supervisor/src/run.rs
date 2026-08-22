@@ -1238,6 +1238,18 @@ pub fn run_spawn_watched(
     // still compile, still be tested by a single-spawn test, and protect nothing.
     let _cwd_claim = cwd_claim;
     let wt = workspace.path().clone();
+    // Retained separately because `build_contract` below consumes the audit values, while cleanup
+    // must run only after that contract is durable. `SharedCwd` deliberately has no entry: it did
+    // not create a worktree or branch, so cleanup owns neither.
+    let worktree_cleanup = match (&workspace, &base) {
+        (Workspace::Worktree { path, branch }, Some(base)) => {
+            Some((path.clone(), branch.clone(), base.clone()))
+        }
+        (Workspace::Worktree { .. }, None) => {
+            unreachable!("make_worktree always records the commit it branched from")
+        }
+        (Workspace::SharedCwd { .. }, _) => None,
+    };
 
     // §6.1 step 5, through the seam, **dispatched on the agent type's harness**. This was a
     // constant until now, which meant a `claude` agent type wrote a Codex config, exec'd `codex`,
@@ -1803,26 +1815,65 @@ pub fn run_spawn_watched(
     // The intent is resolved: `Spawned` and `Exited` are on the record above, so the abort this
     // guard would otherwise write would contradict them.
     resolution.armed = false;
-    cleanup(&req.repo, &wt);
+    if let Some((wt, branch, base)) = worktree_cleanup {
+        cleanup(&req.repo, &wt, &branch, &base);
+    }
     Ok(returned)
 }
 
-/// The other half of [`crate::spawn::make_worktree`]'s serialization, and it needs the guard for
-/// the same reason: `git worktree remove` takes the repository's own locks, so a sibling thread's
-/// `worktree add` racing it fails with `index.lock: File exists`. The failure lands on the
-/// *sibling's* spawn — a child refused because an unrelated child happened to be finishing — which
-/// is exactly the kind of scheduling-dependent flake the guard exists to make impossible.
-fn cleanup(repo: &Path, wt: &Path) {
+/// A cleanup target is always the exact short branch marion created: one task-id segment below
+/// `marion/`. Keeping this derivation narrow makes it impossible for a future fabricated
+/// [`Workspace`] to turn successful-run hygiene into deletion of an unrelated branch.
+fn task_branch_ref(branch: &str) -> Option<String> {
+    let task = branch.strip_prefix("marion/")?;
+    if task.is_empty() || task.contains('/') || task.contains("..") {
+        return None;
+    }
+    Some(format!("refs/heads/{branch}"))
+}
+
+/// The other half of [`crate::spawn::make_worktree`]'s serialization. The guard covers both git
+/// mutations: a sibling may neither race the worktree removal nor recreate the same task branch in
+/// the gap before its old base-tip ref is removed.
+///
+/// The ref deletion is an atomic compare-and-delete against the exact oid recorded by
+/// `make_worktree`. A child-advanced (or otherwise moved) branch therefore survives. Failure to
+/// remove the worktree also returns before touching its branch; restart/error-path reclamation is
+/// a separate lifecycle problem and is deliberately not invented here.
+fn cleanup(repo: &Path, wt: &Path, branch: &str, base: &Oid) {
+    let Some(task_ref) = task_branch_ref(branch) else {
+        return;
+    };
     let _serialized = crate::spawn::repo_write_guard();
-    let mut command = SysCommand::new("git");
-    command
+    let mut remove = SysCommand::new("git");
+    remove
         .current_dir(repo)
         .args(["worktree", "remove", "--force", &wt.to_string_lossy()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let Ok(removed) = crate::spawn_receive_gate::SPAWN_RECEIVE_GATE
+        .spawn(&mut remove)
+        .and_then(std::process::Child::wait_with_output)
+    else {
+        return;
+    };
+    if !removed.status.success() {
+        return;
+    }
+
+    let mut delete = SysCommand::new("git");
+    delete
+        .current_dir(repo)
+        .args(["update-ref", "-d", &task_ref, &base.0])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Failure is the safe outcome when the ref moved after `make_worktree`: update-ref's old-value
+    // argument leaves it untouched. Cleanup is best-effort today, so there is no wider error path
+    // to report this through without changing the lifecycle contract.
     let _ = crate::spawn_receive_gate::SPAWN_RECEIVE_GATE
-        .spawn(&mut command)
+        .spawn(&mut delete)
         .and_then(std::process::Child::wait_with_output);
 }
 
@@ -3203,6 +3254,21 @@ mod tests {
         let c = Caller::root("root", builtin("claude").unwrap());
         assert_eq!(c.live_children, 0);
         assert_eq!(c.depth, crate::depth::ROOT_DEPTH);
+    }
+
+    #[test]
+    fn cleanup_accepts_only_a_single_task_segment_under_marion() {
+        assert_eq!(
+            task_branch_ref("marion/01a02b21-25df-7f31-8b11-5c4013cff476"),
+            Some("refs/heads/marion/01a02b21-25df-7f31-8b11-5c4013cff476".to_string())
+        );
+        for branch in ["main", "marion/", "marion/task/child", "marion/../main"] {
+            assert_eq!(
+                task_branch_ref(branch),
+                None,
+                "cleanup must not derive a deletable task ref from {branch:?}"
+            );
+        }
     }
 
     #[test]
