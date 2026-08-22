@@ -20,24 +20,26 @@
 use std::net::{SocketAddr, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus as ProcessExitStatus, Stdio};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use marion_core::contract::Isolation;
-use marion_core::contract::{ExitStatus, Glob, Oid, TaskContract, TaskId, Workspace};
+use marion_core::contract::{AgentId, ExitStatus, Glob, Oid, TaskContract, TaskId, Workspace};
 use marion_core::event::{Event, Lifecycle, Payload};
 use marion_core::harness::Harness;
 use marion_core::journal::{RecordKind, SupervisorExited, WriterId, decode};
-use marion_core::node::NodeState;
+use marion_core::node::{NodeState, ReapState};
 use marion_core::paths::ProjectDir;
 use marion_harness::acp::NO_TOOL_AVAILABILITY_SURFACE;
 use marion_provider::script::ROOT_CALL_ID;
-use marion_provider::{CannedServer, Config, EditTurn, RootScript, RootTurn, Script};
+use marion_provider::{CannedServer, Config, EditTurn, RootScript, RootTurn, Script, TurnGate};
 use marion_supervisor::events::EventReader;
 use marion_supervisor::journal::{Journal, read_path};
-use marion_supervisor::run::run_bounded;
-use marion_supervisor::run::{Caller, Env, SpawnRequest, run_spawn};
-use marion_supervisor::socket::{project_root, read_identity, socket_paths};
+use marion_supervisor::pty::{PtyHost, PtyMaster, StdinPlan, WinSize, spawn_pty};
+use marion_supervisor::run::{Caller, CommandOutput, Env, SpawnRequest, run_bounded, run_spawn};
+use marion_supervisor::socket::{SocketPaths, project_root, read_identity, socket_paths};
 use marion_testsupport::{
     Liveness, Scratch, fixture_repo, git, kill_hard, liveness, on_path, persisted_contracts,
     pinned_version, scratch, survivors, sweep,
@@ -56,6 +58,20 @@ const ROOT_MARKER: &str = "MARION-SHIPPED-ACP-ROOT-8f11";
 const SHIPPED_CHILD_PROMPT: &str =
     "Create the ACP marker file under src/ and report back through marion.";
 const SHIPPED_ACCEPTANCE: &str = "the ACP marker file exists under src/";
+const TREE_SIZE: WinSize = WinSize { cols: 96, rows: 12 };
+const TREE_BOUND: Duration = Duration::from_secs(30);
+const ACTIONS: [&str; 10] = [
+    "steer",
+    "interrupt",
+    "fork",
+    "resume",
+    "view",
+    "permissions",
+    "elicitation",
+    "set_model",
+    "token_deltas",
+    "usage",
+];
 
 /// The child creates one file, so `changed_paths` has something git can see that no report can
 /// fabricate — §6.7 sources it from a diff of the child's own worktree.
@@ -539,7 +555,244 @@ fn shipped_script() -> Script {
     }
 }
 
+/// The shipped run stays inside production's bounded process owner while this test inspects it.
+/// The gate is released before joining on both the ordinary path and unwind, so a failed screen
+/// assertion cannot strand CannedServer's connection thread on its condvar.
+struct HeldShippedRun {
+    gate: Arc<TurnGate>,
+    handle: Option<JoinHandle<Result<CommandOutput, marion_supervisor::spawn::SpawnError>>>,
+}
+
+impl HeldShippedRun {
+    fn start(gate: Arc<TurnGate>, mut command: Command) -> Self {
+        let handle = std::thread::spawn(move || run_bounded(&mut command, RUN_BOUND));
+        Self {
+            gate,
+            handle: Some(handle),
+        }
+    }
+
+    fn parked(&self) -> u64 {
+        self.gate.parked()
+    }
+
+    fn finish(&mut self) -> CommandOutput {
+        self.gate.release();
+        self.handle
+            .take()
+            .expect("the shipped run is joined once")
+            .join()
+            .expect("the bounded shipped-run owner does not panic")
+            .expect("the shipped marion command starts")
+    }
+}
+
+impl Drop for HeldShippedRun {
+    fn drop(&mut self) {
+        self.gate.release();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Read-only handles exposed while the real Codex root is synchronously waiting on its real ACP
+/// child. Every process and path remains owned by `drive_shipped_path_while` around this borrow.
+struct LiveShippedPath<'a> {
+    dir: &'a Path,
+    repo: &'a Path,
+    state: &'a Path,
+    project: &'a ProjectDir,
+    paths: &'a SocketPaths,
+    gate: &'a HeldShippedRun,
+}
+
+/// A shipped `marion tree`, with its stdin/stdout attached to a real operator PTY and its output
+/// durably recorded as asciicast. `PtyHost` owns and reaps the process even if an assertion fails.
+struct TreeOperator {
+    host: PtyHost,
+    cast: PathBuf,
+}
+
+impl TreeOperator {
+    fn open(dir: &Path, repo: &Path, state: &Path) -> Self {
+        let cast = dir.join("tree-operator.cast");
+        let master = PtyMaster::open(TREE_SIZE).expect("the tree operator's PTY opens");
+        let host = PtyHost::start(
+            AgentId("tree-operator".into()),
+            master,
+            &cast,
+            TREE_SIZE,
+            "xterm-256color",
+            Instant::now(),
+        )
+        .expect("the tree operator's asciicast starts");
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_marion"));
+        command
+            .args([
+                "tree",
+                "--repo",
+                &repo.to_string_lossy(),
+                "--state-dir",
+                &state.to_string_lossy(),
+            ])
+            .current_dir(dir)
+            .env("TERM", "xterm-256color");
+        let witness = marion_harness::ExecutionSurfaces::opaque()
+            .display_plane()
+            .expect("a full-screen operator client has a display plane");
+        let child = spawn_pty(
+            witness,
+            &mut command,
+            host.master(),
+            StdinPlan::TerminalSlave,
+            None,
+        )
+        .expect("the shipped tree starts on the operator PTY");
+        host.adopt(child);
+        Self { host, cast }
+    }
+
+    fn type_in(&self, bytes: &[u8]) {
+        self.host
+            .master()
+            .write_all(bytes)
+            .expect("the operator types into the tree PTY");
+    }
+
+    fn term(&self) -> marion_term::Term {
+        let mut term = marion_term::Term::with_options(
+            marion_term::Size::new(TREE_SIZE.cols as usize, TREE_SIZE.rows as usize),
+            marion_tui::grid_options(),
+        );
+        for (code, data) in tree_cast_records(&self.cast) {
+            match code.as_str() {
+                "o" => term.advance(data.as_bytes()),
+                "r" => {
+                    if let Some((cols, rows)) = data.split_once('x')
+                        && let (Ok(cols), Ok(rows)) = (cols.parse(), rows.parse())
+                    {
+                        term.resize(marion_term::Size::new(cols, rows));
+                    }
+                }
+                _ => {}
+            }
+        }
+        term
+    }
+
+    fn exit_status(&self) -> Option<ProcessExitStatus> {
+        if !self
+            .host
+            .poll_exited_unreaped()
+            .expect("the tree client can be polled")
+        {
+            return None;
+        }
+        self.host
+            .shutdown()
+            .expect("the exited tree client is reaped")
+    }
+}
+
+fn tree_cast_records(path: &Path) -> Vec<(String, String)> {
+    let Ok(cast) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    cast.lines()
+        .skip(1)
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|record| {
+            let fields = record.as_array()?;
+            Some((
+                fields.get(1)?.as_str()?.to_string(),
+                fields.get(2)?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn buffer_row(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+    let mut row = (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+        .collect::<String>();
+    row.truncate(row.trim_end().len());
+    row
+}
+
+fn buffer_columns(buffer: &ratatui::buffer::Buffer, y: u16, from: u16, to: u16) -> String {
+    let mut text = (from..to)
+        .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+        .collect::<String>();
+    text.truncate(text.trim_end().len());
+    text
+}
+
+fn selected_style(
+    buffer: &ratatui::buffer::Buffer,
+    row: u16,
+    modifier: ratatui::style::Modifier,
+) -> bool {
+    (0..marion_tui::tree::TREE_COLUMN)
+        .all(|x| buffer[(x, row)].style().add_modifier.contains(modifier))
+}
+
+fn assert_action_strip(buffer: &ratatui::buffer::Buffer, offered: &[&str]) {
+    use ratatui::style::{Color, Modifier};
+
+    let y = buffer.area.height - 1;
+    let mut expected_text = ACTIONS
+        .iter()
+        .map(|name| format!(" {name} "))
+        .collect::<String>();
+    expected_text.truncate(expected_text.trim_end().len());
+    assert_eq!(
+        buffer_row(buffer, y),
+        expected_text,
+        "the live action strip must contain all ten labels in §3.3 order"
+    );
+
+    let mut x = 0u16;
+    for action in ACTIONS {
+        let available = offered.contains(&action);
+        for _ in 0..action.len() + 2 {
+            let style = buffer[(x, y)].style();
+            if available {
+                assert_ne!(
+                    style.fg,
+                    Some(Color::DarkGray),
+                    "available `{action}` was greyed"
+                );
+                assert!(
+                    !style.add_modifier.contains(Modifier::CROSSED_OUT),
+                    "available `{action}` was struck"
+                );
+            } else {
+                assert_eq!(
+                    style.fg,
+                    Some(Color::DarkGray),
+                    "unavailable `{action}` was not grey"
+                );
+                assert!(
+                    style.add_modifier.contains(Modifier::CROSSED_OUT),
+                    "unavailable `{action}` was not struck"
+                );
+            }
+            x += 1;
+        }
+    }
+    assert_eq!(
+        x, TREE_SIZE.cols,
+        "the ten action cells fill the 96-column strip"
+    );
+}
+
 fn drive_shipped_path() -> ShippedEvidence {
+    drive_shipped_path_while(|_| {})
+}
+
+fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> ShippedEvidence {
     assert!(on_path("codex"), "this acceptance drives real pinned Codex");
     assert!(
         on_path("opencode"),
@@ -556,11 +809,15 @@ fn drive_shipped_path() -> ShippedEvidence {
     let project = ProjectDir::new(&state, &key);
     let paths = socket_paths(&state, &key, unsafe { getuid() });
 
-    let server = CannedServer::start(Config {
-        addr: ([127, 0, 0, 1], 0).into(),
-        reqlog: dir.join("provider-requests.jsonl"),
-        script: shipped_script(),
-    })
+    let gate = TurnGate::holding_from("openai", 1);
+    let server = CannedServer::start_gated(
+        Config {
+            addr: ([127, 0, 0, 1], 0).into(),
+            reqlog: dir.join("provider-requests.jsonl"),
+            script: shipped_script(),
+        },
+        Some(Arc::clone(&gate)),
+    )
     .expect("the loopback canned provider binds");
     let base_url = server.base_url();
     let provider_addr = loopback_addr(&base_url);
@@ -570,28 +827,39 @@ fn drive_shipped_path() -> ShippedEvidence {
     );
 
     let prompt = format!("{ROOT_MARKER}: delegate one ACP child and return its exact contract.");
-    let out = run_bounded(
-        Command::new(env!("CARGO_BIN_EXE_marion"))
-            .args([
-                "run",
-                "codex",
-                "--prompt",
-                &prompt,
-                "--repo",
-                &repo.to_string_lossy(),
-                "--state-dir",
-                &state.to_string_lossy(),
-                "--canned",
-                "--base-url",
-                &base_url,
-                "--timeout",
-                ROOT_TIMEOUT_SECS,
-            ])
-            .current_dir(&*dir)
-            .stdin(Stdio::null()),
-        RUN_BOUND,
-    )
-    .expect("the shipped marion command starts");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_marion"));
+    command
+        .args([
+            "run",
+            "codex",
+            "--prompt",
+            &prompt,
+            "--repo",
+            &repo.to_string_lossy(),
+            "--state-dir",
+            &state.to_string_lossy(),
+            "--canned",
+            "--base-url",
+            &base_url,
+            "--timeout",
+            ROOT_TIMEOUT_SECS,
+        ])
+        .current_dir(&*dir)
+        .stdin(Stdio::null());
+    let mut run = HeldShippedRun::start(gate, command);
+    assert!(
+        wait_until(TREE_BOUND, || run.parked() > 0),
+        "the real OpenCode child's first provider request must park before live inspection"
+    );
+    inspect(&LiveShippedPath {
+        dir: &dir,
+        repo: &repo,
+        state: &state,
+        project: &project,
+        paths: &paths,
+        gate: &run,
+    });
+    let out = run.finish();
 
     let requests = server.requests().unwrap_or_default();
     let walked = persisted_contracts(&state)
@@ -781,6 +1049,228 @@ fn spawn_acp_child(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> 
 #[test]
 fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
     let ev = drive_shipped_path();
+    assert_shipped_evidence(&ev);
+}
+
+/// The runnable M5 slice: the shipped tree opens over the shipped Codex -> real MCP spawn ->
+/// OpenCode ACP run while both nodes are genuinely alive, accepts operator navigation on a real
+/// PTY, and quits without sending the session/quit that belongs to the run owner.
+#[test]
+fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
+    use ratatui::style::Modifier;
+
+    let ev = drive_shipped_path_while(|live| {
+        assert!(
+            live.gate.parked() > 0,
+            "the panic-safe run owner must still hold the ACP turn during inspection"
+        );
+        assert!(
+            live.paths.socket().exists(),
+            "the live supervisor serves a socket"
+        );
+        let identity_before =
+            read_identity(live.paths).expect("the live supervisor has an identity");
+
+        let journal = read_path(&live.project.journal()).expect("the live journal replays");
+        assert_eq!(journal.nodes().len(), 2, "one live root and one live child");
+        assert_eq!(
+            journal.unresolved().len(),
+            2,
+            "both live nodes have no terminal fate on record yet"
+        );
+        let roots = journal.roots();
+        assert_eq!(roots.len(), 1, "the live forest has one root");
+        let root = roots[0];
+        let children = journal.children(&root.agent_id);
+        assert_eq!(children.len(), 1, "the live root has one ACP child");
+        let child = children[0];
+        assert_eq!(root.parent_id(), None);
+        assert_eq!(root.depth(), Some(0));
+        assert_eq!(root.agent_type(), Some("codex-impl"));
+        assert_eq!(root.harness(), Some(Harness::Codex));
+        assert_eq!(child.parent_id(), Some(&root.agent_id));
+        assert_eq!(child.depth(), Some(1));
+        assert_eq!(child.agent_type(), Some("acp-opencode"));
+        assert_eq!(child.harness(), Some(Harness::Acp));
+        let root_pid = root.pid.expect("the live root has a recorded pid");
+        let child_pid = child.pid.expect("the live child has a recorded pid");
+        assert_ne!(root_pid, child_pid);
+        for (name, node, pid) in [("root", root, root_pid), ("child", child, child_pid)] {
+            assert!(
+                node.spawn_confirmed,
+                "the live {name} was durably confirmed"
+            );
+            assert_eq!(
+                node.state,
+                NodeState::Spawning,
+                "Spawned confirms the pid but does not itself invent a Running transition"
+            );
+            assert_eq!(
+                node.reap_state,
+                ReapState::Live,
+                "the live {name} reap state"
+            );
+            assert_eq!(liveness(pid), Liveness::Alive, "the live {name} process");
+        }
+        let root_id = root.agent_id.0.clone();
+        let child_id = child.agent_id.0.clone();
+
+        let operator = TreeOperator::open(live.dir, live.repo, live.state);
+        assert!(
+            wait_until(TREE_BOUND, || {
+                let term = operator.term();
+                if !term.on_alt_screen() || term.size() != marion_term::Size::new(96, 12) {
+                    return false;
+                }
+                let buffer = marion_term::render(&term);
+                let root_row = buffer_columns(&buffer, 0, 0, marion_tui::tree::TREE_COLUMN);
+                let child_row = buffer_columns(&buffer, 1, 0, marion_tui::tree::TREE_COLUMN);
+                root_row.ends_with("[spawning]")
+                    && child_row.ends_with("[spawning]")
+                    && buffer_row(&buffer, TREE_SIZE.rows - 1).contains(" token_deltas ")
+            }),
+            "the shipped tree never painted the two live rows and complete action strip"
+        );
+
+        let initial = operator.term();
+        assert_eq!(initial.size(), marion_term::Size::new(96, 12));
+        assert!(
+            initial.on_alt_screen(),
+            "the live tree uses the alternate screen"
+        );
+        let initial = marion_term::render(&initial);
+        let root_row = buffer_columns(&initial, 0, 0, marion_tui::tree::TREE_COLUMN);
+        let child_row = buffer_columns(&initial, 1, 0, marion_tui::tree::TREE_COLUMN);
+        assert!(
+            root_row.starts_with(&root_id[..12]) && root_row.ends_with("[spawning]"),
+            "the compact root row keeps identity and its complete state: {root_row:?}"
+        );
+        assert!(
+            child_row.starts_with("  └ ")
+                && child_row.contains(&child_id[..12])
+                && child_row.ends_with("[spawning]"),
+            "the compact child row keeps hierarchy, identity, and state: {child_row:?}"
+        );
+        assert_ne!(root_row, child_row, "root and child are distinct rows");
+        assert!(
+            selected_style(&initial, 0, Modifier::REVERSED),
+            "the initially selected root is reversed across the whole tree column"
+        );
+        assert!(
+            !selected_style(&initial, 1, Modifier::REVERSED),
+            "the child is not initially selected"
+        );
+        assert!(
+            buffer_columns(&initial, 0, marion_tui::tree::TREE_COLUMN, TREE_SIZE.cols)
+                .contains("enter  attach to the selected node"),
+            "Enter is advertised as a full-screen attach"
+        );
+        assert!(
+            buffer_columns(&initial, 1, marion_tui::tree::TREE_COLUMN, TREE_SIZE.cols)
+                .contains("j / k  move        tab  focus        q  quit"),
+            "the live screen shows navigation and quit hints"
+        );
+        assert_action_strip(&initial, &[]);
+
+        // Exactly Tab, j, Tab, j. Ordered PTY input makes the root selection after the second Tab
+        // the causal proof that the first j was consumed while content had focus and was ignored.
+        operator.type_in(b"\t");
+        assert!(
+            wait_until(TREE_BOUND, || {
+                let buffer = marion_term::render(&operator.term());
+                selected_style(&buffer, 0, Modifier::BOLD)
+                    && !selected_style(&buffer, 0, Modifier::REVERSED)
+            }),
+            "Tab did not move focus to content and render the root selection bold"
+        );
+        operator.type_in(b"j");
+        operator.type_in(b"\t");
+        assert!(
+            wait_until(TREE_BOUND, || {
+                let buffer = marion_term::render(&operator.term());
+                selected_style(&buffer, 0, Modifier::REVERSED)
+                    && !selected_style(&buffer, 1, Modifier::REVERSED)
+            }),
+            "content-focus j moved the cursor, or the second Tab did not return focus to the tree"
+        );
+        operator.type_in(b"j");
+        assert!(
+            wait_until(TREE_BOUND, || {
+                let buffer = marion_term::render(&operator.term());
+                selected_style(&buffer, 1, Modifier::REVERSED)
+                    && buffer_row(&buffer, TREE_SIZE.rows - 1).contains(" fork ")
+            }),
+            "tree-focus j did not select the ACP child"
+        );
+        let child_selected = marion_term::render(&operator.term());
+        assert_action_strip(
+            &child_selected,
+            &["fork", "resume", "view", "token_deltas", "usage"],
+        );
+
+        assert!(
+            live.gate.parked() > 0,
+            "navigation must not release the ACP turn"
+        );
+        assert_eq!(liveness(root_pid), Liveness::Alive);
+        assert_eq!(liveness(child_pid), Liveness::Alive);
+        operator.type_in(b"q");
+        let mut tree_status = None;
+        assert!(
+            wait_until(TREE_BOUND, || {
+                tree_status = operator.exit_status();
+                tree_status.is_some()
+            }),
+            "q did not close the shipped tree"
+        );
+        let tree_status = tree_status.expect("the tree status was observed");
+        assert!(
+            tree_status.success(),
+            "the shipped tree exited: {tree_status:?}"
+        );
+        let restored = operator.term();
+        assert!(
+            !restored.on_alt_screen(),
+            "q must restore the operator's main screen"
+        );
+        assert!(
+            tree_cast_records(&operator.cast)
+                .iter()
+                .any(|(code, _)| code == "o"),
+            "the real PTY produced decoded asciicast output events"
+        );
+
+        // q owns only the viewer. The run's synchronous spawn and both processes remain live,
+        // proving no session/quit reached the supervisor.
+        assert!(
+            live.gate.parked() > 0,
+            "q must not release the held child turn"
+        );
+        assert_eq!(liveness(root_pid), Liveness::Alive, "q killed the root");
+        assert_eq!(liveness(child_pid), Liveness::Alive, "q killed the child");
+        assert!(
+            live.paths.socket().exists(),
+            "q removed the live supervisor socket"
+        );
+        let identity_after = read_identity(live.paths).expect("q leaves the supervisor serving");
+        assert_eq!(
+            identity_after.pid, identity_before.pid,
+            "q replaced the supervisor"
+        );
+        let after_q = read_path(&live.project.journal()).expect("the post-q journal replays");
+        assert_eq!(after_q.nodes().len(), 2);
+        assert!(after_q.nodes().iter().all(|node| {
+            node.state == NodeState::Spawning && node.reap_state == ReapState::Live
+        }));
+    });
+
+    assert_shipped_evidence(&ev);
+}
+
+/// Shared so the live tree acceptance ends at the same production contract/journal/cleanup
+/// verdict as the direct shipped-path acceptance, rather than weakening the second half of the
+/// run after proving its interactive middle.
+fn assert_shipped_evidence(ev: &ShippedEvidence) {
     let run = format!("stdout:\n{}\nstderr:\n{}", ev.stdout, ev.stderr);
 
     assert!(!ev.timed_out, "marion run exceeded {RUN_BOUND:?}\n{run}");

@@ -1401,6 +1401,20 @@ says a clause failed.
     own first version passed with the dispatch arm deleted, because `include_str!` fed it the test's
     own literals; that is recorded here rather than quietly fixed, because "the greying is measured"
     and "an operator can open the thing being greyed" are separate claims and this is the second one.
+  - `tests/acp_child.rs::a_user_can_open_navigate_and_quit_the_live_root_child_tree` — the shipped
+    Codex root is held synchronously on a real OpenCode ACP child's first loopback turn while a
+    shipped `marion tree` runs on a real 96×12 operator PTY. The decoded terminal grid proves the
+    two live PID-backed rows, complete state suffixes, hierarchy, focus/navigation, all ten action
+    labels, LaunchOnly Codex greying, and ACP's five stage-one offered actions. `q` exits the viewer
+    at zero and restores the screen while both nodes, the held turn, socket and supervisor identity
+    remain live; releasing the gate then reaches the same exact contract, journal and cleanup
+    verdict as the shipped child acceptance.
+
+  **`Enter` is not an inline details pane.** The right pane is a navigation hint until `Enter`
+  restores the tree screen and invokes the same full-screen attach path as `marion attach`; leaving
+  that attach returns to the tree. This live proof closes the shipped/open/navigate/quit evidence
+  gap only. Its action strip is the conservative stage-one harness/surface answer, so the missing
+  per-agent ACP handshake refinement below remains missing and M5 remains **[partial]**.
 
   **What is not met, and why it is downstream of clause 1.** §9's clause is about *"their"*
   capabilities — the two ACP agents'. `marion doctor` tells `OpenCode 1.17.3` from `gemini-cli
