@@ -698,7 +698,19 @@ pub fn diff_text(wt: &Path, base: &Oid) -> Result<String, SpawnError> {
     }
     // `--no-renames`, matching `changed_paths`: a rename rendered as a rename carries no content,
     // and these two must describe the same run.
-    git_indexed(wt, &index, &["diff", "--no-renames", &base.0])
+    // `--no-color` and `--no-ext-diff`: these bytes are persisted in a contract, so presentation
+    // and an operator-selected renderer cannot decide their machine-readable shape.
+    git_indexed(
+        wt,
+        &index,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            &base.0,
+        ],
+    )
 }
 
 /// **The working tree of the operator's own repository, as a git tree object** — the base point of
@@ -902,9 +914,21 @@ impl TreeSnapshot {
     }
 
     /// The patch between two trees — the same two revisions [`Self::changed_paths`] is asked about,
-    /// so the two share one dialect by construction rather than by agreement.
+    /// so the two share one dialect by construction rather than by agreement. Color and external
+    /// renderers are disabled because these bytes are persisted in a root-change record.
     pub fn diff(&self, repo: &Path, a: &Oid, b: &Oid) -> Result<String, SpawnError> {
-        git_env(repo, &self.env(), &["diff", "--no-renames", &a.0, &b.0])
+        git_env(
+            repo,
+            &self.env(),
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-renames",
+                &a.0,
+                &b.0,
+            ],
+        )
     }
 
     pub fn objects_dir(&self) -> &Path {
@@ -1239,6 +1263,78 @@ mod tests {
             marion_harness::codex::parse_stream(s).file_change_paths,
             vec![PathBuf::from("/wt/a.rs")]
         );
+    }
+
+    fn assert_plain_addition(label: &str, patch: &str, path: &str, content: &str) {
+        assert!(
+            !patch.as_bytes().contains(&0x1b),
+            "{label} admitted terminal color bytes into a machine-readable patch: {patch:?}"
+        );
+        assert!(
+            patch.lines().any(|line| {
+                line.strip_prefix("diff --git ")
+                    .is_some_and(|paths| paths.split_whitespace().all(|part| part.ends_with(path)))
+            }),
+            "{label} did not identify {path} in its patch header: {patch}"
+        );
+        assert!(
+            patch.lines().any(|line| line == format!("+{content}")),
+            "{label} did not carry the added content for {path}: {patch}"
+        );
+    }
+
+    /// Task contracts and root-change records are machine-readable audit data. Neither may inherit
+    /// terminal decoration or delegate its bytes to a user-configured external renderer.
+    #[test]
+    fn machine_readable_diffs_ignore_git_rendering_configuration() {
+        let root = marion_testsupport::scratch("plain-task-diffs");
+        let repo = marion_testsupport::fixture_repo(&root);
+        marion_testsupport::git(&repo, &["config", "color.ui", "always"]);
+        let base = Oid(marion_testsupport::git(&repo, &["rev-parse", "HEAD"])
+            .trim()
+            .into());
+
+        std::fs::write(repo.join("child.txt"), "child\n").unwrap();
+        let child_patch = diff_text(&repo, &base);
+
+        let agent_dir = root.join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let snapshot = TreeSnapshot::open(&repo, &agent_dir).expect("the root snapshot opens");
+        let pre = snapshot.take(&repo).expect("the pre-tree is measured");
+        std::fs::write(repo.join("root.txt"), "root\n").unwrap();
+        let post = snapshot.take(&repo).expect("the post-tree is measured");
+        let root_patch = snapshot.diff(&repo, &pre, &post);
+
+        marion_testsupport::git(
+            &repo,
+            &[
+                "config",
+                "diff.external",
+                "marion-external-diff-must-not-run",
+            ],
+        );
+        let child_without_external = diff_text(&repo, &base);
+        let root_without_external = snapshot.diff(&repo, &pre, &post);
+
+        for (label, patch, path, content) in [
+            ("diff_text", child_patch, "child.txt", "child"),
+            ("TreeSnapshot::diff", root_patch, "root.txt", "root"),
+            (
+                "diff_text with diff.external",
+                child_without_external,
+                "child.txt",
+                "child",
+            ),
+            (
+                "TreeSnapshot::diff with diff.external",
+                root_without_external,
+                "root.txt",
+                "root",
+            ),
+        ] {
+            let patch = patch.unwrap_or_else(|e| panic!("{label} failed: {e}"));
+            assert_plain_addition(label, &patch, path, content);
+        }
     }
 
     #[test]
