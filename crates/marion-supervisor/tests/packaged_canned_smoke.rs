@@ -52,8 +52,12 @@ const CHILD_FILE: &str = "src/marion_m1.txt";
 const CHILD_LINE: &str = "marion M1: written by the canned codex child";
 const RECURSIVE_CHILD_FILE: &str = "src/marion_recursive_child.txt";
 const RECURSIVE_CHILD_LINE: &str = "marion recursive: written by the canned opencode child";
+const RECURSIVE_CHILD_NARRATIVE: &str =
+    "The OpenCode child wrote its marker and the Gemini grandchild reported successfully.";
 const RECURSIVE_GRANDCHILD_FILE: &str = "src/marion_recursive_grandchild.txt";
 const RECURSIVE_GRANDCHILD_LINE: &str = "marion recursive: written by the canned gemini grandchild";
+const RECURSIVE_GRANDCHILD_NARRATIVE: &str =
+    "The Gemini grandchild wrote its recursive marker and is reporting back.";
 
 fn wait_until(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + bound;
@@ -902,16 +906,26 @@ fn the_packaged_provider_drives_recursive_delegation_through_three_real_harnesse
         *grandchild_contract
     );
 
-    for (contract, path, line) in [
-        (child_contract, RECURSIVE_CHILD_FILE, RECURSIVE_CHILD_LINE),
+    for (contract, path, line, expected_narrative) in [
+        (
+            child_contract,
+            RECURSIVE_CHILD_FILE,
+            RECURSIVE_CHILD_LINE,
+            RECURSIVE_CHILD_NARRATIVE,
+        ),
         (
             grandchild_contract,
             RECURSIVE_GRANDCHILD_FILE,
             RECURSIVE_GRANDCHILD_LINE,
+            RECURSIVE_GRANDCHILD_NARRATIVE,
         ),
     ] {
         let completion = contract.completion.as_ref().expect("terminal contract");
         assert_eq!(completion.status, ExitStatus::Ok);
+        let narrative = completion.narrative.as_ref().expect("scripted narrative");
+        assert_eq!(narrative.value, expected_narrative);
+        assert!(!narrative.truncated);
+        assert!(!completion.narrative_synthesized);
         assert_eq!(completion.changed_paths, vec![PathBuf::from(path)]);
         assert!(completion.scope_enforced);
         assert!(completion.scope_violations.is_empty());
