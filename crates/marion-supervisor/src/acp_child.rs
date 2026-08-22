@@ -431,6 +431,9 @@ struct Driver {
     /// fail-closed because there is no active resource identity to authorize against.
     permission_session: Option<String>,
     allowed_tools: Vec<String>,
+    /// Tool-call identities whose unique `allow_once` option was already selected. A one-shot
+    /// grant authorizes one request, not every later request that replays its id and title.
+    granted_permission_ids: HashSet<String>,
     denied_permissions: Vec<String>,
 }
 
@@ -487,6 +490,7 @@ impl Driver {
             responses: Vec::new(),
             permission_session: None,
             allowed_tools: allowed_tools.to_vec(),
+            granted_permission_ids: HashSet::new(),
             denied_permissions: Vec::new(),
         })
     }
@@ -610,6 +614,7 @@ impl Driver {
                     valid_permission_envelope(request),
                     self.permission_session.as_deref(),
                     &self.allowed_tools,
+                    &mut self.granted_permission_ids,
                 );
                 if let Some(tool) = answer.denied_tool {
                     self.denied_permissions.push(tool);
@@ -782,6 +787,7 @@ fn permission_answer(
     valid_envelope: bool,
     active_session: Option<&str>,
     allowed_tools: &[String],
+    granted_permission_ids: &mut HashSet<String>,
 ) -> PermissionAnswer {
     let requested_session = params.get("sessionId").and_then(nonblank_str);
     let tool_call = params.get("toolCall").and_then(Value::as_object);
@@ -794,13 +800,15 @@ fn permission_answer(
     let authorized = valid_envelope
         && active_session.is_some_and(|session| !session.trim().is_empty())
         && requested_session == active_session
-        && tool_call_id.is_some()
+        && tool_call_id.is_some_and(|id| !granted_permission_ids.contains(id))
         && tool.is_some_and(|title| allowed_tools.iter().any(|allowed| allowed == title));
 
     if authorized
         && !duplicate_option_id(params)
         && let Some(option_id) = allow_option(params)
+        && let Some(tool_call_id) = tool_call_id
     {
+        granted_permission_ids.insert(tool_call_id.to_string());
         return PermissionAnswer {
             outcome: json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
             denied_tool: None,
@@ -893,6 +901,7 @@ mod tests {
     fn a_driven_turn_answers_the_agents_own_request_and_yields_a_transcript_marion_can_read() {
         let dir = scratch("acp-turn");
         let perm = dir.join("permission-answer.json");
+        let replay = dir.join("permission-replay.json");
         let prompt_seen = dir.join("prompt.json");
         // Handshake, session, then: ask marion for permission and **block on the answer**, which is
         // the hang this driver exists to prevent. Only after it arrives does the turn produce the
@@ -907,6 +916,9 @@ printf '%s\n' "$prompt" > '{prompt}'
 printf '%s\n' '{{"jsonrpc":"2.0","id":91,"method":"session/request_permission","params":{{"sessionId":"ses_fake","toolCall":{{"toolCallId":"c1","title":"marion_report"}},"options":[{{"optionId":"no","kind":"reject_once"}},{{"optionId":"yes-once","kind":"allow_once"}},{{"optionId":"yes-always","kind":"allow_always"}}]}}}}'
 read answer
 printf '%s\n' "$answer" > '{perm}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":92,"method":"session/request_permission","params":{{"sessionId":"ses_fake","toolCall":{{"toolCallId":"c1","title":"marion_report"}},"options":[{{"optionId":"no","kind":"reject_once"}},{{"optionId":"yes-once","kind":"allow_once"}},{{"optionId":"yes-always","kind":"allow_always"}}]}}}}'
+read replay
+printf '%s\n' "$replay" > '{replay}'
 printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ses_fake","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","title":"marion_report","status":"pending","rawInput":{{}}}}}}}}'
 printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ses_fake","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","rawInput":{{"narrative":"hello from acp"}}}}}}}}'
 printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
@@ -914,6 +926,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
 sleep 15"#,
             prompt = prompt_seen.display(),
             perm = perm.display(),
+            replay = replay.display(),
         );
         let inv = agent(&dir, &script);
         let allowed = vec!["marion_report".to_string()];
@@ -939,9 +952,14 @@ sleep 15"#,
             .expect("marion answered the permission request");
         assert_eq!(answered["id"], 91);
         assert_eq!(answered["result"]["outcome"]["optionId"], "yes-once");
-        assert!(
-            run.denied_permissions.is_empty(),
-            "an exact session/tool one-shot grant is not a denial"
+        let replayed: Value = serde_json::from_str(&std::fs::read_to_string(&replay).unwrap())
+            .expect("marion answered the replay");
+        assert_eq!(replayed["id"], 92);
+        assert_eq!(replayed["result"]["outcome"]["optionId"], "no");
+        assert_eq!(
+            run.denied_permissions,
+            vec!["marion_report"],
+            "the first one-shot grant consumes this toolCallId"
         );
 
         // **The transcript is the agent's own frames and only those.** marion's requests are not in
@@ -953,8 +971,8 @@ sleep 15"#,
         );
         assert_eq!(
             run.stdout.lines().count(),
-            6,
-            "the initialize and session/new results, the permission ask, two updates and the \
+            7,
+            "the initialize and session/new results, two permission asks, two updates and the \
              prompt result — and nothing of marion's: {}",
             run.stdout
         );
@@ -1306,7 +1324,7 @@ sleep 15"#,
         ];
 
         for (name, params, active, outcome, denied) in cases {
-            let answer = permission_answer(&params, true, active, &allowed);
+            let answer = permission_answer(&params, true, active, &allowed, &mut HashSet::new());
             assert_eq!(answer.outcome, outcome, "{name}");
             assert_eq!(answer.denied_tool.as_deref(), denied, "{name}");
             assert_ne!(
