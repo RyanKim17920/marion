@@ -412,7 +412,7 @@ mod tests {
             Registry::boot_path(&work.join("journal.jsonl")).unwrap(),
             Duration::from_millis(2),
         ));
-        let handle = crate::handler::RegistryHandle::new(live);
+        let handle = crate::handler::RegistryHandle::new(live, work.join("supervisor.sock"));
         let authority = Arc::new(
             crate::native_bootstrap::PendingNativeLaunches::with_sources(
                 Arc::new(TestRng::default()),

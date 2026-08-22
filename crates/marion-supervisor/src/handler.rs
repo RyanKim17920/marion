@@ -1279,8 +1279,10 @@ fn root_spec_from_spawn(
 
 impl RegistryHandle {
     /// A handle that describes nodes and does not own any. See [`Self::spawn_env`].
-    pub fn new(live: Arc<LiveRegistry>) -> Arc<RegistryHandle> {
-        let socket_path = Self::journal_adjacent_socket(&live);
+    ///
+    /// `socket_path` is explicit because the journal does not identify the active listener: §2 can
+    /// bind it in `/tmp` while leaving the journal under `<state>`.
+    pub fn new(live: Arc<LiveRegistry>, socket_path: PathBuf) -> Arc<RegistryHandle> {
         Self::build(live, socket_path, Arc::new(SystemQuitRuntime), None)
     }
 
@@ -1331,19 +1333,12 @@ impl RegistryHandle {
     }
 
     #[cfg(test)]
-    fn with_runtime(live: Arc<LiveRegistry>, runtime: Arc<dyn QuitRuntime>) -> Arc<RegistryHandle> {
-        let socket_path = Self::journal_adjacent_socket(&live);
+    fn with_runtime(
+        live: Arc<LiveRegistry>,
+        socket_path: PathBuf,
+        runtime: Arc<dyn QuitRuntime>,
+    ) -> Arc<RegistryHandle> {
         Self::build(live, socket_path, runtime, None)
-    }
-
-    fn journal_adjacent_socket(live: &LiveRegistry) -> PathBuf {
-        live.read(|registry| {
-            registry
-                .path()
-                .parent()
-                .map(|parent| parent.join("supervisor.sock"))
-                .unwrap_or_else(|| PathBuf::from("supervisor.sock"))
-        })
     }
 
     fn pane_now(&self) -> std::time::Instant {
@@ -4072,6 +4067,7 @@ mod tests {
     fn fx_with_runtime(tag: &str, records: Vec<RecordKind>, runtime: Arc<dyn QuitRuntime>) -> Fx {
         let dir = scratch(tag);
         let path = dir.join("journal.jsonl");
+        let socket_path = dir.join("supervisor.sock");
         let live = Arc::new(LiveRegistry::follow(
             Registry::boot_path(&path).unwrap(),
             std::time::Duration::from_millis(2),
@@ -4087,7 +4083,7 @@ mod tests {
         Fx {
             _dir: dir,
             path,
-            handle: RegistryHandle::with_runtime(live, runtime),
+            handle: RegistryHandle::with_runtime(live, socket_path, runtime),
         }
     }
 
@@ -5329,6 +5325,7 @@ mod tests {
     fn restart_fx_with(tag: &str, records: Vec<RecordKind>) -> Fx {
         let dir = scratch(tag);
         let path = dir.join("journal.jsonl");
+        let socket_path = dir.join("supervisor.sock");
         for (seq, kind) in records.into_iter().enumerate() {
             append(&path, &line(seq as u64, 1_000 + seq as u64, kind));
         }
@@ -5343,7 +5340,7 @@ mod tests {
         Fx {
             _dir: dir,
             path,
-            handle: RegistryHandle::with_runtime(live, Arc::new(SystemQuitRuntime)),
+            handle: RegistryHandle::with_runtime(live, socket_path, Arc::new(SystemQuitRuntime)),
         }
     }
 

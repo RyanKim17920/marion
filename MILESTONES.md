@@ -1169,6 +1169,15 @@ acceptance evidence, so every marker remains unchanged.
     This repairs operator recovery instructions only; the recorded Claude C1 session is still
     outstanding, so M3 remains `[partial]`.
 
+    **Canonical socket-authority review correction in this commit moves no milestone marker.** The
+    first fix still let `RegistryHandle::new` silently rebuild a journal-adjacent socket and proved
+    only that the handler used a supplied path, not that detached stage three supplied the listener
+    it actually acquired. Every handle constructor now requires an explicit socket; stage three
+    takes it from `Serving::path()` after `acquire`, and a shipped overflow-state `marion run`
+    regression observes both emitted recovery lines before attaching and exiting naturally. This
+    closes the guidance invariant and its production reachability proof only; the recorded Claude
+    C1 session remains outstanding, so M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

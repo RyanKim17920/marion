@@ -168,13 +168,29 @@ const MOUSE_RELEASE: &str = "\u{1b}[<0;12;5m";
 /// scratch-path needle rather than by pid.
 struct Leftovers {
     needle: String,
+    /// §2's shared fallback cannot be removed with Scratch. When a test deliberately exercises it,
+    /// remove only this project's exact artifacts after every matching process has been reaped.
+    fallback_paths: Option<SocketPaths>,
 }
 
 impl Drop for Leftovers {
     fn drop(&mut self) {
         // Waited on, not merely signalled: the `Scratch` guard removes this tree the moment this
         // returns, and a SIGKILLed process can still land the write it was already inside.
-        sweep(&self.needle);
+        let survivors = sweep(&self.needle);
+        if survivors.is_empty()
+            && let Some(paths) = &self.fallback_paths
+        {
+            for path in [
+                paths.socket(),
+                paths.native_bootstrap(),
+                paths.identity(),
+                paths.log(),
+                paths.lock(),
+            ] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -191,6 +207,19 @@ fn start_paned_run(
     base_url: &str,
     path_env: Option<&str>,
 ) -> AgentId {
+    start_paned_run_with_report(agent_type, prompt, dir, repo, state, base_url, path_env).0
+}
+
+/// The same shipped run, retaining the human report for assertions about recovery guidance.
+fn start_paned_run_with_report(
+    agent_type: &str,
+    prompt: &str,
+    dir: &Path,
+    repo: &Path,
+    state: &Path,
+    base_url: &str,
+    path_env: Option<&str>,
+) -> (AgentId, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_marion"));
     command
         .args([
@@ -217,7 +246,7 @@ fn start_paned_run(
         command.env("PATH", path_env);
     }
     let out = command.output().expect("marion run starts");
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
         out.status.success(),
         "`marion run {agent_type} --pane` failed: {}\n{err}",
@@ -235,7 +264,7 @@ fn start_paned_run(
         err.lines().any(|line| line.starts_with(&root_line)),
         "the attach guidance named {agent:?}, but no successful root line named it:\n{err}"
     );
-    agent
+    (agent, err)
 }
 
 /// The one exact machine-readable token inside the otherwise human-facing run report.
@@ -797,6 +826,117 @@ fn screen_switches(output: &str) -> (usize, usize) {
     )
 }
 
+/// The shipped construction boundary, not a handler fixture: a real `marion run` starts detached
+/// stage three on §2's overflow path, then prints the guidance returned by that supervisor.
+///
+/// Mutation: pass `ProjectDir::supervisor_sock()` (or any path other than `Serving::path()`) from
+/// `run_stage_three` into `RegistryHandle`.
+#[test]
+fn a_shipped_overflow_run_prints_the_socket_stage_three_actually_bound() {
+    let dir = scratch("pane-overflow-guidance");
+    let root_dir = dir.to_path_buf();
+    let shim = mortal_codex(&root_dir);
+    let repo = fixture_repo(&root_dir);
+    let state = root_dir.join("s".repeat(100));
+    let paths = paths_for(&state, &repo);
+    assert!(
+        paths.overflow().is_some(),
+        "the shipped regression must force §2's overflow branch: {}",
+        state.display()
+    );
+    let primary = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    )
+    .supervisor_sock();
+    assert_ne!(paths.socket(), primary);
+    let server = CannedServer::start(Config {
+        addr: ([127, 0, 0, 1], 0).into(),
+        reqlog: root_dir.join("provider-requests.jsonl"),
+        script: Script::default(),
+    })
+    .expect("the unused canned endpoint starts");
+    let needle = root_dir.display().to_string();
+    let _leftovers = Leftovers {
+        needle: needle.clone(),
+        fallback_paths: Some(paths.clone()),
+    };
+
+    let (agent, report) = start_paned_run_with_report(
+        "codex",
+        NATURAL_PROMPT,
+        &root_dir,
+        &repo,
+        &state,
+        &server.base_url(),
+        Some(&shim.path_env),
+    );
+    let canonical = paths.socket().display().to_string();
+    let primary = primary.display().to_string();
+    for (name, prefix) in [
+        ("re-attach", "marion: to re-attach: "),
+        ("stop-fleet", "marion: to stop the fleet: "),
+    ] {
+        let line = report
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| panic!("the shipped run omitted {name} guidance:\n{report}"));
+        assert!(
+            line.contains(&format!("Reconnect to {canonical} and call ")),
+            "the shipped {name} guidance did not name the bound socket: {line}"
+        );
+        assert!(
+            !line.contains(&primary),
+            "the shipped {name} guidance named the unbound primary socket: {line}"
+        );
+    }
+
+    assert!(
+        until(|| paths.socket().exists()),
+        "the canonical socket named by guidance was never serving"
+    );
+    let supervisor = read_identity(&paths).expect("the overflow supervisor publishes identity");
+    let op = Operator::attach(&root_dir, &repo, &state, &agent);
+    assert!(
+        until(|| op.screen().contains(NATURAL_READY)),
+        "the overflow pane never reached its deterministic READY state"
+    );
+    op.type_in(b"exit\r");
+    assert!(
+        until(|| std::fs::read_to_string(&shim.input).is_ok_and(|line| line == "exit\n")),
+        "the cleanup attach did not deliver the natural-exit line"
+    );
+    let mut attach_status = None;
+    assert!(
+        until(|| {
+            attach_status = op.exit_status();
+            attach_status.is_some()
+        }),
+        "the cleanup attach did not consume terminal End"
+    );
+    assert!(
+        attach_status
+            .expect("the attach status was observed")
+            .success()
+    );
+    drop(op);
+    drop(server);
+    assert!(
+        until(|| {
+            !alive(supervisor.pid)
+                && !paths.socket().exists()
+                && !paths.identity().exists()
+                && survivors(&needle).is_empty()
+        }),
+        "the overflow workflow did not cleanly exit: supervisor={:?}, socket={}, identity={}, \
+         survivors={:?}",
+        liveness(supervisor.pid),
+        paths.socket().exists(),
+        paths.identity().exists(),
+        survivors(&needle)
+    );
+}
+
 /// **A shipped-command/process-boundary proof of clean pane EOF and teardown.**
 ///
 /// Mutations that must kill it: suppress the retained End, fail to forward the operator's input,
@@ -821,6 +961,7 @@ fn a_user_can_run_codex_in_a_pane_attach_and_reach_natural_exit() {
     let needle = root_dir.display().to_string();
     let _leftovers = Leftovers {
         needle: needle.clone(),
+        fallback_paths: None,
     };
 
     let agent = start_paned_run(
@@ -1073,6 +1214,7 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
     let needle = root_dir.display().to_string();
     let _leftovers = Leftovers {
         needle: needle.clone(),
+        fallback_paths: None,
     };
 
     let agent = start_paned_run(
@@ -1500,6 +1642,7 @@ fn a_real_claude_runs_in_a_pane_a_client_attaches_types_resizes_and_detaches_wit
 
     let _leftovers = Leftovers {
         needle: root_dir.display().to_string(),
+        fallback_paths: None,
     };
     start_paned_run(
         "claude",
@@ -1919,6 +2062,7 @@ fn a_real_codex_tui_keeps_its_scrollback_across_a_resize_in_a_marion_pane() {
 
     let _leftovers = Leftovers {
         needle: root_dir.display().to_string(),
+        fallback_paths: None,
     };
     start_paned_run(
         "codex",

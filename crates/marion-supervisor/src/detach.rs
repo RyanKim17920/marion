@@ -618,6 +618,9 @@ pub fn run_stage_three(launch: &Launch) -> Result<(), DetachError> {
         )),
     })?;
     let live = std::sync::Arc::new(LiveRegistry::follow(registry, REGISTRY_POLL));
+    // The bound listener is the authority, not the arithmetic that preceded `acquire`: carrying
+    // its actual path makes guidance unable to diverge from the socket this process serves.
+    let socket_path = serving.path().to_path_buf();
     let sentry = serving.sentry();
     // **`owning`, so §2's `agent/spawn` is answered rather than refused** (§11 item 28 step 5).
     //
@@ -637,7 +640,7 @@ pub fn run_stage_three(launch: &Launch) -> Result<(), DetachError> {
     };
     let server = Server::start_with_idle_grace(
         serving,
-        RegistryHandle::owning(live, env, paths.socket().to_path_buf()),
+        RegistryHandle::owning(live, env, socket_path),
         launch.idle_grace,
     );
     watch_entitlement(sentry);
