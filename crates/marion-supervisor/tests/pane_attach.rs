@@ -452,6 +452,31 @@ impl Operator {
         term
     }
 
+    /// Whether the decoded operator grid displayed `needle` at any recorded output boundary.
+    ///
+    /// Terminal End can restore the main screen immediately after the last pane repaint. Reading
+    /// only the final grid would then erase the very DONE frame whose rendering is the witness, so
+    /// this replays the real operator cast cumulatively and inspects each actual rendered state.
+    fn rendered(&self, needle: &str) -> bool {
+        let mut term = marion_term::Term::with_options(
+            marion_term::Size::new(self.size.cols as usize, self.size.rows as usize),
+            marion_tui::grid_options(),
+        );
+        for (code, data) in cast_records(&self.cast) {
+            match code.as_str() {
+                "o" => term.advance(data.as_bytes()),
+                "r" => resize_from(&mut term, &data),
+                _ => continue,
+            }
+            let mut lines = term.scrollback_lines();
+            lines.extend(term.viewport_lines());
+            if lines.join("\n").contains(needle) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The raw byte stream, for the one assertion that is genuinely about bytes: marion attach's
     /// own read-only banner, which it writes before any emulator exists.
     fn seen(&self) -> String {
@@ -1297,10 +1322,47 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
         "viewer-only q must preserve the exact journal-backed pane pid"
     );
 
+    let terminal_attach = Operator::attach(&root_dir, &repo, &state, &agent);
+    let terminal_attach_pid = terminal_attach.child_pid();
+    assert!(
+        until(|| {
+            let screen = terminal_attach.screen();
+            screen.contains(NATURAL_READY) && screen.contains(TREE_PONG)
+        }),
+        "the second real attach did not render the retained READY/PONG pane history"
+    );
+    assert!(
+        !terminal_attach.seen().contains("read-only"),
+        "the tree detach must release the pane write lease before the second attach"
+    );
+
     std::fs::write(&shim.release, b"release\n").expect("opening the test-owned pane gate");
     assert!(
-        until(|| cast_text(&node_cast, "o").contains(NATURAL_DONE)),
-        "releasing the gate never produced the shim's DONE marker"
+        until(|| terminal_attach.rendered(NATURAL_DONE)),
+        "the released pane's DONE marker never rendered on the second real attach"
+    );
+    let mut terminal_attach_status = None;
+    assert!(
+        until(|| {
+            terminal_attach_status = terminal_attach.exit_status();
+            terminal_attach_status.is_some()
+        }),
+        "the second real attach did not exit after pane-v1 terminal End"
+    );
+    assert!(
+        terminal_attach_status
+            .expect("the terminal attach status was observed")
+            .success(),
+        "the second real attach observed pane End but returned failure"
+    );
+    assert_eq!(
+        liveness(terminal_attach_pid),
+        Liveness::Gone,
+        "the terminal-End observer must be reaped"
+    );
+    assert!(
+        cast_text(&node_cast, "o").contains(NATURAL_DONE),
+        "the decoded attach witness must also originate in the node's recorded output"
     );
     assert!(
         until(|| matches!(
@@ -1334,12 +1396,20 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
     );
 
     assert!(
-        until(|| !alive(shim_pid) && !alive(watchdog_pid) && !alive(timer_pid)),
-        "natural pane cleanup did not reap the exact shim/watchdog/timer pids: shim={:?}, \
-         watchdog={:?}, timer={:?}",
+        until(|| {
+            !alive(pane_pid) && !alive(shim_pid) && !alive(watchdog_pid) && !alive(timer_pid)
+        }),
+        "natural pane cleanup did not reap the exact pane/shim/watchdog/timer pids: pane={:?}, \
+         shim={:?}, watchdog={:?}, timer={:?}",
+        liveness(pane_pid),
         liveness(shim_pid),
         liveness(watchdog_pid),
         liveness(timer_pid)
+    );
+    assert_eq!(
+        liveness(pane_pid),
+        Liveness::Gone,
+        "the exact journal-derived pane pid must be gone"
     );
     let gate_helper_pids = recorded_pids(&shim.gate_helper_pids, "gate helper");
     assert!(
@@ -1362,6 +1432,7 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
 
     drop(client);
     drop(operator);
+    drop(terminal_attach);
     drop(server);
     assert!(
         until(|| {

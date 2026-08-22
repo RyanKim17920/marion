@@ -1152,6 +1152,15 @@ acceptance evidence, so every marker remains unchanged.
     the shipped tree/attach composition gap only: production behavior is unchanged and C1's real
     Claude recorded session remains outstanding, so M3 remains `[partial]`.
 
+    **Tree-return terminal-End evidence correction in this commit moves no milestone marker.** The
+    original proof's DONE, cast `x=0`, and registry exit did not themselves show a pane-v1 client
+    consuming terminal End, because the compatibility exit record is synced before authoritative
+    stream sealing. After viewer-only `q`, a second shipped `marion attach` now renders retained
+    READY/PONG with the released write lease, renders DONE after the gate opens, and exits zero on
+    the pane's End/EOF; cleanup also observes the exact journal-derived pane PID as gone. This
+    strengthens only the acceptance oracle, changes no production behavior, and leaves the real
+    Claude recorded C1 session outstanding, so M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
