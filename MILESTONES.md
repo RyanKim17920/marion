@@ -1109,6 +1109,8 @@ acceptance evidence, so every marker remains unchanged.
 
     **Tool wire seam test-boundary/Sentrux cycle correction in this commit moves no milestone marker.** The three unchanged wire-adapter tests now live beside the bridge that owns the JSON-RPC wire shape instead of reaching from `tool` back into `bridge`; production behavior and total test count are unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
+    **Journal ID-source dependency/Sentrux cycle correction in this commit moves no milestone marker.** A private neutral `id_source` module now owns the unchanged entropy and wall-clock helpers while `run` preserves their existing public paths, removing `journal`'s upward dependency on the launcher. Writer identity, journal durability and sequence behavior, restart recovery, and native relay production dispatch are unchanged, and M3 remains `[partial]`.
+
     **Shipped Codex-to-ACP child vertical-slice proof in this commit moves no milestone marker.**
     With compatible installed binaries (Codex 0.147.0 and OpenCode 1.17.3, admitted by
     `PINNED_HARNESSES`), `marion run codex` now has a live acceptance that crosses the detached
