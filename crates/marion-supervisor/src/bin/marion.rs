@@ -607,6 +607,9 @@ struct Chosen {
     prompt: String,
 }
 
+/// The root a bare Enter means. Registry order is presentation, not authority.
+const DEFAULT_ROOT_AGENT_TYPE: &str = "claude";
+
 /// One question. `Ok(None)` is EOF — Ctrl-D at any prompt ends the session, it does not loop.
 fn ask(
     input: &mut impl BufRead,
@@ -635,18 +638,35 @@ fn pick(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<Option<Cho
         .copied()
         .filter(|name| builtin(name).is_some_and(|agent_type| root::is_root_capable(&agent_type)))
         .collect();
+    pick_from_names(input, out, &names)
+}
+
+fn pick_from_names(
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    names: &[&str],
+) -> io::Result<Option<Chosen>> {
+    let default_number = names
+        .iter()
+        .position(|name| *name == DEFAULT_ROOT_AGENT_TYPE)
+        .map(|index| index + 1)
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "default root agent type `{DEFAULT_ROOT_AGENT_TYPE}` is not runnable"
+            ))
+        })?;
     writeln!(out, "marion — pick a harness:")?;
     for (i, name) in names.iter().enumerate() {
         let desc = builtin(name).map_or(String::new(), |t| format!("  {}", t.description));
         writeln!(out, "  {}) {name}{desc}", i + 1)?;
     }
     let agent_type = loop {
-        let Some(answer) = ask(input, out, "harness [1]: ")? else {
+        let Some(answer) = ask(input, out, &format!("harness [{default_number}]: "))? else {
             return Ok(None);
         };
-        // Empty takes the first, which is the root orchestrator — the one a bare `marion` means.
+        // Empty takes the declared root orchestrator, independent of presentation order.
         if answer.is_empty() {
-            break names[0].to_string();
+            break DEFAULT_ROOT_AGENT_TYPE.to_string();
         }
         if let Some(n) = answer
             .parse::<usize>()
@@ -3301,19 +3321,16 @@ mod tests {
     #[test]
     fn the_picker_offers_only_runnable_roots_and_keeps_explicit_child_lookup() {
         let (chosen, shown) = run_picker("gemini\ngemini-9.9-pro\nport the parser\n");
-        for name in builtin_names()
-            .iter()
-            .filter(|name| **name != "acp-opencode")
-        {
-            assert!(
-                shown.contains(name),
-                "root-capable {name} must be offered: {shown}"
+        for name in builtin_names() {
+            let offered = shown
+                .lines()
+                .any(|line| line.contains(&format!(") {name}  ")));
+            let root_capable = builtin(name).is_some_and(|a| root::is_root_capable(&a));
+            assert_eq!(
+                offered, root_capable,
+                "{name}: offered={offered}, root-capable={root_capable}\n{shown}"
             );
         }
-        assert!(
-            !shown.contains("acp-opencode"),
-            "the ACP child must not be offered as a root: {shown}"
-        );
         assert_eq!(
             chosen,
             Some(Chosen {
@@ -3341,12 +3358,38 @@ mod tests {
     /// last entry by number is what proves numbering was recomputed rather than leaving a hole.
     #[test]
     fn the_last_offered_number_is_the_last_runnable_root() {
-        let n = builtin_names()
+        let names: Vec<_> = builtin_names()
             .iter()
-            .filter(|name| **name != "acp-opencode")
-            .count();
-        let (chosen, _) = run_picker(&format!("{n}\n\nship it\n"));
-        assert_eq!(chosen.unwrap().agent_type, "opencode");
+            .copied()
+            .filter(|name| builtin(name).is_some_and(|a| root::is_root_capable(&a)))
+            .collect();
+        let (chosen, _) = run_picker(&format!("{}\n\nship it\n", names.len()));
+        assert_eq!(chosen.unwrap().agent_type, *names.last().unwrap());
+    }
+
+    /// What this catches: using registry order as the default-root authority. Reversing only the
+    /// presentation order must not silently turn Enter from the declared orchestrator into an
+    /// implementer.
+    #[test]
+    fn reordering_runnable_roots_does_not_change_the_default() {
+        let mut names: Vec<_> = builtin_names()
+            .iter()
+            .copied()
+            .filter(|name| builtin(name).is_some_and(|a| root::is_root_capable(&a)))
+            .collect();
+        names.reverse();
+        let mut input = io::Cursor::new(b"\n\nship it\n".to_vec());
+        let mut out = Vec::new();
+        let chosen = pick_from_names(&mut input, &mut out, &names)
+            .expect("a Cursor cannot fail to read")
+            .expect("the three answers complete the picker");
+        let default = builtin(DEFAULT_ROOT_AGENT_TYPE).expect("the declared default is built in");
+        assert!(
+            root::is_root_capable(&default),
+            "the declared default must cross the production root boundary"
+        );
+        assert!(names.contains(&DEFAULT_ROOT_AGENT_TYPE));
+        assert_eq!(chosen.agent_type, DEFAULT_ROOT_AGENT_TYPE);
     }
 
     /// What this catches: defaulting to the first built-in instead of the first type accepted by

@@ -1180,11 +1180,13 @@ acceptance evidence, so every marker remains unchanged.
 
     **Runnable default-picker correction in this commit moves no milestone marker.** Bare
     `marion` now derives its numbered choices from the ordinary execution surfaces accepted by
-    the production root-launch boundary, so the child-only `acp-opencode` type is neither offered
-    nor selected by Enter. The type remains in the built-in registry for explicit child spawning
-    and explicit `run` lookup, whose existing named root refusal is unchanged. A causal regression
-    carries the empty picker choice into real root preparation in a scratch repository rather than
-    proving only menu order. M3 and M5 remain `[partial]`.
+    the production root-launch boundary, so the child-only `acp-opencode` type is not offered.
+    Empty input selects the explicit `claude` root-orchestrator authority rather than whichever
+    eligible registry entry happens to sort first; a reversed-order mutation proves that invariant.
+    The ACP type remains in the built-in registry for explicit child spawning and explicit `run`
+    lookup, whose existing named root refusal is unchanged. A causal regression carries the empty
+    picker choice into real root preparation in a scratch repository rather than proving only menu
+    order. M3 and M5 remain `[partial]`.
 
     **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
     immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is
