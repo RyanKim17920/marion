@@ -101,7 +101,7 @@ impl Scenario {
                         turns: vec![ScriptedCall::new(
                             "spawn",
                             json!({
-                                "agent_type": "opencode-impl",
+                                "agent_type": "opencode",
                                 "prompt": format!(
                                     "{CODEX_OPENCODE_GEMINI_CHILD_MARKER}: write the recursive child marker, delegate {CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER}, then report back."
                                 ),
@@ -2011,6 +2011,14 @@ mod tests {
         );
         let script = scenario.script();
 
+        let child_agent_type = script.nodes[0].turns[0].args["agent_type"]
+            .as_str()
+            .expect("the root spawn names a child type");
+        let registered = marion_core::agent_type::builtin(child_agent_type)
+            .expect("the recursive child type must be reachable through the production registry");
+        assert_eq!(registered.name, "opencode");
+        assert_eq!(registered.harness, marion_core::harness::Harness::OpenCode);
+
         let root_prompt = format!(
             "{CODEX_OPENCODE_GEMINI_ROOT_MARKER}: delegate {CODEX_OPENCODE_GEMINI_CHILD_MARKER}"
         );
@@ -2018,7 +2026,7 @@ mod tests {
         assert!(
             root.contains("call_recursive_root_00")
                 && root.contains("\"name\":\"spawn\"")
-                && root.contains("opencode-impl"),
+                && root.contains("\\\"agent_type\\\":\\\"opencode\\\""),
             "the first matching node must be the root even though its request carries the child marker: {root}"
         );
         assert!(!root.contains("\"name\":\"write\""), "{root}");

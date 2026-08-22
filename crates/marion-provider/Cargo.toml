@@ -12,3 +12,6 @@ path = "src/bin/canned.rs"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+marion-core = { path = "../marion-core" }
