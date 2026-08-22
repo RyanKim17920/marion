@@ -1089,7 +1089,7 @@ mod tests {
         let status = unsafe { status.assume_init() };
         FdIdentity {
             device: status.st_dev as u64,
-            inode: status.st_ino as u64,
+            inode: status.st_ino,
             rdevice: status.st_rdev as u64,
         }
     }
