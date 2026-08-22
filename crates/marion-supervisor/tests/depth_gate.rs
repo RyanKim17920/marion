@@ -434,6 +434,7 @@ fn which(program: &str) -> PathBuf {
 /// A node the supervisor owns, and the capability its own bridge would present.
 struct Owned {
     agent_id: marion_core::contract::AgentId,
+    task_id: Option<marion_core::contract::TaskId>,
     token: String,
 }
 
@@ -469,6 +470,7 @@ fn spawn_over_socket(
         .expect("declaration_of asserts the token is there");
     Ok(Owned {
         agent_id: r.agent_id,
+        task_id: r.task_id,
         token,
     })
 }
@@ -507,6 +509,25 @@ fn is_terminal(journal: &Path, id: &marion_core::contract::AgentId) -> bool {
                 .any(|n| &n.agent_id == id && n.state.is_exited())
         })
         .unwrap_or(false)
+}
+
+/// Whether the exact successful child ref still exists. Exit 1 is Git's documented "no such
+/// ref" answer; every other failure is an inability to observe, never absence.
+fn task_ref_exists(repo: &Path, task_id: &str) -> bool {
+    let task_ref = format!("refs/heads/marion/{task_id}");
+    let out = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["show-ref", "--verify", "--quiet", &task_ref])
+        .output()
+        .expect("git show-ref runs");
+    match out.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        code => panic!(
+            "cannot observe exact task ref {task_ref} (exit {code:?}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
 }
 
 /// Drive one real child of `node`'s harness at `max_depth`, whose script calls `spawn`.
@@ -606,6 +627,25 @@ fn drive(node: &Node) -> Evidence {
                  durable: {}",
                 node.harness,
                 completed_worktree.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Worktree removal returns before cleanup issues the compare-and-delete, so the path being
+        // gone is not yet proof that the task ref is gone. Wait on that second exact fact before
+        // collecting all task refs below; otherwise this test samples the real interval between
+        // the two Git commands and intermittently counts the completed node as a live ancestor.
+        let completed_task = under_test
+            .task_id
+            .as_ref()
+            .expect("the node at max_depth is a child and has a task id");
+        while task_ref_exists(&repo, &completed_task.0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}: the terminal node's unchanged task ref survived successful cleanup: \
+                 refs/heads/marion/{}",
+                node.harness,
+                completed_task.0
             );
             std::thread::sleep(Duration::from_millis(20));
         }
