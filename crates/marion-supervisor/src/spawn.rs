@@ -707,6 +707,7 @@ pub fn diff_text(wt: &Path, base: &Oid) -> Result<String, SpawnError> {
             "diff",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-renames",
             &base.0,
         ],
@@ -924,6 +925,7 @@ impl TreeSnapshot {
                 "diff",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--no-renames",
                 &a.0,
                 &b.0,
@@ -1284,7 +1286,7 @@ mod tests {
     }
 
     /// Task contracts and root-change records are machine-readable audit data. Neither may inherit
-    /// terminal decoration or delegate its bytes to a user-configured external renderer.
+    /// terminal decoration or delegate its bytes to a user-configured renderer.
     #[test]
     fn machine_readable_diffs_ignore_git_rendering_configuration() {
         let root = marion_testsupport::scratch("plain-task-diffs");
@@ -1316,6 +1318,32 @@ mod tests {
         let child_without_external = diff_text(&repo, &base);
         let root_without_external = snapshot.diff(&repo, &pre, &post);
 
+        let attributes = root.join("global-attributes");
+        std::fs::write(&attributes, "*.txt diff=marionreview\n").unwrap();
+        let attributes = attributes.to_string_lossy().into_owned();
+        marion_testsupport::git(&repo, &["config", "core.attributesFile", &attributes]);
+        marion_testsupport::git(
+            &repo,
+            &["config", "diff.marionreview.textconv", "/usr/bin/false"],
+        );
+        std::fs::write(repo.join("src/keep.txt"), "changed\n").unwrap();
+        let raw_textconv = git(
+            &repo,
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-renames",
+                &base.0,
+            ],
+        );
+        assert!(
+            raw_textconv.is_err(),
+            "positive control: raw Git diff ignored the active textconv driver: {raw_textconv:?}"
+        );
+        let child_without_textconv = diff_text(&repo, &base);
+        let root_without_textconv = snapshot.diff(&repo, &pre, &post);
+
         for (label, patch, path, content) in [
             ("diff_text", child_patch, "child.txt", "child"),
             ("TreeSnapshot::diff", root_patch, "root.txt", "root"),
@@ -1328,6 +1356,18 @@ mod tests {
             (
                 "TreeSnapshot::diff with diff.external",
                 root_without_external,
+                "root.txt",
+                "root",
+            ),
+            (
+                "diff_text with textconv",
+                child_without_textconv,
+                "child.txt",
+                "child",
+            ),
+            (
+                "TreeSnapshot::diff with textconv",
+                root_without_textconv,
                 "root.txt",
                 "root",
             ),

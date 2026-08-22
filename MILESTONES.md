@@ -1128,10 +1128,11 @@ acceptance evidence, so every marker remains unchanged.
     valid serialized dialect. Production behavior is unchanged, and M5 remains `[partial]`.
 
     **Machine-readable task-diff producer correction in this commit moves no milestone marker.**
-    Both child `TaskContract` and root-change snapshot patch producers now ask Git for `--no-color`
-    and `--no-ext-diff`, so persisted audit bytes remain machine-readable under user `color.ui` and
-    `diff.external` configuration while retaining valid prefix dialects such as `diff.noprefix`.
-    Production diff semantics are unchanged, and M5 remains `[partial]`.
+    Both child `TaskContract` and root-change snapshot patch producers now ask Git for `--no-color`,
+    `--no-ext-diff`, and `--no-textconv`, so persisted audit bytes remain machine-readable under
+    user `color.ui`, `diff.external`, and attribute-selected textconv configuration while retaining
+    valid prefix dialects such as `diff.noprefix`. Production diff semantics are unchanged, and M5
+    remains `[partial]`.
 
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
