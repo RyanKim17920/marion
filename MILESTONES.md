@@ -1107,6 +1107,8 @@ acceptance evidence, so every marker remains unchanged.
     `node/pane-write` nor byte consumption occurs. Native relay production dispatch remains dark,
     and M3 remains `[partial]`.
 
+    **Tool wire seam test-boundary/Sentrux cycle correction in this commit moves no milestone marker.** The three unchanged wire-adapter tests now live beside the bridge that owns the JSON-RPC wire shape instead of reaching from `tool` back into `bridge`; production behavior and total test count are unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
