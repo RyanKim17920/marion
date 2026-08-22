@@ -625,10 +625,16 @@ fn ask(
 
 /// The interactive picker, over any reader and writer so its logic is testable without a terminal.
 ///
-/// The harness list comes from `builtin_names()` rather than a literal, so a fifth built-in is
-/// offered the day it is added and cannot be forgotten here. `Ok(None)` is EOF at any question.
+/// The harness list comes from the built-ins that the production root boundary accepts rather
+/// than a literal, so adding a root-capable type offers it and adding a child-only type does not
+/// turn bare Enter into a launch that is guaranteed to be refused. `Ok(None)` is EOF at any
+/// question.
 fn pick(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<Option<Chosen>> {
-    let names = builtin_names();
+    let names: Vec<_> = builtin_names()
+        .iter()
+        .copied()
+        .filter(|name| builtin(name).is_some_and(|agent_type| root::is_root_capable(&agent_type)))
+        .collect();
     writeln!(out, "marion — pick a harness:")?;
     for (i, name) in names.iter().enumerate() {
         let desc = builtin(name).map_or(String::new(), |t| format!("  {}", t.description));
@@ -3293,20 +3299,21 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_offers_every_builtin_by_number_and_selects_by_it() {
-        // Looked up rather than hardcoded, for the reason the test below states: the offered list
-        // *is* `builtin_names()`, so an ordinal written as a literal here would silently start
-        // naming a different type the day a built-in is added — which is exactly what adding
-        // `claude-impl` and `gemini-impl` did to the literal `4` that used to sit here.
-        let n = builtin_names()
+    fn the_picker_offers_only_runnable_roots_and_keeps_explicit_child_lookup() {
+        let (chosen, shown) = run_picker("gemini\ngemini-9.9-pro\nport the parser\n");
+        for name in builtin_names()
             .iter()
-            .position(|n| *n == "gemini")
-            .expect("gemini is a built-in")
-            + 1;
-        let (chosen, shown) = run_picker(&format!("{n}\ngemini-9.9-pro\nport the parser\n"));
-        for name in builtin_names() {
-            assert!(shown.contains(name), "{name} must be offered: {shown}");
+            .filter(|name| **name != "acp-opencode")
+        {
+            assert!(
+                shown.contains(name),
+                "root-capable {name} must be offered: {shown}"
+            );
         }
+        assert!(
+            !shown.contains("acp-opencode"),
+            "the ACP child must not be offered as a root: {shown}"
+        );
         assert_eq!(
             chosen,
             Some(Chosen {
@@ -3315,15 +3322,64 @@ mod tests {
                 prompt: "port the parser".into(),
             })
         );
+
+        assert!(
+            builtin("acp-opencode").is_some(),
+            "filtering the picker must not remove the child type"
+        );
+        let explicit = parse_args(&argv(&[
+            "run",
+            "acp-opencode",
+            "--prompt",
+            "exercise the explicit refusal",
+        ]))
+        .expect("the explicit run lookup still parses");
+        assert_eq!(explicit.agent_type, "acp-opencode");
     }
 
-    /// The list is `builtin_names()`, never a literal, so a fifth built-in is offered the day it
-    /// exists. Selecting the last one by its number is what proves the two are the same list.
+    /// The offered list stays in built-in order after child-only types are removed. Selecting its
+    /// last entry by number is what proves numbering was recomputed rather than leaving a hole.
     #[test]
-    fn the_last_offered_number_is_the_last_builtin_whatever_that_becomes() {
-        let n = builtin_names().len();
+    fn the_last_offered_number_is_the_last_runnable_root() {
+        let n = builtin_names()
+            .iter()
+            .filter(|name| **name != "acp-opencode")
+            .count();
         let (chosen, _) = run_picker(&format!("{n}\n\nship it\n"));
-        assert_eq!(chosen.unwrap().agent_type, *builtin_names().last().unwrap());
+        assert_eq!(chosen.unwrap().agent_type, "opencode");
+    }
+
+    /// What this catches: defaulting to the first built-in instead of the first type accepted by
+    /// the production root boundary. `acp-opencode` sorts first but is deliberately child-only, so
+    /// this fails at `root::prepare` if the picker and launcher ever drift apart again.
+    #[test]
+    fn empty_picker_choice_crosses_the_real_root_preparation_boundary() {
+        let (chosen, shown) = run_picker("\n\nship it\n");
+        let chosen = chosen.expect("the three answers complete the picker");
+        let dir = scratch("picker-root");
+        let repo = marion_testsupport::fixture_repo(&dir);
+        let spec = root::RootSpec {
+            agent_type: chosen.agent_type.clone(),
+            name: None,
+            prompt: chosen.prompt,
+            native_launch: None,
+            repo,
+            state: dir.join("state"),
+            base_url: Some(CANNED_BASE_URL.into()),
+            bridge: "/bin/marion-supervisor".into(),
+            model: chosen.model,
+            auth: marion_harness::Auth::Canned,
+            no_change_record: false,
+            pane: false,
+        };
+        let node = root::prepare(&spec).unwrap_or_else(|e| {
+            panic!(
+                "the picker default `{}` was listed as runnable but the root boundary refused it: \
+                 {e}\n{shown}",
+                chosen.agent_type
+            )
+        });
+        assert_eq!(node.invocation.cwd, spec.repo);
     }
 
     #[test]

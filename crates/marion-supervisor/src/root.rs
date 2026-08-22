@@ -56,7 +56,7 @@ use std::path::PathBuf;
 use std::process::Command as SysCommand;
 use std::time::Duration as StdDuration;
 
-use marion_core::agent_type::builtin;
+use marion_core::agent_type::{AgentType, builtin};
 use marion_core::contract::{AgentId, Capped, ExitStatus, Oid, ProcessExit};
 use marion_core::harness::Harness;
 use marion_core::ids::{new_agent_id, uuid_v7};
@@ -576,6 +576,41 @@ pub fn blocked_bound_secs(explicit: Option<u64>, agent_type_secs: u64) -> u64 {
     }
 }
 
+/// Whether an agent type's ordinary execution surface has a production root launch path.
+///
+/// This is the picker-facing form of the same selection [`prepare_watched`] performs. It is
+/// derived from the adapter's surfaces rather than from an agent-name allowlist, so adding root
+/// support to a protocol changes both the launcher and the picker at this one boundary.
+pub fn is_root_capable(agent_type: &AgentType) -> bool {
+    root_launch_shape(agent_type, false).is_ok()
+}
+
+fn root_launch_shape(
+    agent_type: &AgentType,
+    pane: bool,
+) -> Result<
+    (
+        Box<dyn marion_harness::HarnessAdapter + Send + Sync>,
+        marion_harness::ExecutionSurfaces,
+        RootPath,
+    ),
+    RootError,
+> {
+    let harness = agent_type.harness;
+    let adapter = adapter_for(harness)?;
+    let surfaces = match pane {
+        false => adapter.surfaces(),
+        true => adapter
+            .pane_surfaces()
+            .ok_or(marion_harness::HarnessError::NoPaneSurface(harness))?,
+    };
+    let path = root_path(&surfaces).ok_or(RootError::UnsupportedRootSurface(harness))?;
+    if path == RootPath::Acp {
+        return Err(RootError::AcpIsNotARootHarness(agent_type.name.clone()));
+    }
+    Ok((adapter, surfaces, path))
+}
+
 /// Mint the root's identity, write its configuration, and compile its argv.
 ///
 /// For a caller that owns the node's lifecycle, see [`prepare_watched`].
@@ -622,26 +657,13 @@ pub fn prepare_watched(
     let agent_type = builtin(&spec.agent_type)
         .ok_or_else(|| RootError::UnknownAgentType(spec.agent_type.clone()))?;
     let harness = agent_type.harness;
-    let adapter = adapter_for(harness)?;
     // **§3.4's two shapes, and which one this *run* asked for.** `surfaces()` is a fact about the
     // harness; the pane is a fact about the run. Selecting here — once, before anything is
     // compiled — is what keeps the two from being decided in two places and disagreeing: the
     // `Invocation` below and the launch path are both derived from this one value, and it is
     // carried onto the node so `launch_terminal` reads the same surfaces that chose it rather than
     // asking the adapter a second question.
-    let surfaces = match spec.pane {
-        false => adapter.surfaces(),
-        true => adapter
-            .pane_surfaces()
-            .ok_or(marion_harness::HarnessError::NoPaneSurface(harness))?,
-    };
-    let path = root_path(&surfaces).ok_or(RootError::UnsupportedRootSurface(harness))?;
-    // **Here, and not further down.** Nothing has been created yet — no worktree, no config
-    // document, no process — so the refusal leaves the filesystem as it found it. The same
-    // reasoning as the pane refusal above, and see the variant for why it is a refusal at all.
-    if path == RootPath::Acp {
-        return Err(RootError::AcpIsNotARootHarness(agent_type.name.clone()));
-    }
+    let (adapter, surfaces, path) = root_launch_shape(&agent_type, spec.pane)?;
 
     // Not one of §4.3's normative files: this is marion's own start-up handshake with a process it
     // did not spawn, so it lives beside the node's state rather than in the layout. Only the duplex

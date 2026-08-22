@@ -1178,6 +1178,14 @@ acceptance evidence, so every marker remains unchanged.
     closes the guidance invariant and its production reachability proof only; the recorded Claude
     C1 session remains outstanding, so M3 remains `[partial]`.
 
+    **Runnable default-picker correction in this commit moves no milestone marker.** Bare
+    `marion` now derives its numbered choices from the ordinary execution surfaces accepted by
+    the production root-launch boundary, so the child-only `acp-opencode` type is neither offered
+    nor selected by Enter. The type remains in the built-in registry for explicit child spawning
+    and explicit `run` lookup, whose existing named root refusal is unchanged. A causal regression
+    carries the empty picker choice into real root preparation in a scratch repository rather than
+    proving only menu order. M3 and M5 remain `[partial]`.
+
     **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
     immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is
     validated once at the supervisor ingress, and is written additively into each root or child
