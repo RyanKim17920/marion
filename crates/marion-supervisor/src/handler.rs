@@ -83,7 +83,7 @@ use marion_proto::{
     NativeLaunchContext, NodeSummary, QuitDisposition, QuitOutcome, ReplayPoint, ResidentReason,
     RpcError, SpawnCaller, SupervisorDisposition,
 };
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::native_binding::{NativeBindingError, refuse_untrusted_native_launch};
 use crate::registry::{LiveRegistry, Registry};
@@ -167,6 +167,25 @@ fn validate_display_name(name: Option<&str>) -> Result<(), RpcError> {
     // fillers, it is not Default_Ignorable_Code_Point, so the visible-cell policy names it here.
     if name.contains('\u{2800}') {
         return Err(refused("must not contain a blank Braille cell"));
+    }
+    let last_positive_width = name
+        .chars()
+        .rev()
+        .find(|&c| UnicodeWidthChar::width(c).is_some_and(|width| width > 0));
+    if last_positive_width == Some(' ') {
+        return Err(refused(
+            "must not end with a space hidden beneath zero-width scalars",
+        ));
+    }
+    let mut previous = None;
+    for c in name.chars() {
+        let width = UnicodeWidthChar::width(c).unwrap_or(0);
+        if width == 0 && previous.is_none_or(|before| before == ' ') {
+            return Err(refused(
+                "must not begin with a zero-width scalar or attach one to a space",
+            ));
+        }
+        previous = Some(c);
     }
     if UnicodeWidthStr::width(name) == 0 {
         return Err(refused("must occupy at least one terminal cell"));
@@ -4121,6 +4140,18 @@ mod tests {
                 error.data.as_ref().and_then(|data| data.subject.as_deref()),
                 Some("name"),
                 "{rejected:?}"
+            );
+        }
+
+        for (rejected, reason) in [
+            ("\u{301}leading base", "begin with a zero-width scalar"),
+            ("internal \u{301}attachment", "attach one to a space"),
+            ("trailing space \u{301}", "end with a space"),
+        ] {
+            let error = validate_display_name(Some(rejected)).expect_err(rejected);
+            assert!(
+                error.message.contains(reason),
+                "{rejected:?}: expected {reason:?}, got {error}"
             );
         }
 
