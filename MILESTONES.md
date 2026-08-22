@@ -1161,6 +1161,14 @@ acceptance evidence, so every marker remains unchanged.
     strengthens only the acceptance oracle, changes no production behavior, and leaves the real
     Claude recorded C1 session outstanding, so M3 remains `[partial]`.
 
+    **Canonical supervisor-socket guidance correction in this commit moves no milestone marker.**
+    The real tree/attach terminal demo exercised §2's normal long-state fallback and exposed that
+    detach recovery prose rebuilt `supervisor.sock` beside the journal instead of naming the
+    already-resolved `/tmp/marion-<uid>/<project-hash>.sock`. Stage three now carries that canonical
+    path into both re-attach and KillTree guidance, while ordinary short-path wording is unchanged.
+    This repairs operator recovery instructions only; the recorded Claude C1 session is still
+    outstanding, so M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

@@ -1170,6 +1170,12 @@ pub struct RegistryHandle {
     /// cycle that never drops.
     me: std::sync::Weak<RegistryHandle>,
     live: Arc<LiveRegistry>,
+    /// The exact socket a client must dial to reach this supervisor.
+    ///
+    /// Production carries the path selected by [`crate::socket::socket_paths`] into the owning
+    /// handle. It cannot be recovered from the journal directory: §2 moves long socket paths to a
+    /// shared `/tmp` fallback while leaving the journal under `<state>`.
+    socket_path: PathBuf,
     shared: Mutex<Shared>,
     runtime: Arc<dyn QuitRuntime>,
     /// **The nodes this supervisor owns** — §11 item 28's whole point. See [`NodeHandle`].
@@ -1274,19 +1280,25 @@ fn root_spec_from_spawn(
 impl RegistryHandle {
     /// A handle that describes nodes and does not own any. See [`Self::spawn_env`].
     pub fn new(live: Arc<LiveRegistry>) -> Arc<RegistryHandle> {
-        Self::build(live, Arc::new(SystemQuitRuntime), None)
+        let socket_path = Self::journal_adjacent_socket(&live);
+        Self::build(live, socket_path, Arc::new(SystemQuitRuntime), None)
     }
 
     /// A handle that **owns the nodes it spawns**: §2's `agent/spawn`, answered rather than refused.
     ///
     /// The environment is passed in rather than derived because it cannot be derived — see
     /// [`Self::spawn_env`].
-    pub fn owning(live: Arc<LiveRegistry>, env: crate::run::Env) -> Arc<RegistryHandle> {
-        Self::build(live, Arc::new(SystemQuitRuntime), Some(env))
+    pub fn owning(
+        live: Arc<LiveRegistry>,
+        env: crate::run::Env,
+        socket_path: PathBuf,
+    ) -> Arc<RegistryHandle> {
+        Self::build(live, socket_path, Arc::new(SystemQuitRuntime), Some(env))
     }
 
     fn build(
         live: Arc<LiveRegistry>,
+        socket_path: PathBuf,
         runtime: Arc<dyn QuitRuntime>,
         spawn_env: Option<crate::run::Env>,
     ) -> Arc<RegistryHandle> {
@@ -1296,6 +1308,7 @@ impl RegistryHandle {
         Arc::new_cyclic(|me| RegistryHandle {
             me: me.clone(),
             live,
+            socket_path,
             shared: Mutex::new(Shared::default()),
             runtime,
             nodes: Mutex::new(HashMap::new()),
@@ -1319,7 +1332,18 @@ impl RegistryHandle {
 
     #[cfg(test)]
     fn with_runtime(live: Arc<LiveRegistry>, runtime: Arc<dyn QuitRuntime>) -> Arc<RegistryHandle> {
-        Self::build(live, runtime, None)
+        let socket_path = Self::journal_adjacent_socket(&live);
+        Self::build(live, socket_path, runtime, None)
+    }
+
+    fn journal_adjacent_socket(live: &LiveRegistry) -> PathBuf {
+        live.read(|registry| {
+            registry
+                .path()
+                .parent()
+                .map(|parent| parent.join("supervisor.sock"))
+                .unwrap_or_else(|| PathBuf::from("supervisor.sock"))
+        })
     }
 
     fn pane_now(&self) -> std::time::Instant {
@@ -3088,22 +3112,17 @@ impl RegistryHandle {
     }
 
     fn guidance(&self) -> DetachGuidance {
-        let socket = self
-            .journal_path()
-            .parent()
-            .map(|p| p.join("supervisor.sock"))
-            .unwrap_or_else(|| PathBuf::from("supervisor.sock"));
         DetachGuidance {
             reattach: format!(
                 "Reconnect to {} and call tree/subscribe. Until then, any named gate_exposed node \
                  that reaches a permission request burns its bound and is denied unattended; the \
                  far side receives an is_error:true tool_result (§7.3.2, §11 item 22, S9).",
-                socket.display()
+                self.socket_path.display()
             ),
             stop_fleet: format!(
                 "Reconnect to {} and call session/quit with KillTree confirmed against a fresh \
                  tree/subscribe render.",
-                socket.display()
+                self.socket_path.display()
             ),
         }
     }
@@ -4533,6 +4552,117 @@ mod tests {
         ));
         assert!(!fx.handle.exiting());
         assert!(!fx.handle.idle_exit_eligible());
+    }
+
+    /// Mutation: derive recovery commands from the journal directory instead of the socket path
+    /// already selected by §2's overflow rule.
+    #[test]
+    fn detach_guidance_names_the_canonical_overflow_socket() {
+        let dir = scratch("handler-overflow-guidance");
+        let canonical_root = dir.join("repo");
+        let state = dir.join("a".repeat(100));
+        // SAFETY: reads the calling process's real uid and cannot fail.
+        let paths = crate::socket::socket_paths(&state, &canonical_root, unsafe { libc::getuid() });
+        assert!(
+            paths.overflow().is_some(),
+            "the fixture must exercise §2's long-state fallback: {}",
+            state.display()
+        );
+        let project = marion_core::paths::ProjectDir::new(&state, &canonical_root);
+        let primary = project.supervisor_sock();
+        assert_ne!(
+            paths.socket(),
+            primary,
+            "the regression is causal only when canonical and primary paths differ"
+        );
+        std::fs::create_dir_all(project.path()).unwrap();
+        let live = Arc::new(LiveRegistry::follow(
+            Registry::boot(&project).unwrap(),
+            Duration::from_millis(2),
+        ));
+        let handle = RegistryHandle::owning(
+            live,
+            crate::run::Env {
+                project_dir: project,
+                state,
+                bridge: PathBuf::from("/bin/marion-supervisor"),
+                base_url: Some("http://127.0.0.1:8099/v1".into()),
+                auth: marion_harness::Auth::Canned,
+            },
+            paths.socket().to_path_buf(),
+        );
+
+        let guidance = handle.guidance();
+        let canonical = paths.socket().display().to_string();
+        let primary = primary.display().to_string();
+        for (name, line) in [
+            ("re-attach", guidance.reattach),
+            ("stop-fleet", guidance.stop_fleet),
+        ] {
+            assert!(
+                line.contains(&format!("Reconnect to {canonical} and call ")),
+                "{name} guidance did not name the canonical socket: {line}"
+            );
+            assert!(
+                !line.contains(&primary),
+                "{name} guidance named the impossible primary socket: {line}"
+            );
+        }
+    }
+
+    /// The ordinary branch is operator prose rather than a shell fragment: preserve its bytes and
+    /// preserve a path containing spaces verbatim while the overflow fix changes its authority.
+    #[test]
+    fn short_socket_path_with_spaces_keeps_the_existing_guidance_bytes() {
+        let dir = scratch("guidance-space");
+        let canonical_root = dir.join("repo");
+        let state = dir.join("s p");
+        // SAFETY: reads the calling process's real uid and cannot fail.
+        let paths = crate::socket::socket_paths(&state, &canonical_root, unsafe { libc::getuid() });
+        assert!(
+            paths.overflow().is_none(),
+            "the fixture must exercise the ordinary state-relative socket: {}",
+            paths.socket().display()
+        );
+        assert!(
+            paths.socket().display().to_string().contains(' '),
+            "the fixture must carry a space through the human-facing path"
+        );
+        let project = marion_core::paths::ProjectDir::new(&state, &canonical_root);
+        std::fs::create_dir_all(project.path()).unwrap();
+        let live = Arc::new(LiveRegistry::follow(
+            Registry::boot(&project).unwrap(),
+            Duration::from_millis(2),
+        ));
+        let handle = RegistryHandle::owning(
+            live,
+            crate::run::Env {
+                project_dir: project,
+                state,
+                bridge: PathBuf::from("/bin/marion-supervisor"),
+                base_url: Some("http://127.0.0.1:8099/v1".into()),
+                auth: marion_harness::Auth::Canned,
+            },
+            paths.socket().to_path_buf(),
+        );
+
+        let guidance = handle.guidance();
+        let socket = paths.socket().display();
+        assert_eq!(
+            guidance.reattach,
+            format!(
+                "Reconnect to {socket} and call tree/subscribe. Until then, any named gate_exposed \
+                 node that reaches a permission request burns its bound and is denied unattended; \
+                 the far side receives an is_error:true tool_result (§7.3.2, §11 item 22, S9)."
+            )
+        );
+        assert_eq!(
+            guidance.stop_fleet,
+            format!(
+                "Reconnect to {socket} and call session/quit with KillTree confirmed against a \
+                 fresh tree/subscribe render."
+            )
+        );
     }
 
     /// **NC — disposition (a) is unreachable when the confirmation is not the live render.**
@@ -9348,6 +9478,7 @@ mod tests {
                     base_url: Some("http://127.0.0.1:8099/v1".into()),
                     auth: marion_harness::Auth::Canned,
                 },
+                project.supervisor_sock(),
             );
             Owning {
                 handle,
@@ -10359,6 +10490,7 @@ mod tests {
                     base_url: Some("http://127.0.0.1:8099/v1".into()),
                     auth: marion_harness::Auth::Canned,
                 },
+                project.supervisor_sock(),
             );
             let fx = Owning {
                 handle,

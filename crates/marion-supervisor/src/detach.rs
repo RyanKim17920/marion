@@ -637,7 +637,7 @@ pub fn run_stage_three(launch: &Launch) -> Result<(), DetachError> {
     };
     let server = Server::start_with_idle_grace(
         serving,
-        RegistryHandle::owning(live, env),
+        RegistryHandle::owning(live, env, paths.socket().to_path_buf()),
         launch.idle_grace,
     );
     watch_entitlement(sentry);
