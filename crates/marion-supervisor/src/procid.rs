@@ -508,6 +508,7 @@ mod tests {
             RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: AgentId("019f0000-0000-7000-8000-00000000000a".into()),
                 parent_id: None,
+                name: None,
                 agent_type: "claude".into(),
                 harness: Harness::ClaudeCode,
                 depth: 0,
@@ -645,6 +646,7 @@ mod tests {
             RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: decided.clone(),
                 parent_id: None,
+                name: None,
                 agent_type: "claude".into(),
                 harness: Harness::ClaudeCode,
                 depth: 0,
@@ -753,6 +755,7 @@ mod tests {
             kind: RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: AgentId("019f0000-0000-7000-8000-00000000000b".into()),
                 parent_id: None,
+                name: None,
                 agent_type: "claude".into(),
                 harness: Harness::ClaudeCode,
                 depth: 0,

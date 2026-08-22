@@ -476,6 +476,7 @@ fn spawn_over_socket(
 fn chain_params(repo: Option<&Path>, depth: u32) -> AgentSpawnParams {
     AgentSpawnParams {
         agent_type: CHAIN_TYPE.into(),
+        name: None,
         prompt: format!("depth-gate chain node at depth {depth}: hold until released"),
         native_launch: None,
         caller: None,

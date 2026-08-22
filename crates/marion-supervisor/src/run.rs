@@ -105,6 +105,8 @@ const HARNESS_VERSION_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 #[derive(Clone)]
 pub struct SpawnRequest {
     pub agent_type: String,
+    /// Optional immutable display metadata; never used for lookup or copied into TaskContract.
+    pub name: Option<String>,
     pub prompt: String,
     /// **The tree this child branches from** — the argument [`crate::spawn::make_worktree`] takes,
     /// and the one thing about a spawn that is *not* a property of the supervisor serving it.
@@ -1146,6 +1148,7 @@ pub fn run_spawn_watched(
             agent_id: agent_id.clone(),
             // §7.5: immutable, written once. The caller is the parent by construction.
             parent_id: Some(AgentId(caller.agent_id.clone())),
+            name: req.name.clone(),
             // The canonical name off the resolved type, not the alias `req.agent_type` used —
             // the same value `SpawnCtx` carries to the child's own bridge.
             agent_type: agent_type.name.clone(),
@@ -2456,6 +2459,7 @@ mod tests {
         };
         let req = SpawnRequest {
             agent_type: "claude".into(),
+            name: None,
             prompt: "do the task".into(),
             repo: repo.clone(),
             acceptance_criteria: vec![],
@@ -2584,6 +2588,7 @@ mod tests {
         };
         let req = SpawnRequest {
             agent_type: "claude".into(),
+            name: Some("compiler pair".into()),
             prompt: "do the task".into(),
             repo: repo.clone(),
             acceptance_criteria: vec![],
@@ -2639,8 +2644,9 @@ mod tests {
         // The identity marion told the owner is the identity marion journaled. Reading it back off
         // the tree rather than trusting the hook is what stops a hook that announces some *other*
         // node's id from passing.
-        let journalled: Vec<_> = crate::registry::Registry::boot(&env.project_dir)
-            .expect("the journal this run wrote is readable")
+        let replay = crate::registry::Registry::boot(&env.project_dir)
+            .expect("the journal this run wrote is readable");
+        let journalled: Vec<_> = replay
             .tree()
             .nodes()
             .iter()
@@ -2650,6 +2656,16 @@ mod tests {
             journalled.contains(&identified[0]),
             "the announced identity must be the journalled one: announced {identified:?}, \
              journalled {journalled:?}"
+        );
+        assert_eq!(
+            replay
+                .tree()
+                .get(&identified[0])
+                .expect("the announced node replays")
+                .name
+                .as_deref(),
+            Some("compiler pair"),
+            "the child request's optional display metadata must be durable at the same first intent"
         );
 
         // And the token reached the one file the node's own bridge reads.
@@ -2861,6 +2877,7 @@ mod tests {
     fn request(agent_type: &str, model: Option<&str>) -> SpawnRequest {
         SpawnRequest {
             agent_type: agent_type.into(),
+            name: None,
             prompt: "do the task".into(),
             // A placeholder, overwritten by every caller that actually launches: `resolve_model`
             // is pure and never reaches a filesystem, so a real tree here would be scenery.

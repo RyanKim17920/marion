@@ -142,15 +142,10 @@ pub struct NodeKillParams {
     pub agent_id: AgentId,
 }
 
-/// `node/rename` — sets `Node.name`, the address other agents use with `send` (§2).
-///
-/// **There is no parameter that could move a bound `allow_peers` grant, and there must never be.**
-/// §5.4: a grant binds to an `AgentId` on first successful use and is *never* re-bound; §2 states
-/// the consequence directly — *"renaming a node never moves an `allow_peers` grant that has already
-/// bound to it"*. An *unbound* grant does resolve its name at first use, so renaming a node into a
-/// peer's list before that peer's first call **does** confer the grant; that is late binding's
-/// acknowledged cost, bounded by binding happening once, and it is a property of when the peer
-/// calls rather than anything this method could take as an argument.
+/// Reserved `node/rename` wire shape. The supervisor does not implement this transition: spawn
+/// names are immutable display metadata, while the full [`AgentId`] remains the sole identity,
+/// address, and authority. Keeping the historical shape in the protocol enum does not make names
+/// routable or mutable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeRenameParams {
@@ -282,9 +277,8 @@ pub struct SpawnCaller {
 ///   `cargo test` and one who asked for nothing receive byte-identical contracts, and an empty
 ///   field reads as "verified, nothing to report" when the truth is "never ran".
 ///
-/// `name` is also absent, but for a different and weaker reason: it is *performable* — §2's
-/// `node/rename` sets exactly that field — so declaring it here would duplicate a method rather
-/// than fake one. A client that wants a named root calls `node/rename` with the returned id.
+/// `name` is optional immutable display metadata. It never replaces the supervisor-minted
+/// [`AgentId`], is not an address, and is not copied into a task contract.
 ///
 /// **The four fields below `caller` are the ones a child spawn cannot be expressed without**, and
 /// they were absent while this method could only make a root. `77557e3` removed parameters marion
@@ -301,6 +295,10 @@ pub struct SpawnCaller {
 pub struct AgentSpawnParams {
     /// §3.1's `name:` key — the agent type's identity, resolved through §3.1's precedence chain.
     pub agent_type: String,
+    /// An operator-facing label fixed at spawn. The full [`AgentId`] remains the only identity,
+    /// address, and authority; duplicate labels are therefore harmless and allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub prompt: String,
     /// Byte-exact launch inputs captured by a native facade. Absent for legacy callers and all
     /// existing generic spawn paths; omission is the backward-compatible wire spelling. The
@@ -488,6 +486,7 @@ mod tests {
         });
         rt!(AgentSpawnParams {
             agent_type: "codex-impl".into(),
+            name: None,
             prompt: "implement §6.3".into(),
             native_launch: None,
             caller: None,
@@ -503,6 +502,7 @@ mod tests {
         });
         rt!(AgentSpawnParams {
             agent_type: "codex-impl".into(),
+            name: Some("implementation pair".into()),
             prompt: "implement §6.3".into(),
             native_launch: None,
             caller: Some(SpawnCaller {
@@ -576,6 +576,43 @@ mod tests {
         }
     }
 
+    /// Removing `name` from `AgentSpawnParams`, or making it mandatory on older frames, breaks
+    /// this at the protocol boundary before a supervisor can silently lose the label.
+    #[test]
+    fn a_spawn_name_is_optional_additive_wire_metadata() {
+        let old = serde_json::json!({
+            "agent_type": "codex-impl",
+            "prompt": "go",
+            "caller": null,
+            "repo": "/r",
+            "acceptance_criteria": [],
+            "writable_scope": [],
+            "timeout_secs": null,
+            "model": null,
+            "no_change_record": null,
+            "pane": null,
+            "isolation": null,
+            "allow_concurrent_writes": null,
+        });
+        let unnamed: AgentSpawnParams = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(unnamed.name, None, "an older caller stays unnamed");
+        assert_eq!(
+            serde_json::to_value(&unnamed).unwrap(),
+            old,
+            "an absent additive name does not perturb the legacy frame"
+        );
+
+        let mut named = old;
+        named["name"] = "Δelta pair".into();
+        let parsed: AgentSpawnParams = serde_json::from_value(named.clone()).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("Δelta pair"));
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            named,
+            "accepted UTF-8 is preserved byte for byte"
+        );
+    }
+
     #[test]
     fn params_pin_their_wire_shapes() {
         assert_eq!(
@@ -614,6 +651,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&AgentSpawnParams {
                 agent_type: "codex-impl".into(),
+                name: None,
                 prompt: "go".into(),
                 native_launch: None,
                 caller: None,
@@ -633,6 +671,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&AgentSpawnParams {
                 agent_type: "codex-impl".into(),
+                name: None,
                 prompt: "go".into(),
                 native_launch: None,
                 caller: Some(SpawnCaller {
@@ -724,12 +763,11 @@ mod tests {
                 "verification",
             ),
             (
-                // `isolation` used to sit here, as a key the MCP schema declared and the socket did
-                // not carry. It carries it now, so the slot needs a key that is *still* only in the
-                // schema — otherwise this test would keep asserting a gap that has closed, which is
-                // the same staleness §11 item 23 is about.
-                r#"{"agent_type":"codex-impl","prompt":"go","name":"impl-auth"}"#,
-                "name",
+                // `name` used to sit here as a deliberately unknown key. It now carries immutable
+                // display metadata, so keep proving typo rejection with a near-miss instead of
+                // preserving a stale assertion that the new wire field does not exist.
+                r#"{"agent_type":"codex-impl","prompt":"go","display_nam":"impl-auth"}"#,
+                "display_nam",
             ),
         ];
         for (json, field) in cases {

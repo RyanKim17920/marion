@@ -945,6 +945,7 @@ fn a_childs_denied_permission_is_journaled_and_replays_back_against_the_child() 
         &env,
         &SpawnRequest {
             agent_type: "claude".into(),
+            name: None,
             prompt: "Try the verb you were not given.".into(),
             repo: repo.clone(),
             acceptance_criteria: vec![],

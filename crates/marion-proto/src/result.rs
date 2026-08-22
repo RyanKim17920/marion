@@ -131,12 +131,8 @@ pub struct NodeKillResult {
     pub state: NodeState,
 }
 
-/// `node/rename`.
-///
-/// `previous_name` is returned so a client can undo, and so a journal reader can see the rename as
-/// a transition rather than a fact. Nothing here reports `allow_peers`: a bound grant did not move
-/// (§2, §5.4) and an unbound one is not a property of this call — it resolves at the *peer's* next
-/// call, which may never come.
+/// Reserved `node/rename` reply shape. No current supervisor emits it: display names are immutable
+/// spawn metadata and never replace an agent id as an address or authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeRenameResult {
     #[serde(default)]

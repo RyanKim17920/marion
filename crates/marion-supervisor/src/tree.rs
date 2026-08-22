@@ -107,14 +107,14 @@ pub fn key_of(node: &NodeSummary) -> (Harness, Option<&str>, Option<ExecutionSur
 
 /// One wire summary as one tree row.
 ///
-/// The label is the node's `name` where it has one and its id where it does not — §2's
-/// `node/rename` is what puts a name there, and until something calls it every node shows its id.
-/// A placeholder would be worse than the id: an operator can `marion attach` an id.
+/// This persistence slice deliberately keeps the full id as the label. A spawn name is now durable,
+/// but it cannot replace identity in the sidebar; the presentation slice composes both within the
+/// fixed-width budget. Until then the previous id-only rendering remains the safe behavior.
 pub fn row(node: &NodeSummary) -> tree::Node {
     tree::Node {
         id: node.agent_id.0.clone(),
         parent: node.parent_id.as_ref().map(|p| p.0.clone()),
-        label: node.name.clone().unwrap_or_else(|| node.agent_id.0.clone()),
+        label: node.agent_id.0.clone(),
         state: state_label(node.state, node.reap_state),
         actions: actions_for(node),
     }

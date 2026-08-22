@@ -208,6 +208,8 @@ pub use crate::duplex::{LaunchPath as RootPath, launch_path as root_path};
 pub struct RootSpec {
     /// Agent type of the root itself, e.g. `claude`.
     pub agent_type: String,
+    /// Optional immutable display metadata. The supervisor-minted id remains authoritative.
+    pub name: Option<String>,
     /// The root's single turn.
     ///
     /// Held here rather than passed to [`launch`] because on a `LaunchOnly` surface it is compiled
@@ -869,6 +871,7 @@ pub fn prepare_watched(
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id: agent_id.clone(),
             parent_id: None,
+            name: spec.name.clone(),
             // The **canonical** name, not `spec.agent_type`: `marion run codex` and `marion run
             // codex-impl` are one definition, and the journal must not record two.
             agent_type: agent_type.name.clone(),
@@ -2716,6 +2719,7 @@ mod tests {
     fn root_spec(dir: &Path, agent_type: &str) -> RootSpec {
         RootSpec {
             agent_type: agent_type.into(),
+            name: None,
             prompt: "delegate it".into(),
             native_launch: None,
             repo: dir.join("repo"),
@@ -2727,6 +2731,28 @@ mod tests {
             no_change_record: false,
             pane: false,
         }
+    }
+
+    /// Dropping `RootSpec.name` at the root's intent writer makes a successful `--name` look like
+    /// an unnamed run after the first journal replay.
+    #[test]
+    fn a_root_display_name_is_durable_at_prepare() {
+        let (dir, repo) = temp_repo("display-name");
+        let mut spec = root_spec(&dir, "codex");
+        spec.repo = repo;
+        spec.name = Some("release shepherd".into());
+        let node = prepare(&spec).expect("the named root prepares");
+        let replay = crate::registry::Registry::boot(&node.project)
+            .expect("the root intent replays immediately");
+        assert_eq!(
+            replay
+                .tree()
+                .get(&node.agent_id)
+                .expect("the prepared root is in its journal")
+                .name
+                .as_deref(),
+            Some("release shepherd")
+        );
     }
 
     /// A scratch dir whose `repo/` is a **real one-commit repository**, so a root prepared in it

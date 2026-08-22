@@ -277,6 +277,7 @@ mod tests {
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id,
             parent_id: parent,
+            name: None,
             agent_type: agent_type.into(),
             harness: Harness::Codex,
             depth: 1,

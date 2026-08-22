@@ -35,7 +35,8 @@ pub struct NodeSummary {
     pub agent_id: AgentId,
     /// §7.5: immutable. A client may cache the tree shape and never re-parent a node.
     pub parent_id: Option<AgentId>,
-    /// §2's `node/rename` target, and the address other agents use with `send`. `None` until named.
+    /// Optional immutable display metadata from the spawn intent. Never an address: every command
+    /// still targets the full [`AgentId`].
     pub name: Option<String>,
     pub agent_type: String,
     pub harness: Harness,

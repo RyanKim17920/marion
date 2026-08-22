@@ -440,6 +440,7 @@ mod tests {
                     isolation: None,
                     allow_concurrent_writes: None,
                     agent_type: "codex-impl".into(),
+                    name: None,
                     prompt: "implement §6.3".into(),
                     native_launch: None,
                     caller: Some(crate::params::SpawnCaller {

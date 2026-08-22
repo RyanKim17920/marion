@@ -401,6 +401,7 @@ mod tests {
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id: AgentId(id.into()),
             parent_id: parent.map(|p| AgentId(p.into())),
+            name: None,
             agent_type: "claude".into(),
             harness: Harness::ClaudeCode,
             depth: u32::from(parent.is_some()),

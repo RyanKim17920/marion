@@ -55,10 +55,10 @@
 //!
 //! # What it deliberately does not answer yet
 //!
-//! * **`marion_proto::NodeSummary`.** Two of its fields have no source in the journal at all:
-//!   `timeout` (§3.1's bound — `SpawnIntent` carries no timeout) and `name` (there is no
-//!   `node/rename`). Building one means fabricating both, which is the thing
-//!   `marion-core`'s `ReplayedNode` refuses by making `intent` an `Option`.
+//! * **`marion_proto::NodeSummary`.** Its `timeout` has no source in the journal (§3.1's bound —
+//!   `SpawnIntent` carries no timeout), so this module cannot build the whole projection without
+//!   consulting the agent-type registry. Its optional immutable `name` does replay from the first
+//!   intent; `marion-core` still refuses to fabricate an identity by making `intent` an `Option`.
 //! * **`marion_proto::AttachMode`.** Its `ResubscribeFrom` arm asserts that *the supervisor still
 //!   holds the channel* (§6.2, §7.3.3) — live supervisor state, which no journal can report.
 //!   Deriving it from replay would hand a re-attaching client a live-node verdict for a node whose
@@ -525,6 +525,7 @@ mod tests {
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id: id(agent),
             parent_id: parent.map(id),
+            name: None,
             agent_type: "codex-impl".into(),
             harness: Harness::Codex,
             depth: u32::from(parent.is_some()),

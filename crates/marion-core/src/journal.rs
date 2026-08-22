@@ -229,6 +229,10 @@ pub struct SpawnIntent {
     /// §7.5: **immutable**. The tree never silently re-parents, so this is written once and
     /// replay never updates it.
     pub parent_id: Option<AgentId>,
+    /// Optional immutable display metadata. It is deliberately not a routing or uniqueness key;
+    /// the adjacent `agent_id` remains the sole identity and authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The **canonical** agent-type name, not the alias the caller used.
     pub agent_type: String,
     pub harness: Harness,
@@ -394,6 +398,7 @@ mod tests {
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id: AgentId("a-1".into()),
             parent_id: Some(AgentId("root".into())),
+            name: None,
             agent_type: "codex-impl".into(),
             harness: Harness::Codex,
             depth: 1,
@@ -431,6 +436,29 @@ mod tests {
             }),
             "the harness must still be the bare wire string `codex`, as `ChildRef` writes it"
         );
+    }
+
+    /// `SpawnIntent.name` is an additive journal field: old durable bytes must keep replaying,
+    /// while a present UTF-8 label must survive without normalization.
+    #[test]
+    fn spawn_intent_names_are_backward_compatible_and_byte_preserving() {
+        let old = serde_json::json!({
+            "agent_id": "a-1",
+            "parent_id": "root",
+            "agent_type": "codex-impl",
+            "harness": "codex",
+            "depth": 1,
+            "task_id": "t-1",
+        });
+        let unnamed: SpawnIntent = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(unnamed.name, None);
+        assert_eq!(serde_json::to_value(&unnamed).unwrap(), old);
+
+        let mut named = old;
+        named["name"] = "東京 runner".into();
+        let intent: SpawnIntent = serde_json::from_value(named.clone()).unwrap();
+        assert_eq!(intent.name.as_deref(), Some("東京 runner"));
+        assert_eq!(serde_json::to_value(intent).unwrap(), named);
     }
 
     #[test]
@@ -527,6 +555,7 @@ mod tests {
             RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: a.clone(),
                 parent_id: None,
+                name: None,
                 agent_type: "claude".into(),
                 harness: Harness::ClaudeCode,
                 depth: 0,

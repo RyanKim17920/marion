@@ -159,6 +159,7 @@ impl Bed {
     fn root_params(&self) -> AgentSpawnParams {
         AgentSpawnParams {
             agent_type: "claude".into(),
+            name: None,
             prompt: "unused because native launch is gated".into(),
             native_launch: Some(Box::new(NativeLaunchContext::V1(self.context()))),
             caller: None,

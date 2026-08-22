@@ -119,6 +119,7 @@ fn fixture(root: &Path, cwd: PathBuf) -> Fixture {
 fn request(fx: &Fixture, isolation: Isolation) -> SpawnRequest {
     SpawnRequest {
         agent_type: "codex-impl".into(),
+        name: None,
         prompt: "Edit the file under src/ and report back through marion.".into(),
         repo: fx.cwd.clone(),
         acceptance_criteria: vec!["a file under src/ was edited".into()],

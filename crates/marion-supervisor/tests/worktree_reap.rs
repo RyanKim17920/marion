@@ -119,6 +119,7 @@ fn fixture(root: &Path, patch: &str) -> Fixture {
 fn spawn_one(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> {
     let req = SpawnRequest {
         agent_type: "codex-impl".into(),
+        name: None,
         prompt: "Edit the file under src/ and report back through marion.".into(),
         repo: fx.repo.clone(),
         acceptance_criteria: vec!["a file under src/ was edited".into()],

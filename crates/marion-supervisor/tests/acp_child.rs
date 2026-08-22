@@ -1025,6 +1025,7 @@ fn fixture(root: &Path) -> Fixture {
 fn spawn_acp_child(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> {
     let req = SpawnRequest {
         agent_type: "acp-opencode".into(),
+        name: None,
         prompt: "Create a file under src/ and report back through marion.".into(),
         repo: fx.repo.clone(),
         acceptance_criteria: vec!["a file under src/ was created".into()],

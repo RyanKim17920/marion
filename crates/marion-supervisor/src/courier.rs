@@ -489,6 +489,7 @@ mod tests {
             socket,
             AgentSpawnParams {
                 agent_type: "codex-impl".into(),
+                name: None,
                 prompt: "nothing may be started by this call".into(),
                 native_launch: None,
                 caller: Some(marion_proto::SpawnCaller {

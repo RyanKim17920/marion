@@ -909,6 +909,7 @@ mod tests {
         });
         let params = AgentSpawnParams {
             agent_type: "t".into(),
+            name: None,
             prompt: "p".into(),
             native_launch: Some(Box::new(NativeLaunchContext::V1(context))),
             caller: None,

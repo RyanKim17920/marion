@@ -34,7 +34,8 @@ fn usage_text() -> String {
          \x20      marion attach <agent-id> [--repo <path>] [--state-dir <path>]\n\
          \x20      marion tree [--repo <path>] [--state-dir <path>]\n\
          \x20      marion run <agent-type> --prompt <text> [--repo <path>] [--state-dir <path>]\n\
-         \x20                 [--model <name>] [--timeout <secs>] [--no-change-record]\n\
+         \x20                 [--model <model>] [--name <display>] [--timeout <secs>]\n\
+         \x20                 [--no-change-record]\n\
          \x20                 [--pane] [--canned [--base-url <url>]]\n\
          \x20      marion mcp [--repo <path>] [--state-dir <path>] [--canned [--base-url <url>]]\n\
          \n\
@@ -118,6 +119,7 @@ fn usage() -> ! {
 
 struct Args {
     agent_type: String,
+    name: Option<String>,
     prompt: String,
     repo: Option<PathBuf>,
     state_dir: Option<String>,
@@ -290,6 +292,7 @@ fn parse_args(argv: &[String]) -> Option<Args> {
     }
     let mut args = Args {
         agent_type,
+        name: None,
         prompt: String::new(),
         repo: None,
         state_dir: None,
@@ -305,6 +308,7 @@ fn parse_args(argv: &[String]) -> Option<Args> {
         let mut take = || rest.next().cloned();
         match flag.as_str() {
             "--prompt" => args.prompt = take()?,
+            "--name" => args.name = Some(take()?),
             "--repo" => args.repo = Some(PathBuf::from(take()?)),
             "--state-dir" => args.state_dir = Some(take()?),
             "--base-url" => args.base_url = Some(take()?),
@@ -1597,6 +1601,7 @@ fn legacy_main() -> ExitCode {
         match pick(&mut input, &mut out) {
             Ok(Some(chosen)) => Args {
                 agent_type: chosen.agent_type,
+                name: None,
                 prompt: chosen.prompt,
                 repo: None,
                 state_dir: None,
@@ -1868,6 +1873,7 @@ fn legacy_main() -> ExitCode {
         let id = supervisor.send(marion_proto::Call::AgentSpawn(
             marion_proto::params::AgentSpawnParams {
                 agent_type: args.agent_type.clone(),
+                name: args.name.clone(),
                 prompt: args.prompt.clone(),
                 native_launch: None,
                 caller: None,
@@ -2907,6 +2913,7 @@ mod tests {
                         RecordKind::SpawnIntent(SpawnIntent {
                             agent_id: child.clone(),
                             parent_id: Some(root.clone()),
+                            name: None,
                             agent_type: "codex-impl".into(),
                             harness: marion_core::harness::Harness::Codex,
                             depth: 1,
@@ -2981,6 +2988,25 @@ mod tests {
         assert_eq!(a.agent_type, "claude");
         assert_eq!(a.prompt, "delegate it");
         assert!(a.timeout_secs.is_none());
+    }
+
+    #[test]
+    fn run_accepts_an_optional_display_name_without_changing_the_agent_type() {
+        let args = parse_args(&argv(&[
+            "run",
+            "codex",
+            "--prompt",
+            "delegate",
+            "--name",
+            "frontend pair",
+        ]))
+        .expect("the named run parses");
+        assert_eq!(args.agent_type, "codex");
+        assert_eq!(args.name.as_deref(), Some("frontend pair"));
+
+        let unnamed = parse_args(&argv(&["run", "codex", "--prompt", "delegate"]))
+            .expect("legacy unnamed run parses");
+        assert_eq!(unnamed.name, None);
     }
 
     #[test]

@@ -780,6 +780,7 @@ fn a_running_node(path: &Path, agent: &str, pid: i32) {
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id: id.clone(),
             parent_id: None,
+            name: None,
             agent_type: "codex-impl".into(),
             harness: marion_core::harness::Harness::Codex,
             depth: 0,
@@ -1043,6 +1044,7 @@ fn a_linked_worktree_resolves_to_its_main_repositorys_supervisor_and_journal() {
     // And the site that decides where a run's records land agrees with it.
     let spec = |repo: &Path| marion_supervisor::root::RootSpec {
         agent_type: "claude".into(),
+        name: None,
         prompt: "unused: nothing is launched here".into(),
         native_launch: None,
         repo: repo.to_path_buf(),

@@ -334,6 +334,7 @@ impl Client {
     fn spawn_root(&mut self, repo: &Path, prompt: &str) -> AgentId {
         let id = self.send(Call::AgentSpawn(marion_proto::params::AgentSpawnParams {
             agent_type: "claude".into(),
+            name: None,
             prompt: prompt.into(),
             native_launch: None,
             caller: None,

@@ -1178,6 +1178,15 @@ acceptance evidence, so every marker remains unchanged.
     closes the guidance invariant and its production reachability proof only; the recorded Claude
     C1 session remains outstanding, so M3 remains `[partial]`.
 
+    **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
+    immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is
+    validated once at the supervisor ingress, and is written additively into each root or child
+    `SpawnIntent`. Replay preserves accepted UTF-8 and duplicate labels without merging nodes;
+    older params and journal bytes remain unnamed and compatible. Names are absent from
+    `TaskContract` and never replace the supervisor-minted `AgentId` for addressing or authority.
+    This foundation intentionally leaves the tree's prior id-only row presentation in place until
+    the following width-aware identity-plus-label slice, so M3 and M5 remain `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

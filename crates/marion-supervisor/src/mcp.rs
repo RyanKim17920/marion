@@ -311,6 +311,7 @@ fn handle_tool_call(
             // and proves it; nothing else.
             let params = marion_proto::params::AgentSpawnParams {
                 agent_type: agent_type.clone(),
+                name: args["name"].as_str().map(str::to_string),
                 prompt: args["prompt"].as_str().unwrap_or_default().to_string(),
                 native_launch: None,
                 caller,
@@ -719,18 +720,14 @@ fn caller_depth(depth: Option<String>) -> Result<u32, UnreadableDepth> {
 
 /// **A `spawn` parameter marion declares and does not implement, if this request carries one.**
 ///
-/// §5.4's schema has eleven keys. `run::SpawnRequest` carries six, `background` is now the
-/// seventh, and the remaining four split in two — only one half belongs here:
+/// `name` and `background` are handled by [`handle_tool_call`]. The remaining optional schema
+/// values belong here only when they ask Marion to perform a different, unavailable behavior:
 ///
 /// * **A different verb performed quietly** — `isolation`, `verification` and
 ///   `allow_concurrent_writes: true`. Each makes marion do something other than what was asked
 ///   while answering `isError: false`, which is the §12 accept-and-ignore shape
 ///   (`default_tools_approval_mode`, `trust: true`). Refused, by name, with the value that broke
 ///   it; see each [`spawn::SpawnError`] variant for its own reason.
-/// * **Simply absent** — `name`. `TaskContract` has no `name` field and no verb addresses a node
-///   by one, so dropping it changes no answer any caller receives. Left accepted and recorded in
-///   §11 item 23; a refusal would cost callers a working spawn and buy no honesty.
-///
 /// **`background` left this table** when it was implemented, which is the shape §11 item 23 asked
 /// for: *"the natural close is to implement… backgrounding, at which point the three refusals and
 /// this item come out together."* It comes out one at a time, and the item records which.
@@ -747,8 +744,8 @@ fn caller_depth(depth: Option<String>) -> Result<u32, UnreadableDepth> {
 /// **The permitted values are not refused**, which is the whole point of reading the field rather
 /// than rejecting its presence: `isolation: "worktree"`, an empty `verification` and
 /// `allow_concurrent_writes: false` all describe exactly what marion does, and an absent key asks
-/// for nothing. `background` is now read for its value rather than refused for its presence, by
-/// [`handle_tool_call`].
+/// for nothing. `name` is carried as immutable display metadata (never into `TaskContract` and
+/// never as an address), while `background` is read for its value, by [`handle_tool_call`].
 ///
 /// Pure, and separate from [`handle_tool_call`], so the table above is testable as a table.
 fn unimplemented_parameter(args: &serde_json::Value) -> Option<spawn::SpawnError> {

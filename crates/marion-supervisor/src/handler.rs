@@ -7,18 +7,16 @@
 //!
 //! # Projecting a node is fallible, and that is the finding
 //!
-//! `registry.rs` states that it will not build a [`NodeSummary`] because two of its fields —
-//! `timeout` and `name` — *"have no source in the journal at all"*, and that building one means
-//! fabricating both. Neither is fabricated here:
+//! `registry.rs` states that it will not build a [`NodeSummary`] because `timeout` has no source in
+//! the journal, and that building one means fabricating it. It is not fabricated here:
 //!
 //! * **`timeout`** is resolved from the node's recorded `agent_type` through
 //!   [`marion_core::agent_type::builtin`] — the same registry that decided the bound when the node
 //!   was spawned. §3.1 makes the agent type the source of truth for it and §9 *"re-resolves it fresh
 //!   on resume"*, so reading it from the type is what the spec already prescribes; a journalled copy
 //!   would be the second source of truth, not the first.
-//! * **`name`** is `None`, which is not a placeholder but the truth. §2's `node/rename` is the only
-//!   thing that sets `Node.name`, it does not exist, and nothing has ever written one. When it lands
-//!   it lands as a journal record and is read here; until then `None` is what the journal says.
+//! * **`name`** is copied from the immutable `SpawnIntent`; an older intent without the additive
+//!   field remains honestly unnamed.
 //! * **`agent_type`, `harness`, `depth`** come from the `SpawnIntent`, which `marion-core` makes an
 //!   `Option` precisely because a journal whose head was compacted away, or whose intent record was
 //!   lost, has records *about* a node and no identity *for* it.
@@ -88,6 +86,59 @@ use marion_proto::{
 
 use crate::native_binding::{NativeBindingError, refuse_untrusted_native_launch};
 use crate::registry::{LiveRegistry, Registry};
+
+const DISPLAY_NAME_MAX_SCALARS: usize = 64;
+
+fn is_directional_or_invisible_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+    )
+}
+
+/// Validate the one optional human label at the socket ingress shared by roots and children.
+/// Accepted bytes are never normalized: rejection is safer than silently showing a different
+/// label from the one the caller supplied.
+fn validate_display_name(name: Option<&str>) -> Result<(), RpcError> {
+    let Some(name) = name else { return Ok(()) };
+    let refused = |why: &str| {
+        RpcError::refused(
+            "name",
+            format!(
+                "a display name {why}. Names are optional immutable labels, at most \
+                 {DISPLAY_NAME_MAX_SCALARS} Unicode scalar values, with no surrounding whitespace, \
+                 control characters, or bidi/invisible controls; use the full agent id for every \
+                 command"
+            ),
+            "§2",
+        )
+    };
+    if name.trim().is_empty() {
+        return Err(refused("must contain a visible non-whitespace character"));
+    }
+    if name.trim() != name {
+        return Err(refused("must not start or end with whitespace"));
+    }
+    if name.chars().count() > DISPLAY_NAME_MAX_SCALARS {
+        return Err(refused("is longer than the supported limit"));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || is_directional_or_invisible_control(c))
+    {
+        return Err(refused(
+            "must not contain control or invisible directional characters",
+        ));
+    }
+    Ok(())
+}
 use crate::serve::{ConnId, Departure, Handle, Outbound, Peer};
 
 /// Why a node the journal knows about cannot be described to a client.
@@ -230,9 +281,7 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
     Ok(NodeSummary {
         agent_id: node.agent_id.clone(),
         parent_id: intent.parent_id.clone(),
-        // Not a placeholder. See the module doc: nothing sets `Node.name` yet, so `None` is what
-        // the journal says rather than what marion does not know.
-        name: None,
+        name: node.name.clone(),
         agent_type: intent.agent_type.clone(),
         harness: intent.harness,
         // §3.3's middle key component, straight off `Spawned`. `None` until the process exists,
@@ -1259,6 +1308,7 @@ fn root_spec_from_spawn(
 ) -> crate::root::RootSpec {
     crate::root::RootSpec {
         agent_type: p.agent_type.clone(),
+        name: p.name.clone(),
         prompt: p.prompt.clone(),
         native_launch: p.native_launch.as_deref().cloned(),
         repo,
@@ -2573,6 +2623,7 @@ impl RegistryHandle {
         p: &marion_proto::params::AgentSpawnParams,
         peer: Peer,
     ) -> Result<marion_proto::result::AgentSpawnResult, RpcError> {
+        validate_display_name(p.name.as_deref())?;
         if p.caller.is_some() {
             validate_native_launch_boundary(p.caller.as_ref(), p.native_launch.as_deref())
                 .map_err(NativeLaunchGateError::into_rpc)?;
@@ -2753,6 +2804,7 @@ impl RegistryHandle {
             })?;
         let req = crate::run::SpawnRequest {
             agent_type: p.agent_type.clone(),
+            name: p.name.clone(),
             prompt: p.prompt.clone(),
             repo: repo.clone(),
             acceptance_criteria: p.acceptance_criteria.clone(),
@@ -3917,6 +3969,7 @@ mod tests {
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id: id(agent),
             parent_id: parent.map(id),
+            name: None,
             agent_type: ty.into(),
             harness: agent_type::builtin(ty)
                 .map(|t| t.harness)
@@ -3975,9 +4028,58 @@ mod tests {
         );
         assert_eq!(
             s.name, None,
-            "nothing sets `Node.name` yet, so `None` is what the journal says rather than a \
-             placeholder for what marion does not know"
+            "this intent stated no optional display metadata, so projection must not invent any"
         );
+    }
+
+    /// Each row names a malformed input that could make two ids visually confusable or make a
+    /// terminal lie about where the label ends. The 64/65 boundary is Unicode scalar values, not
+    /// bytes or graphemes.
+    #[test]
+    fn display_name_ingress_accepts_safe_utf8_and_rejects_ambiguous_controls() {
+        let sixty_four = "é".repeat(64);
+        for accepted in [
+            "A",
+            "Alpha Beta",
+            "東京🙂",
+            sixty_four.as_str(),
+            "duplicate",
+            "duplicate",
+        ] {
+            assert_eq!(
+                validate_display_name(Some(accepted)),
+                Ok(()),
+                "{accepted:?}"
+            );
+        }
+        assert_eq!(validate_display_name(None), Ok(()));
+
+        let sixty_five = "🙂".repeat(65);
+        for rejected in [
+            "",
+            "   ",
+            " leading",
+            "trailing ",
+            "line\nbreak",
+            "tab\tstop",
+            "nul\0byte",
+            "left\u{061c}mark",
+            "zero\u{200b}width",
+            "join\u{200d}er",
+            "override\u{202e}txt",
+            "isolate\u{2066}txt",
+            "invisible\u{2063}separator",
+            "bom\u{feff}mark",
+            sixty_five.as_str(),
+        ] {
+            let error = validate_display_name(Some(rejected)).expect_err(rejected);
+            assert_eq!(error.kind(), Some(FailureKind::Refused), "{rejected:?}");
+            assert_eq!(
+                error.data.as_ref().and_then(|data| data.subject.as_deref()),
+                Some("name"),
+                "{rejected:?}"
+            );
+        }
     }
 
     /// **NC — a node marion cannot describe is refused by name, never summarized with invented
@@ -9488,6 +9590,7 @@ mod tests {
         fn params(caller: Option<SpawnCaller>, secs: u64) -> AgentSpawnParams {
             AgentSpawnParams {
                 agent_type: "claude".into(),
+                name: None,
                 prompt: "do the task".into(),
                 native_launch: None,
                 caller,
@@ -9522,6 +9625,22 @@ mod tests {
             std::fs::read_to_string(fx.project.journal())
                 .map(|s| s.lines().count())
                 .unwrap_or(0)
+        }
+
+        /// The pure validator is not enough: malformed metadata must stop at the actual shared
+        /// socket ingress before a root or child intent can be minted.
+        #[test]
+        fn an_invalid_display_name_is_refused_before_any_spawn_side_effect() {
+            let fx = owning("owns-invalid-display-name", vec![]);
+            let mut p = root_params(&fx.repo, 1);
+            p.name = Some(" deceptive\u{202e}txt".into());
+            let error = spawn(&fx, p).expect_err("a bidi control is refused");
+            assert_eq!(error.kind(), Some(FailureKind::Refused));
+            assert_eq!(
+                error.data.as_ref().and_then(|data| data.subject.as_deref()),
+                Some("name")
+            );
+            assert_eq!(journal_len(&fx), 0, "validation precedes the first intent");
         }
 
         // ------------------------------------------------------------------------------------

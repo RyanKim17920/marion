@@ -276,6 +276,7 @@ mod tests {
             self.push(RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: id(agent),
                 parent_id: None,
+                name: None,
                 agent_type: "claude".into(),
                 harness: Harness::ClaudeCode,
                 depth: 0,
@@ -343,6 +344,7 @@ mod tests {
         log.push(RecordKind::SpawnIntent(SpawnIntent {
             agent_id: id("nevergot"),
             parent_id: None,
+            name: None,
             agent_type: "claude".into(),
             harness: Harness::ClaudeCode,
             depth: 0,

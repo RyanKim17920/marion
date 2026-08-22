@@ -141,6 +141,7 @@ fn a_timed_out_codex_child_leaves_no_surviving_tool_call_descendant() {
     };
     let req = SpawnRequest {
         agent_type: "codex-impl".into(),
+        name: None,
         prompt: "Start the long-running command and keep it running.".into(),
         repo: repo.clone(),
         acceptance_criteria: vec!["the command is running".into()],

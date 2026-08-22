@@ -181,6 +181,7 @@ fn drive(cell: &Cell) -> Evidence {
     };
     let req = SpawnRequest {
         agent_type: cell.agent_type.into(),
+        name: None,
         prompt: "Add the matrix marker file under src/ and report back through marion.".into(),
         repo: repo.clone(),
         acceptance_criteria: vec!["a file exists under src/ containing the matrix marker".into()],

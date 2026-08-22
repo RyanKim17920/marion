@@ -24,6 +24,7 @@ fn a_tree() -> Vec<RecordKind> {
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id: AgentId("root".into()),
             parent_id: None,
+            name: None,
             agent_type: "claude".into(),
             harness: Harness::ClaudeCode,
             depth: 0,
@@ -42,6 +43,7 @@ fn a_tree() -> Vec<RecordKind> {
         kinds.push(RecordKind::SpawnIntent(SpawnIntent {
             agent_id: child.clone(),
             parent_id: Some(AgentId("root".into())),
+            name: None,
             agent_type: "codex-impl".into(),
             harness: Harness::Codex,
             depth: 1,

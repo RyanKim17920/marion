@@ -451,6 +451,7 @@ fn fixture(tag: &str) -> Fixture {
     let answered = supervisor
         .call(Call::AgentSpawn(AgentSpawnParams {
             agent_type: CALLER_TYPE.into(),
+            name: None,
             prompt: format!("{ROOT_MARKER}: hold until this fixture is torn down"),
             native_launch: None,
             caller: None,

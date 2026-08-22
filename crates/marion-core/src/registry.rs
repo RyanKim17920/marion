@@ -57,6 +57,9 @@ pub struct ReplayedContract {
 pub struct ReplayedNode {
     pub agent_id: AgentId,
     pub intent: Option<SpawnIntent>,
+    /// The first intent's optional immutable display metadata, copied out so consumers never need
+    /// to reinterpret later records as a rename.
+    pub name: Option<String>,
     /// §6.1 step 7's confirmation arrived.
     pub spawn_confirmed: bool,
     pub harness_version: Option<String>,
@@ -118,6 +121,7 @@ impl ReplayedNode {
         Self {
             agent_id,
             intent: None,
+            name: None,
             spawn_confirmed: false,
             harness_version: None,
             model: None,
@@ -389,6 +393,7 @@ impl Replay {
                 // First writer wins: §7.5 makes `parent_id` immutable, and a duplicate intent for
                 // one agent id is a bug in the writer, not a re-parenting the tree should follow.
                 if node.intent.is_none() {
+                    node.name = i.name.clone();
                     node.intent = Some(i);
                 }
             }
@@ -614,6 +619,7 @@ mod tests {
             next(RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: id("root"),
                 parent_id: None,
+                name: None,
                 agent_type: "claude".into(),
                 harness: Harness::ClaudeCode,
                 depth: 0,
@@ -629,6 +635,7 @@ mod tests {
             next(RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: id("child"),
                 parent_id: Some(id("root")),
+                name: None,
                 agent_type: "codex-impl".into(),
                 harness: Harness::Codex,
                 depth: 1,
@@ -723,6 +730,31 @@ mod tests {
             }]
         );
         assert!(r.unresolved().is_empty(), "both nodes exited on the record");
+    }
+
+    /// Display labels are immutable intent metadata, not a lookup key: two distinct ids may carry
+    /// the same label and replay must retain both identities.
+    #[test]
+    fn replay_preserves_duplicate_display_names_without_merging_nodes() {
+        let label = "pair α";
+        let records = ["a", "b"].into_iter().enumerate().map(|(seq, agent)| {
+            record(
+                seq as u64,
+                RecordKind::SpawnIntent(SpawnIntent {
+                    agent_id: id(agent),
+                    parent_id: None,
+                    name: Some(label.into()),
+                    agent_type: "codex-impl".into(),
+                    harness: Harness::Codex,
+                    depth: 0,
+                    task_id: None,
+                }),
+            )
+        });
+        let replay = replay(&bytes(&records.collect::<Vec<_>>()));
+        assert_eq!(replay.nodes().len(), 2, "duplicate labels never merge ids");
+        assert_eq!(replay.get(&id("a")).unwrap().name.as_deref(), Some(label));
+        assert_eq!(replay.get(&id("b")).unwrap().name.as_deref(), Some(label));
     }
 
     #[test]
@@ -979,6 +1011,7 @@ mod tests {
                 RecordKind::SpawnIntent(SpawnIntent {
                     agent_id: id("a"),
                     parent_id: None,
+                    name: None,
                     agent_type: "claude".into(),
                     harness: Harness::ClaudeCode,
                     depth: 0,
@@ -1019,6 +1052,7 @@ mod tests {
                 RecordKind::SpawnIntent(SpawnIntent {
                     agent_id: id("a"),
                     parent_id: None,
+                    name: None,
                     agent_type: "codex-impl".into(),
                     harness: Harness::Codex,
                     depth: 0,
@@ -1205,6 +1239,7 @@ mod tests {
             RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: id("root"),
                 parent_id: None,
+                name: None,
                 agent_type: "claude".into(),
                 harness: Harness::ClaudeCode,
                 depth: 0,
