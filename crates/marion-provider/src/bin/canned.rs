@@ -6,6 +6,11 @@
 //!
 //! Point a harness's `base_url` at `http://127.0.0.1:<port>/v1` and the whole M1 hop runs with no
 //! model, no key and no network.
+//!
+//! For a deterministic Codex-root → Codex-child delegation, also set
+//! `MARION_CANNED_SCENARIO=codex-root-codex-child` and include
+//! `MARION-CANNED-CODEX-ROOT-7ad1` in the root prompt. Empty or unknown scenarios are refused
+//! before the listener starts. Leaving the variable absent preserves the original script.
 
 use std::process::ExitCode;
 

@@ -37,6 +37,62 @@ pub const EDIT_TOOL_USE_ID: &str = "toolu_marion_edit_1";
 /// transcripts look finished.
 pub const ROOT_CALL_ID: &str = "call_marion_root_1";
 
+/// The packaged deterministic-provider scenario that drives a Codex root and Codex child through
+/// one Responses endpoint.
+pub const CODEX_ROOT_CODEX_CHILD_SCENARIO: &str = "codex-root-codex-child";
+/// Present only in the root prompt for [`Scenario::CodexRootCodexChild`]. The root and child speak
+/// the same wire, so request content—not arrival order—is the role authority.
+pub const CODEX_ROOT_MARKER: &str = "MARION-CANNED-CODEX-ROOT-7ad1";
+
+/// Finite, supported conversations exposed by the packaged deterministic provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scenario {
+    /// A Codex root calls `spawn` for the unchanged Codex child described by [`Script::default`].
+    CodexRootCodexChild,
+}
+
+impl Scenario {
+    pub const NAMES: [&'static str; 1] = [CODEX_ROOT_CODEX_CHILD_SCENARIO];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CodexRootCodexChild => CODEX_ROOT_CODEX_CHILD_SCENARIO,
+        }
+    }
+
+    /// Compose existing root and child script types; no scenario owns a second response machine.
+    pub fn script(self) -> Script {
+        match self {
+            Self::CodexRootCodexChild => {
+                let mut script = Script::default();
+                script.root = Some(RootScript {
+                    marker: CODEX_ROOT_MARKER.into(),
+                    turn: RootTurn {
+                        tool: "spawn".into(),
+                        args: script.root_tool_input.clone(),
+                        final_text: script.root_final_text.clone(),
+                    },
+                });
+                script
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for Scenario {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            CODEX_ROOT_CODEX_CHILD_SCENARIO => Ok(Self::CodexRootCodexChild),
+            _ => Err(format!(
+                "unknown scenario {value:?}; expected one of: {}",
+                Self::NAMES.join(", ")
+            )),
+        }
+    }
+}
+
 /// Which wire format a request is speaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wire {
@@ -1832,24 +1888,7 @@ mod tests {
 
     // --- two nodes on one wire -----------------------------------------------------------------
 
-    const MARKER: &str = "MARION-XPROD-ROOT-MARKER";
-
-    /// A codex root and a codex child in one run: both speak Responses, and the only honest
-    /// discriminator is the conversation itself.
-    fn same_wire_script() -> Script {
-        Script {
-            child_narrative: "the child reported".into(),
-            root: Some(RootScript {
-                marker: MARKER.into(),
-                turn: RootTurn {
-                    tool: "spawn".into(),
-                    args: json!({"agent_type": "codex-impl"}),
-                    final_text: "delegated and done".into(),
-                },
-            }),
-            ..Script::default()
-        }
-    }
+    const MARKER: &str = CODEX_ROOT_MARKER;
 
     fn responses_body(prompt: &str, items: Value) -> Value {
         let mut input = json!([{
@@ -1868,10 +1907,10 @@ mod tests {
     /// the operator's repository instead of delegating.
     #[test]
     fn a_root_and_a_child_on_one_wire_are_told_apart_by_whose_task_the_request_carries() {
-        let s = same_wire_script();
+        let s = Scenario::CodexRootCodexChild.script();
         let root = s.respond(
             Wire::Responses,
-            &responses_body(&format!("{MARKER}: delegate this"), json!([])),
+            &responses_body(&format!("{CODEX_ROOT_MARKER}: delegate this"), json!([])),
         );
         assert!(root.contains("\"name\":\"spawn\""), "{root}");
         assert!(!root.contains("apply_patch"), "a root has nothing to patch");
@@ -1880,7 +1919,14 @@ mod tests {
             Wire::Responses,
             &responses_body("add the marker file under src/", json!([])),
         );
-        assert!(child.contains("apply_patch"), "{child}");
+        assert_eq!(
+            child,
+            Script::default().respond(
+                Wire::Responses,
+                &responses_body("add the marker file under src/", json!([]))
+            ),
+            "the selected scenario reuses the legacy child byte-for-byte"
+        );
         assert!(!child.contains("\"name\":\"spawn\""));
     }
 
@@ -1888,8 +1934,8 @@ mod tests {
     /// interleaved on one wire by construction. Replaying every turn backwards must change nothing.
     #[test]
     fn role_and_step_are_both_functions_of_the_body_not_of_arrival_order() {
-        let s = same_wire_script();
-        let root_first = format!("{MARKER}: delegate this");
+        let s = Scenario::CodexRootCodexChild.script();
+        let root_first = format!("{CODEX_ROOT_MARKER}: delegate this");
         let root_second = responses_body(
             &root_first,
             json!([{"type": "function_call", "call_id": ROOT_CALL_ID, "name": "spawn"}]),
@@ -1907,7 +1953,7 @@ mod tests {
         );
         let d = s.respond(Wire::Responses, &responses_body(&root_first, json!([])));
         assert!(a.contains("\"name\":\"report\""), "child step two: {a}");
-        assert!(b.contains("delegated and done"), "root step two: {b}");
+        assert!(b.contains("M1 hop done"), "root step two: {b}");
         assert!(c.contains("apply_patch"), "child step one: {c}");
         assert!(d.contains("\"name\":\"spawn\""), "root step one: {d}");
     }
@@ -1916,9 +1962,9 @@ mod tests {
     /// the marker has to live on the root's side of that asymmetry. Asserted, not assumed.
     #[test]
     fn a_root_transcript_quoting_the_childs_prompt_is_still_the_roots() {
-        let s = same_wire_script();
+        let s = Scenario::CodexRootCodexChild.script();
         let body = responses_body(
-            &format!("{MARKER}: delegate 'add the marker file under src/' to a child"),
+            &format!("{CODEX_ROOT_MARKER}: delegate 'add the marker file under src/' to a child"),
             json!([]),
         );
         assert!(
@@ -1933,6 +1979,23 @@ mod tests {
     fn the_two_nodes_never_share_a_call_id() {
         assert_ne!(ROOT_CALL_ID, REPORT_CALL_ID);
         assert_ne!(ROOT_CALL_ID, PATCH_CALL_ID);
+    }
+
+    #[test]
+    fn packaged_scenario_names_parse_strictly() {
+        assert_eq!(
+            CODEX_ROOT_CODEX_CHILD_SCENARIO.parse(),
+            Ok(Scenario::CodexRootCodexChild)
+        );
+        assert_eq!(
+            Scenario::CodexRootCodexChild.name(),
+            CODEX_ROOT_CODEX_CHILD_SCENARIO
+        );
+        for invalid in ["", " ", "Codex-root-codex-child", "unknown"] {
+            let error = invalid.parse::<Scenario>().expect_err("strict refusal");
+            assert!(error.contains(&format!("unknown scenario {invalid:?}")));
+            assert!(error.contains(CODEX_ROOT_CODEX_CHILD_SCENARIO));
+        }
     }
 
     /// Neither auxiliary request belongs to a node, so neither may be routed by role — even when it

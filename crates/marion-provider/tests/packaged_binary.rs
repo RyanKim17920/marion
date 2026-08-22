@@ -168,6 +168,35 @@ fn the_documented_canned_provider_is_the_only_packaged_binary() {
     );
 }
 
+/// What this catches: treating a misspelled deterministic scenario as the legacy default and
+/// silently serving a different conversation after the listener has gone live.
+#[test]
+fn empty_and_unknown_scenarios_are_refused_before_bind_or_log() {
+    for (index, invalid) in ["", "not-a-scenario"].into_iter().enumerate() {
+        let scratch = owned_scratch(&format!("invalid-scenario-{index}"));
+        let reqlog = scratch.path().join("requests.jsonl");
+        let run = run_bounded(
+            Command::new(env!("CARGO_BIN_EXE_marion-canned"))
+                .env("MARION_CANNED_PORT", "0")
+                .env("MARION_CANNED_REQLOG", &reqlog)
+                .env("MARION_CANNED_SCENARIO", invalid),
+            EXIT_BOUND,
+        )
+        .expect("the packaged provider starts");
+
+        assert!(!run.timed_out, "{invalid:?} must fail before serving");
+        assert_eq!(run.output.status.code(), Some(1));
+        assert!(run.output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&run.output.stderr);
+        assert!(
+            stderr.contains(&format!("MARION_CANNED_SCENARIO={invalid:?}")),
+            "the refusal names the invalid setting: {run:?}"
+        );
+        assert!(!stderr.contains("listening on"), "refusal preceded bind");
+        assert!(!reqlog.exists(), "refusal must not create a request log");
+    }
+}
+
 /// What this catches: making the packaging contract depend on a child that exits only while the
 /// expected validation failure still exists. A successfully started provider is deliberately
 /// long-lived, so the test process must bound, terminate, and reap it itself.

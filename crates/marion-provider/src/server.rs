@@ -10,6 +10,7 @@
 //! Python provider did and what both harnesses were observed to accept: the whole scripted turn is
 //! known before the first byte, so there is nothing to stream.
 
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ use serde_json::Value;
 
 use crate::gate::{Hold, TurnGate};
 use crate::reqlog::RequestLog;
-use crate::script::{Script, Wire, classify_wire, wire_name};
+use crate::script::{Scenario, Script, Wire, classify_wire, wire_name};
 
 /// Default listen port, matching `spikes/s6`'s `S6_PORT`.
 pub const DEFAULT_PORT: u16 = 8099;
@@ -29,6 +30,9 @@ pub const DEFAULT_PORT: u16 = 8099;
 pub const PORT_ENV: &str = "MARION_CANNED_PORT";
 /// Environment variable naming the request log path.
 pub const REQLOG_ENV: &str = "MARION_CANNED_REQLOG";
+/// Environment variable selecting one finite deterministic conversation. Absent preserves the
+/// original [`Script::default`] behavior; empty or unknown values are errors.
+pub const SCENARIO_ENV: &str = "MARION_CANNED_SCENARIO";
 
 /// How to start a [`CannedServer`].
 #[derive(Debug, Clone)]
@@ -52,12 +56,15 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Read `MARION_CANNED_PORT` / `MARION_CANNED_REQLOG`, falling back to the defaults.
+    /// Read `MARION_CANNED_PORT`, `MARION_CANNED_REQLOG`, and the optional strict scenario.
     ///
     /// An unparseable port is an error rather than a silent fallback: binding a different port
     /// than the harness config points at fails as a hang, which is the worst failure to diagnose.
     pub fn from_env() -> Result<Self, String> {
-        let mut cfg = Self::default();
+        let mut cfg = Self {
+            script: selected_script(std::env::var_os(SCENARIO_ENV).as_deref())?,
+            ..Self::default()
+        };
         if let Ok(p) = std::env::var(PORT_ENV) {
             let port: u16 = p
                 .trim()
@@ -70,6 +77,18 @@ impl Config {
         }
         Ok(cfg)
     }
+}
+
+fn selected_script(value: Option<&OsStr>) -> Result<Script, String> {
+    let Some(value) = value else {
+        return Ok(Script::default());
+    };
+    let name = value
+        .to_str()
+        .ok_or_else(|| format!("{SCENARIO_ENV}={value:?} is not valid UTF-8"))?;
+    name.parse::<Scenario>()
+        .map(Scenario::script)
+        .map_err(|error| format!("{SCENARIO_ENV}={name:?}: {error}"))
 }
 
 fn default_reqlog_path() -> PathBuf {
@@ -374,6 +393,17 @@ fn serve_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_absent_scenario_preserves_the_default_script() {
+        let selected = selected_script(None).expect("absence is the legacy default");
+        assert!(selected.root.is_none());
+        let body = json!({"model": "gpt", "input": []});
+        assert_eq!(
+            selected.respond(Wire::Responses, &body),
+            Script::default().respond(Wire::Responses, &body)
+        );
+    }
     use serde_json::json;
     use std::io::Read;
 

@@ -1205,6 +1205,15 @@ acceptance evidence, so every marker remains unchanged.
     stderr/exit behavior remain intact, and no `canned` artifact is packaged. Milestone behavior is
     unchanged.
 
+    **Packaged deterministic delegation selection in this commit moves no milestone marker.** The
+    external provider accepts one typed, strictly parsed `MARION_CANNED_SCENARIO` value,
+    `codex-root-codex-child`. It composes the existing marker-based `RootScript`/`RootTurn` with the
+    byte-unchanged `Script::default` Codex child; no response classifier or second state machine is
+    added. An absent selector preserves the original script, while empty, unknown, or non-UTF-8
+    values fail before bind or request-log creation. This only makes an existing deterministic
+    delegation script selectable by the shipped provider, so every milestone marker remains
+    unchanged.
+
     **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
     immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is
     validated once at the supervisor ingress, and is written additively into each root or child

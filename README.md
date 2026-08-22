@@ -122,6 +122,26 @@ Rust. `pty-process` 0.5.3 (`features = ["async"]`) · `alacritty_terminal` 0.26.
 component; marion ships one VT and it is alacritty's.
 Rationale and rejected alternatives in `MILESTONES.md`.
 
+## Deterministic packaged provider
+
+`marion-canned` binds loopback and prints its selected base URL on stderr. Its original script is
+unchanged when `MARION_CANNED_SCENARIO` is absent. The one supported packaged delegation scenario
+is strict and finite:
+
+```sh
+MARION_CANNED_PORT=0 \
+MARION_CANNED_REQLOG=/tmp/marion-requests.jsonl \
+MARION_CANNED_SCENARIO=codex-root-codex-child \
+target/debug/marion-canned
+
+marion run codex-impl --canned --base-url <printed-base-url> \
+  --prompt 'MARION-CANNED-CODEX-ROOT-7ad1: delegate the canned M1 task.'
+```
+
+The scenario composes the existing Codex `RootScript` with the existing default Codex child
+patch/report/final script. Empty or unknown scenario values fail before a listener or request log
+is created.
+
 ## Install the commit gate — one step, do it on clone
 
 ```sh
