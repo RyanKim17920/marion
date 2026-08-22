@@ -655,8 +655,8 @@ mod tests {
         );
     }
 
-    /// A human label is presentation only: the stable id prefix stays visible while the complete
-    /// id remains the row key used by selection and, downstream, attach.
+    /// A human label is presentation only: the snapshot-unique id suffix stays visible while the
+    /// complete id remains the row key used by selection and, downstream, attach.
     #[test]
     fn labels_keep_id_context_without_becoming_node_identity() {
         let root_id = "018f7b18-7f6a-7c61-9d4f-8e6c1d2a3b4c";

@@ -688,7 +688,7 @@ mod tests {
     }
 
     /// The supervisor composes stable id context and a human label before this width-aware seam.
-    /// Long names lose their tail, never the id prefix, hierarchy, or reserved state suffix.
+    /// Long names lose their tail, never the identity token, hierarchy, or reserved state suffix.
     #[test]
     fn composed_id_and_human_labels_keep_the_fixed_width_contract() {
         let mut root = node("018f7b18-7f6a-7c61-9d4f-8e6c1d2a3b4c", None);
