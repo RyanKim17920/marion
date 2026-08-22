@@ -1087,7 +1087,7 @@ acceptance evidence, so every marker remains unchanged.
 
     **Runnable pane execution-pin correction in this commit moves no milestone marker.** This slice now supersedes the historical `f5d0dca` worker base with production parent `6cb3f89db081d2c315cb5d465b6cf5344b721815` plus the independently frozen corrected docs HEAD, preserving F4a-F4f. Its canned demo builds both shipped binaries and runs in a bounded subshell whose EXIT trap kill/waits the ephemeral provider. Production behavior is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
-    **Runnable pane acceptance-command correction in this commit moves no milestone marker.** The E2E now asserts that neither checked system directory contains `codex` and gives only the run command the complete `PATH=<shim>:/usr/bin:/bin`, never mutating process-global PATH. The portable terminal demo builds and runs the actual Cargo autobin `canned`, roots its scratch directory under `${TMPDIR:-/tmp}`, and makes both provider kill and wait total under `set -e`. Production behavior is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
+    **Runnable pane acceptance-command correction in this commit moves no milestone marker.** The E2E now asserts that neither checked system directory contains `codex` and gives only the run command the complete `PATH=<shim>:/usr/bin:/bin`, never mutating process-global PATH. The portable terminal demo builds and runs the canned-provider binary now shipped as `marion-canned`, roots its scratch directory under `${TMPDIR:-/tmp}`, and makes both provider kill and wait total under `set -e`. Production behavior is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
     **User-facing pane natural-exit proof in this commit moves no milestone marker.** A PATH-local mortal Codex shim now drives the shipped `marion run codex --pane` and real `marion attach` process boundary through READY, exact PTY input, DONE, clean EOF/End, final cast `x=0`, registry `Exited(Ok)` with `reap_state == Live`, child reaping, and supervisor/socket/identity disappearance without a second quit. Production code is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
@@ -1195,6 +1195,15 @@ acceptance evidence, so every marker remains unchanged.
     deterministic capability report at exit 0, adapter failure at exit 1, and parse refusal on
     stderr at exit 2 from both spellings. Existing doctor semantics and M5's remaining ACP breadth
     and UI-refinement gaps are unchanged, so M5 remains `[partial]`.
+
+    **Documented canned-provider packaging in this commit moves no milestone marker.** The
+    provider package disables filename-derived autobins and explicitly ships its already documented
+    `marion-canned` executable. The historical `canned` filename was referenced only by repository
+    scripts, plans, and fixture reproduction notes, all of which now use the public name; retaining
+    it would install a second byte-identical command without a compatibility contract. A Cargo
+    integration test proves `marion-canned` is built and runnable, its diagnostic self-name and
+    stderr/exit behavior remain intact, and no `canned` artifact is packaged. Milestone behavior is
+    unchanged.
 
     **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
     immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is

@@ -2,7 +2,7 @@
 
 Run 2026-08-05 on macOS (darwin 25.5.0, arm64) against the installed binaries — **claude 2.1.222,
 codex-cli 0.146.0, gemini 0.53.0, opencode 1.17.3** — each driven against the workspace's own
-**canned provider** (`crates/marion-provider`, `target/debug/canned`) on `127.0.0.1`.
+**canned provider** (`crates/marion-provider`, `target/debug/marion-canned`) on `127.0.0.1`.
 **No vendor endpoint was contacted, no model was called, no paid token was spent, no real
 credential was read. Total spend: $0.00.**
 
@@ -160,7 +160,7 @@ verbatim. Re-running the probes regenerates the full logs locally.
 ## Reproducing
 
 ```sh
-cargo build -p marion-provider --bin canned
+cargo build -p marion-provider --bin marion-canned
 OUT=/tmp/s14 zsh tests/fixtures/s14/probe-claude.sh     # likewise -codex, -gemini, -opencode
 ```
 

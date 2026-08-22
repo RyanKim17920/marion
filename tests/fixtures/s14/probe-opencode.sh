@@ -15,7 +15,7 @@ run() {
   local tag=$1; local perm=$2
   local reqlog="$OUT/opencode-$tag.reqlog.jsonl"
   rm -f "$reqlog"
-  MARION_CANNED_PORT=$PORT MARION_CANNED_REQLOG="$reqlog" "$REPO/target/debug/canned" \
+  MARION_CANNED_PORT=$PORT MARION_CANNED_REQLOG="$reqlog" "$REPO/target/debug/marion-canned" \
     >"$OUT/canned-opencode-$tag.log" 2>&1 &
   local pid=$!
   sleep 1

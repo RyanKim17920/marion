@@ -93,7 +93,7 @@ installed pinned `codex`. Bind the canned provider to an ephemeral port, wait fo
 line, parse that exact base URL, and run Codex only inside a fresh scratch Git repository:
 
 ```bash
-cargo build -p marion-provider --locked --bin canned
+cargo build -p marion-provider --locked --bin marion-canned
 cargo build -p marion-supervisor --locked --bin marion --bin marion-supervisor
 (
 set -eu
@@ -101,7 +101,7 @@ MARION_PANE_DEMO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/marion-pane-demo.XXXXXX")"
 mkdir "$MARION_PANE_DEMO_DIR/repo"
 git -C "$MARION_PANE_DEMO_DIR/repo" init -q
 git -C "$MARION_PANE_DEMO_DIR/repo" -c user.name='Marion Demo' -c user.email='demo@invalid' commit --allow-empty -qm base
-MARION_CANNED_PORT=0 MARION_CANNED_REQLOG="$MARION_PANE_DEMO_DIR/requests.jsonl" target/debug/canned >"$MARION_PANE_DEMO_DIR/provider.log" 2>&1 &
+MARION_CANNED_PORT=0 MARION_CANNED_REQLOG="$MARION_PANE_DEMO_DIR/requests.jsonl" target/debug/marion-canned >"$MARION_PANE_DEMO_DIR/provider.log" 2>&1 &
 MARION_PANE_CANNED_PID=$!
 trap 'kill "$MARION_PANE_CANNED_PID" 2>/dev/null || :; wait "$MARION_PANE_CANNED_PID" 2>/dev/null || :' EXIT
 MARION_PANE_READY_TRIES=0

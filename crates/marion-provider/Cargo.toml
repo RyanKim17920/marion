@@ -3,6 +3,11 @@ name = "marion-provider"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+autobins = false
+
+[[bin]]
+name = "marion-canned"
+path = "src/bin/canned.rs"
 
 [dependencies]
 serde.workspace = true

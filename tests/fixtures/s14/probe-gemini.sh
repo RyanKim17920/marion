@@ -17,7 +17,7 @@ run() {
   local tag=$1; shift
   local reqlog="$OUT/gemini-$tag.reqlog.jsonl"
   rm -f "$reqlog"
-  MARION_CANNED_PORT=$PORT MARION_CANNED_REQLOG="$reqlog" "$REPO/target/debug/canned" \
+  MARION_CANNED_PORT=$PORT MARION_CANNED_REQLOG="$reqlog" "$REPO/target/debug/marion-canned" \
     >"$OUT/canned-gemini-$tag.log" 2>&1 &
   local pid=$!
   sleep 1

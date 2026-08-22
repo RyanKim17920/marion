@@ -9,7 +9,7 @@ mkdir -p "$OUT"
 PORT=${PORT:-8731}
 CWD=$(mktemp -d)
 
-"$REPO/target/debug/canned" >"$OUT/canned.log" 2>&1 &
+"$REPO/target/debug/marion-canned" >"$OUT/canned.log" 2>&1 &
 sleep 0
 CANNED_PID=$!
 
@@ -17,7 +17,7 @@ run() {
   local tag=$1; shift
   local reqlog="$OUT/claude-$tag.reqlog.jsonl"
   rm -f "$reqlog"
-  MARION_CANNED_PORT=$PORT MARION_CANNED_REQLOG="$reqlog" "$REPO/target/debug/canned" \
+  MARION_CANNED_PORT=$PORT MARION_CANNED_REQLOG="$reqlog" "$REPO/target/debug/marion-canned" \
     >"$OUT/canned-$tag.log" 2>&1 &
   local pid=$!
   sleep 1
