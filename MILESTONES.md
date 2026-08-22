@@ -1109,6 +1109,17 @@ acceptance evidence, so every marker remains unchanged.
 
     **Tool wire seam test-boundary/Sentrux cycle correction in this commit moves no milestone marker.** The three unchanged wire-adapter tests now live beside the bridge that owns the JSON-RPC wire shape instead of reaching from `tool` back into `bridge`; production behavior and total test count are unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
+    **Shipped Codex-to-ACP child vertical-slice proof in this commit moves no milestone marker.**
+    With compatible installed binaries (Codex 0.147.0 and OpenCode 1.17.3, admitted by
+    `PINNED_HARNESSES`), `marion run codex` now has a live acceptance that crosses the detached
+    supervisor, receives Codex's real `mcp__marion` `spawn` call, drives an `acp-opencode`
+    child through `session/new`, protocol events, `marion_report` and `end_turn`, and returns
+    the same persisted contract to the root. Both model turns use one loopback canned provider;
+    exact topology, scope/change evidence, event stream, worktree removal, process-group cleanup,
+    provider shutdown, and socket/identity removal are asserted. ACP remains child-only as a
+    shipped root target, only one real ACP agent qualifies, and the tree still lacks the ACP agent
+    identity needed for agent-specific greying, so M5 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
@@ -1315,21 +1326,23 @@ says a clause failed.
   another test's, from 03:05, and predate this work.
 - **M5 [partial]** — ACP breadth, degrading per resolved capabilities. **Re-ruled 2026-08-08**,
   after the ACP adapter landed and S21 drove a real `opencode acp` child to a marion tool call.
+  **Production reachability re-checked 2026-08-22:** `acp-opencode` is child-spawnable through the
+  shipped command and detached supervisor; it remains deliberately refused as a root harness.
 
   **Read the marker precisely: one of §9's three clauses is met, and the marker does not move.**
   `[partial]` still names machinery rather than criteria. What changed on 2026-08-08 is *why* the
   other two are not met, and in both cases the reason narrowed rather than the status moving:
   clause 1 was two gaps, one of them marion's, and **that code gap is closed** — what remains is
-  the operator/vendor one, which no marion code reaches. Clause 3 was blocked by a standing
+  the second-agent operator/vendor gap. Clause 3 was blocked by a standing
   decision that `marion-tui` would be one full-screen pane; **that decision is reversed and the
   greying is built, doctor-sourced and measured** — what remains is that a node summary names a
-  harness rather than an ACP agent, which is downstream of clause 1. Both are ruled below.
+  harness rather than an ACP agent. Both are ruled below.
 
   | §9's clause | status | why |
   | --- | --- | --- |
-  | *"at least two ACP agents beyond the day-one set run as children through the single ACP adapter"* | **NOT MET** — but now for **one** reason, not two | **(a) closed.** `Harness::Acp` and `AcpAdapter` exist; a real `opencode acp` child runs end to end from the shipped `marion-supervisor doctor --adapter --harness acp` binary — spawn, `initialize`, `session/new`, `session/prompt` (`stopReason: end_turn`), `session/cancel`, clean termination, leak check. **(b) open.** Only one of the two installed agents can open a session at all: `gemini --acp` is refused `session/new` vendor-side. One agent runs; §9 asks for two |
+  | *"at least two ACP agents beyond the day-one set run as children through the single ACP adapter"* | **NOT MET** — but now for **one** reason, not two | **(a) closed.** `Harness::Acp`, `AcpAdapter`, built-in `acp-opencode` and `LaunchPath::Acp` exist. A real Codex root launched by shipped `marion run codex` calls `spawn`; the detached supervisor drives a real `opencode acp` child through `initialize`, `session/new`, `session/prompt`, `marion_report` and `stopReason: end_turn`, then returns its contract synchronously. The doctor micro-contract remains a second live route. **(b) open.** Only one of the two installed agents can open a session at all: `gemini --acp` is refused `session/new` vendor-side. One agent runs; §9 asks for two |
   | *"with `marion doctor` reporting their differing capabilities"* | **MET** | `marion-supervisor doctor --capabilities --harness acp` prints **two rows**, one per agent in `acp::AGENTS`, each keyed on `(acp, «the agent's own `agentInfo`», Typed(Acp)/StructuredUi/ProtocolEvents)` and each capability column produced by **that agent's own live `initialize`** (§3.3 stage two). `OpenCode 1.17.3` publishes `fork, resume, view, token_deltas, usage`; `gemini-cli 0.53.0` publishes `view, token_deltas, usage`. The difference is exactly `fork` and `resume`, which is what S20 measured, and it is asserted as that **named pair** rather than as "the two rows are unequal" |
-  | *"and the UI greying out what they cannot do"* | **NOT MET** — but the blocker moved, and the half that was missing is built | **Was:** *"out of reach by a standing decision"* — there was no tree UI, and `marion-tui` was deliberately one full-screen pane. **That decision is reversed as of 2026-08-08**: `marion tree` exists, is reachable from the shipped binary (`marion --help` lists it; `crates/marion-supervisor/src/bin/marion.rs`'s dispatch calls `tree_main`), renders §5.6's tree pane beside a content pane, and greys every capability a node's harness cannot do on its surfaces. **What is not met is the ACP-specific half**, and it is downstream of clause 1 — see the two paragraphs under this table |
+  | *"and the UI greying out what they cannot do"* | **NOT MET** — but the blocker moved, and the half that was missing is built | **Was:** *"out of reach by a standing decision"* — there was no tree UI, and `marion-tui` was deliberately one full-screen pane. **That decision is reversed as of 2026-08-08**: `marion tree` exists, is reachable from the shipped binary (`marion --help` lists it; `crates/marion-supervisor/src/bin/marion.rs`'s dispatch calls `tree_main`), renders §5.6's tree pane beside a content pane, and greys every capability a node's harness cannot do on its surfaces. **What is not met is the ACP-specific half**: a node summary still names only the shared ACP harness, not the concrete agent whose live handshake refines the row |
 
   **Clause 3, ruled precisely: the greying is built and measured; the clause is still not met, for
   one named reason.**
@@ -1378,11 +1391,13 @@ says a clause failed.
   doctor, never widening** — the tree is never more permissive than stage one, only less specific
   than stage two.
 
-  It is also not observable today: no ACP node can be in a tree at all. Clause 1 is not met, `acp`
-  runs only under `doctor --adapter`, and nothing spawns an `Acp` node into the registry. Closing
-  clause 3 therefore means giving a node summary the *agent* identity behind its harness, which is
-  work that belongs with whatever first spawns one — i.e. with clause 1. **The marker does not
-  move**, and the reason it does not is now one sentence about ACP rather than "there is no UI".
+  It is observable now: the shipped Codex-to-ACP acceptance records an `acp-opencode` child in the
+  production journal at depth 1 under its Codex root, with `Harness::Acp`, a successful terminal
+  state and a replayable ACP event stream. The remaining defect is narrower: `NodeSummary` still
+  carries only the shared harness and not the concrete ACP agent, so the tree cannot apply the
+  agent's live stage-two capability refinement. Closing clause 3 means carrying that identity to
+  the client. **The marker does not move** because one ACP agent still does not satisfy clause 1
+  and harness-only greying still does not satisfy clause 3.
 
   **What the adapter decided, and the argument for each.**
   - **Surfaces: `Typed(Acp)` / `StructuredUi` / `{ProtocolEvents}`** — §3.4's `headless` preset.
@@ -1429,25 +1444,31 @@ says a clause failed.
   unknown tool name is *silently ignored* by claude, gemini and opencode alike, so the guess would
   buy a run that looks healthy, exits 0, and called nothing.
 
-  Three further refusals, each by name and each distinct, because they are three different things
-  for an operator to do about: **no agent named** (§6.4 — marion may not pick one, and it does not
-  fall back to the one agent it has measured), **an agent marion has never heard of** (with the
-  known ids listed), and **`Auth::Canned`** (ACP has no protocol-level way to point an agent at an
-  endpoint; refused rather than launched at the operator's real provider while the contract records
-  a canned one). And `tool_name` refuses **every** marion verb: ACP has no availability axis at all,
-  so unlike codex and opencode there is not even a *"coarsest equivalent"* to answer with.
+  Three further refusals remain distinct because they require different operator action: **no agent
+  named** (§6.4 — marion may not pick one), **an agent marion has never heard of** (with the known
+  ids listed), and **canned auth for an agent with no measured canned recipe**. `Auth::Canned` is
+  admitted for `opencode acp` specifically: S23 measured its isolated configuration and the
+  shipped child acceptance rechecks it against loopback. It is not a protocol-wide promise and
+  must not silently launch another ACP agent at the operator's real provider. `tool_name` still
+  refuses every marion verb because ACP has no availability axis; the MCP session declaration,
+  not a harness-native allow-list, carries marion's tools.
 
   **What runs live, and what does not.**
+  - *Live, from the shipped user command:* `marion run codex --canned --base-url <loopback>`
+    launches a real Codex root through the detached supervisor; its real MCP `spawn` call creates
+    a real `acp-opencode` child, and the root receives the child's exact contract synchronously.
+    This path is qualified on compatible installed binaries by `PINNED_HARNESSES`; it neither
+    reads nor uses vendor credentials.
   - *Live, from a shipped binary:* `marion-supervisor doctor --capabilities --harness acp` (two
     real `initialize` handshakes) and `--adapter --harness acp` (the full ACP micro-contract against
     `opencode acp`, including a real model turn). Both are exercised by `cargo test`.
   - *Against fixtures:* the frame readers — `marion_calls`, `parse_stream`, the tool-name mapping —
     are asserted against `tests/fixtures/s21/`, which is a verbatim capture rather than a
     hand-written frame.
-  - *Not at all:* **an ACP node is not spawnable through `marion run`.** `AcpAdapter` compiles and
-    declares, but the supervisor's control plane is `duplex`, which speaks stream-json; there is no
-    ACP `ControlPlane`, so `session/prompt` has no driver outside `doctor`. That is honest scope,
-    not a stub: nothing in the tree claims otherwise, and no `agent_type` names `harness: acp`.
+  - *Still refused as a root:* `marion run acp-opencode` stops at
+    `RootError::AcpIsNotARootHarness`. ACP is a session driver for spawned children today, not a
+    root renderer. That root refusal is distinct from the child route above and neither weakens it
+    nor silently substitutes another harness.
 
   **The blocker, unchanged and not marion's.** `gemini --acp` completes `initialize` and then
   cannot open a session: `session/new` answers `-32000`, *"This client is no longer supported for
@@ -1604,11 +1625,12 @@ re-check date, so each line now carries its own.
   already false when it was re-checked on 2026-08-08 — it was carried forward unread, which is the
   exact rot the section header complains about. `crates/marion-supervisor/src/doctor.rs` implements
   both of §8's modes, `main.rs` dispatches to them, and the ACP rows added since spawn real agents.
-- **No ACP `ControlPlane`, so an ACP node cannot be spawned through `marion run`.** *New, true at
-  2026-08-08.* `AcpAdapter` compiles argv and a `session/new` declaration, and `marion doctor`
-  drives a real `opencode acp` session end to end — but the supervisor's control plane is `duplex`,
-  which speaks stream-json, so outside `doctor` nothing sends `session/prompt`. No `agent_type`
-  names `harness: acp`, so nothing in the tree claims otherwise.
+- ~~**No ACP child driver, so an ACP node cannot be spawned through `marion run`.**~~ **FALSE.**
+  Built-in `acp-opencode` resolves to `Harness::Acp`; `LaunchPath::Acp` dispatches production
+  child runs to `run_acp_child`, which owns the ACP frame loop through `session/prompt`.
+  `tests/acp_child.rs::a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract` crosses
+  the shipped command and detached-supervisor boundary with real compatible Codex/OpenCode
+  binaries. ACP remains deliberately refused as a *root* harness; that is not a child-path gap.
 - **`verification` execution is unimplemented, so `evidence` is always empty.** *Still true,
   re-checked 2026-08-08.* Since `77557e3` a `spawn` carrying it is refused rather than accepted and
   dropped, so a caller can no longer be told it ran.
