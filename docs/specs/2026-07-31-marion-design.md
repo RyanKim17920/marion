@@ -1443,14 +1443,16 @@ mirror Claude Code's Agent-result shape (`totalTokens`, `totalDurationMs`, `tota
 mirroring one vendor's result struct is not.
 
 **Authorization.** Every child gets a per-node capability token bound to its `AgentId`. **The rule
-is per verb, because reading a node and acting on one are not the same permission:**
+is per verb, because reading a node and acting on one are not the same permission. Every target is
+the complete `AgentId`; no current verb admits a sibling. `allow_peers` is reserved configuration
+for a future authority design and is not consulted by this table:**
 
 | verb | permitted targets | target state |
 |---|---|---|
-| `status`, `list` | descendants or parent, plus `allow_peers` siblings (`list` returns that set) | **any**, terminal included |
-| `wait` | **descendants only**, plus `allow_peers` siblings | **any** — returns immediately on a terminal node with its contract, and on a `ReapedIdle` or `Orphaned` one with its uncompleted contract (same set as the §7.6 gating rule: neither can resolve without a user act) |
-| `send` | descendants or parent, plus `allow_peers` siblings | **non-terminal, `live_channel`, and not `Blocked(Descendants)`** — the first two because the node's execution context must actually exist (so not `ReapedIdle`, not `Orphaned`, **and not a held node whose process has already exited**, which `reap_state: Live` alone would wrongly admit), the third because that hold belongs to marion whether or not the process is still running |
-| `cancel` | **descendants only — never a sibling, even under `allow_peers`** | **non-terminal and `live_channel`** — the execution context must actually exist, since cancelling a node whose process is gone (`Orphaned`, or held with an exited process) would write a `Cancelled` `Completion` for something marion can no longer signal, which §6.7 forbids (`completion: None`). Unlike `send`, `cancel` **is** permitted against a `Blocked(Descendants)` node *whose process is live*: cancelling is marion's own lifecycle verb, not an attempt to drive the node's turn. Against a held node whose process already exited, `cancel` is **rejected** — there is nothing to signal and the node's terminal is already owed to step 3 |
+| `status`, `list` | descendants or parent (`list` returns that set) | **any**, terminal included |
+| `wait` | **descendants only** | **any** — returns immediately on a terminal node with its contract, and on a `ReapedIdle` or `Orphaned` one with its uncompleted contract (same set as the §7.6 gating rule: neither can resolve without a user act) |
+| `send` | descendants or parent | **non-terminal, `live_channel`, and not `Blocked(Descendants)`** — the first two because the node's execution context must actually exist (so not `ReapedIdle`, not `Orphaned`, **and not a held node whose process has already exited**, which `reap_state: Live` alone would wrongly admit), the third because that hold belongs to marion whether or not the process is still running |
+| `cancel` | **descendants only** | **non-terminal and `live_channel`** — the execution context must actually exist, since cancelling a node whose process is gone (`Orphaned`, or held with an exited process) would write a `Cancelled` `Completion` for something marion can no longer signal, which §6.7 forbids (`completion: None`). Unlike `send`, `cancel` **is** permitted against a `Blocked(Descendants)` node *whose process is live*: cancelling is marion's own lifecycle verb, not an attempt to drive the node's turn. Against a held node whose process already exited, `cancel` is **rejected** — there is nothing to signal and the node's terminal is already owed to step 3 |
 | `report` | **self only**, and only on a node that **has a contract** — rejected on a root | non-terminal; **first call per `TaskContract` wins**, a second against the same contract errors. A resume opens a new contract (§6.7) and so accepts one further `report` |
 | `spawn` | **creates a new node, so it has no existing target**: the caller must be **non-terminal, `live_channel`, and not `Blocked(Descendants)`** (the same predicate as the right-hand column, stated here so the two cannot drift apart), subject to §6.1 step 2's depth and concurrency caps. The created node becomes the **caller's direct child** — that is what makes the caller its `requester` (§6.7): a node can never create a sibling, a peer, or a child of another node. **"Star" (`MILESTONES.md`) describes the *control* topology, not the delegation tree** — every node's control channel terminates at marion, which is the hub, and no node ever holds a channel to another. The delegation tree itself is a genuine bounded-depth tree (`max_depth`, §3.1), which is why grandchildren exist and §7.6 has to gate on descendants at all; reading "star" as a one-level process tree contradicts both | caller must be non-terminal and `live_channel`; a node held in `Blocked(Descendants)` may **not** spawn, since adding a descendant to a subtree marion is already holding open would extend the hold indefinitely |
 
@@ -1459,20 +1461,16 @@ Four consequences worth stating, since each closes a hole the flat rule left ope
 - **`status`/`wait` must work against terminal targets.** `wait` is inherently a race with the
   target finishing, and from M2 a backgrounded `spawn` returns a handle whose holder must be able
   to `wait` a node that may already have exited. Denying that would make the handle useless.
-- **`wait` never points at an ancestor, unlike `status`** — its target set is descendants **plus
-  `allow_peers` siblings**, exactly as the table above says. (Read "descendants-only" as excluding
-  ancestors, not as excluding peers: the peer grant is what makes the cycle rule below live rather
-  than dead.) A child waiting on its *parent* would deadlock
+- **`wait` never points at an ancestor or sibling, unlike `status` toward a parent.** A child
+  waiting on its *parent* would deadlock
   by construction in M1: the parent is blocked inside the very `spawn` that created the caller, so
   neither can proceed until a timeout expires — the parent's bound is what breaks it, and the two
   contracts land whatever §6.7's table gives them (typically the parent `TimedOut`, the child
   `Unreported`); the point is that a full bound is burned on a deadlock marion can refuse up front.
   Reading a parent's state is fine; *blocking* on it inverts the topology's direction of control.
-  (`wait` on a root would also have no contract to return.) **Two `allow_peers` siblings can close
-  the same cycle laterally** — A waits on B while B waits on A, which without the refusal below
-  would burn a full bound on each before landing `TimedOut` — so **marion refuses any `wait` that would create a cycle in the
-  outstanding-wait graph**, and logs the refusal like any other denied call. Descendants-only makes
-  the graph acyclic over the tree; the peer grant would otherwise silently reintroduce cycles.
+  (`wait` on a root would also have no contract to return.) Descendant-only waits are acyclic over
+  the immutable parent tree. Lateral wait cycles belong to a future peer-authority design; the
+  reserved `allow_peers` field does not make them reachable today.
 - **`cancel` toward an ancestor is denied and logged, as lateral `cancel` is.** The
   descendants-or-parent set comes from the *addressing* topology (`MILESTONES.md`), and applying it
   unchanged to a lifecycle verb would let a child terminate the node that spawned it — producing an
@@ -1568,7 +1566,8 @@ process's argv or environment, or read the 0600 hook-token file, and then it *is
 from the node it stole from. The token excludes the unprivileged and the accidental, not a local
 attacker already running as the user.
 **Isolation that must survive a hostile child requires a different uid or a sandbox, which marion
-does not yet do; until then `allow_peers` and the star topology are policy, not containment.**
+does not yet do; until then the current denial of lateral calls — and any future `allow_peers`
+authority policy — is policy, not containment.**
 
 **The token's promise above is delivered, and an independent system shows what its absence costs —
 REPORTED 2026-08-06.** Provenance, in this document's own register: this is neither *measured* here
@@ -2591,11 +2590,12 @@ Say so plainly rather than implying a guarantee the process model does not deliv
   recording, fixtures in `tests/fixtures/` with a `REVIEW.md` checklist, and a **pre-commit secret
   scan** blocking any fixture that fails. **Fixtures recorded against a real provider are never
   committed without a human read.** Prefer recording against the canned provider.
-- **Control MCP** is scoped per node **and per verb** — see §5.4's table; `cancel` is the one verb
-  no `allow_peers` grant can widen. **That scoping is
-  attribution and policy, not containment** — same-uid siblings can read each other's tokens, so a
-  hostile child is out of scope until marion runs children under separate uids or a sandbox. Say
-  this rather than implying the token is a security boundary.
+- **Control MCP** is scoped per node **and per verb** — see §5.4's table. Every current target is a
+  complete `AgentId`, no current verb admits a sibling, and `allow_peers` remains reserved for a
+  future authority design. **That scoping is attribution and policy, not containment** — same-uid
+  siblings can read each other's tokens, so a hostile child is out of scope until marion runs
+  children under separate uids or a sandbox. Say this rather than implying the token is a security
+  boundary.
 - **Supply chain:** if LiteLLM is ever used, pin by hash and run out-of-process — it shipped
   credential-stealing malware on PyPI 1.82.7/1.82.8, so pinning alone is not an answer for a
   component in the credential path. Default is marion's own canned provider.
