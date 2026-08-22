@@ -44,19 +44,37 @@ pub const CODEX_ROOT_CODEX_CHILD_SCENARIO: &str = "codex-root-codex-child";
 /// the same wire, so request content—not arrival order—is the role authority.
 pub const CODEX_ROOT_MARKER: &str = "MARION-CANNED-CODEX-ROOT-7ad1";
 
+/// The packaged recursive scenario: Codex root → OpenCode child → Gemini grandchild.
+pub const CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO: &str =
+    "codex-root-opencode-child-gemini-grandchild";
+/// Present in only the recursive scenario's Codex root task.
+pub const CODEX_OPENCODE_GEMINI_ROOT_MARKER: &str = "MARION-CANNED-RECURSIVE-ROOT-31de";
+/// Present in only the recursive scenario's OpenCode child task.
+pub const CODEX_OPENCODE_GEMINI_CHILD_MARKER: &str = "MARION-CANNED-RECURSIVE-CHILD-31de";
+/// Present in only the recursive scenario's Gemini grandchild task.
+pub const CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER: &str = "MARION-CANNED-RECURSIVE-GRANDCHILD-31de";
+
 /// Finite, supported conversations exposed by the packaged deterministic provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scenario {
     /// A Codex root calls `spawn` for the unchanged Codex child described by [`Script::default`].
     CodexRootCodexChild,
+    /// A Codex root delegates to an OpenCode child, which delegates to a Gemini grandchild.
+    CodexRootOpenCodeChildGeminiGrandchild,
 }
 
 impl Scenario {
-    pub const NAMES: [&'static str; 1] = [CODEX_ROOT_CODEX_CHILD_SCENARIO];
+    pub const NAMES: [&'static str; 2] = [
+        CODEX_ROOT_CODEX_CHILD_SCENARIO,
+        CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::CodexRootCodexChild => CODEX_ROOT_CODEX_CHILD_SCENARIO,
+            Self::CodexRootOpenCodeChildGeminiGrandchild => {
+                CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO
+            }
         }
     }
 
@@ -75,6 +93,79 @@ impl Scenario {
                 });
                 script
             }
+            Self::CodexRootOpenCodeChildGeminiGrandchild => {
+                Script {
+                    nodes: vec![NodeScript {
+                        marker: CODEX_OPENCODE_GEMINI_ROOT_MARKER.into(),
+                        call_prefix: "call_recursive_root".into(),
+                        turns: vec![ScriptedCall::new(
+                            "spawn",
+                            json!({
+                                "agent_type": "opencode-impl",
+                                "prompt": format!(
+                                    "{CODEX_OPENCODE_GEMINI_CHILD_MARKER}: write the recursive child marker, delegate {CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER}, then report back."
+                                ),
+                                "acceptance_criteria": [
+                                    "src/marion_recursive_child.txt contains the recursive child marker",
+                                    "the Gemini grandchild reports its own marker file",
+                                ],
+                                "writable_scope": ["src/**"],
+                                "timeout_secs": 120,
+                            }),
+                        )],
+                        final_text: "The OpenCode child and Gemini grandchild both reported. Recursive delegation complete."
+                            .into(),
+                    },
+                    NodeScript {
+                        marker: CODEX_OPENCODE_GEMINI_CHILD_MARKER.into(),
+                        call_prefix: "call_recursive_opencode".into(),
+                        turns: vec![
+                            ScriptedCall::new(
+                                "write",
+                                json!({
+                                    "filePath": "src/marion_recursive_child.txt",
+                                    "content": "marion recursive: written by the canned opencode child\n",
+                                }),
+                            ),
+                            ScriptedCall::new(
+                                "marion_spawn",
+                                json!({
+                                    "agent_type": "gemini-impl",
+                                    "prompt": format!(
+                                        "{CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER}: write the recursive grandchild marker and report back."
+                                    ),
+                                    "acceptance_criteria": [
+                                        "src/marion_recursive_grandchild.txt contains the recursive grandchild marker",
+                                    ],
+                                    "writable_scope": ["src/**"],
+                                    "timeout_secs": 90,
+                                }),
+                            ),
+                            ScriptedCall::new(
+                                "marion_report",
+                                json!({
+                                    "narrative": "The OpenCode child wrote its marker and the Gemini grandchild reported successfully."
+                                }),
+                            ),
+                        ],
+                        final_text: "The Gemini grandchild returned and this OpenCode child reported. Done."
+                            .into(),
+                    }],
+                    gemini_edit: Some(EditTurn {
+                        tool: "write_file".into(),
+                        args: json!({
+                            "file_path": "src/marion_recursive_grandchild.txt",
+                            "content": "marion recursive: written by the canned gemini grandchild\n",
+                        }),
+                    }),
+                    gemini_report_args: json!({
+                        "narrative": "The Gemini grandchild wrote its recursive marker and is reporting back."
+                    }),
+                    gemini_final_text: "Reported the recursive grandchild result through marion. Done."
+                        .into(),
+                    ..Script::default()
+                }
+            }
         }
     }
 }
@@ -85,6 +176,9 @@ impl std::str::FromStr for Scenario {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             CODEX_ROOT_CODEX_CHILD_SCENARIO => Ok(Self::CodexRootCodexChild),
+            CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO => {
+                Ok(Self::CodexRootOpenCodeChildGeminiGrandchild)
+            }
             _ => Err(format!(
                 "unknown scenario {value:?}; expected one of: {}",
                 Self::NAMES.join(", ")
@@ -1899,6 +1993,149 @@ mod tests {
             input.as_array_mut().unwrap().push(it.clone());
         }
         json!({"model": "gpt-5.6-sol", "input": input})
+    }
+
+    /// One finite conversation drives all three depths. Replaying the completed bodies before the
+    /// earlier bodies is the regression: mutable turn counters would answer at least one of them
+    /// with the wrong call, while marker precedence keeps the root from taking its child's script.
+    #[test]
+    fn recursive_scenario_is_order_independent_across_all_three_nodes() {
+        let scenario = Scenario::CodexRootOpenCodeChildGeminiGrandchild;
+        assert_eq!(
+            CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO.parse(),
+            Ok(scenario)
+        );
+        assert_eq!(
+            scenario.name(),
+            CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO
+        );
+        let script = scenario.script();
+
+        let root_prompt = format!(
+            "{CODEX_OPENCODE_GEMINI_ROOT_MARKER}: delegate {CODEX_OPENCODE_GEMINI_CHILD_MARKER}"
+        );
+        let root = script.respond(Wire::Responses, &responses_body(&root_prompt, json!([])));
+        assert!(
+            root.contains("call_recursive_root_00")
+                && root.contains("\"name\":\"spawn\"")
+                && root.contains("opencode-impl"),
+            "the first matching node must be the root even though its request carries the child marker: {root}"
+        );
+        assert!(!root.contains("\"name\":\"write\""), "{root}");
+
+        let openai_body = |completed: &[(&str, &str)]| {
+            let mut messages = vec![json!({
+                "role": "user",
+                "content": format!(
+                    "{CODEX_OPENCODE_GEMINI_CHILD_MARKER}: delegate {CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER}"
+                ),
+            })];
+            for (id, name) in completed {
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": id, "type": "function", "function": {
+                        "name": name, "arguments": "{}"
+                    }}],
+                }));
+                messages.push(json!({
+                    "role": "tool", "tool_call_id": id, "name": name, "content": "ok",
+                }));
+            }
+            json!({
+                "model": "opencode",
+                "messages": messages,
+                "tools": [
+                    {"type": "function", "function": {"name": "write"}},
+                    {"type": "function", "function": {"name": "marion_spawn"}},
+                    {"type": "function", "function": {"name": "marion_report"}},
+                ],
+            })
+        };
+        let openai_calls = [
+            ("call_recursive_opencode_00", "write"),
+            ("call_recursive_opencode_01", "marion_spawn"),
+            ("call_recursive_opencode_02", "marion_report"),
+        ];
+        let openai_done = script.respond(Wire::OpenAi, &openai_body(&openai_calls));
+        let openai_report = script.respond(Wire::OpenAi, &openai_body(&openai_calls[..2]));
+        let openai_spawn = script.respond(Wire::OpenAi, &openai_body(&openai_calls[..1]));
+        let openai_write = script.respond(Wire::OpenAi, &openai_body(&[]));
+        assert!(
+            openai_write.contains("\"name\":\"write\""),
+            "{openai_write}"
+        );
+        assert!(
+            openai_spawn.contains("\"name\":\"marion_spawn\"")
+                && openai_spawn.contains("gemini-impl"),
+            "{openai_spawn}"
+        );
+        assert!(
+            openai_report.contains("\"name\":\"marion_report\""),
+            "{openai_report}"
+        );
+        assert!(
+            openai_done.contains("\"finish_reason\":\"stop\"")
+                && !openai_done.contains("tool_calls\":["),
+            "{openai_done}"
+        );
+        assert_eq!(
+            openai_spawn,
+            script.respond(Wire::OpenAi, &openai_body(&openai_calls[..1])),
+            "replaying a request must be idempotent"
+        );
+
+        let gemini_body = |completed: &[&str]| {
+            let mut contents = vec![json!({
+                "role": "user",
+                "parts": [{"text": CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER}],
+            })];
+            for name in completed {
+                contents.push(json!({
+                    "role": "model", "parts": [{"functionCall": {"name": name, "args": {}}}],
+                }));
+                contents.push(json!({
+                    "role": "user", "parts": [{"functionResponse": {
+                        "name": name, "response": {"output": "ok"}
+                    }}],
+                }));
+            }
+            json!({
+                "contents": contents,
+                "tools": [{"functionDeclarations": [
+                    {"name": "write_file"}, {"name": "mcp_marion_report"}
+                ]}],
+            })
+        };
+        let gemini_done = script.respond(
+            Wire::Gemini { streaming: true },
+            &gemini_body(&["write_file", "mcp_marion_report"]),
+        );
+        let gemini_report = script.respond(
+            Wire::Gemini { streaming: true },
+            &gemini_body(&["write_file"]),
+        );
+        let gemini_write = script.respond(Wire::Gemini { streaming: true }, &gemini_body(&[]));
+        assert!(
+            gemini_write.contains("write_file") && !gemini_write.contains("mcp_marion_report"),
+            "{gemini_write}"
+        );
+        assert!(
+            gemini_report.contains("mcp_marion_report") && !gemini_report.contains("write_file"),
+            "{gemini_report}"
+        );
+        assert!(
+            !gemini_done.contains("functionCall") && gemini_done.contains("Reported"),
+            "{gemini_done}"
+        );
+        assert_eq!(
+            gemini_report,
+            script.respond(
+                Wire::Gemini { streaming: true },
+                &gemini_body(&["write_file"]),
+            ),
+            "Gemini replay must also be idempotent"
+        );
     }
 
     /// **The same-wire cell, as a unit test.** A codex root's delegate turn and a codex child's
