@@ -1117,8 +1117,9 @@ acceptance evidence, so every marker remains unchanged.
     the same persisted contract to the root. Both model turns use one loopback canned provider;
     exact topology, scope/change evidence, event stream, worktree removal, process-group cleanup,
     provider shutdown, and socket/identity removal are asserted. ACP remains child-only as a
-    shipped root target, only one real ACP agent qualifies, and the tree still lacks the ACP agent
-    identity needed for agent-specific greying, so M5 remains `[partial]`.
+    shipped root target, only one real ACP agent qualifies, and although `NodeSummary` carries the
+    concrete `acp-opencode` type, `tree::key_of` / `actions_for` do not use it or carry the live
+    stage-two refinement, so M5 remains `[partial]`.
 
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
@@ -1335,14 +1336,15 @@ says a clause failed.
   clause 1 was two gaps, one of them marion's, and **that code gap is closed** — what remains is
   the second-agent operator/vendor gap. Clause 3 was blocked by a standing
   decision that `marion-tui` would be one full-screen pane; **that decision is reversed and the
-  greying is built, doctor-sourced and measured** — what remains is that a node summary names a
-  harness rather than an ACP agent. Both are ruled below.
+  greying is built, doctor-sourced and measured** — what remains is that the tree's capability key
+  ignores the concrete agent type already present on a node, and no live ACP refinement reaches
+  that projection. Both are ruled below.
 
   | §9's clause | status | why |
   | --- | --- | --- |
   | *"at least two ACP agents beyond the day-one set run as children through the single ACP adapter"* | **NOT MET** — but now for **one** reason, not two | **(a) closed.** `Harness::Acp`, `AcpAdapter`, built-in `acp-opencode` and `LaunchPath::Acp` exist. A real Codex root launched by shipped `marion run codex` calls `spawn`; the detached supervisor drives a real `opencode acp` child through `initialize`, `session/new`, `session/prompt`, `marion_report` and `stopReason: end_turn`, then returns its contract synchronously. The doctor micro-contract remains a second live route. **(b) open.** Only one of the two installed agents can open a session at all: `gemini --acp` is refused `session/new` vendor-side. One agent runs; §9 asks for two |
   | *"with `marion doctor` reporting their differing capabilities"* | **MET** | `marion-supervisor doctor --capabilities --harness acp` prints **two rows**, one per agent in `acp::AGENTS`, each keyed on `(acp, «the agent's own `agentInfo`», Typed(Acp)/StructuredUi/ProtocolEvents)` and each capability column produced by **that agent's own live `initialize`** (§3.3 stage two). `OpenCode 1.17.3` publishes `fork, resume, view, token_deltas, usage`; `gemini-cli 0.53.0` publishes `view, token_deltas, usage`. The difference is exactly `fork` and `resume`, which is what S20 measured, and it is asserted as that **named pair** rather than as "the two rows are unequal" |
-  | *"and the UI greying out what they cannot do"* | **NOT MET** — but the blocker moved, and the half that was missing is built | **Was:** *"out of reach by a standing decision"* — there was no tree UI, and `marion-tui` was deliberately one full-screen pane. **That decision is reversed as of 2026-08-08**: `marion tree` exists, is reachable from the shipped binary (`marion --help` lists it; `crates/marion-supervisor/src/bin/marion.rs`'s dispatch calls `tree_main`), renders §5.6's tree pane beside a content pane, and greys every capability a node's harness cannot do on its surfaces. **What is not met is the ACP-specific half**: a node summary still names only the shared ACP harness, not the concrete agent whose live handshake refines the row |
+  | *"and the UI greying out what they cannot do"* | **NOT MET** — but the blocker moved, and the half that was missing is built | **Was:** *"out of reach by a standing decision"* — there was no tree UI, and `marion-tui` was deliberately one full-screen pane. **That decision is reversed as of 2026-08-08**: `marion tree` exists, is reachable from the shipped binary (`marion --help` lists it; `crates/marion-supervisor/src/bin/marion.rs`'s dispatch calls `tree_main`), renders §5.6's tree pane beside a content pane, and greys every capability a node's harness cannot do on its surfaces. **What is not met is the ACP-specific half**: `NodeSummary.agent_type` identifies `acp-opencode`, but `tree::key_of` and `actions_for` ignore that field and receive no live stage-two capability refinement from the child's handshake |
 
   **Clause 3, ruled precisely: the greying is built and measured; the clause is still not met, for
   one named reason.**
@@ -1384,20 +1386,21 @@ says a clause failed.
   **What is not met, and why it is downstream of clause 1.** §9's clause is about *"their"*
   capabilities — the two ACP agents'. `marion doctor` tells `OpenCode 1.17.3` from `gemini-cli
   0.53.0` because it performs each agent's own `initialize` and applies §3.3's **stage two**. A
-  client cannot: `NodeSummary` names a **harness**, and `Harness::Acp` is one adapter over many
-  agents (§5.2), so the tree publishes the protocol's unrefined static set and would offer `fork`
-  and `resume` to a `gemini-cli` node that doctor's own row greys. That is stated in
-  `doctor::capabilities_at`'s own doc rather than left to be discovered, and it is **narrowing in
-  doctor, never widening** — the tree is never more permissive than stage one, only less specific
-  than stage two.
+  tree does not: `NodeSummary` already carries `agent_type`, but `tree::key_of` reduces the row to
+  `(harness, harness_version, surfaces)` and `actions_for` calls stage-one `capabilities_at` with no
+  handshake refinement. `Harness::Acp` is one adapter over many agents (§5.2), so that projection
+  can publish the protocol's unrefined static set where doctor's agent-specific row has narrowed
+  capabilities away. The gap is in applying/carrying the live refinement, not in identifying the
+  built-in child type.
 
   It is observable now: the shipped Codex-to-ACP acceptance records an `acp-opencode` child in the
   production journal at depth 1 under its Codex root, with `Harness::Acp`, a successful terminal
-  state and a replayable ACP event stream. The remaining defect is narrower: `NodeSummary` still
-  carries only the shared harness and not the concrete ACP agent, so the tree cannot apply the
-  agent's live stage-two capability refinement. Closing clause 3 means carrying that identity to
-  the client. **The marker does not move** because one ACP agent still does not satisfy clause 1
-  and harness-only greying still does not satisfy clause 3.
+  state and a replayable ACP event stream. The remaining defect is narrower: its `NodeSummary`
+  already says `agent_type: acp-opencode`, but the tree drops that field from its key and no live
+  stage-two capability result is carried or applied. Closing clause 3 means feeding the resolved
+  agent/refinement into greying, not adding another identity field. **The marker does not move**
+  because one ACP agent still does not satisfy clause 1 and stage-one-only greying still does not
+  satisfy clause 3.
 
   **What the adapter decided, and the argument for each.**
   - **Surfaces: `Typed(Acp)` / `StructuredUi` / `{ProtocolEvents}`** — §3.4's `headless` preset.

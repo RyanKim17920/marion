@@ -18,16 +18,18 @@
 //! probe return zero frames — so they stay out of the default suite deliberately.
 
 use std::net::{SocketAddr, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use marion_core::contract::Isolation;
-use marion_core::contract::{ExitStatus, TaskContract, TaskId, Workspace};
+use marion_core::contract::{ExitStatus, Glob, Oid, TaskContract, TaskId, Workspace};
 use marion_core::event::{Event, Lifecycle, Payload};
 use marion_core::harness::Harness;
 use marion_core::node::NodeState;
 use marion_core::paths::ProjectDir;
+use marion_harness::acp::NO_TOOL_AVAILABILITY_SURFACE;
 use marion_provider::script::ROOT_CALL_ID;
 use marion_provider::{CannedServer, Config, EditTurn, RootScript, RootTurn, Script};
 use marion_supervisor::events::EventReader;
@@ -36,8 +38,8 @@ use marion_supervisor::run::run_bounded;
 use marion_supervisor::run::{Caller, Env, SpawnRequest, run_spawn};
 use marion_supervisor::socket::{project_root, read_identity, socket_paths};
 use marion_testsupport::{
-    Liveness, fixture_repo, kill_hard, liveness, on_path, persisted_contracts, pinned_version,
-    scratch, survivors,
+    Liveness, Scratch, fixture_repo, git, kill_hard, liveness, on_path, persisted_contracts,
+    pinned_version, scratch, survivors, sweep,
 };
 use serde_json::{Value, json};
 
@@ -66,6 +68,13 @@ const SHIPPED_ACCEPTANCE: &str = "the ACP marker file exists under src/";
 /// `changed_paths` for exactly that reason.
 const CHILD_FILE: &str = "src/marion_acp.txt";
 const CHILD_FILE_CONTENT: &str = "marion M5: written by the canned opencode ACP child\n";
+const CHILD_DIFF: &str = "diff --git a/src/marion_acp.txt b/src/marion_acp.txt\n\
+new file mode 100644\n\
+index 0000000..c056050\n\
+--- /dev/null\n\
++++ b/src/marion_acp.txt\n\
+@@ -0,0 +1 @@\n\
++marion M5: written by the canned opencode ACP child\n";
 
 fn carries(value: &Value, needle: &str) -> bool {
     match value {
@@ -73,6 +82,169 @@ fn carries(value: &Value, needle: &str) -> bool {
         Value::Array(values) => values.iter().any(|v| carries(v, needle)),
         Value::Object(values) => values.values().any(|v| carries(v, needle)),
         _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AcpProof {
+    session_id: String,
+    report_tool_call_id: String,
+}
+
+fn one_acp_response<'a>(
+    frames: &'a [Value],
+    id: u64,
+    step: &str,
+) -> Result<(usize, &'a Value), String> {
+    let found = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame["id"].as_u64() == Some(id))
+        .collect::<Vec<_>>();
+    match found.as_slice() {
+        [(index, frame)] => Ok((*index, *frame)),
+        _ => Err(format!(
+            "ACP {step} must have exactly one response with id {id}, saw {}",
+            found.len()
+        )),
+    }
+}
+
+fn correlate_acp_proof(frames: &[Value], expected_agent_version: &str) -> Result<AcpProof, String> {
+    let (initialize_index, initialize) = one_acp_response(frames, 0, "initialize")?;
+    if initialize["result"]["protocolVersion"].as_u64() != Some(1)
+        || initialize["result"]["agentInfo"]["name"] != "OpenCode"
+        || initialize["result"]["agentInfo"]["version"] != expected_agent_version
+    {
+        return Err("ACP initialize response is not OpenCode protocol v1".into());
+    }
+
+    let (opened_index, opened) = one_acp_response(frames, 1, "session/new")?;
+    let session_id = opened["result"]["sessionId"]
+        .as_str()
+        .filter(|session| !session.trim().is_empty())
+        .ok_or_else(|| "ACP session/new response has no nonblank sessionId".to_string())?
+        .to_string();
+
+    let (opening_index, opening) = frames
+        .iter()
+        .enumerate()
+        .find(|(_, frame)| {
+            frame["method"] == "session/update"
+                && frame["params"]["sessionId"].as_str() == Some(session_id.as_str())
+                && frame["params"]["update"]["sessionUpdate"] == "tool_call"
+                && frame["params"]["update"]["title"] == "marion_report"
+                && frame["params"]["update"]["status"] == "pending"
+        })
+        .ok_or_else(|| "ACP session has no marion_report opening update".to_string())?;
+    let report_tool_call_id = opening["params"]["update"]["toolCallId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "ACP marion_report opening has no nonblank toolCallId".to_string())?
+        .to_string();
+
+    let same_report = |frame: &Value| {
+        frame["method"] == "session/update"
+            && frame["params"]["sessionId"].as_str() == Some(session_id.as_str())
+            && frame["params"]["update"]["toolCallId"].as_str()
+                == Some(report_tool_call_id.as_str())
+            && frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+    };
+    let narrative_index = frames
+        .iter()
+        .enumerate()
+        .find(|(_, frame)| {
+            same_report(frame) && frame["params"]["update"]["rawInput"]["narrative"] == NARRATIVE
+        })
+        .map(|(index, _)| index)
+        .ok_or_else(|| "ACP report identity has no exact narrative update".to_string())?;
+    let completed_index = frames
+        .iter()
+        .enumerate()
+        .find(|(_, frame)| {
+            same_report(frame)
+                && frame["params"]["update"]["status"] == "completed"
+                && frame["params"]["update"]["rawInput"]["narrative"] == NARRATIVE
+        })
+        .map(|(index, _)| index)
+        .ok_or_else(|| "ACP report identity has no exact completed update".to_string())?;
+
+    let (prompted_index, prompted) = one_acp_response(frames, 2, "session/prompt")?;
+    if prompted["result"]["stopReason"] != "end_turn" {
+        return Err("ACP session/prompt did not stop with end_turn".into());
+    }
+    if !(initialize_index < opened_index
+        && opened_index < opening_index
+        && opening_index < narrative_index
+        && narrative_index <= completed_index
+        && completed_index < prompted_index)
+    {
+        return Err("ACP initialize/session/report/prompt frames are out of order".into());
+    }
+
+    Ok(AcpProof {
+        session_id,
+        report_tool_call_id,
+    })
+}
+
+fn correlation_frames() -> Vec<Value> {
+    vec![
+        json!({"jsonrpc": "2.0", "id": 0, "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "OpenCode", "version": "1.17.3"}
+        }}),
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "ses_exact"}}),
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "ses_exact",
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "write-1", "title": "write", "status": "pending"}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "ses_exact",
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "write-1", "title": "write", "status": "completed"}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "ses_exact",
+            "update": {"sessionUpdate": "tool_call", "toolCallId": "report-1", "title": "marion_report", "status": "pending"}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "ses_exact",
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "report-1", "title": "marion_report", "status": "in_progress", "rawInput": {"narrative": NARRATIVE}}
+        }}),
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "ses_exact",
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "report-1", "status": "completed", "rawInput": {"narrative": NARRATIVE}}
+        }}),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}}),
+    ]
+}
+
+#[test]
+fn report_completion_is_correlated_to_its_opening_tool_call_and_session() {
+    let frames = correlation_frames();
+    assert_eq!(
+        correlate_acp_proof(&frames, "1.17.3"),
+        Ok(AcpProof {
+            session_id: "ses_exact".into(),
+            report_tool_call_id: "report-1".into(),
+        })
+    );
+
+    for (field, replacement) in [
+        ("toolCallId", "other-report"),
+        ("sessionId", "ses_other"),
+        ("status", "in_progress"),
+    ] {
+        let mut changed = frames.clone();
+        if field == "sessionId" {
+            changed[6]["params"][field] = replacement.into();
+        } else {
+            changed[6]["params"]["update"][field] = replacement.into();
+        }
+        assert!(
+            correlate_acp_proof(&changed, "1.17.3").is_err(),
+            "changing the report completion's {field} must break correlation even though write completed"
+        );
     }
 }
 
@@ -110,31 +282,177 @@ fn codex_spawn_result(requests: &[Value]) -> String {
         .collect()
 }
 
-fn process_group_members(pgids: &[i32]) -> Vec<(i32, String)> {
+fn process_group_members(pgids: &[i32]) -> Result<Vec<(i32, String)>, String> {
     let out = Command::new("ps")
         .args(["-axo", "pid=,pgid=,command="])
         .output()
-        .expect("ps is the process-group cleanup witness");
-    assert!(
-        out.status.success(),
-        "ps could not witness process-group cleanup: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout)
+        .map_err(|e| format!("ps could not witness process-group cleanup: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ps could not witness process-group cleanup: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    if listing.trim().is_empty() {
+        return Err("ps printed no process-group rows".into());
+    }
+    listing
         .lines()
-        .filter_map(|line| {
+        .map(|line| {
             let mut fields = line.split_whitespace();
             let pid = fields
                 .next()
                 .and_then(|field| field.parse::<i32>().ok())
-                .unwrap_or_else(|| panic!("ps row carries no pid: {line:?}"));
+                .ok_or_else(|| format!("ps row carries no pid: {line:?}"))?;
             let pgid = fields
                 .next()
                 .and_then(|field| field.parse::<i32>().ok())
-                .unwrap_or_else(|| panic!("ps row carries no process group: {line:?}"));
-            pgids.contains(&pgid).then(|| (pid, line.to_string()))
+                .ok_or_else(|| format!("ps row carries no process group: {line:?}"))?;
+            Ok(pgids.contains(&pgid).then(|| (pid, line.to_string())))
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()
+        .map(|rows| rows.into_iter().flatten().collect())
+}
+
+fn witnessed_survivors(needle: &str) -> Result<Vec<(i32, String)>, String> {
+    catch_unwind(AssertUnwindSafe(|| survivors(needle)))
+        .map_err(|_| "scratch-path process witness panicked".to_string())
+}
+
+fn wait_until(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn cleanup_wait_rechecks_until_the_witness_says_every_process_is_gone() {
+    let mut observations = 0;
+    assert!(wait_until(Duration::from_secs(1), || {
+        observations += 1;
+        observations == 3
+    }));
+    assert_eq!(observations, 3, "one still-live answer cannot end cleanup");
+}
+
+#[derive(Debug)]
+struct CleanupSnapshot {
+    recorded_liveness: Vec<(String, i32, Liveness)>,
+    process_group_members: Result<Vec<(i32, String)>, String>,
+    leaked: Result<Vec<(i32, String)>, String>,
+}
+
+impl CleanupSnapshot {
+    fn is_clean(&self) -> bool {
+        self.recorded_liveness
+            .iter()
+            .all(|(_, _, state)| *state == Liveness::Gone)
+            && self.process_group_members.as_ref().is_ok_and(Vec::is_empty)
+            && self.leaked.as_ref().is_ok_and(Vec::is_empty)
+    }
+}
+
+/// Owns the scratch tree before the first process can exist. On either the ordinary return or an
+/// unwind, every captured node group/PID and every scratch-named escapee is killed and observed
+/// gone before `Scratch` is allowed to remove the paths that identify it.
+struct ShippedCleanup {
+    scratch: Option<Scratch>,
+    needle: String,
+    processes: Vec<(String, i32)>,
+    process_groups: Vec<i32>,
+    clean: bool,
+}
+
+impl ShippedCleanup {
+    fn new(scratch: Scratch) -> Self {
+        Self {
+            needle: scratch.to_string_lossy().into_owned(),
+            scratch: Some(scratch),
+            processes: Vec::new(),
+            process_groups: Vec::new(),
+            clean: false,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.scratch.as_deref().expect("scratch remains owned")
+    }
+
+    fn capture_group_processes(&mut self, processes: &[(String, i32)]) {
+        self.processes.extend_from_slice(processes);
+        self.process_groups
+            .extend(processes.iter().map(|(_, pid)| *pid));
+        self.process_groups.sort_unstable();
+        self.process_groups.dedup();
+    }
+
+    fn capture_process(&mut self, label: &str, pid: i32) {
+        if !self.processes.iter().any(|(_, known)| *known == pid) {
+            self.processes.push((label.into(), pid));
+        }
+    }
+
+    fn snapshot(&self) -> CleanupSnapshot {
+        CleanupSnapshot {
+            recorded_liveness: self
+                .processes
+                .iter()
+                .map(|(label, pid)| (label.clone(), *pid, liveness(*pid)))
+                .collect(),
+            process_group_members: process_group_members(&self.process_groups),
+            leaked: witnessed_survivors(&self.needle),
+        }
+    }
+
+    fn finish(&mut self) -> CleanupSnapshot {
+        let initial = self.snapshot();
+        if initial.is_clean() {
+            self.clean = true;
+            return initial;
+        }
+
+        for pgid in &self.process_groups {
+            if *pgid > 1 {
+                kill_hard(-*pgid);
+            }
+        }
+        for (_, pid) in &self.processes {
+            if *pid > 1 {
+                kill_hard(*pid);
+            }
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| sweep(&self.needle)));
+
+        let _ = wait_until(Duration::from_secs(10), || self.snapshot().is_clean());
+        let final_snapshot = self.snapshot();
+        self.clean = final_snapshot.is_clean();
+        final_snapshot
+    }
+}
+
+impl Drop for ShippedCleanup {
+    fn drop(&mut self) {
+        if !self.clean {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _ = self.finish();
+            }));
+        }
+        let scratch = self.scratch.take();
+        if self.clean {
+            drop(scratch);
+        } else if let Some(scratch) = scratch {
+            // Preserve the path rather than deleting the only name a still-live process carries.
+            std::mem::forget(scratch);
+        }
+    }
 }
 
 struct ShippedEvidence {
@@ -153,9 +471,13 @@ struct ShippedEvidence {
     worktree_left: Option<PathBuf>,
     agent_worktree_link_left: bool,
     recorded_liveness: Vec<(String, i32, Liveness)>,
-    process_group_members: Vec<String>,
-    leaked: Vec<String>,
+    process_group_members: Result<Vec<String>, String>,
+    leaked: Result<Vec<String>, String>,
+    cleanup_postflight: CleanupSnapshot,
     provider_closed: bool,
+    repo_common_dir: PathBuf,
+    base_commit: String,
+    expected_worktree: Result<PathBuf, String>,
 }
 
 fn shipped_script() -> Script {
@@ -195,8 +517,10 @@ fn drive_shipped_path() -> ShippedEvidence {
         "this acceptance drives real pinned OpenCode"
     );
 
-    let dir = scratch("shipped-acp-child");
+    let mut cleanup = ShippedCleanup::new(scratch("shipped-acp-child"));
+    let dir = cleanup.path().to_path_buf();
     let repo = fixture_repo(&dir);
+    let base_commit = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let key = project_root(&repo);
@@ -263,6 +587,10 @@ fn drive_shipped_path() -> ShippedEvidence {
                 .map(|(_, events)| events)
                 .map_err(|e| e.to_string())
         });
+    let expected_worktree = child_agent_id
+        .as_ref()
+        .map_err(Clone::clone)
+        .map(|child| project.agent(child).worktree());
     let journal_text = std::fs::read_to_string(project.journal()).unwrap_or_default();
     let supervisor_log = paths.log().exists();
 
@@ -299,59 +627,21 @@ fn drive_shipped_path() -> ShippedEvidence {
         })
         .unwrap_or_default();
     let supervisor_pid = read_identity(&paths).map(|identity| identity.pid);
+    cleanup.capture_group_processes(&recorded_pids);
+    if let Some(pid) = supervisor_pid {
+        cleanup.capture_process("supervisor", pid);
+    }
     drop(server);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let pids_gone = recorded_pids
-            .iter()
-            .all(|(_, pid)| liveness(*pid) == Liveness::Gone);
-        let supervisor_gone = supervisor_pid.is_none_or(|pid| liveness(pid) == Liveness::Gone);
-        if pids_gone
-            && supervisor_gone
-            && !paths.socket().exists()
-            && !paths.identity().exists()
-            && survivors(&dir.to_string_lossy()).is_empty()
-        {
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let recorded_liveness = recorded_pids
-        .iter()
-        .map(|(label, pid)| (label.clone(), *pid, liveness(*pid)))
-        .collect::<Vec<_>>();
-    let pgids = recorded_pids
-        .iter()
-        .map(|(_, pid)| *pid)
-        .collect::<Vec<_>>();
-    let process_group_members = process_group_members(&pgids);
-    let leaked = survivors(&dir.to_string_lossy());
+    let _ = wait_until(Duration::from_secs(10), || {
+        cleanup.snapshot().is_clean() && !paths.socket().exists() && !paths.identity().exists()
+    });
+    let normal_cleanup = cleanup.snapshot();
     let socket_left = paths.socket().exists();
     let identity_left = paths.identity().exists();
     let provider_closed =
         TcpStream::connect_timeout(&provider_addr, Duration::from_millis(100)).is_err();
-
-    for (_, pid, state) in &recorded_liveness {
-        if *state != Liveness::Gone {
-            kill_hard(*pid);
-        }
-    }
-    if let Some(pid) = supervisor_pid
-        && liveness(pid) != Liveness::Gone
-    {
-        kill_hard(pid);
-    }
-    for (pid, _) in &leaked {
-        kill_hard(*pid);
-    }
-    for (pid, _) in &process_group_members {
-        kill_hard(*pid);
-    }
+    let cleanup_postflight = cleanup.finish();
 
     ShippedEvidence {
         timed_out: out.timed_out,
@@ -368,13 +658,18 @@ fn drive_shipped_path() -> ShippedEvidence {
         identity_left,
         worktree_left,
         agent_worktree_link_left,
-        recorded_liveness,
-        process_group_members: process_group_members
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect(),
-        leaked: leaked.into_iter().map(|(_, line)| line).collect(),
+        recorded_liveness: normal_cleanup.recorded_liveness,
+        process_group_members: normal_cleanup
+            .process_group_members
+            .map(|members| members.into_iter().map(|(_, line)| line).collect()),
+        leaked: normal_cleanup
+            .leaked
+            .map(|members| members.into_iter().map(|(_, line)| line).collect()),
+        cleanup_postflight,
         provider_closed,
+        repo_common_dir: key,
+        base_commit,
+        expected_worktree,
     }
 }
 
@@ -526,28 +821,95 @@ fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
         .completion
         .as_ref()
         .expect("an exited child has a completion");
+    let opencode_version = pinned_version("opencode");
+    assert!(!contract.task_id.0.trim().is_empty());
     assert_eq!(contract.child.harness, Harness::Acp);
-    assert_eq!(contract.child.version, pinned_version("opencode"));
+    assert_eq!(contract.child.version, opencode_version);
+    assert_eq!(contract.child.model.as_deref(), Some("marion/default"));
+    assert_eq!(
+        contract.repo.git_common_dir.as_ref(),
+        Some(&ev.repo_common_dir)
+    );
+    assert_eq!(contract.repo.head_branch, None);
+    assert_eq!(contract.base_commit, Some(Oid(ev.base_commit.clone())));
     assert_eq!(contract.instructions.value, SHIPPED_CHILD_PROMPT);
+    assert!(!contract.instructions.truncated);
     assert_eq!(
-        contract
-            .acceptance_criteria
-            .iter()
-            .map(|criterion| criterion.value.as_str())
-            .collect::<Vec<_>>(),
-        vec![SHIPPED_ACCEPTANCE]
+        contract.instructions.original_bytes,
+        SHIPPED_CHILD_PROMPT.len()
     );
-    assert_eq!(persisted[0]["scope_requested"], json!(["src/**"]));
-    assert!(matches!(contract.workspace, Workspace::Worktree { .. }));
+    assert_eq!(contract.acceptance_criteria.len(), 1);
+    assert_eq!(contract.acceptance_criteria[0].value, SHIPPED_ACCEPTANCE);
+    assert!(!contract.acceptance_criteria[0].truncated);
+    assert_eq!(
+        contract.acceptance_criteria[0].original_bytes,
+        SHIPPED_ACCEPTANCE.len()
+    );
+    assert_eq!(
+        contract.allowed_tools,
+        vec![NO_TOOL_AVAILABILITY_SURFACE.to_string()]
+    );
+    assert_eq!(contract.scope_ceiling, vec![Glob("**".into())]);
+    assert_eq!(contract.scope_requested, vec![Glob("src/**".into())]);
+    assert_eq!(contract.timeout.0, Duration::from_secs(CHILD_TIMEOUT_SECS));
+    assert!(contract.verification.is_empty());
+    match &contract.workspace {
+        Workspace::Worktree { path, branch } => {
+            assert_eq!(
+                path,
+                ev.expected_worktree
+                    .as_ref()
+                    .unwrap_or_else(|e| panic!("the expected child worktree is unknown: {e}"))
+            );
+            assert_eq!(branch, &format!("marion/{}", contract.task_id.0));
+        }
+        Workspace::SharedCwd { path } => panic!("ACP child ran in shared cwd: {}", path.display()),
+    }
+    assert!(contract.timestamps.first_output.is_none());
+    let reported = contract
+        .timestamps
+        .reported
+        .expect("the exact report set its timestamp");
+    let exited = contract
+        .timestamps
+        .exited
+        .expect("the child exit set its timestamp");
+    assert!(contract.timestamps.spawned.0 <= reported.0);
+    assert!(reported.0 <= exited.0);
+
     assert_eq!(completion.status, ExitStatus::Ok);
-    assert_eq!(
-        completion.narrative.as_ref().map(|n| n.value.as_str()),
-        Some(NARRATIVE)
-    );
+    assert!(!completion.died_before_gate);
+    assert!(!completion.reported_early);
+    assert!(!completion.held_to_timeout);
+    assert!(completion.live_descendants_at_report.is_empty());
+    let narrative = completion
+        .narrative
+        .as_ref()
+        .expect("the correlated report supplies the narrative");
+    assert_eq!(narrative.value, NARRATIVE);
+    assert!(!narrative.truncated);
+    assert_eq!(narrative.original_bytes, NARRATIVE.len());
     assert!(!completion.narrative_synthesized);
-    assert!(completion.scope_enforced);
+    assert!(completion.result_commits.is_empty());
     assert_eq!(completion.changed_paths, vec![PathBuf::from(CHILD_FILE)]);
+    assert_eq!(completion.acceptance_criteria_omitted, 0);
+    assert_eq!(completion.changed_paths_omitted, 0);
+    assert_eq!(completion.result_commits_omitted, 0);
+    assert_eq!(completion.scope_violations_omitted, 0);
+    assert!(completion.scope_enforced);
     assert!(completion.scope_violations.is_empty());
+    let diff = completion
+        .diff
+        .as_ref()
+        .expect("the one scripted write produces a diff");
+    assert_eq!(diff.value, CHILD_DIFF);
+    assert!(!diff.truncated);
+    assert_eq!(diff.original_bytes, CHILD_DIFF.len());
+    assert!(completion.evidence.is_empty());
+    assert_eq!(completion.evidence_omitted, 0);
+    assert_eq!(completion.exit.code, None);
+    assert_eq!(completion.exit.signal, Some(2));
+    assert_eq!(completion.exit.description, "child terminated by signal 2");
 
     let tree = ev
         .journal
@@ -618,42 +980,14 @@ fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
                 harness: Harness::Acp,
                 json,
                 ..
-            } => Some(json),
+            } => Some(json.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(
-        acp_frames
-            .iter()
-            .any(|frame| frame["method"] == "session/update"),
-        "the ACP session produced no protocol event"
-    );
-    assert!(
-        acp_frames.iter().any(|frame| {
-            frame["method"] == "session/update"
-                && frame["params"]["update"]["title"] == "marion_report"
-        }),
-        "the model-facing ACP stream never called marion_report"
-    );
-    assert!(
-        acp_frames
-            .iter()
-            .any(|frame| { frame["params"]["update"]["rawInput"]["narrative"] == NARRATIVE }),
-        "the ACP report arguments never carried the exact narrative"
-    );
-    assert!(
-        acp_frames.iter().any(|frame| {
-            frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
-                && frame["params"]["update"]["status"] == "completed"
-        }),
-        "the ACP report tool never completed"
-    );
-    assert!(
-        acp_frames
-            .iter()
-            .any(|frame| frame["result"]["stopReason"] == "end_turn"),
-        "the real ACP session did not end its turn"
-    );
+    let acp_proof = correlate_acp_proof(&acp_frames, opencode_version)
+        .unwrap_or_else(|e| panic!("the real ACP transcript is not one correlated turn: {e}"));
+    assert!(!acp_proof.session_id.trim().is_empty());
+    assert!(!acp_proof.report_tool_call_id.trim().is_empty());
 
     let returned: TaskContract = serde_json::from_str(&codex_spawn_result(&ev.requests))
         .expect("the root's function_call_output is the child TaskContract");
@@ -681,14 +1015,19 @@ fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
         ev.recorded_liveness
     );
     assert!(
-        ev.process_group_members.is_empty(),
+        ev.process_group_members.as_ref().is_ok_and(Vec::is_empty),
         "a recorded node's process group still contains its harness or MCP bridge: {:?}",
         ev.process_group_members
     );
     assert!(
-        ev.leaked.is_empty(),
+        ev.leaked.as_ref().is_ok_and(Vec::is_empty),
         "scratch-path processes survived: {:?}",
         ev.leaked
+    );
+    assert!(
+        ev.cleanup_postflight.is_clean(),
+        "panic-safe teardown did not synchronously observe every target gone: {:?}",
+        ev.cleanup_postflight
     );
     assert!(
         ev.provider_closed,
