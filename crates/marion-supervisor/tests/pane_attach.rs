@@ -93,6 +93,7 @@ use marion_core::contract::{AgentId, ExitStatus};
 use marion_core::node::{NodeState, ReapState};
 use marion_proto::{Call, Frame, Method, MethodResult, Outcome, Request, RequestId};
 use marion_provider::{CannedServer, Config, Script};
+use marion_supervisor::journal::read_path;
 use marion_supervisor::pty::{PtyHost, PtyMaster, StdinPlan, WinSize, spawn_pty};
 use marion_supervisor::socket::{SocketPaths, read_identity, socket_paths};
 use marion_testsupport::{
@@ -134,6 +135,11 @@ const OPERATOR_SIZE: WinSize = WinSize {
     cols: 100,
     rows: 30,
 };
+
+/// The shipped tree's real compact viewport. Kept distinct from every pane geometry so entering
+/// the selected node also proves the same operator PTY, rather than a coincidentally equal one,
+/// is handed from the tree screen to the attach path and back.
+const TREE_OPERATOR_SIZE: WinSize = WinSize { cols: 96, rows: 12 };
 
 /// The size the test resizes the operator's terminal to, mid-attach.
 const RESIZED: WinSize = WinSize {
@@ -323,6 +329,7 @@ impl Client {
 struct Operator {
     host: PtyHost,
     cast: PathBuf,
+    size: WinSize,
 }
 
 impl Operator {
@@ -365,7 +372,54 @@ impl Operator {
         )
         .expect("marion attach starts on the operator's pty");
         host.adopt(child);
-        Operator { host, cast }
+        Operator {
+            host,
+            cast,
+            size: OPERATOR_SIZE,
+        }
+    }
+
+    fn tree(dir: &Path, repo: &Path, state: &Path) -> Operator {
+        let cast = dir.join("tree-attach-operator.cast");
+        let master = PtyMaster::open(TREE_OPERATOR_SIZE).expect("the tree operator's pty");
+        let host = PtyHost::start(
+            AgentId("tree-attach-operator".into()),
+            master,
+            &cast,
+            TREE_OPERATOR_SIZE,
+            "xterm-256color",
+            Instant::now(),
+        )
+        .expect("recording the tree operator's screen");
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_marion"));
+        cmd.args([
+            "tree",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--state-dir",
+            &state.to_string_lossy(),
+        ])
+        .current_dir(dir)
+        .env("TERM", "xterm-256color");
+
+        let witness = marion_harness::ExecutionSurfaces::opaque()
+            .display_plane()
+            .expect("the full-screen tree declares a display plane");
+        let child = spawn_pty(
+            witness,
+            &mut cmd,
+            host.master(),
+            StdinPlan::TerminalSlave,
+            None,
+        )
+        .expect("marion tree starts on the operator's pty");
+        host.adopt(child);
+        Operator {
+            host,
+            cast,
+            size: TREE_OPERATOR_SIZE,
+        }
     }
 
     /// **What the operator can read**, not what arrived on the wire.
@@ -377,8 +431,15 @@ impl Operator {
     /// are put back through a terminal emulator and the grid is read out, which is the operation a
     /// human eye performs.
     fn screen(&self) -> String {
+        let term = self.term();
+        let mut lines = term.scrollback_lines();
+        lines.extend(term.viewport_lines());
+        lines.join("\n")
+    }
+
+    fn term(&self) -> marion_term::Term {
         let mut term = marion_term::Term::with_options(
-            marion_term::Size::new(OPERATOR_SIZE.cols as usize, OPERATOR_SIZE.rows as usize),
+            marion_term::Size::new(self.size.cols as usize, self.size.rows as usize),
             marion_tui::grid_options(),
         );
         for (code, data) in cast_records(&self.cast) {
@@ -388,9 +449,7 @@ impl Operator {
                 _ => {}
             }
         }
-        let mut lines = term.scrollback_lines();
-        lines.extend(term.viewport_lines());
-        lines.join("\n")
+        term
     }
 
     /// The raw byte stream, for the one assertion that is genuinely about bytes: marion attach's
@@ -404,6 +463,12 @@ impl Operator {
             .master()
             .write_all(bytes)
             .expect("writing to the operator's terminal");
+    }
+
+    fn child_pid(&self) -> i32 {
+        self.host
+            .child_pid()
+            .expect("the operator process has not been reaped")
     }
 
     /// The operator drags the corner of their window. `TIOCSWINSZ` on the operator's master is what
@@ -508,6 +573,8 @@ fn script() -> Script {
 const NATURAL_PROMPT: &str = "MARION-PANE-NATURAL-PROMPT-2d7f";
 const NATURAL_READY: &str = "MARION-PANE-NATURAL-READY-1a8c";
 const NATURAL_DONE: &str = "MARION-PANE-NATURAL-DONE-6e4b";
+const TREE_PING: &str = "PING";
+const TREE_PONG: &str = "MARION-PANE-TREE-PONG-3c91";
 const SHIM_WATCHDOG_SECS: u64 = 60;
 
 fn shell_quote(path: &Path) -> String {
@@ -522,6 +589,8 @@ struct MortalCodex {
     input: PathBuf,
     watchdog_pid: PathBuf,
     timer_pid: PathBuf,
+    release: PathBuf,
+    gate_helper_pids: PathBuf,
 }
 
 /// A deterministic TUI-shaped external boundary, not a replacement for the production path.
@@ -544,6 +613,8 @@ fn mortal_codex(root: &Path) -> MortalCodex {
     let input = root.join("shim.input");
     let watchdog_pid = root.join("shim.watchdog.pid");
     let timer_pid = root.join("shim.timer.pid");
+    let release = root.join("shim.release");
+    let gate_helper_pids = root.join("shim.gate-helper.pids");
     let bin = shim_dir.join("codex");
     let sleep_bin = shim_dir.join("marion-pane-sleep");
     std::os::unix::fs::symlink("/bin/sleep", &sleep_bin)
@@ -599,9 +670,19 @@ if ! IFS= read -r line; then
   exit 125
 fi
 printf '%s\n' "$line" > {input}
-if [ "$line" != exit ]; then
-  exit 126
-fi
+case "$line" in
+  exit) ;;
+  {tree_ping})
+    printf '%s\n' '{tree_pong}'
+    while [ ! -s {release} ]; do
+      {sleep_bin} 0.05 &
+      gate_helper=$!
+      printf '%s\n' "$gate_helper" >> {gate_helper_pids}
+      wait "$gate_helper"
+    done
+    ;;
+  *) exit 126 ;;
+esac
 printf '%s\n' '{done}'
 exit 0
 "#,
@@ -611,9 +692,13 @@ exit 0
         input = shell_quote(&input),
         watchdog_pid = shell_quote(&watchdog_pid),
         timer_pid = shell_quote(&timer_pid),
+        release = shell_quote(&release),
+        gate_helper_pids = shell_quote(&gate_helper_pids),
         sleep_bin = shell_quote(&sleep_bin),
         watchdog_secs = SHIM_WATCHDOG_SECS,
         ready = NATURAL_READY,
+        tree_ping = TREE_PING,
+        tree_pong = TREE_PONG,
         done = NATURAL_DONE,
     );
     std::fs::write(&bin, body).expect("the codex shim");
@@ -629,6 +714,8 @@ exit 0
         input,
         watchdog_pid,
         timer_pid,
+        release,
+        gate_helper_pids,
     }
 }
 
@@ -640,6 +727,49 @@ fn recorded_pid(path: &Path, owner: &str) -> i32 {
         .unwrap_or_else(|error| panic!("the {owner} recorded a non-numeric pid: {error}"));
     assert!(pid > 1, "the {owner} recorded an invalid pid: {pid}");
     pid
+}
+
+fn recorded_pids(path: &Path, owner: &str) -> Vec<i32> {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("the {owner} pid ledger must be readable: {error}"));
+    let pids = text
+        .lines()
+        .map(|line| {
+            let pid = line
+                .parse::<i32>()
+                .unwrap_or_else(|error| panic!("the {owner} recorded a non-numeric pid: {error}"));
+            assert!(pid > 1, "the {owner} recorded an invalid pid: {pid}");
+            pid
+        })
+        .collect::<Vec<_>>();
+    assert!(!pids.is_empty(), "the {owner} pid ledger was empty");
+    pids
+}
+
+fn term_columns(term: &marion_term::Term, y: u16, from: u16, to: u16) -> String {
+    let buffer = marion_term::render(term);
+    let mut text = (from..to)
+        .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+        .collect::<String>();
+    text.truncate(text.trim_end().len());
+    text
+}
+
+fn tree_row_is_selected(term: &marion_term::Term, y: u16) -> bool {
+    let buffer = marion_term::render(term);
+    (0..marion_tui::tree::TREE_COLUMN).all(|x| {
+        buffer[(x, y)]
+            .style()
+            .add_modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    })
+}
+
+fn screen_switches(output: &str) -> (usize, usize) {
+    (
+        output.matches("\u{1b}[?1049h").count(),
+        output.matches("\u{1b}[?1049l").count(),
+    )
 }
 
 /// **A shipped-command/process-boundary proof of clean pane EOF and teardown.**
@@ -884,6 +1014,373 @@ fn a_user_can_run_codex_in_a_pane_attach_and_reach_natural_exit() {
         leaked.is_empty(),
         "natural cleanup left scratch-path processes for the fallback guard: {leaked:?}"
     );
+}
+
+/// The runnable composition missing from the private seams: one shipped `marion tree` process
+/// leaves its own full-screen view, drives the selected live pane through the real attach path,
+/// detaches back into the same selected tree, and quits only the viewer before the pane ends.
+///
+/// The file gate is owned by this test and the shim's independent watchdog bounds every panic
+/// path. [`Leftovers`] is installed before the first product process starts, so none of the
+/// assertions below can strand a detached supervisor or a helper whose argv names the scratch.
+#[test]
+fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
+    let dir = scratch("pane-tree-attach-return");
+    let root_dir = dir.to_path_buf();
+    let shim = mortal_codex(&root_dir);
+    let repo = fixture_repo(&root_dir);
+    let state = root_dir.join("state");
+    let paths = paths_for(&state, &repo);
+    assert!(
+        !paths.socket().exists() && !paths.identity().exists(),
+        "the fixture must start with a genuinely fresh detached-supervisor namespace"
+    );
+    assert!(
+        !shim.release.exists(),
+        "the pane's test-owned release gate must start closed"
+    );
+    let server = CannedServer::start(Config {
+        addr: ([127, 0, 0, 1], 0).into(),
+        reqlog: root_dir.join("provider-requests.jsonl"),
+        script: Script::default(),
+    })
+    .expect("the unused canned endpoint starts");
+    let needle = root_dir.display().to_string();
+    let _leftovers = Leftovers {
+        needle: needle.clone(),
+    };
+
+    let agent = start_paned_run(
+        "codex",
+        NATURAL_PROMPT,
+        &root_dir,
+        &repo,
+        &state,
+        &server.base_url(),
+        Some(&shim.path_env),
+    );
+    assert!(
+        until(|| paths.socket().exists()),
+        "the shipped pane run never left a serving supervisor socket"
+    );
+    let supervisor = read_identity(&paths).expect("the detached supervisor publishes its identity");
+    let mut client = Client::dial(&paths);
+    let mut live_root = None;
+    assert!(
+        until(|| {
+            live_root = client
+                .tree()
+                .into_iter()
+                .find(|node| node.agent_id == agent);
+            live_root.is_some()
+        }),
+        "the printed pane root never appeared in the supervisor tree"
+    );
+    let live_root = live_root.expect("the pane root was just observed");
+    assert_eq!(live_root.depth, 0);
+    assert_eq!(live_root.state, NodeState::Spawning);
+    assert_eq!(live_root.reap_state, ReapState::Live);
+    let project = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    );
+    let pane_pid = read_path(&project.journal())
+        .expect("the live pane journal replays")
+        .get(&agent)
+        .and_then(|node| node.pid)
+        .expect("the live pane has a durable pid");
+    assert_eq!(liveness(pane_pid), Liveness::Alive);
+
+    let agent_dir = project.agent(&agent);
+    let node_cast = agent_dir.pty_cast();
+    assert!(
+        until(|| node_cast.exists() && cast_text(&node_cast, "o").contains(NATURAL_READY)),
+        "the held pane never recorded its READY marker"
+    );
+    let shim_pid = recorded_pid(&shim.pid, "shim");
+    let watchdog_pid = recorded_pid(&shim.watchdog_pid, "watchdog");
+    let timer_pid = recorded_pid(&shim.timer_pid, "timer");
+    assert_ne!(watchdog_pid, timer_pid);
+    assert_ne!(shim_pid, watchdog_pid);
+    assert_ne!(shim_pid, timer_pid);
+    for (owner, pid) in [
+        ("shim", shim_pid),
+        ("watchdog", watchdog_pid),
+        ("timer", timer_pid),
+    ] {
+        assert_eq!(
+            liveness(pid),
+            Liveness::Alive,
+            "the {owner} must be live behind the closed gate"
+        );
+    }
+    let argv_text = std::fs::read_to_string(&shim.argv).expect("the shim argv record");
+    let argv = argv_text.lines().collect::<Vec<_>>();
+    let cwd = argv
+        .iter()
+        .position(|arg| *arg == "-C")
+        .expect("the production pane argv carries codex's working-root flag");
+    assert_eq!(
+        argv.get(cwd + 1).copied(),
+        Some(repo.to_string_lossy().as_ref())
+    );
+    assert!(argv.contains(&NATURAL_PROMPT));
+    assert_eq!(
+        std::fs::read_to_string(&shim.codex_home).expect("the CODEX_HOME record"),
+        format!("{}\n", agent_dir.config_dir().display())
+    );
+
+    let operator = Operator::tree(&root_dir, &repo, &state);
+    let tree_pid = operator.child_pid();
+    let id_prefix = agent
+        .0
+        .get(..12)
+        .expect("production AgentIds carry a compact UUID prefix");
+    assert!(
+        until(|| {
+            let term = operator.term();
+            term.on_alt_screen()
+                && term.size()
+                    == marion_term::Size::new(
+                        TREE_OPERATOR_SIZE.cols as usize,
+                        TREE_OPERATOR_SIZE.rows as usize,
+                    )
+                && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).starts_with(id_prefix)
+                && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).ends_with("[spawning]")
+                && tree_row_is_selected(&term, 0)
+        }),
+        "the shipped tree never painted the selected live pane row at 96x12"
+    );
+    let initial = operator.term();
+    assert!(initial.on_alt_screen());
+    let initial_row = term_columns(&initial, 0, 0, marion_tui::tree::TREE_COLUMN);
+    assert!(
+        initial_row.starts_with(id_prefix) && initial_row.ends_with("[spawning]"),
+        "the compact live row must preserve identity and state: {initial_row:?}"
+    );
+    assert!(tree_row_is_selected(&initial, 0));
+    assert!(
+        term_columns(
+            &initial,
+            0,
+            marion_tui::tree::TREE_COLUMN,
+            TREE_OPERATOR_SIZE.cols,
+        )
+        .contains("enter  attach to the selected node")
+    );
+    assert!(
+        !operator.screen().contains(NATURAL_READY),
+        "the tree hint must not pretend it is already rendering the selected pane"
+    );
+    let switches_before_open = screen_switches(&operator.seen());
+    assert!(switches_before_open.0 >= 1 && switches_before_open.1 == 0);
+
+    operator.type_in(b"\r");
+    assert!(
+        until(|| {
+            let switches = screen_switches(&operator.seen());
+            switches.0 > switches_before_open.0
+                && switches.1 > switches_before_open.1
+                && operator.screen().contains(NATURAL_READY)
+        }),
+        "Enter did not restore the tree screen and transition the same process into real attach"
+    );
+    assert_eq!(
+        operator.child_pid(),
+        tree_pid,
+        "tree and attach must be phases of the same shipped process"
+    );
+    assert_eq!(liveness(tree_pid), Liveness::Alive);
+    assert!(
+        !operator.seen().contains("read-only"),
+        "the tree's observer connection must not consume the pane write lease"
+    );
+
+    operator.type_in(format!("{TREE_PING}\r").as_bytes());
+    assert!(
+        until(|| {
+            std::fs::read_to_string(&shim.input).is_ok_and(|line| line == format!("{TREE_PING}\n"))
+        }),
+        "the far-end shim never read one exact PING line from the real pane"
+    );
+    assert!(
+        until(|| operator.screen().contains(TREE_PONG)),
+        "the far-end PONG never rendered through the real attach"
+    );
+    assert!(
+        until(|| std::fs::metadata(&shim.gate_helper_pids).is_ok_and(|meta| meta.len() > 0)),
+        "the held pane never entered its bounded scratch-visible gate poll"
+    );
+    assert!(
+        !shim.release.exists(),
+        "observing PONG must not open the gate"
+    );
+    assert_eq!(liveness(pane_pid), Liveness::Alive);
+
+    let switches_before_detach = screen_switches(&operator.seen());
+    operator.type_in(b"\x1d");
+    operator.type_in(b"d");
+    assert!(
+        until(|| {
+            let term = operator.term();
+            let switches = screen_switches(&operator.seen());
+            term.on_alt_screen()
+                && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).starts_with(id_prefix)
+                && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).ends_with("[spawning]")
+                && tree_row_is_selected(&term, 0)
+                && switches.0 > switches_before_detach.0
+                && switches.1 > switches_before_detach.1
+        }),
+        "Ctrl-] then d did not restore the full-screen tree with the same selected live row"
+    );
+    assert_eq!(operator.child_pid(), tree_pid);
+    assert_eq!(liveness(tree_pid), Liveness::Alive);
+    assert_eq!(
+        read_identity(&paths).expect("detach leaves the supervisor serving"),
+        supervisor,
+        "detach replaced the serving supervisor"
+    );
+    let after_detach = client
+        .tree()
+        .into_iter()
+        .find(|node| node.agent_id == agent)
+        .expect("the detached pane remains in the same tree");
+    assert_eq!(after_detach.state, NodeState::Spawning);
+    assert_eq!(after_detach.reap_state, ReapState::Live);
+    assert_eq!(
+        read_path(&project.journal())
+            .expect("the post-detach journal replays")
+            .get(&agent)
+            .and_then(|node| node.pid),
+        Some(pane_pid),
+        "detach must preserve the exact journal-backed pane pid"
+    );
+    assert_eq!(liveness(pane_pid), Liveness::Alive);
+
+    operator.type_in(b"q");
+    let mut tree_status = None;
+    assert!(
+        until(|| {
+            tree_status = operator.exit_status();
+            tree_status.is_some()
+        }),
+        "q did not exit and reap the shipped tree"
+    );
+    assert!(tree_status.expect("the tree status was observed").success());
+    assert_eq!(liveness(tree_pid), Liveness::Gone);
+    assert!(
+        !operator.term().on_alt_screen(),
+        "q must restore the operator's main screen"
+    );
+    assert_eq!(liveness(pane_pid), Liveness::Alive, "q killed the pane");
+    assert_eq!(
+        liveness(shim_pid),
+        Liveness::Alive,
+        "q released the shim gate"
+    );
+    assert!(!shim.release.exists(), "q must not release the pane's gate");
+    assert!(paths.socket().exists());
+    assert_eq!(read_identity(&paths), Some(supervisor));
+    let after_q = client
+        .tree()
+        .into_iter()
+        .find(|node| node.agent_id == agent)
+        .expect("viewer-only q leaves the pane in the tree");
+    assert_eq!(after_q.state, NodeState::Spawning);
+    assert_eq!(after_q.reap_state, ReapState::Live);
+    assert_eq!(
+        read_path(&project.journal())
+            .expect("the post-q journal replays")
+            .get(&agent)
+            .and_then(|node| node.pid),
+        Some(pane_pid),
+        "viewer-only q must preserve the exact journal-backed pane pid"
+    );
+
+    std::fs::write(&shim.release, b"release\n").expect("opening the test-owned pane gate");
+    assert!(
+        until(|| cast_text(&node_cast, "o").contains(NATURAL_DONE)),
+        "releasing the gate never produced the shim's DONE marker"
+    );
+    assert!(
+        until(|| matches!(
+            cast_records(&node_cast).last(),
+            Some((code, status)) if code == "x" && status == "0"
+        )),
+        "the released pane cast never sealed with final x=0: {:?}",
+        cast_records(&node_cast).last()
+    );
+    let mut exited = None;
+    assert!(
+        until(|| {
+            exited = client
+                .tree()
+                .into_iter()
+                .find(|node| node.agent_id == agent && node.state.is_exited());
+            exited.is_some()
+        }),
+        "the released pane never became terminal in the supervisor tree"
+    );
+    let exited = exited.expect("the released pane was just observed");
+    assert_eq!(exited.state, NodeState::Exited(ExitStatus::Ok));
+    assert_eq!(exited.reap_state, ReapState::Live);
+    assert_eq!(
+        read_path(&project.journal())
+            .expect("the terminal pane journal replays")
+            .get(&agent)
+            .and_then(|node| node.pid),
+        Some(pane_pid),
+        "natural exit retains the exact pid as historical identity"
+    );
+
+    assert!(
+        until(|| !alive(shim_pid) && !alive(watchdog_pid) && !alive(timer_pid)),
+        "natural pane cleanup did not reap the exact shim/watchdog/timer pids: shim={:?}, \
+         watchdog={:?}, timer={:?}",
+        liveness(shim_pid),
+        liveness(watchdog_pid),
+        liveness(timer_pid)
+    );
+    let gate_helper_pids = recorded_pids(&shim.gate_helper_pids, "gate helper");
+    assert!(
+        gate_helper_pids
+            .iter()
+            .all(|pid| liveness(*pid) == Liveness::Gone),
+        "natural pane cleanup left an exact gate helper alive: {:?}",
+        gate_helper_pids
+            .iter()
+            .map(|pid| (*pid, liveness(*pid)))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        server
+            .requests()
+            .expect("the provider request log is readable")
+            .is_empty(),
+        "the PATH-local shim must not reach ambient auth or the canned provider"
+    );
+
+    drop(client);
+    drop(operator);
+    drop(server);
+    assert!(
+        until(|| {
+            !alive(supervisor.pid)
+                && !paths.socket().exists()
+                && !paths.identity().exists()
+                && survivors(&needle).is_empty()
+        }),
+        "the completed pane left its exact supervisor or a scratch survivor: supervisor={:?}, \
+         socket={}, identity={}, survivors={:?}",
+        liveness(supervisor.pid),
+        paths.socket().exists(),
+        paths.identity().exists(),
+        survivors(&needle)
+    );
+    assert_eq!(liveness(supervisor.pid), Liveness::Gone);
+    assert!(!paths.socket().exists());
+    assert!(!paths.identity().exists());
+    assert!(survivors(&needle).is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

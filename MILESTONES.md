@@ -1142,6 +1142,16 @@ acceptance evidence, so every marker remains unchanged.
     identity. Very narrow columns and wide UTF-8 labels clip deterministically; sidebar geometry,
     actions, focus styles, and supervisor state semantics are unchanged, so M3 remains `[partial]`.
 
+    **Shipped tree-to-pane attach return proof in this commit moves no milestone marker.** One
+    shipped `marion tree` now opens at 96x12 over a live PATH-local Codex pane, preserves the
+    selected compact row, restores its screen before the same process enters the production attach
+    path, carries READY/PING/PONG through the real PTY, and returns on `Ctrl-] d` to the same live
+    node and supervisor. `q` exits only the viewer and restores the main screen while a test-owned
+    gate still holds the pane; releasing that gate reaches DONE, final cast `x=0`, registry
+    `Exited(Ok)` with `reap_state == Live`, and exact process/socket/identity cleanup. This closes
+    the shipped tree/attach composition gap only: production behavior is unchanged and C1's real
+    Claude recorded session remains outstanding, so M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
