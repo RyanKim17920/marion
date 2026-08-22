@@ -725,6 +725,18 @@ impl Session {
     /// by the `Screen` guard on the main thread's normal return — a `std::process::exit` here would
     /// skip every destructor and leave the operator's terminal in raw mode.
     fn start_keyboard(&mut self) -> Result<(), Refusal> {
+        self.start_keyboard_with_poll(|event, timeout| {
+            // SAFETY: `event` is one initialized pollfd, and the keyboard thread only borrows the
+            // input descriptor; its Session owner keeps that descriptor live until the thread is
+            // joined.
+            unsafe { libc::poll(event, 1, timeout) }
+        })
+    }
+
+    fn start_keyboard_with_poll<P>(&mut self, mut poll: P) -> Result<(), Refusal>
+    where
+        P: FnMut(&mut libc::pollfd, std::ffi::c_int) -> std::ffi::c_int + Send + 'static,
+    {
         let leaving = Arc::clone(&self.leaving);
         let failure = Arc::clone(&self.keyboard_failure);
         let id = self.id.clone();
@@ -760,10 +772,7 @@ impl Session {
                         if leaving.load(Ordering::SeqCst) {
                             return;
                         }
-                        // SAFETY: `event` is one initialized pollfd, and the keyboard thread only
-                        // borrows `input_fd`; its Session owner keeps the descriptor live until
-                        // this thread is joined.
-                        let ready = unsafe { libc::poll(&mut event, 1, poll_timeout) };
+                        let ready = poll(&mut event, poll_timeout);
                         if ready >= 0 {
                             break ready;
                         }
@@ -776,6 +785,9 @@ impl Session {
                         leaving.store(true, Ordering::SeqCst);
                         return;
                     };
+                    if leaving.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if ready == 0 {
                         continue;
                     }
@@ -1955,6 +1967,80 @@ mod tests {
             "keyboard startup changed status flags shared by terminal output"
         );
         drop(session);
+    }
+
+    #[test]
+    fn keyboard_shutdown_does_not_forward_input_that_wakes_poll() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (keyboard_input, mut keyboard_writer) = UnixStream::pair().unwrap();
+        let mut unread_alias = keyboard_input.try_clone().unwrap();
+        let leaving = Arc::new(AtomicBool::new(false));
+        let mut session = Session {
+            writer: Arc::new(Mutex::new(client.try_clone().unwrap())),
+            stream: client,
+            inbound: Vec::new(),
+            legacy_prefix: String::new(),
+            id: AgentId("root".into()),
+            input_fd: keyboard_input.as_raw_fd(),
+            view: None,
+            writable: true,
+            pane_stream: PaneStream::V1 {
+                next_seq: 0,
+                cut: 0,
+            },
+            leaving: Arc::clone(&leaving),
+            keyboard_failure: Arc::new(Mutex::new(None)),
+            keyboard: None,
+        };
+
+        let (poll_entered_tx, poll_entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (poll_release_tx, poll_release_rx) = std::sync::mpsc::sync_channel(0);
+        session
+            .start_keyboard_with_poll(move |event, _timeout| {
+                poll_entered_tx.send(()).unwrap();
+                poll_release_rx.recv().unwrap();
+                // SAFETY: `event` is the initialized pollfd supplied by the real keyboard worker.
+                unsafe { libc::poll(event, 1, 0) }
+            })
+            .unwrap();
+
+        poll_entered_rx.recv().unwrap();
+        leaving.store(true, Ordering::SeqCst);
+        keyboard_writer.write_all(b"k").unwrap();
+        keyboard_writer.flush().unwrap();
+        poll_release_tx.send(()).unwrap();
+
+        let keyboard = session.keyboard.take().unwrap();
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+        let joiner = std::thread::spawn(move || {
+            joined_tx.send(keyboard.join().is_ok()).unwrap();
+        });
+        assert!(
+            joined_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("the keyboard worker did not stop after shutdown"),
+            "the keyboard worker panicked"
+        );
+        joiner.join().unwrap();
+
+        drop(session);
+        let mut forwarded = String::new();
+        server.read_to_string(&mut forwarded).unwrap();
+        assert!(
+            forwarded.is_empty(),
+            "post-wake input was forwarded after shutdown: {forwarded}"
+        );
+
+        let mut unread_event = libc::pollfd {
+            fd: unread_alias.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `unread_event` is one initialized pollfd backed by the live input alias.
+        assert_eq!(unsafe { libc::poll(&mut unread_event, 1, 0) }, 1);
+        let mut unread = [0u8; 1];
+        unread_alias.read_exact(&mut unread).unwrap();
+        assert_eq!(unread, *b"k", "shutdown consumed the post-wake input byte");
     }
 
     #[test]
