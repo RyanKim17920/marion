@@ -1461,11 +1461,15 @@ says a clause failed.
   - `tests/acp_child.rs::a_user_can_open_navigate_and_quit_the_live_root_child_tree` — the shipped
     Codex root is held synchronously on a real OpenCode ACP child's first loopback turn while a
     shipped `marion tree` runs on a real 96×12 operator PTY. The decoded terminal grid proves the
-    two live PID-backed rows, complete state suffixes, hierarchy, focus/navigation, all ten action
-    labels, LaunchOnly Codex greying, and ACP's five stage-one offered actions. `q` exits the viewer
-    at zero and restores the screen while both nodes, the held turn, socket and supervisor identity
-    remain live; releasing the gate then reaches the same exact contract, journal and cleanup
-    verdict as the shipped child acceptance.
+    two live PID-backed rows, exact distinct `entropy-bearing AgentId suffix · display name` labels
+    (`release` for the CLI root and `OC-ACP` for the MCP child), complete state suffixes, hierarchy,
+    focus/navigation, all ten action labels, LaunchOnly Codex greying, and ACP's five stage-one
+    offered actions. Each visible token is verified against its complete row-key `AgentId`. The
+    structured Codex call carries the child name, both names replay from their immutable intents
+    before and after viewer exit, and the terminal replay retains them. `q` exits the viewer at zero
+    and restores the screen while both nodes, the held turn, socket and supervisor identity remain
+    live; releasing the gate then reaches the same exact contract, journal and cleanup verdict as
+    the shipped child acceptance.
 
   **`Enter` is not an inline details pane.** The right pane is a navigation hint until `Enter`
   first restores the operator terminal and invokes the same full-screen attach path as

@@ -55,6 +55,8 @@ const NARRATIVE: &str = "Edited the worktree over ACP and reported back through 
 const RUN_BOUND: Duration = Duration::from_secs(180);
 const ROOT_TIMEOUT_SECS: &str = "120";
 const ROOT_MARKER: &str = "MARION-SHIPPED-ACP-ROOT-8f11";
+const ROOT_DISPLAY_NAME: &str = "release";
+const CHILD_DISPLAY_NAME: &str = "OC-ACP";
 const SHIPPED_CHILD_PROMPT: &str =
     "Create the ACP marker file under src/ and report back through marion.";
 const SHIPPED_ACCEPTANCE: &str = "the ACP marker file exists under src/";
@@ -533,6 +535,7 @@ fn shipped_script() -> Script {
                 tool: "spawn".into(),
                 args: json!({
                     "agent_type": "acp-opencode",
+                    "name": CHILD_DISPLAY_NAME,
                     "prompt": SHIPPED_CHILD_PROMPT,
                     "acceptance_criteria": [SHIPPED_ACCEPTANCE],
                     "writable_scope": ["src/**"],
@@ -729,6 +732,35 @@ fn buffer_columns(buffer: &ratatui::buffer::Buffer, y: u16, from: u16, to: u16) 
     text
 }
 
+fn assert_named_tree_row(
+    row: &str,
+    hierarchy: &str,
+    full_id: &str,
+    display_name: &str,
+    state: &str,
+) -> String {
+    let suffix = format!(" · {display_name} [{state}]");
+    let token = row
+        .strip_prefix(hierarchy)
+        .and_then(|content| content.strip_suffix(&suffix))
+        .unwrap_or_else(|| {
+            panic!(
+                "row does not preserve exact hierarchy, name, and state: {row:?}; expected \
+                 {hierarchy:?}<token>{suffix:?}"
+            )
+        });
+    assert!(
+        token.len() >= 6 && token.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "the visible identity token is not a compact UUID suffix: {token:?}"
+    );
+    let compact_id = full_id.replace('-', "");
+    assert!(
+        compact_id.ends_with(token),
+        "visible token {token:?} does not come from the full id {full_id:?}"
+    );
+    token.to_string()
+}
+
 fn selected_style(
     buffer: &ratatui::buffer::Buffer,
     row: u16,
@@ -832,6 +864,8 @@ fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> Shipp
         .args([
             "run",
             "codex",
+            "--name",
+            ROOT_DISPLAY_NAME,
             "--prompt",
             &prompt,
             "--repo",
@@ -1089,10 +1123,25 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         assert_eq!(root.depth(), Some(0));
         assert_eq!(root.agent_type(), Some("codex-impl"));
         assert_eq!(root.harness(), Some(Harness::Codex));
+        assert_eq!(
+            root.intent
+                .as_ref()
+                .and_then(|intent| intent.name.as_deref()),
+            Some(ROOT_DISPLAY_NAME),
+            "the root CLI name must already be durable while the process is live"
+        );
         assert_eq!(child.parent_id(), Some(&root.agent_id));
         assert_eq!(child.depth(), Some(1));
         assert_eq!(child.agent_type(), Some("acp-opencode"));
         assert_eq!(child.harness(), Some(Harness::Acp));
+        assert_eq!(
+            child
+                .intent
+                .as_ref()
+                .and_then(|intent| intent.name.as_deref()),
+            Some(CHILD_DISPLAY_NAME),
+            "the MCP child name must already be durable while the process is live"
+        );
         let root_pid = root.pid.expect("the live root has a recorded pid");
         let child_pid = child.pid.expect("the live child has a recorded pid");
         assert_ne!(root_pid, child_pid);
@@ -1142,15 +1191,18 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         let initial = marion_term::render(&initial);
         let root_row = buffer_columns(&initial, 0, 0, marion_tui::tree::TREE_COLUMN);
         let child_row = buffer_columns(&initial, 1, 0, marion_tui::tree::TREE_COLUMN);
-        assert!(
-            root_row.starts_with(&root_id[..12]) && root_row.ends_with("[spawning]"),
-            "the compact root row keeps identity and its complete state: {root_row:?}"
+        let root_token =
+            assert_named_tree_row(&root_row, "", &root_id, ROOT_DISPLAY_NAME, "spawning");
+        let child_token = assert_named_tree_row(
+            &child_row,
+            "  └ ",
+            &child_id,
+            CHILD_DISPLAY_NAME,
+            "spawning",
         );
-        assert!(
-            child_row.starts_with("  └ ")
-                && child_row.contains(&child_id[..12])
-                && child_row.ends_with("[spawning]"),
-            "the compact child row keeps hierarchy, identity, and state: {child_row:?}"
+        assert_ne!(
+            root_token, child_token,
+            "distinct live AgentIds need distinct visible tokens"
         );
         assert_ne!(root_row, child_row, "root and child are distinct rows");
         assert!(
@@ -1263,6 +1315,22 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         assert!(after_q.nodes().iter().all(|node| {
             node.state == NodeState::Spawning && node.reap_state == ReapState::Live
         }));
+        let after_root = after_q.roots()[0];
+        let after_child = after_q.children(&after_root.agent_id)[0];
+        assert_eq!(
+            after_root
+                .intent
+                .as_ref()
+                .and_then(|intent| intent.name.as_deref()),
+            Some(ROOT_DISPLAY_NAME)
+        );
+        assert_eq!(
+            after_child
+                .intent
+                .as_ref()
+                .and_then(|intent| intent.name.as_deref()),
+            Some(CHILD_DISPLAY_NAME)
+        );
     });
 
     assert_shipped_evidence(&ev);
@@ -1328,6 +1396,10 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
                         && item["name"] == "spawn"
                         && item["namespace"] == "mcp__marion"
                         && item["call_id"] == ROOT_CALL_ID
+                        && item["arguments"]
+                            .as_str()
+                            .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+                            .is_some_and(|arguments| arguments["name"] == CHILD_DISPLAY_NAME)
                 })
         }),
         "the real root request did not replay marion's structured spawn call: {:#?}",
@@ -1488,10 +1560,25 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
     assert_eq!(root.agent_type(), Some("codex-impl"));
     assert_eq!(root.harness(), Some(Harness::Codex));
     assert_eq!(root.depth(), Some(0));
+    assert_eq!(
+        root.intent
+            .as_ref()
+            .and_then(|intent| intent.name.as_deref()),
+        Some(ROOT_DISPLAY_NAME),
+        "root display metadata survives terminal journal replay"
+    );
     assert_eq!(child.parent_id(), Some(&root.agent_id));
     assert_eq!(child.agent_type(), Some("acp-opencode"));
     assert_eq!(child.harness(), Some(Harness::Acp));
     assert_eq!(child.depth(), Some(1));
+    assert_eq!(
+        child
+            .intent
+            .as_ref()
+            .and_then(|intent| intent.name.as_deref()),
+        Some(CHILD_DISPLAY_NAME),
+        "child display metadata survives terminal journal replay"
+    );
     assert_eq!(contract.requester, root.agent_id);
     for node in [root, child] {
         assert!(
