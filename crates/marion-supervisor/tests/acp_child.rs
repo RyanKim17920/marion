@@ -27,13 +27,14 @@ use marion_core::contract::Isolation;
 use marion_core::contract::{ExitStatus, Glob, Oid, TaskContract, TaskId, Workspace};
 use marion_core::event::{Event, Lifecycle, Payload};
 use marion_core::harness::Harness;
+use marion_core::journal::{RecordKind, SupervisorExited, WriterId, decode};
 use marion_core::node::NodeState;
 use marion_core::paths::ProjectDir;
 use marion_harness::acp::NO_TOOL_AVAILABILITY_SURFACE;
 use marion_provider::script::ROOT_CALL_ID;
 use marion_provider::{CannedServer, Config, EditTurn, RootScript, RootTurn, Script};
 use marion_supervisor::events::EventReader;
-use marion_supervisor::journal::read_path;
+use marion_supervisor::journal::{Journal, read_path};
 use marion_supervisor::run::run_bounded;
 use marion_supervisor::run::{Caller, Env, SpawnRequest, run_spawn};
 use marion_supervisor::socket::{project_root, read_identity, socket_paths};
@@ -68,14 +69,6 @@ const SHIPPED_ACCEPTANCE: &str = "the ACP marker file exists under src/";
 /// `changed_paths` for exactly that reason.
 const CHILD_FILE: &str = "src/marion_acp.txt";
 const CHILD_FILE_CONTENT: &str = "marion M5: written by the canned opencode ACP child\n";
-const CHILD_DIFF: &str = "diff --git a/src/marion_acp.txt b/src/marion_acp.txt\n\
-new file mode 100644\n\
-index 0000000..c056050\n\
---- /dev/null\n\
-+++ b/src/marion_acp.txt\n\
-@@ -0,0 +1 @@\n\
-+marion M5: written by the canned opencode ACP child\n";
-
 fn carries(value: &Value, needle: &str) -> bool {
     match value {
         Value::String(s) => s.contains(needle),
@@ -333,6 +326,42 @@ fn wait_until(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
+fn supervisor_exited_in_journal(path: &Path) -> Result<bool, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("{} cannot be read for terminal state: {e}", path.display()))?;
+    let mut byte_offset = 0;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        let record = decode(&line[..line.len() - 1]).ok_or_else(|| {
+            format!(
+                "{} has an invalid journal record at byte {byte_offset}",
+                path.display()
+            )
+        })?;
+        if matches!(record.kind, RecordKind::SupervisorExited(_)) {
+            return Ok(true);
+        }
+        byte_offset += line.len();
+    }
+    Ok(false)
+}
+
+#[test]
+fn terminal_journal_witness_observes_a_record_appended_after_its_first_read() {
+    let root = scratch("late-supervisor-exit");
+    let path = root.join("journal.jsonl");
+    let mut journal =
+        Journal::open_path(&path, WriterId("late-exit-writer".into())).expect("the journal opens");
+
+    assert_eq!(supervisor_exited_in_journal(&path), Ok(false));
+    journal
+        .append(RecordKind::SupervisorExited(SupervisorExited {}))
+        .expect("the terminal record appends");
+    assert_eq!(supervisor_exited_in_journal(&path), Ok(true));
+}
+
 #[test]
 fn cleanup_wait_rechecks_until_the_witness_says_every_process_is_gone() {
     let mut observations = 0;
@@ -465,7 +494,7 @@ struct ShippedEvidence {
     journal: Result<marion_core::registry::Replay, String>,
     child_events: Result<Vec<Event>, String>,
     supervisor_log: bool,
-    supervisor_exited: bool,
+    supervisor_exited: Result<bool, String>,
     socket_left: bool,
     identity_left: bool,
     worktree_left: Option<PathBuf>,
@@ -591,7 +620,6 @@ fn drive_shipped_path() -> ShippedEvidence {
         .as_ref()
         .map_err(Clone::clone)
         .map(|child| project.agent(child).worktree());
-    let journal_text = std::fs::read_to_string(project.journal()).unwrap_or_default();
     let supervisor_log = paths.log().exists();
 
     let persisted = walked.and_then(|contracts| {
@@ -634,9 +662,13 @@ fn drive_shipped_path() -> ShippedEvidence {
     drop(server);
 
     let _ = wait_until(Duration::from_secs(10), || {
-        cleanup.snapshot().is_clean() && !paths.socket().exists() && !paths.identity().exists()
+        cleanup.snapshot().is_clean()
+            && !paths.socket().exists()
+            && !paths.identity().exists()
+            && supervisor_exited_in_journal(&project.journal()).is_ok_and(|exited| exited)
     });
     let normal_cleanup = cleanup.snapshot();
+    let supervisor_exited = supervisor_exited_in_journal(&project.journal());
     let socket_left = paths.socket().exists();
     let identity_left = paths.identity().exists();
     let provider_closed =
@@ -653,7 +685,7 @@ fn drive_shipped_path() -> ShippedEvidence {
         journal,
         child_events,
         supervisor_log,
-        supervisor_exited: journal_text.contains("\"SupervisorExited\""),
+        supervisor_exited,
         socket_left,
         identity_left,
         worktree_left,
@@ -754,8 +786,9 @@ fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
     assert!(!ev.timed_out, "marion run exceeded {RUN_BOUND:?}\n{run}");
     assert_eq!(ev.code, Some(0), "marion run failed\n{run}");
     assert!(
-        ev.supervisor_log && ev.supervisor_exited,
-        "the shipped client must have crossed a real detached supervisor that logged and journaled its exit"
+        ev.supervisor_log && ev.supervisor_exited.as_ref().is_ok_and(|exited| *exited),
+        "the shipped client must have crossed a real detached supervisor that logged and journaled its exit: {:?}",
+        ev.supervisor_exited
     );
 
     assert!(
@@ -902,9 +935,42 @@ fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
         .diff
         .as_ref()
         .expect("the one scripted write produces a diff");
-    assert_eq!(diff.value, CHILD_DIFF);
+    let diff_lines = diff.value.lines().collect::<Vec<_>>();
+    let header = diff_lines
+        .iter()
+        .find_map(|line| line.strip_prefix("diff --git "))
+        .expect("the child diff has a Git patch header");
+    let header_paths = header.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(header_paths.len(), 2, "unexpected diff header: {header}");
+    assert!(
+        header_paths.iter().all(|path| path.ends_with(CHILD_FILE)),
+        "both dialect-specific header paths identify the changed file: {header}"
+    );
+    assert!(
+        diff_lines.contains(&"new file mode 100644")
+            && diff_lines.contains(&"--- /dev/null")
+            && diff_lines.iter().any(|line| {
+                line.strip_prefix("+++ ")
+                    .is_some_and(|path| path.ends_with(CHILD_FILE))
+            }),
+        "the patch semantically creates {CHILD_FILE}: {}",
+        diff.value
+    );
+    assert!(
+        diff_lines
+            .iter()
+            .any(|line| line.starts_with("@@ -0,0 +1 @@")),
+        "the patch has no one-line creation hunk: {}",
+        diff.value
+    );
+    let added_line = format!("+{}", CHILD_FILE_CONTENT.trim_end_matches('\n'));
+    assert!(
+        diff_lines.contains(&added_line.as_str()),
+        "the patch does not add the scripted content: {}",
+        diff.value
+    );
     assert!(!diff.truncated);
-    assert_eq!(diff.original_bytes, CHILD_DIFF.len());
+    assert_eq!(diff.original_bytes, diff.value.len());
     assert!(completion.evidence.is_empty());
     assert_eq!(completion.evidence_omitted, 0);
     assert_eq!(completion.exit.code, None);

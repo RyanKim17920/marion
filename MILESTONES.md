@@ -1121,6 +1121,12 @@ acceptance evidence, so every marker remains unchanged.
     concrete `acp-opencode` type, `tree::key_of` / `actions_for` do not use it or carry the live
     stage-two refinement, so M5 remains `[partial]`.
 
+    **Shipped ACP verdict-portability correction in this commit moves no milestone marker.** The
+    acceptance now derives `SupervisorExited` from a structured journal read after its bounded
+    cleanup/socket wait, and it proves the child's one-file patch by changed path, creation hunk
+    and content under both Git's default prefixes and `diff.noprefix=true`, rather than pinning one
+    valid serialized dialect. Production behavior is unchanged, and M5 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3
