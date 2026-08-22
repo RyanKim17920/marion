@@ -4,9 +4,14 @@
 //! builds `marion-canned` from its owning package into a fresh, scratch-owned target.
 
 use std::fs::{self, File};
+use std::io;
 use std::net::{SocketAddr, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use marion_core::contract::{ExitStatus, TaskContract, Workspace};
@@ -19,16 +24,18 @@ use marion_provider::script::ROOT_CALL_ID;
 use marion_provider::{CODEX_ROOT_CODEX_CHILD_SCENARIO, CODEX_ROOT_MARKER, Script};
 use marion_supervisor::events::EventReader;
 use marion_supervisor::journal::read_path;
-use marion_supervisor::run::run_bounded;
+use marion_supervisor::run::{CommandOutput, run_bounded};
 use marion_supervisor::socket::{project_root, read_identity, socket_paths};
+use marion_supervisor::spawn::SpawnError;
 use marion_testsupport::{
-    Liveness, PINNED_HARNESSES, fixture_repo, git, judge, liveness, on_path, persisted_contracts,
-    pinned_version, scratch, survivors, sweep,
+    Liveness, PINNED_HARNESSES, Scratch, fixture_repo, git, judge, kill_hard, liveness, on_path,
+    persisted_contracts, pinned_version, scratch, survivors, sweep,
 };
 use serde_json::Value;
 
 unsafe extern "C" {
     fn getuid() -> u32;
+    fn getpgrp() -> i32;
 }
 
 const BUILD_BOUND: Duration = Duration::from_secs(300);
@@ -187,21 +194,134 @@ impl Provider {
         owner
     }
 
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            if child.try_wait().expect("provider can be polled").is_none() {
+    fn stop(&mut self) -> io::Result<()> {
+        if let Some(child) = self.child.as_mut() {
+            if child.try_wait()?.is_none() {
                 let _ = child.kill();
             }
-            child.wait().expect("provider is reaped");
+            child.wait()?;
+            self.child.take();
         }
+        Ok(())
     }
 }
 
 impl Drop for Provider {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        let _ = self.stop();
+        if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
-            let _ = child.wait();
+            if child.wait().is_ok() {
+                self.child.take();
+            }
+        }
+    }
+}
+
+/// Own the bounded run and every observed process until cleanup is proved. Scratch is deliberately
+/// retained when a witness fails, because its path is the remaining process-discovery authority.
+struct SmokeOwner {
+    scratch: Option<Scratch>,
+    needle: String,
+    run: Option<JoinHandle<Result<CommandOutput, SpawnError>>>,
+    processes: Vec<i32>,
+    process_groups: Vec<i32>,
+    clean: bool,
+}
+
+impl SmokeOwner {
+    fn new(scratch: Scratch) -> Self {
+        Self {
+            needle: scratch.to_string_lossy().into_owned(),
+            scratch: Some(scratch),
+            run: None,
+            processes: Vec::new(),
+            process_groups: Vec::new(),
+            clean: false,
+        }
+    }
+
+    fn own_run(&mut self, run: JoinHandle<Result<CommandOutput, SpawnError>>) {
+        assert!(self.run.is_none(), "the Marion run is owned once");
+        self.run = Some(run);
+    }
+
+    fn join_run(&mut self) -> Option<Result<CommandOutput, String>> {
+        self.run.take().map(|run| match run.join() {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => Err("bounded Marion owner panicked".into()),
+        })
+    }
+
+    fn capture_process(&mut self, pid: i32, owns_group: bool) {
+        if pid <= 0 {
+            return;
+        }
+        if !self.processes.contains(&pid) {
+            self.processes.push(pid);
+        }
+        if owns_group && !self.process_groups.contains(&pid) {
+            self.process_groups.push(pid);
+        }
+    }
+
+    fn witness(&self) -> Result<(), String> {
+        let live = self
+            .processes
+            .iter()
+            .map(|pid| (*pid, liveness(*pid)))
+            .filter(|(_, state)| *state != Liveness::Gone)
+            .collect::<Vec<_>>();
+        let groups = process_group_members(&self.process_groups)?;
+        let leaked = catch_unwind(AssertUnwindSafe(|| survivors(&self.needle)))
+            .map_err(|_| "scratch-path process witness panicked".to_string())?;
+        if live.is_empty() && groups.is_empty() && leaked.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "live={live:?} groups={groups:?} scratch={leaked:?}"
+            ))
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        let initial = self.witness();
+        if initial.is_err() {
+            let own_group = unsafe { getpgrp() };
+            for pgid in &self.process_groups {
+                if *pgid > 1 && *pgid != own_group {
+                    kill_hard(-*pgid);
+                }
+            }
+            for pid in &self.processes {
+                if *pid > 1 {
+                    kill_hard(*pid);
+                }
+            }
+            let _ = catch_unwind(AssertUnwindSafe(|| sweep(&self.needle)));
+        }
+        let _ = self.join_run();
+        if initial.is_err() {
+            let _ = wait_until(CLEAN_BOUND, || self.witness().is_ok());
+        }
+        let final_witness = self.witness();
+        self.clean = final_witness.is_ok();
+        final_witness
+    }
+}
+
+impl Drop for SmokeOwner {
+    fn drop(&mut self) {
+        if !self.clean {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _ = self.finish();
+            }));
+        }
+        let scratch = self.scratch.take();
+        if self.clean {
+            drop(scratch);
+        } else if let Some(scratch) = scratch {
+            std::mem::forget(scratch);
         }
     }
 }
@@ -275,7 +395,8 @@ fn process_group_members(pgids: &[i32]) -> Result<Vec<String>, String> {
 #[test]
 fn the_packaged_provider_drives_a_complete_shipped_codex_hop() {
     let installed_codex = admitted_version_line("codex");
-    let dir = scratch("packaged-canned-smoke");
+    let scratch = scratch("packaged-canned-smoke");
+    let dir = scratch.to_path_buf();
     let provider_binary = build_packaged_provider(&dir.join("packaged-target"));
     let repo = fixture_repo(&dir);
     let state = dir.join("state");
@@ -283,10 +404,12 @@ fn the_packaged_provider_drives_a_complete_shipped_codex_hop() {
     let canonical_repo = project_root(&repo);
     let project = ProjectDir::new(&state, &canonical_repo);
     let paths = socket_paths(&state, &canonical_repo, unsafe { getuid() });
+    let mut cleanup = SmokeOwner::new(scratch);
     let reqlog = dir.join("provider-requests.jsonl");
     let mut provider = Provider::start(&provider_binary, &reqlog, &dir.join("provider.stderr"));
     let provider_pid = provider.pid;
     let provider_addr = provider.addr;
+    cleanup.capture_process(provider_pid, false);
 
     let prompt = format!("{CODEX_ROOT_MARKER}: delegate the canned M1 task.");
     let mut command = Command::new(env!("CARGO_BIN_EXE_marion"));
@@ -326,17 +449,19 @@ fn the_packaged_provider_drives_a_complete_shipped_codex_hop() {
         command.env_remove(key);
     }
 
-    let run = std::thread::spawn(move || run_bounded(&mut command, RUN_BOUND));
+    cleanup.own_run(std::thread::spawn(move || {
+        run_bounded(&mut command, RUN_BOUND)
+    }));
     let mut supervisor_pid = None;
     let saw_live_supervisor = wait_until(WAIT_BOUND, || {
         supervisor_pid = read_identity(&paths).map(|identity| identity.pid);
+        if let Some(pid) = supervisor_pid {
+            cleanup.capture_process(pid, false);
+        }
         supervisor_pid.is_some()
     });
-    let out = run
-        .join()
-        .expect("bounded Marion owner did not panic")
-        .expect("shipped Marion starts");
-    provider.stop();
+    let run = cleanup.join_run();
+    let provider_stop = provider.stop().map_err(|error| error.to_string());
 
     let terminal_supervisor = wait_until(CLEAN_BOUND, || {
         !paths.socket().exists()
@@ -346,47 +471,20 @@ fn the_packaged_provider_drives_a_complete_shipped_codex_hop() {
     let requests = read_requests(&reqlog);
     let contracts = persisted_contracts(&state).map_err(|error| error.to_string());
     let replay = read_path(&project.journal()).map_err(|error| error.to_string());
-    let node_pids = replay
-        .as_ref()
-        .ok()
-        .map(|tree| {
-            tree.nodes()
-                .iter()
-                .filter_map(|node| node.pid)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let node_groups_before = process_group_members(&node_pids);
-    let mut watched_pids = node_pids.clone();
-    watched_pids.extend(supervisor_pid);
-    watched_pids.push(provider_pid);
-    let liveness_before = watched_pids
-        .iter()
-        .map(|pid| (*pid, liveness(*pid)))
-        .collect::<Vec<_>>();
-    let leaked_before = survivors(&dir.to_string_lossy());
-
-    // Preserve the verdict, then perform the one safe fallback: kill only processes whose command
-    // line carries this test's unique scratch path. `run_bounded` already owns Marion's process
-    // tree, and Provider owns its direct child; no guessed process-group signal is needed here.
-    if !leaked_before.is_empty()
-        || liveness_before
-            .iter()
-            .any(|(_, state)| *state != Liveness::Gone)
-        || !node_groups_before.as_ref().is_ok_and(Vec::is_empty)
-    {
-        sweep(&dir.to_string_lossy());
+    if let Ok(tree) = &replay {
+        for node in tree.nodes() {
+            if let Some(pid) = node.pid {
+                cleanup.capture_process(pid, true);
+            }
+        }
     }
-    let cleanup_complete = wait_until(CLEAN_BOUND, || {
-        watched_pids
-            .iter()
-            .all(|pid| liveness(*pid) == Liveness::Gone)
-            && process_group_members(&node_pids).is_ok_and(|members| members.is_empty())
-            && survivors(&dir.to_string_lossy()).is_empty()
-    });
-    let leaked_after = survivors(&dir.to_string_lossy());
+    let cleanup_before = cleanup.witness();
+    let cleanup_after = cleanup.finish();
 
     // All verdicts follow cleanup, so a failing oracle cannot strand the process tree it audits.
+    let out = run
+        .unwrap_or_else(|| Err("the Marion run was not owned".into()))
+        .unwrap_or_else(|error| panic!("shipped Marion: {error}"));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -404,26 +502,19 @@ fn the_packaged_provider_drives_a_complete_shipped_codex_hop() {
         "supervisor did not journal and remove its authority"
     );
     assert!(paths.log().is_file(), "detached supervisor log is missing");
+    assert!(
+        provider_stop.is_ok(),
+        "provider reap failed: {provider_stop:?}"
+    );
     assert_eq!(liveness(provider_pid), Liveness::Gone);
     assert!(TcpStream::connect_timeout(&provider_addr, Duration::from_millis(100)).is_err());
-    assert!(cleanup_complete, "bounded cleanup failed");
     assert!(
-        liveness_before
-            .iter()
-            .all(|(_, state)| *state == Liveness::Gone),
-        "product left recorded processes alive: {liveness_before:?}"
+        cleanup_after.is_ok(),
+        "bounded cleanup failed: {cleanup_after:?}"
     );
     assert!(
-        node_groups_before.as_ref().is_ok_and(Vec::is_empty),
-        "product left node process groups: {node_groups_before:?}"
-    );
-    assert!(
-        leaked_before.is_empty(),
-        "product survivors: {leaked_before:?}"
-    );
-    assert!(
-        leaked_after.is_empty(),
-        "cleanup survivors: {leaked_after:?}"
+        cleanup_before.is_ok(),
+        "product cleanup: {cleanup_before:?}"
     );
 
     let requests = requests.unwrap_or_else(|error| panic!("request log: {error}"));
@@ -550,4 +641,54 @@ fn the_packaged_provider_drives_a_complete_shipped_codex_hop() {
             "{label} has no real Codex event"
         );
     }
+}
+
+#[test]
+fn unwind_joins_the_run_and_reaps_an_exact_group_not_named_by_scratch() {
+    let scratch = scratch("packaged-cleanup-owner");
+    let path = scratch.to_path_buf();
+    let needle = path.to_string_lossy().into_owned();
+    let pidfile = path.join("group.pid");
+    let finished = Arc::new(AtomicBool::new(false));
+    let mut owner = SmokeOwner::new(scratch);
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "printf '%s\\n' \"$$\" > \"$MARION_PIDFILE\"; while :; do sleep 1; done",
+        ])
+        .env("MARION_PIDFILE", &pidfile)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let thread_finished = Arc::clone(&finished);
+    owner.own_run(std::thread::spawn(move || {
+        let result = run_bounded(&mut command, RUN_BOUND);
+        thread_finished.store(true, Ordering::SeqCst);
+        result
+    }));
+    let mut pid = None;
+    assert!(wait_until(WAIT_BOUND, || {
+        pid = fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok());
+        pid.is_some()
+    }));
+    let pid = pid.expect("the group leader identified itself");
+    owner.capture_process(pid, true);
+    assert!(
+        survivors(&needle).is_empty(),
+        "the exact PID/group, not the scratch argv fallback, must own this process"
+    );
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _owner = owner;
+        panic!("injected oracle panic");
+    }));
+
+    assert!(unwound.is_err());
+    assert!(finished.load(Ordering::SeqCst), "run thread was detached");
+    assert_eq!(liveness(pid), Liveness::Gone);
+    assert!(process_group_members(&[pid]).is_ok_and(|members| members.is_empty()));
+    assert!(!path.exists(), "clean ownership did not release Scratch");
 }
