@@ -1225,6 +1225,18 @@ acceptance evidence, so every marker remains unchanged.
     scenario, admit an unmeasured version, or close any remaining milestone criteria, so every
     marker remains unchanged.
 
+    **Packaged recursive three-harness vertical slice in this commit moves no milestone marker.**
+    One public `marion run` now drives exactly three real installed harness processes against one
+    loopback canned provider: a Codex 0.147.0 root spawns an OpenCode 1.17.3 child, which writes its
+    scoped marker, spawns a Gemini 0.53.0 grandchild, receives that grandchild's persisted contract,
+    and reports its own persisted contract back to the root. The external integration proves the
+    exact depth-0/1/2 parent chain, both returned/persisted contracts, three provider wire formats,
+    output EOF, successful exits, and provider/supervisor/process-group/socket/identity/worktree
+    cleanup. The installed Codex version is admitted before side effects, but root journal replay
+    still records `harness_version = "unknown"`; exact journal versions are proved only for the
+    OpenCode child and Gemini grandchild. This is one finite runnable scenario, not a general
+    recursive-delegation or milestone-completion claim, so every marker remains unchanged.
+
     **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
     immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is
     validated once at the supervisor ingress, and is written additively into each root or child

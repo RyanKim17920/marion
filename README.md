@@ -125,8 +125,8 @@ Rationale and rejected alternatives in `MILESTONES.md`.
 ## Deterministic packaged provider
 
 `marion-canned` binds loopback and prints its selected base URL on stderr. Its original script is
-unchanged when `MARION_CANNED_SCENARIO` is absent. The one supported packaged delegation scenario
-is strict and finite:
+unchanged when `MARION_CANNED_SCENARIO` is absent. Its packaged delegation scenarios are strict
+and finite. The Codex-to-Codex scenario runs as follows:
 
 ```sh
 MARION_CANNED_PORT=0 \
@@ -139,8 +139,23 @@ marion run codex-impl --canned --base-url <printed-base-url> \
 ```
 
 The scenario composes the existing Codex `RootScript` with the existing default Codex child
-patch/report/final script. Empty or unknown scenario values fail before a listener or request log
-is created.
+patch/report/final script. A second scenario drives exactly one real Codex root, one real OpenCode
+child, and one real Gemini grandchild:
+
+```sh
+MARION_CANNED_PORT=0 \
+MARION_CANNED_REQLOG=/tmp/marion-recursive-requests.jsonl \
+MARION_CANNED_SCENARIO=codex-root-opencode-child-gemini-grandchild \
+target/debug/marion-canned
+
+marion run codex-impl --canned --base-url <printed-base-url> \
+  --prompt 'MARION-CANNED-RECURSIVE-ROOT-31de: run the recursive canned task.'
+```
+
+The integration preflights the admitted installed Codex version and records exact OpenCode and
+Gemini child versions. The root journal currently records its harness version as `unknown`; that
+remaining audit limitation is not a claim that the root ran an unverified binary. Empty or unknown
+scenario values fail before a listener or request log is created.
 
 ## Install the commit gate — one step, do it on clone
 

@@ -9,8 +9,11 @@
 //!
 //! For a deterministic Codex-root → Codex-child delegation, also set
 //! `MARION_CANNED_SCENARIO=codex-root-codex-child` and include
-//! `MARION-CANNED-CODEX-ROOT-7ad1` in the root prompt. Empty or unknown scenarios are refused
-//! before the listener starts. Leaving the variable absent preserves the original script.
+//! `MARION-CANNED-CODEX-ROOT-7ad1` in the root prompt. For Codex-root → OpenCode-child →
+//! Gemini-grandchild delegation, use
+//! `MARION_CANNED_SCENARIO=codex-root-opencode-child-gemini-grandchild` and include
+//! `MARION-CANNED-RECURSIVE-ROOT-31de`. Empty or unknown scenarios are refused before
+//! the listener starts. Leaving the variable absent preserves the original script.
 
 use std::process::ExitCode;
 
