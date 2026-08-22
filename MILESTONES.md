@@ -1411,10 +1411,11 @@ says a clause failed.
     verdict as the shipped child acceptance.
 
   **`Enter` is not an inline details pane.** The right pane is a navigation hint until `Enter`
-  restores the tree screen and invokes the same full-screen attach path as `marion attach`; leaving
-  that attach returns to the tree. This live proof closes the shipped/open/navigate/quit evidence
-  gap only. Its action strip is the conservative stage-one harness/surface answer, so the missing
-  per-agent ACP handshake refinement below remains missing and M5 remains **[partial]**.
+  first restores the operator terminal and invokes the same full-screen attach path as
+  `marion attach`; leaving that attach re-enters the tree. This live proof closes only the
+  shipped/open/navigate/quit evidence gap. Its action strip is the conservative stage-one
+  harness/surface answer, so the missing per-agent ACP handshake refinement below remains missing
+  and M5 remains **[partial]**.
 
   **What is not met, and why it is downstream of clause 1.** §9's clause is about *"their"*
   capabilities — the two ACP agents'. `marion doctor` tells `OpenCode 1.17.3` from `gemini-cli

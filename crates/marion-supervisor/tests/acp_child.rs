@@ -1054,7 +1054,7 @@ fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
 
 /// The runnable M5 slice: the shipped tree opens over the shipped Codex -> real MCP spawn ->
 /// OpenCode ACP run while both nodes are genuinely alive, accepts operator navigation on a real
-/// PTY, and quits without sending the session/quit that belongs to the run owner.
+/// PTY, and quits the viewer while the ongoing root and child work stays live.
 #[test]
 fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
     use ratatui::style::Modifier;
@@ -1240,8 +1240,8 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
             "the real PTY produced decoded asciicast output events"
         );
 
-        // q owns only the viewer. The run's synchronous spawn and both processes remain live,
-        // proving no session/quit reached the supervisor.
+        // The user-visible guarantee: q owns only the viewer. The run's synchronous spawn, both
+        // processes, and the same serving supervisor remain live, so ongoing work was not ended.
         assert!(
             live.gate.parked() > 0,
             "q must not release the held child turn"
