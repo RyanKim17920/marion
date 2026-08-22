@@ -613,14 +613,12 @@ fn live_turn(
         inv.args.join(" ")
     ));
     let mut cmd = Command::new(program);
+    inv.apply_environment(&mut cmd);
     cmd.args(&inv.args)
         .current_dir(&inv.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (k, v) in &inv.env {
-        cmd.env(k, v);
-    }
     let mut child = match crate::spawn_receive_gate::SPAWN_RECEIVE_GATE.spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
@@ -800,14 +798,12 @@ struct AcpChild {
 impl AcpChild {
     fn spawn(program: &Path, inv: &Invocation) -> std::io::Result<Self> {
         let mut cmd = Command::new(program);
+        inv.apply_environment(&mut cmd);
         cmd.args(&inv.args)
             .current_dir(&inv.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for (k, v) in &inv.env {
-            cmd.env(k, v);
-        }
         let mut child = crate::spawn_receive_gate::SPAWN_RECEIVE_GATE.spawn(&mut cmd)?;
         let pid = child.id() as i32;
         let stdin = child.stdin.take();
@@ -1547,7 +1543,9 @@ mod tests {
             // it the SIGINT races the shell's own startup and lands on a process still running
             // under the default disposition, which is a test of nothing.
             args: vec!["-c".into(), "trap '' INT; echo ready; sleep 60".into()],
+            clear_env: false,
             env: vec![],
+            pin: None,
             cwd: std::env::temp_dir(),
             model: None,
         };

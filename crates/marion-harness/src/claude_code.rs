@@ -122,7 +122,9 @@ pub fn compile_headless(spec: &HeadlessSpec) -> Invocation {
     Invocation {
         program: "claude".into(),
         args,
+        clear_env: false,
         env,
+        pin: None,
         cwd: spec.cwd.clone(),
         // Exactly what `--model` carries above, including its absence: 2.1.220 without `--model`
         // picks its own, and marion has no way to name that from here.
@@ -186,7 +188,9 @@ pub fn compile_pane(spec: &HeadlessSpec, prompt: &str) -> Invocation {
     Invocation {
         program: "claude".into(),
         args,
+        clear_env: false,
         env,
+        pin: None,
         cwd: spec.cwd.clone(),
         model: spec.model.clone(),
     }

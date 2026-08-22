@@ -95,6 +95,7 @@ pub fn compile_exec(spec: &ExecSpec) -> Invocation {
     Invocation {
         program: "codex".into(),
         args,
+        clear_env: false,
         // Set only where marion owns the config surface. Omitted — not blanked — under
         // `Auth::Inherited`: an empty `CODEX_HOME` would send codex looking for `auth.json` in the
         // process's cwd, and a *present* one pointed at marion's agent dir is exactly what hides the
@@ -104,6 +105,7 @@ pub fn compile_exec(spec: &ExecSpec) -> Invocation {
             .iter()
             .map(|h| ("CODEX_HOME".to_string(), h.to_string_lossy().into_owned()))
             .collect(),
+        pin: None,
         cwd: spec.cwd.clone(),
         // **Corrected against the installed binary.** This used to read "`codex exec` takes no model
         // argument here at all"; 0.146.0's `codex exec --help` lists `-m, --model <MODEL>`, so the
@@ -180,6 +182,7 @@ pub fn compile_tui(spec: &ExecSpec) -> Invocation {
     Invocation {
         program: "codex".into(),
         args,
+        clear_env: false,
         // Same rule as [`compile_exec`]: set where marion owns the config surface, **omitted** —
         // never blanked — under [`Auth::Inherited`].
         env: spec
@@ -187,6 +190,7 @@ pub fn compile_tui(spec: &ExecSpec) -> Invocation {
             .iter()
             .map(|h| ("CODEX_HOME".to_string(), h.to_string_lossy().into_owned()))
             .collect(),
+        pin: None,
         cwd: spec.cwd.clone(),
         model: spec.model.clone(),
     }

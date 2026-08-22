@@ -322,6 +322,8 @@ pub enum HarnessError {
     /// under the name an agent type asked for.
     #[error("acp: {0}")]
     AcpAgent(String),
+    #[error("acp: {0}")]
+    ClaudeCanned(#[from] acp::ClaudeCannedError),
 }
 
 /// One harness's translation of marion's vocabulary into that harness's own.
@@ -1635,8 +1637,7 @@ impl HarnessAdapter for AcpAdapter {
         acp::surfaces()
     }
 
-    /// argv is the agent's own, verbatim as S20 launched it, and **nothing else is compiled into
-    /// it**.
+    /// argv is the agent's direct installed command, and **nothing else is compiled into it**.
     ///
     /// * *No prompt.* It rides `session/prompt` after the handshake, so `spec.prompt` reaches argv
     ///   on no ACP agent — the claude-code situation, one protocol over.
@@ -1644,10 +1645,9 @@ impl HarnessAdapter for AcpAdapter {
     ///   model is chosen inside the session, and marion has measured no argv that sets it. So the
     ///   compiled [`Invocation::model`] is `None` however loudly a caller asked, exactly as codex
     ///   does, rather than a value the launch did not carry appearing in the audit record.
-    /// * *No credential.* Under [`Auth::Canned`] marion would have to point the agent at its own
-    ///   endpoint, and there is no ACP-level way to do that — it is per-agent config, and this
-    ///   adapter is per-protocol. Refused by name rather than launched at the operator's real
-    ///   provider while the contract records a canned one.
+    /// * *No ACP credential field.* A measured per-agent recipe may carry canned routing through
+    ///   config or `session/new`; agents without one are refused rather than sent to the
+    ///   operator's real provider under a canned contract.
     fn compile(&self, spec: &LaunchSpec, _ctx: &SpawnCtx) -> Result<Invocation, HarnessError> {
         let agent = self.agent(spec)?;
         // For the refusal only: ACP has no availability axis — see `Self::tool_name`.
@@ -1661,6 +1661,9 @@ impl HarnessAdapter for AcpAdapter {
                 // same reason `opencode::compile_run` states it, over the same binary.
                 env.push(("PWD".to_string(), spec.cwd.to_string_lossy().into_owned()));
                 env
+            }
+            (Auth::Canned, Some(acp::CannedRecipe::ClaudeAgentSdk)) => {
+                acp::claude_agent_sdk_process_env(&spec.config_dir)?
             }
             // **Refused by name, per agent.** The protocol has no provider channel and two of the
             // four agents marion knows have no measured one either. Launching them anyway would
@@ -1679,7 +1682,13 @@ impl HarnessAdapter for AcpAdapter {
         Ok(Invocation {
             program: agent.argv[0].to_string(),
             args: agent.argv[1..].iter().map(|s| s.to_string()).collect(),
+            clear_env: spec.auth == Auth::Canned
+                && agent.canned == Some(acp::CannedRecipe::ClaudeAgentSdk),
             env,
+            pin: match spec.auth {
+                Auth::Canned => agent.canned.and_then(acp::CannedRecipe::pin),
+                Auth::Inherited => None,
+            },
             cwd: spec.cwd.clone(),
             // S21's `session/new` result carries a `configOptions` `model` **select**: the model is
             // chosen inside the session, and marion has measured no argv that sets it. Under the
@@ -1714,6 +1723,7 @@ impl HarnessAdapter for AcpAdapter {
         }
         match agent.canned {
             None => Ok(Vec::new()),
+            Some(acp::CannedRecipe::ClaudeAgentSdk) => Ok(Vec::new()),
             Some(acp::CannedRecipe::OpencodeConfigDocument) => {
                 let model = spec
                     .model
@@ -1775,7 +1785,7 @@ impl HarnessAdapter for AcpAdapter {
         }
         // The one call site of the s14 gate: this method *is* marion putting its verbs in front of
         // the agent, and there is no other route by which they get there.
-        self.bridgeable_agent(spec)?;
+        let agent = self.bridgeable_agent(spec)?;
         let mut env = vec![
             (
                 "MARION_REPO".into(),
@@ -1804,7 +1814,7 @@ impl HarnessAdapter for AcpAdapter {
                 r.to_string_lossy().into_owned(),
             ));
         }
-        Ok(Some(acp::session_new_request(
+        let mut session = acp::session_new_request(
             SESSION_NEW_ID,
             &spec.cwd,
             &[acp::McpServerDecl {
@@ -1813,7 +1823,24 @@ impl HarnessAdapter for AcpAdapter {
                 args: ctx.bridge_args.clone(),
                 env,
             }],
-        )))
+        );
+        if spec.auth == Auth::Canned && agent.canned == Some(acp::CannedRecipe::ClaudeAgentSdk) {
+            acp::claude_canned_preflight(&spec.cwd)?;
+            let base_url = spec
+                .base_url
+                .as_deref()
+                .map(claude_code::anthropic_base_url)
+                .ok_or(HarnessError::MissingInput {
+                    harness: Harness::Acp,
+                    what: "the Claude Agent SDK canned recipe needs marion's loopback endpoint",
+                })?;
+            let token = spec.api_key.as_deref().ok_or(HarnessError::MissingInput {
+                harness: Harness::Acp,
+                what: "the Claude Agent SDK canned recipe needs a placeholder auth token",
+            })?;
+            session["params"]["_meta"] = acp::claude_agent_sdk_session_meta(&base_url, token)?;
+        }
+        Ok(Some(session))
     }
 
     fn parse_stream(&self, stdout: &str, exit: ChildExit) -> StreamOutcome {
@@ -1947,7 +1974,9 @@ mod tests {
         let blank = Invocation {
             program: "x".into(),
             args: vec![],
+            clear_env: false,
             env: vec![],
+            pin: None,
             cwd: "/wt".into(),
             model: None,
         };
@@ -5455,6 +5484,8 @@ mod tests {
         let inv = acp_adapter().compile(&canned_acp_spec(), &ctx()).unwrap();
         assert_eq!(inv.program, "opencode");
         assert_eq!(inv.args, vec!["acp"], "still the agent's own argv");
+        assert!(!inv.clear_env);
+        assert_eq!(inv.pin, None, "the existing canned ACP path stays unpinned");
         let env: std::collections::BTreeMap<&str, &str> = inv
             .env
             .iter()
@@ -5495,9 +5526,10 @@ mod tests {
             "marion's bridge rides `session/new`; a second copy here would start a second process"
         );
 
-        // The unmeasured ones: refused by name, not launched at a real vendor while the contract
-        // records a canned run.
-        for agent in [acp::CLAUDE_ACP, acp::CODEX_ACP] {
+        // The remaining shim with no canned recipe: refused by name, not launched at a real
+        // vendor while the contract records a canned run.
+        {
+            let agent = acp::CODEX_ACP;
             assert!(agent.canned.is_none(), "the premise for `{}`", agent.id);
             let spec = LaunchSpec {
                 extra: Extras {
@@ -5528,6 +5560,58 @@ mod tests {
             };
             assert!(AcpAdapter::for_agent(agent).compile(&live, &ctx()).is_ok());
         }
+    }
+
+    /// Claude's registry shim has no ACP-level provider field. Its measured extension is a typed
+    /// `_meta.claudeCode.options` block on `session/new`, and both settings/tool arrays are empty
+    /// so neither the operator's configuration nor the SDK's native tools enter a canned child.
+    #[test]
+    fn the_claude_acp_canned_recipe_is_direct_isolated_and_session_scoped() {
+        let spec = LaunchSpec {
+            extra: Extras {
+                acp_agent: Some(acp::CLAUDE_ACP.id.into()),
+                ..Extras::default()
+            },
+            ..canned_acp_spec()
+        };
+        let adapter = AcpAdapter::for_agent(acp::CLAUDE_ACP);
+        let inv = adapter.compile(&spec, &ctx()).unwrap();
+        assert_eq!(inv.program, "claude-agent-acp");
+        assert!(inv.args.is_empty() && inv.clear_env);
+        assert_eq!(
+            inv.env,
+            acp::claude_agent_sdk_process_env(&spec.config_dir).unwrap()
+        );
+        assert_eq!(inv.pin, acp::CannedRecipe::ClaudeAgentSdk.pin());
+
+        let session = adapter
+            .session_declaration(&spec, &ctx())
+            .unwrap()
+            .expect("ACP declares marion in session/new");
+        let expected: serde_json::Value = serde_json::from_str(
+            r#"{"claudeCode":{"options":{"settingSources":[],"tools":[],"env":{"ANTHROPIC_API_KEY":"","ANTHROPIC_AUTH_TOKEN":"marion-placeholder","ANTHROPIC_BASE_URL":"http://127.0.0.1:8099"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(session["params"]["_meta"], expected);
+        assert_eq!(
+            adapter.marion_tool_name("report"),
+            "mcp__marion__report",
+            "S22's exact model-facing spelling"
+        );
+
+        let live = LaunchSpec {
+            auth: Auth::Inherited,
+            ..spec
+        };
+        let live_inv = adapter.compile(&live, &ctx()).unwrap();
+        assert!(!live_inv.clear_env && live_inv.env.is_empty());
+        assert_eq!(live_inv.pin, None);
+        assert!(
+            adapter.session_declaration(&live, &ctx()).unwrap().unwrap()["params"]
+                .get("_meta")
+                .is_none(),
+            "the canned-only SDK metadata must not leak into a live session"
+        );
     }
 
     /// The canned document's `model` key is **the only channel that reaches an ACP session**, so a

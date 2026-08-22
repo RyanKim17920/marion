@@ -229,6 +229,16 @@ pub enum AcpChildError {
     #[error("the agent answered `initialize` with something marion cannot use: {0}")]
     Handshake(#[source] acp::AcpError),
     #[error(
+        "the pinned ACP agent identified itself as {got_name} {got_version:?}, not the required \
+         {expected_name} {expected_version}; marion refused it before opening a session"
+    )]
+    UnexpectedIdentity {
+        expected_name: &'static str,
+        expected_version: &'static str,
+        got_name: String,
+        got_version: Option<String>,
+    },
+    #[error(
         "the agent completed `initialize` and then never answered `session/new` within {waited:?}, \
          so there is no session to prompt. It wrote {frames} frames. Its stderr: {stderr}"
     )]
@@ -294,9 +304,24 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
     // Parsed, not merely received. §3.3's stage two is what narrows this agent's capabilities, and
     // an agent that answers with a wire version marion does not speak has to be refused here rather
     // than prompted anyway and read with a v1 reader.
-    if let Err(e) = AgentHandshake::parse(&handshake) {
+    let handshake = match AgentHandshake::parse(&handshake) {
+        Ok(handshake) => handshake,
+        Err(e) => {
+            let _ = agent.finish(true);
+            return Err(AcpChildError::Handshake(e));
+        }
+    };
+    if let Some(pin) = spec.inv.pin
+        && (handshake.name != pin.initialize_name
+            || handshake.version.as_deref() != Some(pin.initialize_version))
+    {
         let _ = agent.finish(true);
-        return Err(AcpChildError::Handshake(e));
+        return Err(AcpChildError::UnexpectedIdentity {
+            expected_name: pin.initialize_name,
+            expected_version: pin.initialize_version,
+            got_name: handshake.name,
+            got_version: handshake.version,
+        });
     }
 
     agent.send(&session_new, "session/new")?;
@@ -440,14 +465,12 @@ struct Driver {
 impl Driver {
     fn spawn(inv: &Invocation, allowed_tools: &[String]) -> Result<Self, AcpChildError> {
         let mut cmd = Command::new(&inv.program);
+        inv.apply_environment(&mut cmd);
         cmd.args(&inv.args)
             .current_dir(&inv.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (k, v) in &inv.env {
-            cmd.env(k, v);
-        }
         // Its own group. The agent starts marion's MCP bridge from the `session/new` declaration
         // (S21 watched it happen), that bridge inherits both of the agent's pipes, and a `read` on
         // a pipe returns EOF only when *every* write end is closed. So killing the agent alone
@@ -868,7 +891,9 @@ mod tests {
         Invocation {
             program: "sh".into(),
             args: vec!["-c".into(), format!("( sleep 20; kill -9 $$ ) &\n{script}")],
+            clear_env: false,
             env: vec![],
+            pin: None,
             cwd: cwd.to_path_buf(),
             model: None,
         }
@@ -1084,6 +1109,26 @@ sleep 15"#,
         );
     }
 
+    #[test]
+    fn a_pinned_identity_mismatch_is_refused_before_session_new() {
+        let dir = scratch("acp-pin-identity");
+        let session_seen = dir.join("session-seen");
+        let script = format!(
+            "read init\nprintf '%s\\n' '{HELLO}'\nread new && printf seen > '{}'",
+            session_seen.display()
+        );
+        let mut inv = agent(&dir, &script);
+        inv.pin = acp::CannedRecipe::ClaudeAgentSdk.pin();
+
+        let error = run_acp_child(spec(&inv, Duration::from_secs(5), &|_| {}))
+            .expect_err("the fake identity must not receive session/new");
+        assert!(matches!(error, AcpChildError::UnexpectedIdentity { .. }));
+        assert!(
+            !session_seen.exists(),
+            "session/new crossed the identity gate"
+        );
+    }
+
     /// **§6.1 step 7's ordering: the pid is confirmed before one byte reaches the node.** The
     /// callback here does what the real one does — a durable write — and the agent records whether
     /// that write had landed by the time marion's first frame arrived.
@@ -1141,7 +1186,9 @@ sleep 15"#,
         let inv = Invocation {
             program: "/nonexistent/acp-agent".into(),
             args: vec![],
+            clear_env: false,
             env: vec![],
+            pin: None,
             cwd: dir.to_path_buf(),
             model: None,
         };

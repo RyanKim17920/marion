@@ -796,28 +796,71 @@ pub(crate) fn init_request_id(agent_id: &AgentId) -> String {
     format!("marion-init-{}", agent_id.0)
 }
 
-/// Ask a harness what version it is, **under a deadline**, degrading to `"unknown"` rather than
-/// hanging.
+/// Resolve a pinned canned executable, then ask the exact launch path for its version once.
 ///
-/// Driven through [`run_bounded`] rather than `Command::output` for the one property `output` does
-/// not have: `output` blocks until the process closes its pipes, with no bound and no way out. A
-/// harness that hangs here — or that forks something holding the write end — stalled `run_spawn`
-/// forever, after the child had already run and been reaped. `run_bounded` gives it
-/// [`HARNESS_VERSION_TIMEOUT`] and kills its whole process group on expiry, which is the same
-/// treatment the child itself gets and for the same reason.
-///
-/// A timed-out or failed probe is `"unknown"`, never an error: the version is a field in an audit
-/// record, and losing a whole node's contract because a version string did not arrive would trade a
-/// large truth for a small one.
-fn harness_version(program: &str) -> String {
-    let mut cmd = SysCommand::new(program);
-    cmd.arg("--version");
-    run_bounded(&mut cmd, HARNESS_VERSION_TIMEOUT)
-        .ok()
-        .filter(|o| !o.timed_out && o.code == Some(0))
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+/// Unpinned harnesses retain the existing best-effort audit behavior (`"unknown"` on probe
+/// failure). A pin makes the same bounded probe a launch gate: resolution, UTF-8 conversion,
+/// status and the one exact stdout line must all succeed before the child can start.
+fn harness_version(inv: &mut Invocation) -> Result<String, SpawnError> {
+    if inv.pin.is_some() {
+        if !inv.clear_env {
+            return Err(crate::spawn::PinError::InheritedEnvironment.into());
+        }
+        let env = inv
+            .env
+            .iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect::<Vec<_>>();
+        let resolved =
+            crate::native_binding::resolve_declared_executable(&inv.program, &inv.cwd, &env)
+                .map_err(crate::spawn::PinError::from)?;
+        let canonical = std::fs::canonicalize(std::path::PathBuf::from(resolved))?;
+        inv.program = canonical
+            .into_os_string()
+            .into_string()
+            .map_err(|path| crate::spawn::PinError::NonUtf8Path { path })?;
+    }
+
+    let mut command = SysCommand::new(&inv.program);
+    inv.apply_environment(&mut command);
+    command.current_dir(&inv.cwd).arg("--version");
+    let output = match run_bounded(&mut command, HARNESS_VERSION_TIMEOUT) {
+        Ok(output) => output,
+        Err(_) if inv.pin.is_none() => return Ok("unknown".into()),
+        Err(error) => return Err(error),
+    };
+    let Some(pin) = inv.pin else {
+        return Ok((!output.timed_out && output.code == Some(0))
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .filter(|version| !version.is_empty())
+            .unwrap_or_else(|| "unknown".into()));
+    };
+    let refuse = |observed| crate::spawn::PinError::Version {
+        program: inv.program.clone(),
+        expected: pin.program_version,
+        observed,
+    };
+    if output.timed_out {
+        return Err(refuse("a timeout".into()).into());
+    }
+    if output.capture_truncated {
+        return Err(refuse("truncated stdout/stderr".into()).into());
+    }
+    if output.code != Some(0) {
+        return Err(refuse(format!(
+            "exit code {:?}, signal {:?}",
+            output.code, output.signal
+        ))
+        .into());
+    }
+    let stdout =
+        std::str::from_utf8(&output.stdout).map_err(|_| refuse("non-UTF-8 stdout".into()))?;
+    let mut lines = stdout.lines();
+    let measured = lines.next().unwrap_or_default();
+    if measured != pin.program_version || lines.next().is_some() {
+        return Err(refuse(format!("stdout {stdout:?}")).into());
+    }
+    Ok(measured.to_string())
 }
 
 /// What one child run produced, in the two terms `build_contract` needs: what the harness wrote,
@@ -872,9 +915,8 @@ fn launch_only_child(
     on_started: &dyn Fn(i32),
 ) -> Result<ChildRun, SpawnError> {
     let mut cmd = SysCommand::new(&inv.program);
-    cmd.args(&inv.args)
-        .envs(inv.env.iter().cloned())
-        .current_dir(&inv.cwd);
+    inv.apply_environment(&mut cmd);
+    cmd.args(&inv.args).current_dir(&inv.cwd);
     if auth == Auth::Canned {
         cmd.env("MARION_DUMMY_KEY", PLACEHOLDER_API_KEY);
     }
@@ -957,9 +999,8 @@ fn duplex_child(
         on_started,
     } = child;
     let mut cmd = SysCommand::new(&inv.program);
-    cmd.args(&inv.args)
-        .envs(inv.env.iter().cloned())
-        .current_dir(&inv.cwd);
+    inv.apply_environment(&mut cmd);
+    cmd.args(&inv.args).current_dir(&inv.cwd);
     if auth == Auth::Canned {
         cmd.env("MARION_DUMMY_KEY", PLACEHOLDER_API_KEY);
     }
@@ -1450,7 +1491,11 @@ pub fn run_spawn_watched(
         }
         std::fs::write(path, contents)?;
     }
-    let inv = adapter.compile(&launch, &ctx)?;
+    let session_declaration = match path {
+        LaunchPath::Acp => adapter.session_declaration(&launch, &ctx)?,
+        LaunchPath::Duplex | LaunchPath::LaunchOnly | LaunchPath::Terminal => None,
+    };
+    let mut inv = adapter.compile(&launch, &ctx)?;
     // **The caller's number, clamped once, here.** Everything downstream — the child's wall clock,
     // the MCP readiness cap, the contract's recorded `timeout` — reads this one value, so the bound
     // the node ran under and the bound its audit record claims are the same by construction. See
@@ -1493,7 +1538,7 @@ pub fn run_spawn_watched(
     // further down both need it, and each used to run its own `--version` — two processes, two
     // deadlines to hang on, and two chances for the journal and the contract to disagree about the
     // version of a single node's harness.
-    let version = harness_version(&inv.program);
+    let version = harness_version(&mut inv)?;
     // **§6.1 step 7's confirmation, moved to the instant it becomes true.**
     //
     // It used to be written here-ish in the source but *after* the whole run: `spawn` is
@@ -1602,11 +1647,12 @@ pub fn run_spawn_watched(
         // was. That is the sixth "fully tested in isolation and unreachable from any binary" of
         // the day, and this arm is the fix.
         //
-        // The declaration is asked of the adapter here rather than rebuilt in the driver, so the
-        // frame marion sends and the frame `McpRoute::Session` verified are the same object.
+        // The declaration was asked of the adapter before the executable/version gate rather than
+        // rebuilt in the driver, so the frame marion sends and the frame `McpRoute::Session`
+        // verified are the same object.
         LaunchPath::Acp => crate::acp_child::run_acp_child(crate::acp_child::AcpChildSpec {
             inv: &inv,
-            session_declaration: adapter.session_declaration(&launch, &ctx)?,
+            session_declaration,
             prompt: &req.prompt,
             allowed_tools: &launch.allowed_tools,
             bound,
@@ -1898,6 +1944,45 @@ mod tests {
     use marion_harness::adapter_for;
     use marion_testsupport::{Scratch, scratch};
     use std::sync::Mutex;
+
+    #[test]
+    fn a_canned_pin_resolves_once_and_returns_the_exact_measured_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("pinned-acp-version");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("claude-agent-acp");
+        std::fs::write(&program, "#!/bin/sh\nprintf '0.66.0\\n'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut inv = Invocation {
+            program: "claude-agent-acp".into(),
+            args: vec![],
+            clear_env: true,
+            env: vec![("PATH".into(), bin.to_str().unwrap().into())],
+            pin: marion_harness::acp::CannedRecipe::ClaudeAgentSdk.pin(),
+            cwd: dir.to_path_buf(),
+            model: None,
+        };
+
+        assert_eq!(harness_version(&mut inv).unwrap(), "0.66.0");
+        assert_eq!(
+            PathBuf::from(&inv.program),
+            std::fs::canonicalize(program).unwrap()
+        );
+
+        std::fs::write(&inv.program, "#!/bin/sh\nprintf '0.65.0\\n'\n").unwrap();
+        inv.program = "claude-agent-acp".into();
+        let error = harness_version(&mut inv).expect_err("the exact pin must reject drift");
+        assert!(matches!(
+            error,
+            SpawnError::Pin(crate::spawn::PinError::Version {
+                expected: "0.66.0",
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn acp_permission_denials_cross_child_run_into_the_existing_journal_boundary() {

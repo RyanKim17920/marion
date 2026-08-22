@@ -1640,9 +1640,8 @@ fn launch_only(
 ) -> Result<RootOutcome, RootError> {
     let inv = &node.invocation;
     let mut cmd = SysCommand::new(&inv.program);
-    cmd.args(&inv.args)
-        .envs(inv.env.iter().cloned())
-        .current_dir(&inv.cwd);
+    inv.apply_environment(&mut cmd);
+    cmd.args(&inv.args).current_dir(&inv.cwd);
     if node.auth == Auth::Canned {
         // Codex's generated `config.toml` names this as its provider `env_key`, and a provider
         // whose key is unset refuses to start. The per-run token rather than a constant, for
@@ -1869,8 +1868,8 @@ fn launch_terminal(
 
     let inv = &node.invocation;
     let mut cmd = SysCommand::new(&inv.program);
+    inv.apply_environment(&mut cmd);
     cmd.args(&inv.args)
-        .envs(inv.env.iter().cloned())
         .current_dir(&inv.cwd)
         // The harness lays out for the terminal it thinks it is on, and the one it is on is
         // marion's. Pushed here rather than compiled into the `Invocation` because it is a fact
@@ -2048,11 +2047,10 @@ fn launch_duplex(
         .clone()
         .ok_or(RootError::UnsupportedRootSurface(node.harness))?;
     let inv = &node.invocation;
+    let mut command = SysCommand::new(&inv.program);
+    inv.apply_environment(&mut command);
     let out = duplex::run_duplex(
-        SysCommand::new(&inv.program)
-            .args(&inv.args)
-            .envs(inv.env.iter().cloned())
-            .current_dir(&inv.cwd),
+        command.args(&inv.args).current_dir(&inv.cwd),
         &DuplexSpec {
             ready_file: &ready_file,
             prompt: &node.prompt,

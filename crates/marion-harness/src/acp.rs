@@ -40,7 +40,8 @@
 //! `tools/call {"name":"report"}`. [`McpRoute::Session`](crate::McpRoute::Session) checks the
 //! declaration marion compiled; it is a fourth channel, not a fourth spelling of "trust me".
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -330,16 +331,26 @@ impl ToolSpelling {
 
 /// One ACP agent marion knows how to name. §5.2's `acp` row is one adapter over many of these.
 ///
-/// **A table of measurements, not of intentions.** `argv` is what S20 launched; `tools` is `None`
+/// **A table of measurements, not of intentions.** `argv` is the direct installed command Marion
+/// launches; `tools` is `None`
 /// until somebody has seen that agent call a tool, and [`crate::AcpAdapter::compile`] refuses an
 /// agent whose `tools` is `None` rather than guessing one — s14's finding is that claude, gemini
 /// and opencode all *silently ignore* an unknown tool name, so a guess buys a run that looks
 /// healthy and has no tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentPin {
+    /// Exact stdout line from the resolved program's bounded `--version` probe.
+    pub program_version: &'static str,
+    /// Exact `agentInfo` identity required before Marion sends `session/new`.
+    pub initialize_name: &'static str,
+    pub initialize_version: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Agent {
     /// What an operator writes to select it (`Extras::acp_agent`).
     pub id: &'static str,
-    /// The agent's own argv, verbatim as S20 launched it.
+    /// The agent's direct installed argv, with no network-resolving wrapper.
     pub argv: &'static [&'static str],
     /// The measured tool spelling, or `None` where marion has never seen this agent call a tool.
     pub tools: Option<ToolSpelling>,
@@ -377,6 +388,163 @@ pub enum CannedRecipe {
     /// the session (S21's `session/new` result carries a `configOptions` `model` select) and marion
     /// has measured no argv that sets it.
     OpencodeConfigDocument,
+    /// The installed 0.66.0 shim. Its `session/new` extension carries the provider environment;
+    /// empty `settingSources` and `tools` isolate its inner query.
+    ClaudeAgentSdk,
+}
+
+impl CannedRecipe {
+    /// The executable/handshake identity this exact recipe was measured against, when it has one.
+    pub fn pin(self) -> Option<AgentPin> {
+        match self {
+            Self::ClaudeAgentSdk => Some(AgentPin {
+                program_version: "0.66.0",
+                initialize_name: "@agentclientprotocol/claude-agent-acp",
+                initialize_version: "0.66.0",
+            }),
+            Self::OpencodeConfigDocument => None,
+        }
+    }
+}
+
+/// Launch-time refusals for the isolated canned shim.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClaudeCannedError {
+    #[error("canned `claude-agent-acp` refused: project/local settings directory {path} exists")]
+    ProjectSettings { path: PathBuf },
+    #[error("canned `claude-agent-acp` refused: platform managed-settings directory {path} exists")]
+    ManagedSettings { path: PathBuf },
+    #[error("could not inspect Claude settings path {path}: {kind:?}")]
+    SettingsMetadata {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    #[error(
+        "canned `claude-agent-acp` requires an explicit loopback HTTP endpoint with a port; got \
+         `{url}`"
+    )]
+    NonLoopbackEndpoint { url: String },
+    #[error("canned `claude-agent-acp` requires a nonblank placeholder auth token")]
+    MissingPlaceholderToken,
+    #[error(
+        "canned `claude-agent-acp` cannot resolve its direct executable because PATH is absent"
+    )]
+    MissingPath,
+    #[error("canned `claude-agent-acp` cannot carry the non-UTF-8 PATH into its isolated process")]
+    NonUtf8Path,
+    #[error(
+        "canned `claude-agent-acp` cannot carry the non-UTF-8 config path {path:?} into its \
+         isolated process"
+    )]
+    NonUtf8ConfigPath { path: PathBuf },
+}
+
+fn managed_settings_parent() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let path = "/Library/Application Support/ClaudeCode";
+    #[cfg(target_os = "windows")]
+    let path = r"C:\Program Files\ClaudeCode";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let path = "/etc/claude-code";
+    PathBuf::from(path)
+}
+
+/// Refuse file-based project/local and managed settings the relocated user config cannot cover.
+/// Machine-admin policy delivered by MDM or the Windows registry remains trusted host policy.
+pub fn claude_canned_preflight(cwd: &Path) -> Result<(), ClaudeCannedError> {
+    let project_settings = cwd.join(".claude");
+    if settings_dir_exists(&project_settings)? {
+        return Err(ClaudeCannedError::ProjectSettings {
+            path: project_settings,
+        });
+    }
+    let managed_parent = managed_settings_parent();
+    if settings_dir_exists(&managed_parent)? {
+        return Err(ClaudeCannedError::ManagedSettings {
+            path: managed_parent,
+        });
+    }
+    Ok(())
+}
+
+fn settings_dir_exists(path: &Path) -> Result<bool, ClaudeCannedError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ClaudeCannedError::SettingsMetadata {
+            path: path.to_path_buf(),
+            kind: error.kind(),
+        }),
+    }
+}
+
+/// Minimal outer-shim environment after `env_clear`; `PATH` resolves its `#!/usr/bin/env node`.
+pub fn claude_agent_sdk_process_env(
+    config_dir: &Path,
+) -> Result<Vec<(String, String)>, ClaudeCannedError> {
+    let path = std::env::var_os("PATH")
+        .ok_or(ClaudeCannedError::MissingPath)?
+        .into_string()
+        .map_err(|_| ClaudeCannedError::NonUtf8Path)?;
+    let isolated = config_dir
+        .to_str()
+        .ok_or_else(|| ClaudeCannedError::NonUtf8ConfigPath {
+            path: config_dir.to_path_buf(),
+        })?
+        .to_string();
+    Ok(vec![
+        ("PATH".into(), path),
+        ("HOME".into(), isolated.clone()),
+        ("CLAUDE_CONFIG_DIR".into(), isolated),
+        ("MAX_THINKING_TOKENS".into(), "0".into()),
+        (
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+            "1".into(),
+        ),
+        ("DISABLE_TELEMETRY".into(), "1".into()),
+        ("DISABLE_ERROR_REPORTING".into(), "1".into()),
+        ("DISABLE_AUTOUPDATER".into(), "1".into()),
+    ])
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeAgentSdkOptions {
+    setting_sources: Vec<String>,
+    tools: Vec<String>,
+    env: BTreeMap<String, String>,
+}
+
+/// The shim's typed `session/new` extension for one report-only canned child.
+pub fn claude_agent_sdk_session_meta(
+    base_url: &str,
+    auth_token: &str,
+) -> Result<Value, ClaudeCannedError> {
+    let authority = base_url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|authority| authority.parse::<SocketAddr>().ok());
+    if !authority.is_some_and(|addr| addr.ip().is_loopback()) {
+        return Err(ClaudeCannedError::NonLoopbackEndpoint {
+            url: base_url.to_string(),
+        });
+    }
+    if auth_token.trim().is_empty() {
+        return Err(ClaudeCannedError::MissingPlaceholderToken);
+    }
+    Ok(json!({
+        "claudeCode": {
+            "options": ClaudeAgentSdkOptions {
+                setting_sources: Vec::new(),
+                tools: Vec::new(),
+                env: BTreeMap::from([
+                    ("ANTHROPIC_API_KEY".into(), String::new()),
+                    ("ANTHROPIC_AUTH_TOKEN".into(), auth_token.to_string()),
+                    ("ANTHROPIC_BASE_URL".into(), base_url.to_string()),
+                ]),
+            }
+        }
+    }))
 }
 
 /// `opencode acp` — the one agent measured all the way to a tool call (S21).
@@ -407,17 +575,17 @@ pub const GEMINI: Agent = Agent {
 
 /// `@agentclientprotocol/claude-agent-acp` — an ACP Registry **shim**, not a vendor's own server.
 ///
-/// S22 ran it to a terminal `end_turn` against the operator's already-established `claude` login,
-/// with no new credential supplied, and watched it call marion's declared MCP tool. `argv` is the
-/// command S22 launched, **version-pinned**, because an unpinned `npx -y` resolves to whatever the
-/// registry holds today and this row's `tools` is a measurement of 0.66.0 and of nothing else.
+/// S22 measured package 0.66.0 through pinned `npx`; this profile resolves its installed bin once,
+/// gates the same exact program/handshake version, and launches that resolved path directly.
 pub const CLAUDE_ACP: Agent = Agent {
     id: "claude-acp",
-    argv: &["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.66.0"],
+    argv: &["claude-agent-acp"],
     tools: Some(ToolSpelling::McpDoubleUnderscore),
-    canned: None,
-    note: "S22: initialize, session/new, session/prompt to `end_turn` and a real \
-           `mcp__marion__report` call, wrapping the operator's own claude-code 2.1.220",
+    canned: Some(CannedRecipe::ClaudeAgentSdk),
+    note: "S22: pinned package 0.66.0 reached `end_turn` and made a real \
+           `mcp__marion__report` call. The canned profile requires that exact shim program and \
+           initialize identity; SDK and nested Claude versions are integration evidence, not a \
+           runtime guarantee",
 };
 
 /// `@agentclientprotocol/codex-acp` — the second ACP Registry shim, over the local `codex`.
@@ -974,9 +1142,15 @@ mod tests {
     /// in production.
     #[test]
     fn each_shim_is_read_in_its_own_spelling_and_in_no_others() {
+        let claude_session = s22("claude-agent-acp");
+        let pin = CannedRecipe::ClaudeAgentSdk.pin().unwrap();
+        let handshake = AgentHandshake::parse(claude_session.lines().next().unwrap()).unwrap();
+        assert_eq!(CLAUDE_ACP.argv, &["claude-agent-acp"]);
+        assert_eq!(handshake.name, pin.initialize_name);
+        assert_eq!(handshake.version.as_deref(), Some(pin.initialize_version));
         for (session, spelling, id) in [
             (
-                s22("claude-agent-acp"),
+                claude_session,
                 ToolSpelling::McpDoubleUnderscore,
                 "claude-acp",
             ),

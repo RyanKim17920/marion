@@ -329,18 +329,24 @@ pub fn builtin(name: &str) -> Option<AgentType> {
         // get a type named after the harness because there the harness *is* the program. Here it
         // is not: a type named `acp` would have to pick an agent, and §6.4 says marion may not.
         //
-        // `opencode acp` is the one agent that is both measured to a tool call (S21) and has a
-        // recipe for marion's canned provider, which is what lets an ACP node run in the default
-        // suite at $0.00. The two ACP Registry shims are measured too (S22) but reach a provider
-        // only through the operator's own vendor login, so a built-in for either would be a type
-        // that cannot run without real spend; they stay reachable through `acp::AGENTS` — the
-        // doctor probes them — and earn a built-in when a canned recipe for them is measured.
+        // A child built-in exists only where marion has both a measured tool spelling and a canned
+        // provider route: opencode's config document (S13/S21), and Claude's isolated, pinned ACP
+        // shim extension (S22 plus the direct-bin integration). Other measured agents remain
+        // reachable through `acp::AGENTS` for doctor probes without becoming runnable built-ins.
         "acp-opencode" => Some(AgentType {
             model: Some(OPENCODE_DEFAULT_MODEL.into()),
             acp_agent: Some("opencode".into()),
             ..AgentType::defaults(
                 "acp-opencode",
                 "Implements a well-specified change on opencode over the Agent Client Protocol.",
+                Harness::Acp,
+            )
+        }),
+        "acp-claude" => Some(AgentType {
+            acp_agent: Some("claude-acp".into()),
+            ..AgentType::defaults(
+                "acp-claude",
+                "Reports a well-specified result through the isolated Claude Agent SDK ACP shim.",
                 Harness::Acp,
             )
         }),
@@ -351,6 +357,7 @@ pub fn builtin(name: &str) -> Option<AgentType> {
 /// Every built-in name, aliases included — what `marion doctor` would list.
 pub fn builtin_names() -> &'static [&'static str] {
     &[
+        "acp-claude",
         "acp-opencode",
         "claude",
         "claude-impl",
@@ -447,6 +454,7 @@ mod tests {
     #[test]
     fn each_builtin_names_its_own_harness_and_no_name_is_a_second_definition() {
         for (name, h) in [
+            ("acp-claude", Harness::Acp),
             ("acp-opencode", Harness::Acp),
             ("claude", Harness::ClaudeCode),
             ("claude-impl", Harness::ClaudeCode),
@@ -460,8 +468,12 @@ mod tests {
             assert!(builtin_names().contains(&name), "{name} must be listed");
         }
         assert_eq!(
+            builtin("acp-claude").unwrap().acp_agent.as_deref(),
+            Some("claude-acp")
+        );
+        assert_eq!(
             builtin_names().len(),
-            8,
+            9,
             "a new built-in must be listed here too, or `marion doctor` would not name it"
         );
     }

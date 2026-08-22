@@ -298,7 +298,9 @@ pub fn compile_prompt(spec: &PromptSpec) -> Invocation {
     Invocation {
         program: "gemini".into(),
         args,
+        clear_env: false,
         env,
+        pin: None,
         cwd: spec.cwd.clone(),
         // What `-m` above carries. S12 measured the CLI remapping it in the request path
         // (`gemini-2.5-flash` → `gemini-3.5-flash`), so this records what marion put on the wire,

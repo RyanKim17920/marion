@@ -14,6 +14,25 @@ use marion_core::scope::Scope;
 use marion_harness::{ChildExit, StreamOutcome};
 
 #[derive(Debug, thiserror::Error)]
+pub enum PinError {
+    #[error("a pinned canned executable must launch with an explicitly cleared environment")]
+    InheritedEnvironment,
+    #[error("resolving the executable: {0}")]
+    Executable(#[from] crate::native_binding::NativeBindingError),
+    #[error("the resolved executable path is not UTF-8: {path:?}")]
+    NonUtf8Path { path: OsString },
+    #[error(
+        "executable {program} must report exactly {expected:?} from one bounded `--version` line; \
+         observed {observed}"
+    )]
+    Version {
+        program: String,
+        expected: &'static str,
+        observed: String,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum SpawnError {
     #[error("git {0} failed: {1}")]
     Git(&'static str, String),
@@ -235,6 +254,8 @@ pub enum SpawnError {
     VerificationUnimplemented,
     #[error("invalid writable scope: {0}")]
     Scope(#[from] marion_core::scope::ScopeError),
+    #[error("pinning the child's canned executable: {0}")]
+    Pin(#[from] PinError),
     #[error("compiling the child's launch: {0}")]
     Harness(#[from] marion_harness::HarnessError),
     /// §6.1 step 8's gate, failed on a **child**. Carried through rather than flattened so the

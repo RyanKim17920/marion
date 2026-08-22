@@ -12,7 +12,12 @@ use std::path::PathBuf;
 pub struct Invocation {
     pub program: String,
     pub args: Vec<String>,
+    /// Start from an empty environment before applying [`Self::env`]. Canned profiles use this
+    /// only when inheriting any operator/provider selector would defeat their isolation.
+    pub clear_env: bool,
     pub env: Vec<(String, String)>,
+    /// A version/initialize identity required by a version-specific canned ACP profile.
+    pub pin: Option<crate::acp::AgentPin>,
     pub cwd: PathBuf,
     /// The model this invocation actually carries, in the harness's own spelling — or `None` where
     /// the harness takes none at all.
@@ -23,4 +28,44 @@ pub struct Invocation {
     /// `TaskContract.child.model` must be the one that went on the wire. `codex exec` takes no
     /// model argument, so the Codex adapter compiles `None` however loudly a caller asked for one.
     pub model: Option<String>,
+}
+
+impl Invocation {
+    /// Apply the compiled environment policy to one process command.
+    pub fn apply_environment(&self, command: &mut std::process::Command) {
+        if self.clear_env {
+            command.env_clear();
+        }
+        command.envs(self.env.iter().cloned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_environment_drops_a_hostile_parent_value_and_keeps_the_compiled_minimum() {
+        let inv = Invocation {
+            program: "/usr/bin/env".into(),
+            args: vec![],
+            clear_env: true,
+            env: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), "/isolated-home".into()),
+            ],
+            pin: None,
+            cwd: "/".into(),
+            model: None,
+        };
+        let mut command = std::process::Command::new(&inv.program);
+        command.env("CLAUDE_CODE_EXECUTABLE", "/hostile/operator/override");
+        inv.apply_environment(&mut command);
+        let output = command.output().expect("the real child process starts");
+        assert!(output.status.success());
+        let env = String::from_utf8(output.stdout).expect("env prints UTF-8 values");
+        assert!(env.lines().any(|line| line == "PATH=/usr/bin:/bin"));
+        assert!(env.lines().any(|line| line == "HOME=/isolated-home"));
+        assert!(!env.contains("CLAUDE_CODE_EXECUTABLE"));
+    }
 }

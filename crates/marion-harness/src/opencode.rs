@@ -221,7 +221,9 @@ pub fn compile_run(spec: &RunSpec) -> Invocation {
     Invocation {
         program: "opencode".into(),
         args,
+        clear_env: false,
         env,
+        pin: None,
         cwd: spec.cwd.clone(),
         // The `provider/model` pair `-m` carries, which is also the config's `model` key.
         model: Some(spec.model.qualified()),
