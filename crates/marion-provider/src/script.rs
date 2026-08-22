@@ -54,6 +54,13 @@ pub const CODEX_OPENCODE_GEMINI_CHILD_MARKER: &str = "MARION-CANNED-RECURSIVE-CH
 /// Present in only the recursive scenario's Gemini grandchild task.
 pub const CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER: &str = "MARION-CANNED-RECURSIVE-GRANDCHILD-31de";
 
+/// The packaged report-only scenario: Codex root → isolated Claude Agent SDK ACP child.
+pub const CODEX_ROOT_ACP_CLAUDE_CHILD_SCENARIO: &str = "codex-root-acp-claude-child";
+/// Present in only the ACP Claude scenario's Codex root task.
+pub const CODEX_ACP_CLAUDE_ROOT_MARKER: &str = "MARION-CANNED-ACP-CLAUDE-ROOT-7f41";
+/// Present in only the ACP Claude child's task.
+pub const CODEX_ACP_CLAUDE_CHILD_MARKER: &str = "MARION-CANNED-ACP-CLAUDE-CHILD-7f41";
+
 /// Finite, supported conversations exposed by the packaged deterministic provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scenario {
@@ -61,12 +68,15 @@ pub enum Scenario {
     CodexRootCodexChild,
     /// A Codex root delegates to an OpenCode child, which delegates to a Gemini grandchild.
     CodexRootOpenCodeChildGeminiGrandchild,
+    /// A Codex root delegates one report-only task to the isolated Claude ACP child.
+    CodexRootAcpClaudeChild,
 }
 
 impl Scenario {
-    pub const NAMES: [&'static str; 2] = [
+    pub const NAMES: [&'static str; 3] = [
         CODEX_ROOT_CODEX_CHILD_SCENARIO,
         CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO,
+        CODEX_ROOT_ACP_CLAUDE_CHILD_SCENARIO,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -75,6 +85,7 @@ impl Scenario {
             Self::CodexRootOpenCodeChildGeminiGrandchild => {
                 CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO
             }
+            Self::CodexRootAcpClaudeChild => CODEX_ROOT_ACP_CLAUDE_CHILD_SCENARIO,
         }
     }
 
@@ -166,6 +177,42 @@ impl Scenario {
                     ..Script::default()
                 }
             }
+            Self::CodexRootAcpClaudeChild => Script {
+                nodes: vec![
+                    NodeScript {
+                        marker: CODEX_ACP_CLAUDE_ROOT_MARKER.into(),
+                        call_prefix: "call_acp_claude_root".into(),
+                        turns: vec![ScriptedCall::new(
+                            "spawn",
+                            json!({
+                                "agent_type": "acp-claude",
+                                "prompt": format!(
+                                    "{CODEX_ACP_CLAUDE_CHILD_MARKER}: report that the isolated Claude ACP child started successfully. Do not modify files."
+                                ),
+                                "acceptance_criteria": [
+                                    "the isolated Claude ACP child reports successful startup through marion",
+                                ],
+                                "timeout_secs": 90,
+                            }),
+                        )],
+                        final_text: "The isolated Claude ACP child reported successfully. Delegation complete."
+                            .into(),
+                    },
+                    NodeScript {
+                        marker: CODEX_ACP_CLAUDE_CHILD_MARKER.into(),
+                        call_prefix: "toolu_acp_claude_child".into(),
+                        turns: vec![ScriptedCall::new(
+                            "mcp__marion__report",
+                            json!({
+                                "narrative": "The isolated Claude ACP child started and is reporting through marion."
+                            }),
+                        )],
+                        final_text: "Reported successful isolated Claude ACP startup through marion. Done."
+                            .into(),
+                    },
+                ],
+                ..Script::default()
+            },
         }
     }
 }
@@ -179,6 +226,7 @@ impl std::str::FromStr for Scenario {
             CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO => {
                 Ok(Self::CodexRootOpenCodeChildGeminiGrandchild)
             }
+            CODEX_ROOT_ACP_CLAUDE_CHILD_SCENARIO => Ok(Self::CodexRootAcpClaudeChild),
             _ => Err(format!(
                 "unknown scenario {value:?}; expected one of: {}",
                 Self::NAMES.join(", ")
@@ -1993,6 +2041,128 @@ mod tests {
             input.as_array_mut().unwrap().push(it.clone());
         }
         json!({"model": "gpt-5.6-sol", "input": input})
+    }
+
+    /// The production break this catches is either admitting a different selector, routing the
+    /// root to the child's report because its transcript quotes the child marker, or replaying a
+    /// completed call because the provider remembered arrival order instead of reading the body.
+    #[test]
+    fn the_acp_claude_child_scenario_is_strict_finite_and_body_routed() {
+        const SELECTOR: &str = "codex-root-acp-claude-child";
+        const ROOT_MARKER: &str = "MARION-CANNED-ACP-CLAUDE-ROOT-7f41";
+        const CHILD_MARKER: &str = "MARION-CANNED-ACP-CLAUDE-CHILD-7f41";
+        const ROOT_CALL: &str = "call_acp_claude_root_00";
+        const CHILD_CALL: &str = "toolu_acp_claude_child_00";
+
+        let scenario = SELECTOR
+            .parse::<Scenario>()
+            .expect("the exact selector routes");
+        assert_eq!(scenario.name(), SELECTOR);
+        assert_eq!(
+            Scenario::NAMES.as_slice(),
+            &[
+                CODEX_ROOT_CODEX_CHILD_SCENARIO,
+                CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO,
+                SELECTOR,
+            ]
+        );
+        assert!("codex-root-acp-claude-child ".parse::<Scenario>().is_err());
+
+        let registered = marion_core::agent_type::builtin("acp-claude")
+            .expect("the scenario's canonical child type is registered");
+        assert_eq!(registered.name, "acp-claude");
+        assert_eq!(registered.harness, marion_core::harness::Harness::Acp);
+        assert_eq!(registered.acp_agent.as_deref(), Some("claude-acp"));
+
+        let script = scenario.script();
+        let root_node = &script.nodes[0];
+        let spawn = &root_node.turns[0].args;
+        assert_eq!(spawn["agent_type"], "acp-claude");
+        assert_eq!(spawn["timeout_secs"], 90);
+        assert!(
+            spawn.get("model").is_none(),
+            "the canned child has no model"
+        );
+        assert!(
+            spawn.get("writable_scope").is_none(),
+            "the child only reports; it has no writable task"
+        );
+        assert_eq!(
+            spawn["acceptance_criteria"],
+            json!(["the isolated Claude ACP child reports successful startup through marion"])
+        );
+        let child_task = spawn["prompt"].as_str().expect("spawn prompt is text");
+        assert!(child_task.contains(CHILD_MARKER));
+        assert!(!child_task.contains(ROOT_MARKER));
+
+        let child_node = &script.nodes[1];
+        assert_eq!(
+            child_node.turns[0].args,
+            json!({
+                "narrative": "The isolated Claude ACP child started and is reporting through marion."
+            })
+        );
+
+        let root_prompt = format!("{ROOT_MARKER}: delegate {CHILD_MARKER}");
+        let completed_root = responses_body(
+            &root_prompt,
+            json!([
+                {"type": "function_call", "call_id": ROOT_CALL, "name": "spawn",
+                 "namespace": "mcp__marion", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": ROOT_CALL, "output": "ok"},
+            ]),
+        );
+        let completed_child =
+            anthropic_child_turn(anthropic_call_and_result(CHILD_CALL, "mcp__marion__report"));
+        let mut completed_child = completed_child;
+        completed_child["messages"][0]["content"][0]["text"] = Value::String(CHILD_MARKER.into());
+
+        // Completed bodies deliberately arrive before their initial bodies. Both must terminate
+        // without replaying their single call.
+        let root_done = script.respond(Wire::Responses, &completed_root);
+        let child_done = script.respond(Wire::Anthropic, &completed_child);
+        assert!(root_done.contains("Delegation complete"), "{root_done}");
+        assert!(!root_done.contains(ROOT_CALL) && !root_done.contains("\"name\":\"spawn\""));
+        assert!(
+            child_done.contains("\"stop_reason\":\"end_turn\""),
+            "{child_done}"
+        );
+        assert!(!child_done.contains(CHILD_CALL) && !child_done.contains("\"type\":\"tool_use\""));
+
+        let initial_root = responses_body(&root_prompt, json!([]));
+        let root_call = script.respond(Wire::Responses, &initial_root);
+        assert!(
+            root_call.contains(ROOT_CALL) && root_call.contains("\"name\":\"spawn\""),
+            "the root marker must win even though the body also carries the child marker: {root_call}"
+        );
+        assert!(!root_call.contains(CHILD_CALL));
+        assert_eq!(
+            root_call,
+            script.respond(Wire::Responses, &initial_root),
+            "the same root body must be idempotent"
+        );
+
+        let mut initial_child = anthropic_child_turn(vec![]);
+        initial_child["messages"][0]["content"][0]["text"] = Value::String(CHILD_MARKER.into());
+        let child_call = script.respond(Wire::Anthropic, &initial_child);
+        assert!(
+            child_call.contains(CHILD_CALL)
+                && child_call.contains("\"name\":\"mcp__marion__report\""),
+            "{child_call}"
+        );
+        assert!(!child_call.contains(ROOT_CALL) && !child_call.contains("\"name\":\"spawn\""));
+        assert_eq!(
+            child_call,
+            script.respond(Wire::Anthropic, &initial_child),
+            "the same child body must be idempotent"
+        );
+
+        let legacy = Script::default().respond(
+            Wire::Responses,
+            &responses_body("the absent selector keeps the default", json!([])),
+        );
+        assert!(legacy.contains(PATCH_CALL_ID) && legacy.contains("apply_patch"));
+        assert!(!legacy.contains(ROOT_CALL) && !legacy.contains(CHILD_CALL));
     }
 
     /// One finite conversation drives all three depths. Replaying the completed bodies before the
