@@ -6,21 +6,24 @@
 //!
 //! `serve` is §10's M2+ row arriving: *"a detached `marion-supervisor`, which `marion` starts on
 //! demand"*. It is on **this** binary and not on `marion` because §5.7 starts a supervisor *by a
-//! client that finds nothing listening*, so no operator ever needs to type it — and because
-//! `bin/marion.rs` refuses every argv[0] but `run`, a refusal that is pinned by a test and that
-//! this change deliberately leaves standing. `detach.rs` owns all three of its stages.
+//! client that finds nothing listening*, so no operator ever needs to type its internal stages.
+//! Public verbs such as `doctor` stay on `marion`; `detach.rs` owns all three serve stages.
 
 use marion_supervisor::{detach, doctor, mcp};
+use std::process::ExitCode;
 
 fn usage() -> ! {
     eprintln!("usage: marion-supervisor <mcp|serve|doctor>");
     std::process::exit(2)
 }
 
-fn main() {
+fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match argv.first().map(String::as_str) {
-        Some("mcp") => mcp::serve_stdio(mcp::Principal::Node),
+        Some("mcp") => {
+            mcp::serve_stdio(mcp::Principal::Node);
+            ExitCode::SUCCESS
+        }
         Some(detach::SERVE) => {
             let program = std::env::current_exe().unwrap_or_else(|_| "marion-supervisor".into());
             if let Err(e) = detach::run_serve(program, &argv[1..]) {
@@ -28,28 +31,11 @@ fn main() {
                 // stderr, so this reaches the operator who asked for a supervisor; stage 3's stderr
                 // is a file beside the socket, so it reaches whoever goes looking afterwards.
                 eprintln!("marion-supervisor: {e}");
-                std::process::exit(1);
+                return ExitCode::FAILURE;
             }
+            ExitCode::SUCCESS
         }
-        Some("doctor") => match doctor::parse_args(&argv[1..]) {
-            Ok(opts) => {
-                let rows = doctor::run(&opts);
-                print!("{}", doctor::render(&rows));
-                // A non-zero exit for a failing `--adapter`, so §8's "Run `--adapter` in CI" is a
-                // gate rather than a log. `--capabilities` cannot fail: it reports what is
-                // installed, and nothing being installed is an answer, not an error.
-                if rows.iter().any(|r| r.report.adapter_check == Some(false)) {
-                    std::process::exit(1);
-                }
-            }
-            Err(e) => {
-                eprintln!("marion doctor: {e}");
-                eprintln!(
-                    "usage: marion-supervisor doctor <--capabilities|--adapter> [--harness <name>] [--model <id>]"
-                );
-                std::process::exit(2);
-            }
-        },
+        Some("doctor") => doctor::run_cli(&argv[1..], "marion-supervisor doctor"),
         _ => usage(),
     }
 }

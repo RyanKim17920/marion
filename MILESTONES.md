@@ -1188,6 +1188,14 @@ acceptance evidence, so every marker remains unchanged.
     picker choice into real root preparation in a scratch repository rather than proving only menu
     order. M3 and M5 remain `[partial]`.
 
+    **Public doctor entrypoint in this commit moves no milestone marker.** The shipped
+    `marion doctor` verb and `marion-supervisor doctor` now call one `doctor::run_cli` owner for
+    argument parsing, live probing, rendering, stream routing, and exit policy. Public help names
+    both modes and their cost difference. A built-binary test uses an empty PATH to prove the same
+    deterministic capability report at exit 0, adapter failure at exit 1, and parse refusal on
+    stderr at exit 2 from both spellings. Existing doctor semantics and M5's remaining ACP breadth
+    and UI-refinement gaps are unchanged, so M5 remains `[partial]`.
+
     **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
     immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is
     validated once at the supervisor ingress, and is written additively into each root or child

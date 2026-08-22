@@ -56,7 +56,7 @@
 //! model** unless `--model` names one, rather than being handed a guess.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use marion_core::encoding::Millis;
@@ -1397,6 +1397,35 @@ pub fn render(rows: &[Row]) -> String {
         ));
     }
     s
+}
+
+/// The complete `doctor` command shared by both shipped entrypoints.
+///
+/// `command` is only the spelling shown in usage (`marion doctor` or
+/// `marion-supervisor doctor`). Parsing, probing, rendering, stream choice, and exit policy stay
+/// here so the public forwarding path cannot become a second doctor implementation.
+pub fn run_cli(argv: &[String], command: &str) -> ExitCode {
+    match parse_args(argv) {
+        Ok(opts) => {
+            let rows = run(&opts);
+            print!("{}", render(&rows));
+            // A non-zero exit for a failing `--adapter`, so §8's "Run `--adapter` in CI" is a
+            // gate rather than a log. `--capabilities` cannot fail: it reports what is installed,
+            // and nothing being installed is an answer, not an error.
+            if rows.iter().any(|r| r.report.adapter_check == Some(false)) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("marion doctor: {e}");
+            eprintln!(
+                "usage: {command} <--capabilities|--adapter> [--harness <name>] [--model <id>]"
+            );
+            ExitCode::from(2)
+        }
+    }
 }
 
 #[cfg(test)]

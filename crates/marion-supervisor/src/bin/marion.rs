@@ -1,8 +1,9 @@
 //! `marion` — the user-facing command (§10).
 //!
-//! M1 ships exactly one subcommand, `run`, because §9 requires that the root **not** be
-//! hand-started: it is marion that gives the root an `AgentId`, an agent-dir and a per-run token,
-//! and without those `TaskContract.requester` has no value to carry.
+//! The root still enters through `run` because §9 requires that it **not** be hand-started: it is
+//! marion that gives the root an `AgentId`, an agent-dir and a per-run token, and without those
+//! `TaskContract.requester` has no value to carry. Operator views and diagnostics are verbs of this
+//! same public command; their implementations remain in the supervisor library that owns them.
 //!
 //! It lives in `marion-supervisor` rather than in a `marion-tui` crate of its own because M1 has
 //! no TUI and, more to the point, no socket: §9's "no daemon" means no *detached* supervisor, so
@@ -21,6 +22,7 @@ use marion_core::contract::ExitStatus;
 use marion_core::paths::state_dir;
 use marion_core::production_native_facades;
 use marion_supervisor::detach;
+use marion_supervisor::doctor;
 use marion_supervisor::duplex::StreamEvent;
 use marion_supervisor::facade_cli::dispatch_native_facade_or_legacy;
 use marion_supervisor::root;
@@ -38,6 +40,7 @@ fn usage_text() -> String {
          \x20                 [--no-change-record]\n\
          \x20                 [--pane] [--canned [--base-url <url>]]\n\
          \x20      marion mcp [--repo <path>] [--state-dir <path>] [--canned [--base-url <url>]]\n\
+         \x20      marion doctor <--capabilities|--adapter> [--harness <name>] [--model <id>]\n\
          \n\
          agent types: {}\n\
          \n\
@@ -52,6 +55,11 @@ fn usage_text() -> String {
          makes, over the same socket: it starts no agent itself and owns none. Point a client at\n\
          it with `command: \"marion\", args: [\"mcp\", \"--repo\", \"/path/to/repo\"]`. It is not a\n\
          command to run at a terminal — stdout is JSON-RPC.\n\
+         \n\
+         marion doctor runs the supervisor's existing harness probe. --capabilities reports the\n\
+         installed surface/capability table without a model turn; --adapter runs the live\n\
+         micro-contract and exits non-zero when it fails, so it can gate CI. Neither mode is\n\
+         chosen implicitly because their cost differs by orders of magnitude.\n\
          \n\
          marion with no arguments asks three questions — harness, model, prompt — and then runs\n\
          exactly what `marion run <answer> --prompt <answer>` would. It asks **only** when stdin\n\
@@ -1593,13 +1601,18 @@ fn main() -> ExitCode {
 
 fn legacy_main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // `doctor` owns every argument after its verb, including refusals. Dispatch it before the
+    // public command's global help shortcut so `marion doctor --help` cannot silently become a
+    // different command from `marion-supervisor doctor --help`.
+    if argv.first().map(String::as_str) == Some("doctor") {
+        return doctor::run_cli(&argv[1..], "marion doctor");
+    }
     if argv.iter().any(|a| a == "--help" || a == "-h") {
         println!("{}", usage_text());
         return ExitCode::SUCCESS;
     }
-    // **The whole of the second verb's dispatch.** A `match` on argv[0] would read better and
-    // would mean restructuring the bare-picker branch below, which is `run`'s and has its own
-    // stdin-is-a-terminal rule; this adds a verb without touching what `run` does.
+    // Operator verbs dispatch before `run`'s parser and bare-picker branch, whose stdin-is-a-
+    // terminal rule is deliberately specific to an interactive launch.
     if argv.first().map(String::as_str) == Some("attach") {
         return attach_main(&argv);
     }
