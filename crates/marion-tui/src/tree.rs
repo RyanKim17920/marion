@@ -77,8 +77,10 @@ pub struct Node {
     /// §7.5's immutable parent, or `None` for a root. A parent naming a node not in the same
     /// snapshot is treated as `None` — see the module doc.
     pub parent: Option<String>,
-    /// What to show. The supervisor composes stable id context with a display label or agent type;
-    /// this renderer only fits that string into the available terminal cells.
+    /// Snapshot-local, deterministic compact identity derived from the complete [`Self::id`].
+    /// Kept separate so width fitting cannot spend all available cells on the label.
+    pub identity_token: String,
+    /// Human display label or canonical agent type fallback. It has no addressing semantics.
     pub label: String,
     /// The node's state, already rendered. One short word.
     pub state: String,
@@ -197,7 +199,10 @@ impl Tree {
                 let n = &self.nodes[i];
                 let indent = "  ".repeat(d as usize);
                 let edge = if d == 0 { "" } else { "└ " };
-                format!("{indent}{edge}{} [{}]", n.label, n.state)
+                format!(
+                    "{indent}{edge}{} · {} [{}]",
+                    n.identity_token, n.label, n.state
+                )
             })
             .collect()
     }
@@ -271,9 +276,9 @@ pub fn nav(bytes: &[u8]) -> Vec<Nav> {
 /// change and a harness repaints its whole screen for each.
 /// 36, which is what `codex-unversioned [spawning]` needs at depth 2 — the widest row §6.1's
 /// default `max_depth` of 3 can produce from marion's own state words. The supervisor places a
-/// stable id prefix before the human label; this seam preserves that leading context and
-/// ellipsizes the label tail while reserving hierarchy and state. Navigation and `Enter` still use
-/// the complete id stored outside the rendered label.
+/// stable distinguishing token beside the human label; this seam reserves both fields when they
+/// fit, and preserves hierarchy and state first. Navigation and `Enter` still use the complete id
+/// stored outside the rendered content.
 pub const TREE_COLUMN: u16 = 36;
 
 /// The tree screen's three regions.
@@ -353,6 +358,33 @@ fn ellipsize(text: &str, width: u16) -> String {
     prefix
 }
 
+/// Fit the two semantic parts of a row's content. The identity token is kept whole whenever it
+/// fits; only then are separator and at least one label cell admitted. This prevents ordinary label
+/// clipping from erasing identity, and prevents an identity collision fix from erasing the human
+/// label when the real tree width has room for both.
+fn content_at_width(node: &Node, width: u16) -> String {
+    let (token, token_width, token_clipped) = visible_prefix(&node.identity_token, width);
+    if token_clipped {
+        return ellipsize(&node.identity_token, width);
+    }
+    if token.is_empty() {
+        return ellipsize(&node.label, width);
+    }
+
+    const SEPARATOR: &str = " · ";
+    const SEPARATOR_WIDTH: u16 = 3;
+    let Some(prefix_width) = token_width.checked_add(SEPARATOR_WIDTH) else {
+        return token;
+    };
+    let Some(label_width) = width.checked_sub(prefix_width) else {
+        return token;
+    };
+    if label_width == 0 {
+        return token;
+    }
+    format!("{token}{SEPARATOR}{}", ellipsize(&node.label, label_width))
+}
+
 /// Format a row for the width it will actually be given. State wins the finite-width budget,
 /// followed by hierarchy and then the id-context/human label: a long label must never erase a
 /// state that could have fit. If even the suffix is wider than the viewport, it is clipped
@@ -374,8 +406,8 @@ fn row_at_width(node: &Node, depth: u16, width: u16) -> String {
         return format!("{}{suffix}", ellipsize(&raw_hierarchy, head_width));
     }
 
-    let label = ellipsize(&node.label, head_width - hierarchy_width);
-    format!("{hierarchy}{label}{suffix}")
+    let content = content_at_width(node, head_width - hierarchy_width);
+    format!("{hierarchy}{content}{suffix}")
 }
 
 impl Widget for TreeView<'_> {
@@ -469,6 +501,7 @@ mod tests {
         Node {
             id: id.into(),
             parent: parent.map(str::to_string),
+            identity_token: id.into(),
             label: id.into(),
             state: "Idle".into(),
             actions: Vec::new(),
@@ -603,9 +636,8 @@ mod tests {
         assert_eq!(p.actions, Rect::new(0, 0, 80, 1));
     }
 
-    /// A live `NodeSummary` normally falls back to its UUID when it
-    /// has no shorter name. At the production sidebar width the old left-to-right clip spent every
-    /// cell on that identifier, hiding the state entirely (and even more of a child row).
+    /// At the production sidebar width the old left-to-right clip spent every cell on a long
+    /// identity, hiding the state entirely (and even more of a child row).
     #[test]
     fn live_uuid_rows_keep_hierarchy_identity_and_state_at_the_real_tree_width() {
         let mut root = node("018f7b18-7f6a-7c61-9d4f-8e6c1d2a3b4c", None);
@@ -660,19 +692,21 @@ mod tests {
     #[test]
     fn composed_id_and_human_labels_keep_the_fixed_width_contract() {
         let mut root = node("018f7b18-7f6a-7c61-9d4f-8e6c1d2a3b4c", None);
-        root.label = "018f7b18-7f6 · release shepherd".into();
+        root.identity_token = "2a3b4c".into();
+        root.label = "release shepherd".into();
         root.state = "Running".into();
         assert_eq!(
             row_at_width(&root, 0, TREE_COLUMN),
-            "018f7b18-7f6 · release sh… [Running]"
+            "2a3b4c · release shepherd [Running]"
         );
 
         let mut child = node("f17d2c04-88a1-4e2c-a6b9-3d5f7a9c0e12", Some(&root.id));
-        child.label = "f17d2c04-88a · OC-ACP".into();
+        child.identity_token = "9c0e12".into();
+        child.label = "OC-ACP".into();
         child.state = "Waiting".into();
         assert_eq!(
             row_at_width(&child, 1, TREE_COLUMN),
-            "  └ f17d2c04-88a · OC-ACP [Waiting]"
+            "  └ 9c0e12 · OC-ACP [Waiting]"
         );
         assert_eq!(child.id, "f17d2c04-88a1-4e2c-a6b9-3d5f7a9c0e12");
     }
@@ -680,6 +714,7 @@ mod tests {
     #[test]
     fn row_fitting_is_total_for_narrow_suffixes_and_wide_utf8_labels() {
         let mut n = node("東京🙂agent", None);
+        n.identity_token = "agent".into();
         n.state = "ExtraordinarilyLong".into();
         assert_eq!(row_at_width(&n, 1, 0), "");
         assert_eq!(row_at_width(&n, 1, 1), "…");
@@ -688,8 +723,13 @@ mod tests {
         n.state = "Idle".into();
         assert_eq!(
             row_at_width(&n, 1, 20),
-            "  └ 東京🙂ag… [Idle]",
-            "wide graphemes count as terminal cells and hierarchy remains intact"
+            "  └ agent · … [Idle]",
+            "token, label presence, hierarchy, and state share a narrow row"
+        );
+        assert_eq!(
+            row_at_width(&n, 1, 30),
+            "  └ agent · 東京🙂agent [Idle]",
+            "wide graphemes count as terminal cells"
         );
     }
 

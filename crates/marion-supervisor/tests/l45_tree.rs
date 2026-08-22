@@ -265,19 +265,71 @@ fn l45_tree_empty() {
 #[test]
 fn no_node_is_missing_from_the_painted_tree() {
     let nodes = forest();
-    let tree = build(&nodes, None);
+    let mut tree = build(&nodes, None);
     let buf = draw(&tree, true);
-    let painted = rows_of(&buf).join("\n");
+    let painted = rows_of(&buf);
+    assert_eq!(
+        painted
+            .iter()
+            .take(nodes.len())
+            .filter(|row| !row.is_empty())
+            .count(),
+        nodes.len(),
+        "the production projection painted fewer rows than the snapshot contained: {painted:?}"
+    );
     for n in &nodes {
-        let id_prefix: String = n.agent_id.0.chars().take(12).collect();
         assert!(
-            painted.contains(&id_prefix),
-            "the stable prefix `{id_prefix}` for `{}` is in the supervisor's answer and not on \
-             the screen:\n{painted}",
+            tree.select(&n.agent_id.0),
+            "the full id `{}` is not addressable in the painted tree: {painted:?}",
             n.agent_id.0,
         );
     }
     assert_eq!(tree.rows(), nodes.len());
+}
+
+/// UUIDv7's leading characters are time, so two agents created in one window can share the whole
+/// old twelve-character prefix. Their row identities must come from the full snapshot, remain
+/// visible beside the same human label at the real width, and still select the complete ids.
+#[test]
+fn same_window_uuidv7_nodes_have_distinct_visible_tokens_and_full_id_navigation() {
+    let root_id = "0198d2e4-7a00-7000-8000-00000000a1b2";
+    let child_id = "0198d2e4-7a00-7000-8000-00000000c3d4";
+    assert_eq!(
+        &root_id[..12],
+        &child_id[..12],
+        "causal collision precondition"
+    );
+
+    let mut root = node(
+        root_id,
+        None,
+        Harness::Codex,
+        None,
+        false,
+        NodeState::Blocked(BlockReason::Permission),
+    );
+    root.name = Some("worker".into());
+    let mut child = node(
+        child_id,
+        Some(root_id),
+        Harness::Codex,
+        None,
+        false,
+        NodeState::Blocked(BlockReason::Permission),
+    );
+    child.name = Some("worker".into());
+
+    let mut tree = build(&[root, child], None);
+    let painted = rows_of(&draw(&tree, true));
+    assert_eq!(painted[0], "00a1b2 · worker [blocked:permission]");
+    assert_eq!(painted[1], "  └ 00c3d4 · w… [blocked:permission]");
+    assert_ne!(painted[0], painted[1], "distinct full ids rendered alike");
+
+    assert_eq!(tree::nav(b"\r"), [tree::Nav::Open]);
+    assert_eq!(tree.selected().map(|n| n.id.as_str()), Some(root_id));
+    tree.move_by(1);
+    assert_eq!(tree::nav(b"\r"), [tree::Nav::Open]);
+    assert_eq!(tree.selected().map(|n| n.id.as_str()), Some(child_id));
 }
 
 /// **The snapshots differ from each other, and differ in the strip.** Two rows that rendered

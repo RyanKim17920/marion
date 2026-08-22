@@ -105,18 +105,62 @@ pub fn key_of(node: &NodeSummary) -> (Harness, Option<&str>, Option<ExecutionSur
     )
 }
 
+/// Minimum number of UUID entropy characters shown when that is enough to distinguish the current
+/// snapshot. Six is compact enough to leave a visible label on a depth-one blocked row at the
+/// fixed tree width; collisions lengthen only the affected tokens.
+const MIN_IDENTITY_TOKEN_CHARS: usize = 6;
+
+/// Deterministic, hyphen-free suffix tokens that distinguish every distinct id in this snapshot.
+///
+/// UUIDv7 prefixes are timestamps and routinely collide for agents born in the same window. Its
+/// random field is at the other end, so the shortest unique suffix is both more compact and more
+/// useful. No input-order ordinal participates: reordering an unchanged snapshot leaves every
+/// token unchanged.
+fn identity_tokens(nodes: &[NodeSummary]) -> Vec<String> {
+    let compact = nodes
+        .iter()
+        .map(|node| {
+            node.agent_id
+                .0
+                .chars()
+                .filter(|c| *c != '-')
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    compact
+        .iter()
+        .enumerate()
+        .map(|(at, id)| {
+            let minimum = MIN_IDENTITY_TOKEN_CHARS.min(id.len());
+            let width = (minimum..=id.len())
+                .find(|&width| {
+                    let candidate = &id[id.len() - width..];
+                    compact.iter().enumerate().all(|(other_at, other)| {
+                        other_at == at
+                            || other.len() < width
+                            || other[other.len() - width..] != *candidate
+                    })
+                })
+                .unwrap_or(id.len());
+            id[id.len() - width..].iter().collect()
+        })
+        .collect()
+}
+
 /// One wire summary as one tree row.
 ///
-/// The first twelve id characters keep stable identity context visible beside the optional human
-/// label (or canonical agent type fallback). The complete id remains in [`tree::Node::id`], which
-/// is what selection, navigation, and attach use; the composed label is presentation only.
-pub fn row(node: &NodeSummary) -> tree::Node {
-    let id_prefix: String = node.agent_id.0.chars().take(12).collect();
+/// The snapshot-derived token keeps stable, distinguishing identity context visible beside the
+/// optional human label (or canonical agent type fallback). The complete id remains in
+/// [`tree::Node::id`], which is what selection, navigation, and attach use; both visible fields are
+/// presentation only.
+fn row(node: &NodeSummary, identity_token: String) -> tree::Node {
     let display = node.name.as_deref().unwrap_or(&node.agent_type);
     tree::Node {
         id: node.agent_id.0.clone(),
         parent: node.parent_id.as_ref().map(|p| p.0.clone()),
-        label: format!("{id_prefix} · {display}"),
+        identity_token,
+        label: display.to_owned(),
         state: state_label(node.state, node.reap_state),
         actions: actions_for(node),
     }
@@ -140,7 +184,13 @@ fn state_label(state: NodeState, reap: ReapState) -> String {
 
 /// Build the flattened tree from a snapshot, preserving the selection where the node survives.
 pub fn build(nodes: &[NodeSummary], keep: Option<&str>) -> Tree {
-    let mut t = Tree::new(nodes.iter().map(row).collect());
+    let mut t = Tree::new(
+        nodes
+            .iter()
+            .zip(identity_tokens(nodes))
+            .map(|(node, token)| row(node, token))
+            .collect(),
+    );
     if let Some(id) = keep {
         t.select(id);
     }
@@ -616,23 +666,56 @@ mod tests {
         let mut unnamed = summary(child_id, Harness::Codex, false, None);
         unnamed.parent_id = Some(AgentId(root_id.into()));
 
-        let named_row = row(&named);
-        assert_eq!(named_row.id, root_id, "selection keeps the complete id");
-        assert_eq!(
-            named_row.label, "018f7b18-7f6 · release shepherd",
-            "the display label is adjacent to stable id context"
-        );
-        assert_eq!(
-            row(&unnamed).label,
-            "f17d2c04-88a · codex-impl",
-            "unnamed nodes fall back to the canonical agent type, not a fabricated name"
-        );
-
         let tree = build(&[named, unnamed], Some(child_id));
         assert_eq!(
             tree.selected().map(|node| node.id.as_str()),
             Some(child_id),
             "a composed label never changes full-id navigation"
+        );
+        assert_eq!(
+            tree.lines(),
+            [
+                "2a3b4c · release shepherd [idle]",
+                "  └ 9c0e12 · codex-impl [idle]",
+            ],
+            "labels are presentation beside entropy-bearing id context"
+        );
+    }
+
+    #[test]
+    fn identity_tokens_are_shortest_unique_suffixes_and_ignore_snapshot_order() {
+        let a = summary(
+            "0198d2e4-7a00-7000-8000-00000000a1b2",
+            Harness::Codex,
+            false,
+            None,
+        );
+        let b = summary(
+            "0198d2e4-7a00-7000-8000-00000000c3d4",
+            Harness::Codex,
+            false,
+            None,
+        );
+        let collision = summary(
+            "0198d2e4-7a00-7000-8000-00000100a1b2",
+            Harness::Codex,
+            false,
+            None,
+        );
+
+        assert_eq!(
+            identity_tokens(&[a.clone(), b.clone()]),
+            ["00a1b2", "00c3d4"]
+        );
+        assert_eq!(
+            identity_tokens(&[a.clone(), collision.clone(), b.clone()]),
+            ["000a1b2", "100a1b2", "00c3d4"],
+            "only colliding six-character suffixes lengthen"
+        );
+        assert_eq!(
+            identity_tokens(&[b, collision, a]),
+            ["00c3d4", "100a1b2", "000a1b2"],
+            "tokens derive from ids, never input-order ordinals"
         );
     }
 
@@ -646,17 +729,16 @@ mod tests {
         orphan.parent_id = Some(AgentId("compacted-away".into()));
         let nodes = vec![summary("root", Harness::Codex, false, None), kid, orphan];
 
-        let t = build(&nodes, None);
+        let mut t = build(&nodes, None);
         assert_eq!(
             t.rows(),
             nodes.len(),
             "a live node the journal records is missing"
         );
-        let ids: Vec<String> = t.lines();
         for n in &nodes {
             assert!(
-                ids.iter().any(|l| l.contains(&n.agent_id.0)),
-                "`{}` is not on the screen: {ids:?}",
+                t.select(&n.agent_id.0),
+                "`{}` is not addressable as a row",
                 n.agent_id.0
             );
         }

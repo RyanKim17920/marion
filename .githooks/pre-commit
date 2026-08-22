@@ -54,7 +54,7 @@ printf 'L4.5 ok (%s tests).\n' "$passed" >&2
 # same reason the target above is: no future test file may be swept into the gate by existing.
 
 TARGET_TREE=l45_tree
-MIN_TESTS_TREE=9
+MIN_TESTS_TREE=10
 
 printf 'L4.5 gate: cargo test -p marion-supervisor --test %s\n' "$TARGET_TREE" >&2
 

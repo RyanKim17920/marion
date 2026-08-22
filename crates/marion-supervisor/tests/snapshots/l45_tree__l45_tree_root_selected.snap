@@ -3,11 +3,11 @@ source: crates/marion-supervisor/tests/l45_tree.rs
 expression: "report(&tree, true)"
 ---
 --- 96x12, tree focused ---
-root-claude · codex-impl [running]
-  └ pane-claude · codex-impl [idle]
-  └ codex-146 … [blocked:permission]
-    └ codex-unvers · cod… [spawning]
-orphan-gemin · codex-im… [exited:ok]
+tclaude · codex-impl [running]
+  └ eclaude · codex-impl [idle]
+  └ dex146 · c… [blocked:permission]
+    └ sioned · codex-impl [spawning]
+gemini · codex-impl [exited:ok]
 
 
 
@@ -16,11 +16,11 @@ orphan-gemin · codex-im… [exited:ok]
 
  steer  interrupt  fork  resume  view  permissions  elicitation  set_model  token_deltas  usage
 --- tree column, one line per row, styled ---
-Style::new().fg(Color::Reset).bg(Color::Reset).reversed()  "root-claude · codex-impl [running]"
-Style::new().fg(Color::Reset).bg(Color::Reset)  "  └ pane-claude · codex-impl [idle]"
-Style::new().fg(Color::Reset).bg(Color::Reset)  "  └ codex-146 … [blocked:permission]"
-Style::new().fg(Color::Reset).bg(Color::Reset)  "    └ codex-unvers · cod… [spawning]"
-Style::new().fg(Color::Reset).bg(Color::Reset)  "orphan-gemin · codex-im… [exited:ok]"
+Style::new().fg(Color::Reset).bg(Color::Reset).reversed()  "tclaude · codex-impl [running]"
+Style::new().fg(Color::Reset).bg(Color::Reset)  "  └ eclaude · codex-impl [idle]"
+Style::new().fg(Color::Reset).bg(Color::Reset)  "  └ dex146 · c… [blocked:permission]"
+Style::new().fg(Color::Reset).bg(Color::Reset)  "    └ sioned · codex-impl [spawning]"
+Style::new().fg(Color::Reset).bg(Color::Reset)  "gemini · codex-impl [exited:ok]"
 Style::new().fg(Color::Reset).bg(Color::Reset)  ""
 Style::new().fg(Color::Reset).bg(Color::Reset)  ""
 Style::new().fg(Color::Reset).bg(Color::Reset)  ""
