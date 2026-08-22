@@ -1134,6 +1134,12 @@ acceptance evidence, so every marker remains unchanged.
     valid prefix dialects such as `diff.noprefix`. Production diff semantics are unchanged, and M5
     remains `[partial]`.
 
+    **Live tree row state-visibility correction in this commit moves no milestone marker.** The
+    fixed-width tree column now reserves each row's complete ` [state]` suffix before shortening a
+    production-length UUID label, while retaining child indentation/connectors and a compact
+    identity. Very narrow columns and wide UTF-8 labels clip deterministically; sidebar geometry,
+    actions, focus styles, and supervisor state semantics are unchanged, so M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

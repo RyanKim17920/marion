@@ -36,9 +36,10 @@
 //! while the *style* path — the part an operator actually reads at a glance — went untested. The
 //! only signal is the style, so a test that asserts styles is asserting the whole mechanism.
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
 use ratatui::widgets::Widget;
 
 /// One thing an operator could ask a node to do, and whether this node's harness can.
@@ -315,13 +316,73 @@ pub struct TreeView<'a> {
     pub focused: bool,
 }
 
+/// Return the printable grapheme prefix that fits `width`, its cell width, and whether anything
+/// printable was clipped. This follows ratatui's own grapheme and cell-width rules, so truncating a
+/// UTF-8 label cannot split a code point or count a wide glyph as one column.
+fn visible_prefix(text: &str, width: u16) -> (String, u16, bool) {
+    let span = Span::raw(text);
+    let mut out = String::new();
+    let mut used = 0u16;
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let grapheme_width = grapheme.symbol.cell_width();
+        if grapheme_width == 0 {
+            continue;
+        }
+        if grapheme_width > width.saturating_sub(used) {
+            return (out, used, true);
+        }
+        out.push_str(grapheme.symbol);
+        used += grapheme_width;
+    }
+    (out, used, false)
+}
+
+/// Fit one piece of row text, marking a truncation when at least one cell is available.
+fn ellipsize(text: &str, width: u16) -> String {
+    let (whole, _, clipped) = visible_prefix(text, width);
+    if !clipped {
+        return whole;
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let (mut prefix, _, _) = visible_prefix(text, width - 1);
+    prefix.push('…');
+    prefix
+}
+
+/// Format a row for the width it will actually be given. State wins the finite-width budget,
+/// followed by hierarchy and then the human/UUID label: a long identity must never erase a state
+/// that could have fit. If even the suffix is wider than the viewport, it is clipped explicitly.
+fn row_at_width(node: &Node, depth: u16, width: u16) -> String {
+    let raw_suffix = format!(" [{}]", node.state);
+    let (suffix, suffix_width, suffix_clipped) = visible_prefix(&raw_suffix, width);
+    if suffix_clipped {
+        return ellipsize(&raw_suffix, width);
+    }
+
+    let head_width = width - suffix_width;
+    let indent = "  ".repeat(depth as usize);
+    let edge = if depth == 0 { "" } else { "└ " };
+    let raw_hierarchy = format!("{indent}{edge}");
+    let (hierarchy, hierarchy_width, hierarchy_clipped) =
+        visible_prefix(&raw_hierarchy, head_width);
+    if hierarchy_clipped {
+        return format!("{}{suffix}", ellipsize(&raw_hierarchy, head_width));
+    }
+
+    let label = ellipsize(&node.label, head_width - hierarchy_width);
+    format!("{hierarchy}{label}{suffix}")
+}
+
 impl Widget for TreeView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        for (row, line) in self.tree.lines().iter().enumerate() {
+        for (row, (&i, &depth)) in self.tree.order.iter().zip(&self.tree.depth).enumerate() {
             let Ok(row) = u16::try_from(row) else { break };
             if row >= area.height {
                 break;
             }
+            let line = row_at_width(&self.tree.nodes[i], depth, area.width);
             let on_cursor = row as usize == self.tree.cursor;
             let style = match (on_cursor, self.focused) {
                 (true, true) => Style::default().add_modifier(Modifier::REVERSED),
@@ -335,7 +396,7 @@ impl Widget for TreeView<'_> {
                     buf[(area.x + x, area.y + row)].set_style(style);
                 }
             }
-            buf.set_stringn(area.x, area.y + row, line, area.width as usize, style);
+            buf.set_stringn(area.x, area.y + row, &line, area.width as usize, style);
         }
     }
 }
@@ -537,6 +598,74 @@ mod tests {
         let p = split(Rect::new(0, 0, 80, 1));
         assert_eq!(p.tree.height, 0);
         assert_eq!(p.actions, Rect::new(0, 0, 80, 1));
+    }
+
+    /// A live `NodeSummary` normally falls back to its UUID when it
+    /// has no shorter name. At the production sidebar width the old left-to-right clip spent every
+    /// cell on that identifier, hiding the state entirely (and even more of a child row).
+    #[test]
+    fn live_uuid_rows_keep_hierarchy_identity_and_state_at_the_real_tree_width() {
+        let mut root = node("018f7b18-7f6a-7c61-9d4f-8e6c1d2a3b4c", None);
+        root.state = "Running".into();
+        let mut child = node("f17d2c04-88a1-4e2c-a6b9-3d5f7a9c0e12", Some(&root.id));
+        child.state = "Waiting".into();
+        let tree = Tree::new(vec![root, child]);
+        let area = Rect::new(0, 0, TREE_COLUMN, 2);
+        let mut buf = Buffer::empty(area);
+        TreeView {
+            tree: &tree,
+            focused: true,
+        }
+        .render(area, &mut buf);
+        let row = |y| {
+            (0..TREE_COLUMN)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+
+        let root = row(0);
+        assert!(
+            root.starts_with("018f7b18"),
+            "compact root identity: {root:?}"
+        );
+        assert!(
+            root.contains('…'),
+            "a clipped identity must be visible: {root:?}"
+        );
+        assert!(
+            root.ends_with(" [Running]"),
+            "complete root state: {root:?}"
+        );
+
+        let child = row(1);
+        assert!(
+            child.starts_with("  └ f17d2c04"),
+            "child hierarchy and identity: {child:?}"
+        );
+        assert!(
+            child.contains('…'),
+            "a clipped identity must be visible: {child:?}"
+        );
+        assert!(
+            child.ends_with(" [Waiting]"),
+            "complete child state: {child:?}"
+        );
+    }
+
+    #[test]
+    fn row_fitting_is_total_for_narrow_suffixes_and_wide_utf8_labels() {
+        let mut n = node("東京🙂agent", None);
+        n.state = "ExtraordinarilyLong".into();
+        assert_eq!(row_at_width(&n, 1, 0), "");
+        assert_eq!(row_at_width(&n, 1, 1), "…");
+        assert_eq!(row_at_width(&n, 1, 5), " [Ex…");
+
+        n.state = "Idle".into();
+        assert_eq!(
+            row_at_width(&n, 1, 20),
+            "  └ 東京🙂ag… [Idle]",
+            "wide graphemes count as terminal cells and hierarchy remains intact"
+        );
     }
 
     /// **The greying, as styles.** The label text is identical in both cases by design, so this is
