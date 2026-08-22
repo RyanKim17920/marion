@@ -1093,6 +1093,13 @@ acceptance evidence, so every marker remains unchanged.
 
     **Pane cleanup-helper identity correction in this commit moves no milestone marker.** The shim now records distinct watchdog and timer PIDs before READY and requires separate scratch-visible process rows keyed by each exact PID and marker, so one watchdog row cannot satisfy both panic-cleanup oracles. Production code is unchanged, native relay production dispatch remains dark, and M3 remains `[partial]`.
 
+    **Pane attach shared-output status correction in this commit moves no milestone marker.** The
+    keyboard reader now waits on blocking input with a bounded `poll(2)` instead of adding
+    `O_NONBLOCK` to a terminal open file description that stdout may share. A pane-v1 regression
+    reaches an actual `node/pane-write` before proving a duplicated output alias retained its exact
+    file-status flags. Detach and EOF behavior remain bounded, native relay production dispatch
+    remains dark, and M3 remains `[partial]`.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

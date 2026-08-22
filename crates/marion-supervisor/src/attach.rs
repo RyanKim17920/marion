@@ -742,46 +742,85 @@ impl Session {
             .spawn(move || {
                 let mut keys = Keys::new();
                 let mut buf = [0u8; 4096];
-                let mut stdin = marion_tui::guard::NonBlocking::set(input_fd);
-                if !stdin.engaged() {
+                let poll_timeout = std::ffi::c_int::try_from(POLL.as_millis())
+                    .expect("the fixed keyboard poll interval fits c_int milliseconds");
+                if input_fd < 0 {
                     *failure.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some("making pane keyboard input nonblocking: the terminal refused".into());
+                        Some("waiting for pane keyboard input: invalid descriptor".into());
                     leaving.store(true, Ordering::SeqCst);
                     return;
                 }
-                while !leaving.load(Ordering::SeqCst) {
-                    let n = match stdin.read(&mut buf) {
-                        Ok(0) => {
-                            *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-                                if encoder.has_pending_utf8() {
-                                    "pane keyboard input closed in the middle of a UTF-8 scalar"
-                                        .into()
-                                } else {
-                                    "pane keyboard input closed while this attach held the write \
-                                     lease"
-                                        .into()
-                                },
-                            );
-                            leaving.store(true, Ordering::SeqCst);
+                'keyboard: while !leaving.load(Ordering::SeqCst) {
+                    let mut event = libc::pollfd {
+                        fd: input_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ready = loop {
+                        if leaving.load(Ordering::SeqCst) {
                             return;
                         }
-                        Ok(n) => n,
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            std::thread::sleep(POLL);
+                        // SAFETY: `event` is one initialized pollfd, and the keyboard thread only
+                        // borrows `input_fd`; its Session owner keeps the descriptor live until
+                        // this thread is joined.
+                        let ready = unsafe { libc::poll(&mut event, 1, poll_timeout) };
+                        if ready >= 0 {
+                            break ready;
+                        }
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() == std::io::ErrorKind::Interrupted {
                             continue;
                         }
-                        Err(error) => {
-                            *failure.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(format!("reading pane keyboard input: {error}"));
-                            leaving.store(true, Ordering::SeqCst);
-                            return;
-                        }
+                        *failure.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("waiting for pane keyboard input: {error}"));
+                        leaving.store(true, Ordering::SeqCst);
+                        return;
                     };
+                    if ready == 0 {
+                        continue;
+                    }
+                    if event.revents & libc::POLLNVAL != 0 {
+                        *failure.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some("waiting for pane keyboard input: invalid descriptor".into());
+                        leaving.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    if event.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                        continue;
+                    }
+
+                    // SAFETY: `buf` is writable for its full length, and Session keeps the
+                    // borrowed descriptor live through the keyboard-thread join.
+                    let n = unsafe {
+                        libc::read(input_fd, buf.as_mut_ptr().cast(), buf.len())
+                    };
+                    let n = if n >= 0 {
+                        n as usize
+                    } else {
+                        let error = std::io::Error::last_os_error();
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) {
+                            continue 'keyboard;
+                        }
+                        *failure.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("reading pane keyboard input: {error}"));
+                        leaving.store(true, Ordering::SeqCst);
+                        return;
+                    };
+                    if n == 0 {
+                        *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                            if encoder.has_pending_utf8() {
+                                "pane keyboard input closed in the middle of a UTF-8 scalar".into()
+                            } else {
+                                "pane keyboard input closed while this attach held the write lease"
+                                    .into()
+                            },
+                        );
+                        leaving.store(true, Ordering::SeqCst);
+                        return;
+                    }
                     for action in keys.feed(&buf[..n]) {
                         match action {
                             Action::Detach => {
@@ -1028,10 +1067,10 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.leaving.store(true, Ordering::SeqCst);
-        // The reader polls nonblocking stdin, so this join is bounded by `POLL`. It must finish
+        // The reader waits through bounded `poll`, so this join is bounded by `POLL`. It must finish
         // before the screen leaves raw mode or the detached thread could steal the first key from
-        // the tree/shell that resumes afterwards. Dropping its NonBlocking guard also restores the
-        // descriptor flags before terminal restoration.
+        // the tree/shell that resumes afterwards. The input descriptor's file-status flags are
+        // never changed because terminal output may share its open file description.
         if let Some(keyboard) = self.keyboard.take() {
             let _ = keyboard.join();
         }
@@ -1213,7 +1252,7 @@ mod tests {
         )
         .unwrap();
         let error = session.pump().unwrap_err();
-        assert!(error.contains("nonblocking"), "{error}");
+        assert!(error.contains("keyboard input"), "{error}");
         server_thread.join().unwrap();
     }
 
@@ -1821,6 +1860,100 @@ mod tests {
             .unwrap();
         keyboard_writer.flush().unwrap();
         server_thread.join().unwrap();
+        drop(session);
+    }
+
+    #[test]
+    fn keyboard_startup_does_not_mutate_aliased_terminal_output_file_status_flags() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (keyboard_input, mut keyboard_writer) = UnixStream::pair().unwrap();
+        let terminal_output_alias = keyboard_input.try_clone().unwrap();
+        // SAFETY: `terminal_output_alias` owns this live descriptor for the duration of the test.
+        let flags_before = unsafe { libc::fcntl(terminal_output_alias.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags_before, -1, "querying the output alias flags");
+
+        let (attached_tx, attached_rx) = std::sync::mpsc::channel();
+        let (pane_write_tx, pane_write_rx) = std::sync::mpsc::channel();
+        let server_thread = std::thread::spawn(move || {
+            let mut lines = BufReader::new(server.try_clone().unwrap());
+            let mut line = String::new();
+            lines.read_line(&mut line).unwrap();
+            let Frame::Request(request) = Frame::from_line(&line).unwrap() else {
+                panic!("expected pane-v1 attach request")
+            };
+            let Call::NodeAttach(params) = request.call else {
+                panic!("expected node/attach")
+            };
+            assert!(params.pane_stream.is_some());
+            server
+                .write_all(
+                    pane_attach_response(marion_proto::result::PaneAttach {
+                        cols: 80,
+                        rows: 24,
+                        writable: true,
+                        held_by: None,
+                        pane_ready: Some(marion_proto::result::PaneReadyDescriptorV1 {
+                            token: pane_token(),
+                            cut: 0,
+                        }),
+                    })
+                    .to_line()
+                    .as_bytes(),
+                )
+                .unwrap();
+            server.flush().unwrap();
+
+            for expected in ["pane Ready", "initial geometry"] {
+                line.clear();
+                lines.read_line(&mut line).unwrap();
+                let Frame::Input(input) = Frame::from_line(&line).unwrap() else {
+                    panic!("expected {expected}")
+                };
+                match expected {
+                    "pane Ready" => assert!(matches!(input.input, Input::NodePaneReady(_))),
+                    _ => assert!(matches!(input.input, Input::NodeResize { .. })),
+                }
+            }
+            attached_tx.send(()).unwrap();
+
+            line.clear();
+            lines.read_line(&mut line).unwrap();
+            let Frame::Input(input) = Frame::from_line(&line).unwrap() else {
+                panic!("expected pane-v1 keyboard input")
+            };
+            let Input::NodePaneWrite(write) = input.input else {
+                panic!("pane-v1 keyboard input did not use node/pane-write")
+            };
+            assert_eq!(write.bytes.as_bytes(), b"k");
+            pane_write_tx.send(()).unwrap();
+        });
+
+        let session = Session::open_for_test(
+            client,
+            AgentId("root".into()),
+            Sink::default(),
+            keyboard_input.as_raw_fd(),
+            (80, 24),
+        )
+        .unwrap();
+        attached_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        keyboard_writer.write_all(b"k").unwrap();
+        keyboard_writer.flush().unwrap();
+        pane_write_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        server_thread.join().unwrap();
+
+        // Synchronizing on the pane-write above proves the keyboard thread has completed its
+        // startup and read from the aliased open file description before this observation.
+        // SAFETY: `terminal_output_alias` still owns this live descriptor.
+        let flags_after = unsafe { libc::fcntl(terminal_output_alias.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(
+            flags_after, flags_before,
+            "keyboard startup changed status flags shared by terminal output"
+        );
         drop(session);
     }
 
