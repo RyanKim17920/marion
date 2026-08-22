@@ -65,6 +65,10 @@ marion-term = { path = "../marion-term" }
 ratatui = { version = "0.30", default-features = false }
 marion-proto = { path = "../marion-proto" }
 rustix = { version = "1", features = ["fs", "net", "process", "termios"] }
+# The shared spawn ingress rejects labels that occupy no terminal cells. This is already in the
+# workspace lock graph through ratatui; declaring it directly keeps the validator from relying on
+# a transitive implementation detail.
+unicode-width = "0.2"
 
 # A **dev**-dependency, not a dependency: only the end-to-end test starts a provider. Linking the
 # canned provider into the user-facing `marion` binary would put a fake-model server inside the

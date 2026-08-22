@@ -1686,9 +1686,11 @@ grouping.
   refused by name and deliberately is not representable in `contract::Isolation`.
   `allow_concurrent_writes` is likewise no longer accepted-and-dropped — §6.6's occupancy table
   exists (`spawn::CwdClaim`), a second write-capable child in one cwd is refused naming the holder,
-  and this parameter is what lifts that. `name` remains accepted-and-dropped, deliberately, for the
-  reason design §11 item 23 gives. **What is still open** is the *cross-process* half of the
-  occupancy guard, which is design §11 item 31's seam, not a new one.
+  and this parameter is what lifts that. `name` is likewise no longer accepted-and-dropped: it is
+  immutable display metadata persisted on the spawn intent and projected through replay, but never
+  copied into `TaskContract` or used in place of the full `AgentId` for addressing or authority.
+  **What is still open** is the *cross-process* half of the occupancy guard, which is design §11
+  item 31's seam, not a new one.
 
 ### What is not built — RE-CHECKED against the tree 2026-08-08; four of six lines had gone false
 

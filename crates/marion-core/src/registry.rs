@@ -57,9 +57,6 @@ pub struct ReplayedContract {
 pub struct ReplayedNode {
     pub agent_id: AgentId,
     pub intent: Option<SpawnIntent>,
-    /// The first intent's optional immutable display metadata, copied out so consumers never need
-    /// to reinterpret later records as a rename.
-    pub name: Option<String>,
     /// §6.1 step 7's confirmation arrived.
     pub spawn_confirmed: bool,
     pub harness_version: Option<String>,
@@ -121,7 +118,6 @@ impl ReplayedNode {
         Self {
             agent_id,
             intent: None,
-            name: None,
             spawn_confirmed: false,
             harness_version: None,
             model: None,
@@ -393,7 +389,6 @@ impl Replay {
                 // First writer wins: §7.5 makes `parent_id` immutable, and a duplicate intent for
                 // one agent id is a bug in the writer, not a re-parenting the tree should follow.
                 if node.intent.is_none() {
-                    node.name = i.name.clone();
                     node.intent = Some(i);
                 }
             }
@@ -753,8 +748,53 @@ mod tests {
         });
         let replay = replay(&bytes(&records.collect::<Vec<_>>()));
         assert_eq!(replay.nodes().len(), 2, "duplicate labels never merge ids");
-        assert_eq!(replay.get(&id("a")).unwrap().name.as_deref(), Some(label));
-        assert_eq!(replay.get(&id("b")).unwrap().name.as_deref(), Some(label));
+        assert_eq!(
+            replay
+                .get(&id("a"))
+                .and_then(|node| node.intent.as_ref())
+                .and_then(|intent| intent.name.as_deref()),
+            Some(label)
+        );
+        assert_eq!(
+            replay
+                .get(&id("b"))
+                .and_then(|node| node.intent.as_ref())
+                .and_then(|intent| intent.name.as_deref()),
+            Some(label)
+        );
+    }
+
+    /// A duplicate intent is corrupt writer evidence, not a rename. The first complete intent is
+    /// the only display-name source, just as it is the only parent/type/depth source.
+    #[test]
+    fn a_later_spawn_intent_cannot_rename_the_replayed_node() {
+        let records = ["first", "second"]
+            .into_iter()
+            .enumerate()
+            .map(|(seq, name)| {
+                record(
+                    seq as u64,
+                    RecordKind::SpawnIntent(SpawnIntent {
+                        agent_id: id("a"),
+                        parent_id: None,
+                        name: Some(name.into()),
+                        agent_type: "codex-impl".into(),
+                        harness: Harness::Codex,
+                        depth: 0,
+                        task_id: None,
+                    }),
+                )
+            });
+        let replay = replay(&bytes(&records.collect::<Vec<_>>()));
+        let node = replay
+            .get(&id("a"))
+            .expect("the first intent creates a node");
+        assert_eq!(
+            node.intent
+                .as_ref()
+                .and_then(|intent| intent.name.as_deref()),
+            Some("first")
+        );
     }
 
     #[test]

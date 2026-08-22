@@ -264,6 +264,21 @@ fn handle_tool_call(
             None => bridge::tool_result(id, "report recorded", false),
         },
         "spawn" => {
+            // JSON has not become the typed protocol request yet. Presence matters here: indexing
+            // plus `as_str()` would collapse a present number/object/null into absence and could
+            // start a real unnamed node. Refuse before paths, identity, socket, or process work.
+            let display_name = match args.get("name") {
+                None => None,
+                Some(serde_json::Value::String(name)) => Some(name.clone()),
+                Some(_) => {
+                    return bridge::tool_result(
+                        id,
+                        "marion: spawn refused: `name` must be a string when present; nothing was \
+                         started.",
+                        true,
+                    );
+                }
+            };
             // **First, and before the environment is even consulted**, because the answer does not
             // depend on it. Routed through `spawn_result` so a refusal reads like every other one
             // a `spawn` can return.
@@ -311,7 +326,7 @@ fn handle_tool_call(
             // and proves it; nothing else.
             let params = marion_proto::params::AgentSpawnParams {
                 agent_type: agent_type.clone(),
-                name: args["name"].as_str().map(str::to_string),
+                name: display_name,
                 prompt: args["prompt"].as_str().unwrap_or_default().to_string(),
                 native_launch: None,
                 caller,
@@ -728,6 +743,7 @@ fn caller_depth(depth: Option<String>) -> Result<u32, UnreadableDepth> {
 ///   while answering `isError: false`, which is the §12 accept-and-ignore shape
 ///   (`default_tools_approval_mode`, `trust: true`). Refused, by name, with the value that broke
 ///   it; see each [`spawn::SpawnError`] variant for its own reason.
+///
 /// **`background` left this table** when it was implemented, which is the shape §11 item 23 asked
 /// for: *"the natural close is to implement… backgrounding, at which point the three refusals and
 /// this item come out together."* It comes out one at a time, and the item records which.
@@ -1157,6 +1173,46 @@ mod tests {
         );
     }
 
+    /// MCP arguments are untyped JSON until this dispatch boundary. A present `name` that is not
+    /// a string must be refused here, before path resolution could dial a supervisor or mint an
+    /// intent; treating it as `None` would silently turn a malformed named spawn into an unnamed
+    /// real one.
+    #[test]
+    fn non_string_mcp_names_are_refused_before_surface_resolution() {
+        let bg = background::Background::new();
+        for (kind, value) in [
+            ("number", serde_json::json!(7)),
+            ("boolean", serde_json::json!(true)),
+            ("object", serde_json::json!({"label": "x"})),
+            ("array", serde_json::json!(["x"])),
+            ("null", serde_json::Value::Null),
+        ] {
+            let answer = handle_tool_call(
+                &Principal::Node,
+                &bg,
+                &serde_json::json!(kind),
+                "spawn",
+                &serde_json::json!({
+                    "agent_type": "codex-impl",
+                    "prompt": "must never run",
+                    "name": value,
+                }),
+            );
+            assert_eq!(answer["result"]["isError"], true, "{kind}");
+            let text = answer["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                text.contains("name") && text.contains("string"),
+                "{kind}: {text}"
+            );
+            assert!(
+                !text.contains("MARION_REPO") && !text.contains("supervisor"),
+                "{kind}: type refusal must precede every dial or spawn surface: {text}"
+            );
+        }
+    }
+
     /// **The whole refusing half of the table, matched on the typed variant rather than on prose.**
     ///
     /// One case per parameter that made marion perform a different verb quietly. `isolation` keeps
@@ -1245,8 +1301,8 @@ mod tests {
     /// * absent keys ask for nothing;
     /// * `background: false` and `isolation: "worktree"` name marion's own behaviour;
     /// * an **empty** `verification` requests no commands, so no evidence is missing;
-    /// * `name` and `allow_concurrent_writes` are the "merely absent" half of §11 item 23 —
-    ///   dropped, but contradicting no answer the caller receives, and deliberately still accepted.
+    /// * `name` is carried as immutable display metadata without entering `TaskContract` or
+    ///   becoming an address, while `allow_concurrent_writes: false` names the default guard.
     ///
     /// This is the assertion the refusal above cannot make: it only ever looks at the rejecting
     /// values, so an over-broad check would pass it and fail here.
@@ -1295,7 +1351,7 @@ mod tests {
                 serde_json::json!({"isolation": "shared-cwd", "allow_concurrent_writes": true}),
             ),
             (
-                "the dropped-but-harmless key",
+                "immutable display metadata",
                 serde_json::json!({"name": "impl-auth"}),
             ),
         ] {

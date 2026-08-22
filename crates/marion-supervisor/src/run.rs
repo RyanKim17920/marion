@@ -2662,8 +2662,9 @@ mod tests {
                 .tree()
                 .get(&identified[0])
                 .expect("the announced node replays")
-                .name
-                .as_deref(),
+                .intent
+                .as_ref()
+                .and_then(|intent| intent.name.as_deref()),
             Some("compiler pair"),
             "the child request's optional display metadata must be durable at the same first intent"
         );

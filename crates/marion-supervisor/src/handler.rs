@@ -83,24 +83,45 @@ use marion_proto::{
     NativeLaunchContext, NodeSummary, QuitDisposition, QuitOutcome, ReplayPoint, ResidentReason,
     RpcError, SpawnCaller, SupervisorDisposition,
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::native_binding::{NativeBindingError, refuse_untrusted_native_launch};
 use crate::registry::{LiveRegistry, Registry};
 
 const DISPLAY_NAME_MAX_SCALARS: usize = 64;
 
-fn is_directional_or_invisible_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00ad}'
-            | '\u{034f}'
-            | '\u{061c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{feff}'
-    )
+// Generated from Unicode 16.0.0 `DerivedCoreProperties.txt`, property
+// `Default_Ignorable_Code_Point`, by `ucd-generate 0.3.1` (the same generated source already
+// pinned by `regex-syntax 0.8.11` in this workspace's lockfile). Regenerate from the official UCD
+// with:
+//
+// `ucd-generate property-bool ucd-16.0.0 --chars --include Default_Ignorable_Code_Point`
+//
+// This is deliberately the complete versioned property, not a hand-picked bidi/control list.
+const DEFAULT_IGNORABLE_CODE_POINTS: &[(char, char)] = &[
+    ('\u{ad}', '\u{ad}'),
+    ('\u{34f}', '\u{34f}'),
+    ('\u{61c}', '\u{61c}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{17b4}', '\u{17b5}'),
+    ('\u{180b}', '\u{180f}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{ffa0}', '\u{ffa0}'),
+    ('\u{fff0}', '\u{fff8}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e0fff}'),
+];
+
+fn is_default_ignorable(c: char) -> bool {
+    DEFAULT_IGNORABLE_CODE_POINTS
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&c))
 }
 
 /// Validate the one optional human label at the socket ingress shared by roots and children.
@@ -114,8 +135,8 @@ fn validate_display_name(name: Option<&str>) -> Result<(), RpcError> {
             format!(
                 "a display name {why}. Names are optional immutable labels, at most \
                  {DISPLAY_NAME_MAX_SCALARS} Unicode scalar values, with no surrounding whitespace, \
-                 control characters, or bidi/invisible controls; use the full agent id for every \
-                 command"
+                 controls, non-ASCII separators, default-ignorable code points, or blank cells; \
+                 use the full agent id for every command"
             ),
             "§2",
         )
@@ -129,13 +150,26 @@ fn validate_display_name(name: Option<&str>) -> Result<(), RpcError> {
     if name.chars().count() > DISPLAY_NAME_MAX_SCALARS {
         return Err(refused("is longer than the supported limit"));
     }
-    if name
-        .chars()
-        .any(|c| c.is_control() || is_directional_or_invisible_control(c))
-    {
+    if name.chars().any(char::is_control) {
+        return Err(refused("must not contain control characters"));
+    }
+    if name.chars().any(|c| c != ' ' && c.is_whitespace()) {
         return Err(refused(
-            "must not contain control or invisible directional characters",
+            "must use only ordinary ASCII spaces between visible characters",
         ));
+    }
+    if name.chars().any(is_default_ignorable) {
+        return Err(refused(
+            "must not contain Unicode default-ignorable code points",
+        ));
+    }
+    // U+2800 has a positive terminal width but paints no dots. Unlike the Hangul half/full-width
+    // fillers, it is not Default_Ignorable_Code_Point, so the visible-cell policy names it here.
+    if name.contains('\u{2800}') {
+        return Err(refused("must not contain a blank Braille cell"));
+    }
+    if UnicodeWidthStr::width(name) == 0 {
+        return Err(refused("must occupy at least one terminal cell"));
     }
     Ok(())
 }
@@ -281,7 +315,7 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
     Ok(NodeSummary {
         agent_id: node.agent_id.clone(),
         parent_id: intent.parent_id.clone(),
-        name: node.name.clone(),
+        name: intent.name.clone(),
         agent_type: intent.agent_type.clone(),
         harness: intent.harness,
         // §3.3's middle key component, straight off `Spawned`. `None` until the process exists,
@@ -4038,11 +4072,14 @@ mod tests {
     #[test]
     fn display_name_ingress_accepts_safe_utf8_and_rejects_ambiguous_controls() {
         let sixty_four = "é".repeat(64);
+        let sixty_four_combining_scalars = "e\u{301}".repeat(32);
         for accepted in [
             "A",
             "Alpha Beta",
             "東京🙂",
+            "Cafe\u{301}",
             sixty_four.as_str(),
+            sixty_four_combining_scalars.as_str(),
             "duplicate",
             "duplicate",
         ] {
@@ -4070,6 +4107,12 @@ mod tests {
             "isolate\u{2066}txt",
             "invisible\u{2063}separator",
             "bom\u{feff}mark",
+            "emoji selector\u{fe0f}",
+            "tag\u{e007f}end",
+            "line\u{2028}separator",
+            "braille\u{2800}blank",
+            "no\u{00a0}break",
+            "\u{301}\u{302}",
             sixty_five.as_str(),
         ] {
             let error = validate_display_name(Some(rejected)).expect_err(rejected);
@@ -4079,6 +4122,19 @@ mod tests {
                 Some("name"),
                 "{rejected:?}"
             );
+        }
+
+        for &(first, last) in DEFAULT_IGNORABLE_CODE_POINTS {
+            for default_ignorable in [first, last] {
+                let rejected = format!("visible{default_ignorable}suffix");
+                let error = validate_display_name(Some(&rejected)).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    Some(FailureKind::Refused),
+                    "generated Unicode 16 DICP endpoint U+{:04X}",
+                    u32::from(default_ignorable)
+                );
+            }
         }
     }
 

@@ -2749,8 +2749,9 @@ mod tests {
                 .tree()
                 .get(&node.agent_id)
                 .expect("the prepared root is in its journal")
-                .name
-                .as_deref(),
+                .intent
+                .as_ref()
+                .and_then(|intent| intent.name.as_deref()),
             Some("release shepherd")
         );
     }
