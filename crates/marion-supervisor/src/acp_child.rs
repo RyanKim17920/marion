@@ -45,6 +45,7 @@
 //! The workspace has no async runtime and `agent-client-protocol` 2.0.0 is not a dependency. One
 //! detached reader thread per pipe and a poll loop, exactly as `doctor` and `run_bounded` do it.
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -582,12 +583,21 @@ impl Driver {
         }
     }
 
-    /// Answer one client-bound request. Permissions are authorized only when both resource
-    /// identities match: the active session and an exact model-facing tool title in this launch's
-    /// allowlist. Even then marion selects only `allow_once`; it never writes persistent policy on
-    /// an operator's behalf. Anything else is answered, not dropped, so the turn cannot deadlock.
+    /// Answer one client-bound request. Permissions are authorized only when the JSON-RPC request
+    /// is well formed and both resource identities match: the active session and an exact
+    /// model-facing tool title in this launch's allowlist. Even then marion selects only one
+    /// unambiguous `allow_once`; it never writes persistent policy on an operator's behalf.
+    /// Anything else is answered, not dropped, so the turn cannot deadlock.
+    ///
+    /// S22's Codex shim omitted the title from its permission request. ACP only says a preceding
+    /// `tool_call` update SHOULD exist, so this driver deliberately does not borrow authority from
+    /// one: a title-less request stays denied until a real shipped slice justifies safe correlation.
     fn answer(&mut self, request: &Value) {
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let id = request
+            .get("id")
+            .filter(|id| valid_request_id(id))
+            .cloned()
+            .unwrap_or(Value::Null);
         let method = request
             .get("method")
             .and_then(Value::as_str)
@@ -597,6 +607,7 @@ impl Driver {
             "session/request_permission" => {
                 let answer = permission_answer(
                     &params,
+                    valid_permission_envelope(request),
                     self.permission_session.as_deref(),
                     &self.allowed_tools,
                 );
@@ -709,11 +720,22 @@ impl Drop for Driver {
 /// `allow_once`: prefix matching would turn a one-turn decision into persistent project policy.
 fn option(params: &Value, kind: &str) -> Option<String> {
     let options = params.get("options")?.as_array()?;
-    options
+    let mut candidates = options
         .iter()
-        .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
-        .and_then(|o| o.get("optionId")?.as_str().filter(|id| !id.is_empty()))
-        .map(str::to_string)
+        .filter(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
+        .filter_map(|option| option.get("optionId").and_then(nonblank_str));
+    let picked = candidates.next()?;
+    if candidates.next().is_some()
+        || options
+            .iter()
+            .filter_map(|option| option.get("optionId").and_then(nonblank_str))
+            .filter(|id| *id == picked)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some(picked.to_string())
 }
 
 fn allow_option(params: &Value) -> Option<String> {
@@ -726,22 +748,59 @@ struct PermissionAnswer {
     denied_tool: Option<String>,
 }
 
+fn nonblank_str(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| !value.trim().is_empty())
+}
+
+fn valid_request_id(id: &Value) -> bool {
+    match id {
+        Value::String(id) => !id.trim().is_empty(),
+        Value::Number(id) => id.is_i64() || id.is_u64(),
+        _ => false,
+    }
+}
+
+fn valid_permission_envelope(request: &Value) -> bool {
+    request.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && request.get("id").is_some_and(valid_request_id)
+        && request.get("method").and_then(Value::as_str) == Some("session/request_permission")
+}
+
+fn duplicate_option_id(params: &Value) -> bool {
+    let Some(options) = params.get("options").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut seen = HashSet::new();
+    options
+        .iter()
+        .filter_map(|option| option.get("optionId").and_then(nonblank_str))
+        .any(|id| !seen.insert(id))
+}
+
 fn permission_answer(
     params: &Value,
+    valid_envelope: bool,
     active_session: Option<&str>,
     allowed_tools: &[String],
 ) -> PermissionAnswer {
-    let requested_session = params.get("sessionId").and_then(Value::as_str);
-    let tool = params
-        .get("toolCall")
+    let requested_session = params.get("sessionId").and_then(nonblank_str);
+    let tool_call = params.get("toolCall").and_then(Value::as_object);
+    let tool_call_id = tool_call
+        .and_then(|call| call.get("toolCallId"))
+        .and_then(nonblank_str);
+    let tool = tool_call
         .and_then(|call| call.get("title"))
-        .and_then(Value::as_str)
-        .filter(|title| !title.is_empty());
-    let authorized = active_session.is_some()
+        .and_then(nonblank_str);
+    let authorized = valid_envelope
+        && active_session.is_some_and(|session| !session.trim().is_empty())
         && requested_session == active_session
+        && tool_call_id.is_some()
         && tool.is_some_and(|title| allowed_tools.iter().any(|allowed| allowed == title));
 
-    if authorized && let Some(option_id) = allow_option(params) {
+    if authorized
+        && !duplicate_option_id(params)
+        && let Some(option_id) = allow_option(params)
+    {
         return PermissionAnswer {
             outcome: json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
             denied_tool: None,
@@ -1113,6 +1172,15 @@ sleep 15"#,
         );
         assert_eq!(allow_option(&json!({"options": []})), None);
         assert_eq!(allow_option(&Value::Null), None);
+        assert_eq!(
+            allow_option(&json!({"options": [
+                {"optionId": "", "kind": "allow_once"},
+                {"optionId": "valid", "kind": "allow_once"},
+            ]}))
+            .as_deref(),
+            Some("valid"),
+            "a malformed first match must not hide a later valid one-shot option"
+        );
     }
 
     #[test]
@@ -1131,6 +1199,14 @@ sleep 15"#,
             if let Some(title) = title {
                 params["toolCall"] = json!({"toolCallId": "call-1", "title": title});
             }
+            params
+        };
+        let missing_tool_call_id = {
+            let mut params = request(Some("ses-live"), Some("marion_report"), options.clone());
+            params["toolCall"]
+                .as_object_mut()
+                .unwrap()
+                .remove("toolCallId");
             params
         };
         let selected = |id: &str| json!({"outcome": {"outcome": "selected", "optionId": id}});
@@ -1184,16 +1260,53 @@ sleep 15"#,
                 None,
             ),
             (
+                "missing tool call id",
+                missing_tool_call_id,
+                Some("ses-live"),
+                selected("deny"),
+                Some("marion_report"),
+            ),
+            (
                 "missing options",
                 request(Some("ses-live"), Some("marion_report"), Value::Null),
                 Some("ses-live"),
                 cancelled(),
                 Some("marion_report"),
             ),
+            (
+                "malformed reject before a valid reject",
+                request(
+                    Some("ses-other"),
+                    Some("marion_report"),
+                    json!([
+                        {"optionId": "", "kind": "reject_once"},
+                        {"optionId": "valid-deny", "kind": "reject_once"},
+                        {"optionId": "once", "kind": "allow_once"},
+                    ]),
+                ),
+                Some("ses-live"),
+                selected("valid-deny"),
+                Some("marion_report"),
+            ),
+            (
+                "ambiguous duplicate option id",
+                request(
+                    Some("ses-live"),
+                    Some("marion_report"),
+                    json!([
+                        {"optionId": "same", "kind": "allow_once"},
+                        {"optionId": "same", "kind": "allow_always"},
+                        {"optionId": "deny", "kind": "reject_once"},
+                    ]),
+                ),
+                Some("ses-live"),
+                selected("deny"),
+                Some("marion_report"),
+            ),
         ];
 
         for (name, params, active, outcome, denied) in cases {
-            let answer = permission_answer(&params, active, &allowed);
+            let answer = permission_answer(&params, true, active, &allowed);
             assert_eq!(answer.outcome, outcome, "{name}");
             assert_eq!(answer.denied_tool.as_deref(), denied, "{name}");
             assert_ne!(
@@ -1207,6 +1320,8 @@ sleep 15"#,
     fn a_rejected_permission_title_survives_the_process_driver() {
         let dir = scratch("acp-permission-denied");
         let answer = dir.join("permission-answer.json");
+        let invalid_version = dir.join("invalid-version-answer.json");
+        let blank_id = dir.join("blank-id-answer.json");
         let script = format!(
             r#"read init
 printf '%s\n' '{HELLO}'
@@ -1216,9 +1331,17 @@ read prompt
 printf '%s\n' '{{"jsonrpc":"2.0","id":92,"method":"session/request_permission","params":{{"sessionId":"ses_fake","toolCall":{{"toolCallId":"c2","title":"bash"}},"options":[{{"optionId":"deny","kind":"reject_once"}},{{"optionId":"once","kind":"allow_once"}},{{"optionId":"persistent","kind":"allow_always"}}]}}}}'
 read permission
 printf '%s\n' "$permission" > '{answer}'
+printf '%s\n' '{{"jsonrpc":"1.0","id":93,"method":"session/request_permission","params":{{"sessionId":"ses_fake","toolCall":{{"toolCallId":"c3","title":"marion_report"}},"options":[{{"optionId":"deny","kind":"reject_once"}},{{"optionId":"once","kind":"allow_once"}}]}}}}'
+read permission
+printf '%s\n' "$permission" > '{invalid_version}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":"","method":"session/request_permission","params":{{"sessionId":"ses_fake","toolCall":{{"toolCallId":"c4","title":"marion_report"}},"options":[{{"optionId":"deny","kind":"reject_once"}},{{"optionId":"once","kind":"allow_once"}}]}}}}'
+read permission
+printf '%s\n' "$permission" > '{blank_id}'
 printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
 sleep 15"#,
             answer = answer.display(),
+            invalid_version = invalid_version.display(),
+            blank_id = blank_id.display(),
         );
         let inv = agent(&dir, &script);
         let allowed = vec!["marion_report".to_string()];
@@ -1232,6 +1355,17 @@ sleep 15"#,
             serde_json::from_str(&std::fs::read_to_string(answer).unwrap()).unwrap();
         assert_eq!(answered["id"], 92, "the reply belongs to the exact request");
         assert_eq!(answered["result"]["outcome"]["optionId"], "deny");
-        assert_eq!(run.denied_permissions, vec!["bash"]);
+        let invalid: Value =
+            serde_json::from_str(&std::fs::read_to_string(invalid_version).unwrap()).unwrap();
+        assert_eq!(invalid["id"], 93);
+        assert_eq!(invalid["result"]["outcome"]["optionId"], "deny");
+        let blank: Value =
+            serde_json::from_str(&std::fs::read_to_string(blank_id).unwrap()).unwrap();
+        assert_eq!(blank["id"], Value::Null);
+        assert_eq!(blank["result"]["outcome"]["optionId"], "deny");
+        assert_eq!(
+            run.denied_permissions,
+            vec!["bash", "marion_report", "marion_report"]
+        );
     }
 }

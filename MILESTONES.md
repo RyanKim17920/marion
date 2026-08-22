@@ -1481,7 +1481,10 @@ says a clause failed.
   `allow_once`; it never selects `allow_always`, and every other well-formed title is denied and
   journaled through the existing `PermissionDenied` record. The same shipped Codex-to-real-
   OpenCode child acceptance remains green with empty client capabilities, so no filesystem
-  exception was added. Interactive permission/elicitation UI and a second ACP child remain open.
+  exception was added. S22's Codex shim omitted the permission request's title; ACP does not require
+  a preceding `tool_call`, so title-less requests deliberately remain denied until a real shipped
+  slice supplies a portable correlation rule. Interactive permission/elicitation UI and a second
+  ACP child remain open.
 
   **Read the marker precisely: one of §9's three clauses is met, and the marker does not move.**
   `[partial]` still names machinery rather than criteria. What changed on 2026-08-08 is *why* the
