@@ -67,8 +67,9 @@ pub fn surfaces() -> ExecutionSurfaces {
 
 /// The `initialize` request marion sends, as a JSON-RPC frame ready for a newline-delimited pipe.
 ///
-/// The `clientCapabilities` block is what S20's probe sent and both agents accepted. It is stated
-/// here rather than in the probe so the shipped client and the measurement cannot drift.
+/// `clientCapabilities` is deliberately empty. A client advertisement is authority the agent may
+/// exercise later, not a compatibility wishlist: marion implements neither ACP terminal requests
+/// nor a confined, symlink-safe filesystem service, so it claims neither.
 pub fn initialize_request(id: u64) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -76,10 +77,7 @@ pub fn initialize_request(id: u64) -> Value {
         "method": "initialize",
         "params": {
             "protocolVersion": PROTOCOL_VERSION,
-            "clientCapabilities": {
-                "fs": {"readTextFile": true, "writeTextFile": true},
-                "terminal": true,
-            },
+            "clientCapabilities": {},
         },
     })
 }
@@ -254,8 +252,8 @@ pub const MCP_SERVER_NAME: &str = "marion";
 ///
 /// ACP has no field anywhere that narrows an agent's own tools — not in `initialize`, not in
 /// `session/new`. S21's session had `write`, `edit` and `bash` in scope with marion asking for
-/// nothing, and marion's own `clientCapabilities.fs.writeTextFile` hands the agent a further one.
-/// What [`crate::AcpAdapter::marion_tool_name`] answers when it has no measured spelling to give.
+/// nothing. What [`crate::AcpAdapter::marion_tool_name`] answers when it has no measured spelling
+/// to give.
 ///
 /// **Not a tool name in any of the three measured spellings, and deliberately not one in any
 /// plausible fourth**: it carries a colon, which no MCP tool name may. So it matches nothing in any
@@ -1455,18 +1453,18 @@ mod tests {
         );
     }
 
-    /// The request marion sends is the request S20 measured both agents answering.
+    /// The request marion sends claims only the client powers marion actually implements.
     #[test]
-    fn the_initialize_request_is_the_one_both_agents_answered() {
+    fn the_initialize_request_advertises_no_filesystem_or_terminal_authority() {
         let r = initialize_request(0);
         assert_eq!(r["method"], "initialize");
         assert_eq!(r["jsonrpc"], "2.0");
         assert_eq!(r["id"], 0);
         assert_eq!(r["params"]["protocolVersion"], PROTOCOL_VERSION);
-        assert_eq!(r["params"]["clientCapabilities"]["terminal"], true);
         assert_eq!(
-            r["params"]["clientCapabilities"]["fs"]["readTextFile"],
-            true
+            r["params"]["clientCapabilities"],
+            json!({}),
+            "an empty report-only ACP client must not claim filesystem or terminal request handlers"
         );
         // One line, no embedded newline: the transport is newline-delimited.
         assert!(!serde_json::to_string(&r).unwrap().contains('\n'));

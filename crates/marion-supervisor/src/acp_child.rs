@@ -21,12 +21,11 @@
 //!   rather than assumed, and a declaration that is not a `session/new` request is refused before
 //!   anything is spawned.
 //! * **doctor answers nothing the agent asks; a node run must.** doctor's micro-prompt is chosen so
-//!   the turn never needs a permission or a file, and `AcpChild` consequently has no inbound
-//!   request path at all. A real prompt does need them — S21's own probe grew
-//!   `answer_agent_requests` for exactly this — and an unanswered client-bound request hangs the
-//!   turn until the wall clock kills it. Worse, the shipped [`acp::initialize_request`] advertises
-//!   `fs.readTextFile`, `fs.writeTextFile` and `terminal`, so marion has already told the agent it
-//!   will answer three kinds of request before this driver sees the first one.
+//!   the turn never needs a permission, and `AcpChild` consequently has no inbound request path at
+//!   all. A real prompt can ask for one — S21's own probe grew `answer_agent_requests` for exactly
+//!   this — and an unanswered client-bound request hangs the turn until the wall clock kills it.
+//!   This driver answers that one surface against the exact session and launch allowlist. It
+//!   advertises no filesystem or terminal authority and implements neither.
 //! * **doctor reports prose; this returns a transcript.** The three fields every other child path
 //!   returns, with `stdout` being the agent's own frames verbatim so `acp::parse_stream` and
 //!   `acp::marion_calls` read what the agent wrote and not a re-serialisation of it.
@@ -131,6 +130,9 @@ pub struct AcpRun {
     /// A pipe was still open when the drain bound expired, so the capture is a prefix (§6.7:
     /// recorded, never silent).
     pub capture_truncated: bool,
+    /// The exact tool title from each permission request marion rejected. `run_spawn` records
+    /// these through the same journal boundary used by duplex children.
+    pub denied_permissions: Vec<String>,
 }
 
 /// One ACP turn, as plain data.
@@ -146,6 +148,9 @@ pub struct AcpChildSpec<'a> {
     /// `mcpServers`, which is the shape S21 sent on every probe, and never an absent key.
     pub session_declaration: Option<Value>,
     pub prompt: &'a str,
+    /// The exact model-facing tool titles this launch permits without operator intervention.
+    /// Sourced from the same [`marion_harness::LaunchSpec`] that compiled the ACP invocation.
+    pub allowed_tools: &'a [String],
     /// The wall clock for the turn.
     ///
     /// It bounds the whole conversation, not each step: `initialize` and `session/new` take their
@@ -169,6 +174,7 @@ impl std::fmt::Debug for AcpChildSpec<'_> {
             .field("inv", &self.inv)
             .field("session_declaration", &self.session_declaration)
             .field("prompt", &self.prompt)
+            .field("allowed_tools", &self.allowed_tools)
             .field("bound", &self.bound)
             .field("on_started", &"<on_started>")
             .finish()
@@ -270,7 +276,7 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
         .checked_add(spec.bound)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
 
-    let mut agent = Driver::spawn(spec.inv)?;
+    let mut agent = Driver::spawn(spec.inv, spec.allowed_tools)?;
     (spec.on_started)(agent.pid);
 
     agent.send(&acp::initialize_request(INITIALIZE_ID), "initialize")?;
@@ -310,6 +316,7 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
             return Err(AcpChildError::SessionRefused(e));
         }
     };
+    agent.activate_session(&session);
 
     agent.send(
         &acp::prompt_request(PROMPT_ID, &session, spec.prompt),
@@ -326,11 +333,13 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
     }
 
     let (end, _) = agent.finish(!answered);
+    let denied_permissions = std::mem::take(&mut agent.denied_permissions);
     Ok(AcpRun {
         stdout: end.stdout,
         stderr: end.stderr,
         exit: end.exit,
         capture_truncated: end.capture_truncated,
+        denied_permissions,
     })
 }
 
@@ -417,10 +426,15 @@ struct Driver {
     /// belong to — so "the next line" is not the answer to anything, and an answer that arrives
     /// while marion is waiting on an earlier id must still be there when marion asks for it.
     responses: Vec<(u64, String)>,
+    /// `None` until `session/new` has returned. A permission request before that point is answered
+    /// fail-closed because there is no active resource identity to authorize against.
+    permission_session: Option<String>,
+    allowed_tools: Vec<String>,
+    denied_permissions: Vec<String>,
 }
 
 impl Driver {
-    fn spawn(inv: &Invocation) -> Result<Self, AcpChildError> {
+    fn spawn(inv: &Invocation, allowed_tools: &[String]) -> Result<Self, AcpChildError> {
         let mut cmd = Command::new(&inv.program);
         cmd.args(&inv.args)
             .current_dir(&inv.cwd)
@@ -470,7 +484,14 @@ impl Driver {
             stderr: Some(stderr),
             cursor: 0,
             responses: Vec::new(),
+            permission_session: None,
+            allowed_tools: allowed_tools.to_vec(),
+            denied_permissions: Vec::new(),
         })
+    }
+
+    fn activate_session(&mut self, session: &str) {
+        self.permission_session = Some(session.to_string());
     }
 
     /// One frame, newline-terminated. The transport is newline-delimited, so a frame that contained
@@ -561,22 +582,10 @@ impl Driver {
         }
     }
 
-    /// Answer one client-bound request.
-    ///
-    /// **Permissively, and the three kinds are not a policy marion invented here.** The shipped
-    /// [`acp::initialize_request`] tells every agent that marion's client does `fs.readTextFile`,
-    /// `fs.writeTextFile` and `terminal` before this driver sees a frame, so a refusal at this
-    /// point would be a capability advertised and then withheld. And a denial would constrain
-    /// nothing that is not already unconstrained: `AcpAdapter::compiled_permissions` records
-    /// [`acp::NO_TOOL_AVAILABILITY_SURFACE`] because ACP has no field anywhere that narrows an
-    /// agent's own tools, and S21's session had `write`, `edit` and `bash` in scope with marion
-    /// asking for nothing. Denying the prompt while the agent holds `bash` would buy a slower turn
-    /// and no safety.
-    ///
-    /// Anything else gets a JSON-RPC `-32601` naming the method — **answered, not dropped**, for
-    /// `duplex`'s reason about unimplemented `control_request`s. `terminal/*` is the live case:
-    /// marion advertises `terminal: true` and implements none of it, so a terminal-using agent
-    /// learns that in one frame instead of hanging until the wall clock.
+    /// Answer one client-bound request. Permissions are authorized only when both resource
+    /// identities match: the active session and an exact model-facing tool title in this launch's
+    /// allowlist. Even then marion selects only `allow_once`; it never writes persistent policy on
+    /// an operator's behalf. Anything else is answered, not dropped, so the turn cannot deadlock.
     fn answer(&mut self, request: &Value) {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request
@@ -585,46 +594,22 @@ impl Driver {
             .unwrap_or_default();
         let params = request.get("params").unwrap_or(&Value::Null).clone();
         let reply = match method {
-            "session/request_permission" => match allow_option(&params) {
-                Some(pick) => ok(
-                    &id,
-                    json!({"outcome": {"outcome": "selected", "optionId": pick}}),
-                ),
-                // Selecting an option that was not offered would be a fabricated answer; ACP's own
-                // shape for "no option was taken" is an outcome, not an error, and it is the one
-                // that lets the agent proceed.
-                None => ok(&id, json!({"outcome": {"outcome": "cancelled"}})),
-            },
-            "fs/read_text_file" => match params.get("path").and_then(Value::as_str) {
-                Some(p) => match std::fs::read_to_string(p) {
-                    Ok(text) => ok(&id, json!({"content": text})),
-                    Err(e) => err(&id, -32000, format!("{p}: {e}")),
-                },
-                None => err(&id, -32602, "fs/read_text_file names no `path`".into()),
-            },
-            // Performed, not acknowledged. S21's probe answered `{}` without writing, which is fine
-            // for a probe and a lie to a node: an agent told its write succeeded goes on to read
-            // the file back, or to report work it did not do.
-            "fs/write_text_file" => match (
-                params.get("path").and_then(Value::as_str),
-                params.get("content").and_then(Value::as_str),
-            ) {
-                (Some(p), Some(c)) => match std::fs::write(p, c) {
-                    Ok(()) => ok(&id, json!({})),
-                    Err(e) => err(&id, -32000, format!("{p}: {e}")),
-                },
-                _ => err(
-                    &id,
-                    -32602,
-                    "fs/write_text_file needs both `path` and `content`".into(),
-                ),
-            },
+            "session/request_permission" => {
+                let answer = permission_answer(
+                    &params,
+                    self.permission_session.as_deref(),
+                    &self.allowed_tools,
+                );
+                if let Some(tool) = answer.denied_tool {
+                    self.denied_permissions.push(tool);
+                }
+                ok(&id, answer.outcome)
+            }
             other => err(
                 &id,
                 -32601,
                 format!(
-                    "marion's ACP client implements `session/request_permission`, \
-                     `fs/read_text_file` and `fs/write_text_file`, and not `{other}`"
+                    "marion's ACP client implements `session/request_permission` and not `{other}`"
                 ),
             ),
         };
@@ -720,22 +705,59 @@ impl Drop for Driver {
     }
 }
 
-/// The option an agent's permission request should be answered with: the first one it labels as an
-/// allow, else the first one it offered at all. Keyed on `kind` rather than on `optionId`, because
-/// `kind` is ACP's own enumerated field (`allow_once`, `allow_always`, `reject_once`, …) and the id
-/// is the agent's private string.
-fn allow_option(params: &Value) -> Option<String> {
+/// The first well-formed option of exactly `kind`. `allow_always` is intentionally not related to
+/// `allow_once`: prefix matching would turn a one-turn decision into persistent project policy.
+fn option(params: &Value, kind: &str) -> Option<String> {
     let options = params.get("options")?.as_array()?;
     options
         .iter()
-        .find(|o| {
-            o.get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|k| k.starts_with("allow"))
-        })
-        .or_else(|| options.first())
-        .and_then(|o| o.get("optionId")?.as_str())
+        .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
+        .and_then(|o| o.get("optionId")?.as_str().filter(|id| !id.is_empty()))
         .map(str::to_string)
+}
+
+fn allow_option(params: &Value) -> Option<String> {
+    option(params, "allow_once")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PermissionAnswer {
+    outcome: Value,
+    denied_tool: Option<String>,
+}
+
+fn permission_answer(
+    params: &Value,
+    active_session: Option<&str>,
+    allowed_tools: &[String],
+) -> PermissionAnswer {
+    let requested_session = params.get("sessionId").and_then(Value::as_str);
+    let tool = params
+        .get("toolCall")
+        .and_then(|call| call.get("title"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty());
+    let authorized = active_session.is_some()
+        && requested_session == active_session
+        && tool.is_some_and(|title| allowed_tools.iter().any(|allowed| allowed == title));
+
+    if authorized && let Some(option_id) = allow_option(params) {
+        return PermissionAnswer {
+            outcome: json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
+            denied_tool: None,
+        };
+    }
+
+    let outcome = match option(params, "reject_once") {
+        Some(option_id) => {
+            json!({"outcome": {"outcome": "selected", "optionId": option_id}})
+        }
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    };
+    PermissionAnswer {
+        outcome,
+        denied_tool: tool.map(str::to_string),
+    }
 }
 
 fn ok(id: &Value, result: Value) -> Value {
@@ -799,6 +821,7 @@ mod tests {
             inv,
             session_declaration: None,
             prompt: "call marion's report tool",
+            allowed_tools: &[],
             bound,
             on_started,
         }
@@ -822,7 +845,7 @@ read new
 printf '%s\n' '{OPENED}'
 read prompt
 printf '%s\n' "$prompt" > '{prompt}'
-printf '%s\n' '{{"jsonrpc":"2.0","id":91,"method":"session/request_permission","params":{{"sessionId":"ses_fake","options":[{{"optionId":"no","kind":"reject_once"}},{{"optionId":"yes-always","kind":"allow_always"}}]}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":91,"method":"session/request_permission","params":{{"sessionId":"ses_fake","toolCall":{{"toolCallId":"c1","title":"marion_report"}},"options":[{{"optionId":"no","kind":"reject_once"}},{{"optionId":"yes-once","kind":"allow_once"}},{{"optionId":"yes-always","kind":"allow_always"}}]}}}}'
 read answer
 printf '%s\n' "$answer" > '{perm}'
 printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ses_fake","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","title":"marion_report","status":"pending","rawInput":{{}}}}}}}}'
@@ -834,8 +857,12 @@ sleep 15"#,
             perm = perm.display(),
         );
         let inv = agent(&dir, &script);
-        let run = run_acp_child(spec(&inv, Duration::from_secs(20), &|_| {}))
-            .expect("the fake agent completes a turn");
+        let allowed = vec!["marion_report".to_string()];
+        let run = run_acp_child(AcpChildSpec {
+            allowed_tools: &allowed,
+            ..spec(&inv, Duration::from_secs(20), &|_| {})
+        })
+        .expect("the fake agent completes a turn");
 
         // The prompt marion sent is ACP's own shape, and reached the agent.
         let sent: Value =
@@ -852,7 +879,11 @@ sleep 15"#,
         let answered: Value = serde_json::from_str(&std::fs::read_to_string(&perm).unwrap())
             .expect("marion answered the permission request");
         assert_eq!(answered["id"], 91);
-        assert_eq!(answered["result"]["outcome"]["optionId"], "yes-always");
+        assert_eq!(answered["result"]["outcome"]["optionId"], "yes-once");
+        assert!(
+            run.denied_permissions.is_empty(),
+            "an exact session/tool one-shot grant is not a denial"
+        );
 
         // **The transcript is the agent's own frames and only those.** marion's requests are not in
         // it, which is the shape `tests/fixtures/s21/opencode-acp-session.jsonl` has.
@@ -1042,6 +1073,7 @@ sleep 15"#,
                 inv: &inv,
                 session_declaration: Some(d),
                 prompt: "hi",
+                allowed_tools: &[],
                 bound: Duration::from_secs(5),
                 on_started: &|_| panic!("nothing may be spawned"),
             })
@@ -1062,22 +1094,144 @@ sleep 15"#,
         assert!(matches!(refuse(real), AcpChildError::Spawn { .. }));
     }
 
-    /// The permission answer is chosen by ACP's `kind`, not by position: an agent that lists its
-    /// rejection first must not be answered with it.
+    /// Permission grants are one-shot or absent. A persistent allow is never selected on the
+    /// operator's behalf.
     #[test]
-    fn the_permission_option_is_chosen_by_its_kind_and_a_request_with_none_is_still_answered() {
+    fn permission_option_selection_never_persists_an_allow() {
         let offered = json!({"options": [
             {"optionId": "n", "kind": "reject_once"},
             {"optionId": "y", "kind": "allow_once"},
+            {"optionId": "forever", "kind": "allow_always"},
         ]});
         assert_eq!(allow_option(&offered).as_deref(), Some("y"));
-        // No allow on offer: the agent's own first option, rather than an id marion invented.
         assert_eq!(
-            allow_option(&json!({"options": [{"optionId": "only", "kind": "reject_always"}]}))
-                .as_deref(),
-            Some("only")
+            allow_option(&json!({"options": [{
+                "optionId": "persistent",
+                "kind": "allow_always"
+            }]})),
+            None
         );
         assert_eq!(allow_option(&json!({"options": []})), None);
         assert_eq!(allow_option(&Value::Null), None);
+    }
+
+    #[test]
+    fn permission_policy_correlates_session_tool_and_one_shot_option() {
+        let allowed = vec!["marion_report".to_string()];
+        let options = json!([
+            {"optionId": "deny", "kind": "reject_once"},
+            {"optionId": "once", "kind": "allow_once"},
+            {"optionId": "persistent", "kind": "allow_always"},
+        ]);
+        let request = |session: Option<&str>, title: Option<&str>, offered: Value| {
+            let mut params = json!({"options": offered});
+            if let Some(session) = session {
+                params["sessionId"] = session.into();
+            }
+            if let Some(title) = title {
+                params["toolCall"] = json!({"toolCallId": "call-1", "title": title});
+            }
+            params
+        };
+        let selected = |id: &str| json!({"outcome": {"outcome": "selected", "optionId": id}});
+        let cancelled = || json!({"outcome": {"outcome": "cancelled"}});
+
+        let cases = [
+            (
+                "exact session, tool, and allow_once",
+                request(Some("ses-live"), Some("marion_report"), options.clone()),
+                Some("ses-live"),
+                selected("once"),
+                None,
+            ),
+            (
+                "only a persistent allow",
+                request(
+                    Some("ses-live"),
+                    Some("marion_report"),
+                    json!([{"optionId": "persistent", "kind": "allow_always"}]),
+                ),
+                Some("ses-live"),
+                cancelled(),
+                Some("marion_report"),
+            ),
+            (
+                "wrong session",
+                request(Some("ses-other"), Some("marion_report"), options.clone()),
+                Some("ses-live"),
+                selected("deny"),
+                Some("marion_report"),
+            ),
+            (
+                "unlisted tool",
+                request(Some("ses-live"), Some("bash"), options.clone()),
+                Some("ses-live"),
+                selected("deny"),
+                Some("bash"),
+            ),
+            (
+                "missing session",
+                request(None, Some("marion_report"), options.clone()),
+                Some("ses-live"),
+                selected("deny"),
+                Some("marion_report"),
+            ),
+            (
+                "missing tool title",
+                request(Some("ses-live"), None, options),
+                Some("ses-live"),
+                selected("deny"),
+                None,
+            ),
+            (
+                "missing options",
+                request(Some("ses-live"), Some("marion_report"), Value::Null),
+                Some("ses-live"),
+                cancelled(),
+                Some("marion_report"),
+            ),
+        ];
+
+        for (name, params, active, outcome, denied) in cases {
+            let answer = permission_answer(&params, active, &allowed);
+            assert_eq!(answer.outcome, outcome, "{name}");
+            assert_eq!(answer.denied_tool.as_deref(), denied, "{name}");
+            assert_ne!(
+                answer.outcome["outcome"]["optionId"], "persistent",
+                "{name}: persistent policy is never selected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_permission_title_survives_the_process_driver() {
+        let dir = scratch("acp-permission-denied");
+        let answer = dir.join("permission-answer.json");
+        let script = format!(
+            r#"read init
+printf '%s\n' '{HELLO}'
+read new
+printf '%s\n' '{OPENED}'
+read prompt
+printf '%s\n' '{{"jsonrpc":"2.0","id":92,"method":"session/request_permission","params":{{"sessionId":"ses_fake","toolCall":{{"toolCallId":"c2","title":"bash"}},"options":[{{"optionId":"deny","kind":"reject_once"}},{{"optionId":"once","kind":"allow_once"}},{{"optionId":"persistent","kind":"allow_always"}}]}}}}'
+read permission
+printf '%s\n' "$permission" > '{answer}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
+sleep 15"#,
+            answer = answer.display(),
+        );
+        let inv = agent(&dir, &script);
+        let allowed = vec!["marion_report".to_string()];
+        let run = run_acp_child(AcpChildSpec {
+            allowed_tools: &allowed,
+            ..spec(&inv, Duration::from_secs(20), &|_| {})
+        })
+        .expect("a denied permission still lets the turn finish");
+
+        let answered: Value =
+            serde_json::from_str(&std::fs::read_to_string(answer).unwrap()).unwrap();
+        assert_eq!(answered["id"], 92, "the reply belongs to the exact request");
+        assert_eq!(answered["result"]["outcome"]["optionId"], "deny");
+        assert_eq!(run.denied_permissions, vec!["bash"]);
     }
 }

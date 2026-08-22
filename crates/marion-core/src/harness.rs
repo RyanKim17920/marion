@@ -61,18 +61,17 @@ impl Harness {
     /// | opencode | **writes** — marion compiles no constraint whatsoever | `opencode::NO_COMPILED_TOOL_CONSTRAINT` |
     /// | claude-code | withheld — `--tools ""` unless `write` is declared | `ClaudeCodeAdapter::permission_axis` |
     /// | gemini | withheld — the default approval mode drops the mutating tools from `functionDeclarations` outright | `gemini::DEFAULT_APPROVAL_MODE` |
-    /// | acp | **writes** — twice over; see below | `acp::NO_TOOL_AVAILABILITY_SURFACE` |
+    /// | acp | **writes** — see below | `acp::NO_TOOL_AVAILABILITY_SURFACE` |
     ///
-    /// **The `acp` arm is decided, not inherited.** Two independent reasons, either sufficient:
+    /// **The `acp` arm is decided, not inherited.** Two independent reasons point in the same
+    /// conservative direction:
     ///
     /// 1. *ACP has no tool-availability surface at all.* There is no field in `initialize` or
     ///    `session/new` that narrows an agent's own tools, so marion compiles no constraint — the
     ///    opencode row's situation, one protocol up. S21 measured it: an `opencode acp` session
     ///    marion opened had `write`, `edit` and `bash` in scope with marion having asked for
-    ///    nothing. Worse, marion's own `initialize` **hands the agent a write channel**
-    ///    (`clientCapabilities.fs.writeTextFile: true`, [`crate`-external
-    ///    `marion_harness::acp::initialize_request`]), so an ACP node with `tools: []` can change a
-    ///    file *through marion*.
+    ///    nothing. Marion advertises no filesystem client authority, but that removes only
+    ///    marion's former extra write channel; it cannot narrow the agent's own tools.
     /// 2. *marion does not know which agent this is until after the process exists.* §5.2's `acp`
     ///    row is one adapter over many agents and the identity arrives in the handshake, so any
     ///    `false` here would be a claim about an agent nobody had named yet.

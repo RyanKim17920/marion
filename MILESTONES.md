@@ -1475,6 +1475,14 @@ says a clause failed.
   **Production reachability re-checked 2026-08-22:** `acp-opencode` is child-spawnable through the
   shipped command and detached supervisor; it remains deliberately refused as a root harness.
 
+  **ACP client-request safety in this commit moves no milestone marker.** `initialize` now
+  advertises neither filesystem nor terminal client authority. `session/request_permission`
+  grants only an exact active-session and exact launch-allowlisted tool title through an offered
+  `allow_once`; it never selects `allow_always`, and every other well-formed title is denied and
+  journaled through the existing `PermissionDenied` record. The same shipped Codex-to-real-
+  OpenCode child acceptance remains green with empty client capabilities, so no filesystem
+  exception was added. Interactive permission/elicitation UI and a second ACP child remain open.
+
   **Read the marker precisely: one of §9's three clauses is met, and the marker does not move.**
   `[partial]` still names machinery rather than criteria. What changed on 2026-08-08 is *why* the
   other two are not met, and in both cases the reason narrowed rather than the status moving:
@@ -1583,12 +1591,13 @@ says a clause failed.
     response). `fork`, `resume` and `view` state *the protocol's* shape precisely so the handshake
     can narrow them per agent — a `false` there would be final, because a meet cannot widen, and
     `opencode acp`'s advertised `fork` could then never be published. `steer`, `interrupt`,
-    `permissions`, `elicitation` and `set_model` are all defined by ACP and **none has been driven
-    against a live agent**, so all five stay `false` (§3.3's *degrade visibly*).
+    `permissions`, `elicitation` and `set_model` are all defined by ACP. The permission client
+    boundary is now fail-closed and process-tested, but no live ACP agent has exercised that ask;
+    the other four are likewise undriven, so all five stay `false` (§3.3's *degrade visibly*).
   - **`writes_without_a_declaration() == true`**, decided rather than copied from a neighbour.
     ACP has no tool-availability surface anywhere, so marion compiles no constraint; S21's session
-    had `write`, `edit` and `bash` in scope with marion asking for nothing; and marion's own
-    `initialize` hands the agent a further write channel (`fs.writeTextFile: true`). Independently,
+    had `write`, `edit` and `bash` in scope with marion asking for nothing. Marion now advertises
+    no filesystem client authority, but that cannot narrow the agent's own tools. Independently,
     marion does not know *which agent* this is until the process exists, so any `false` would be a
     claim about an agent nobody had named.
   - **A fifth `McpRoute::Session("mcpServers")`.** `89b822d` declined the adapter partly because a

@@ -836,6 +836,31 @@ struct ChildRun {
     denied_permissions: Vec<String>,
 }
 
+impl From<crate::acp_child::AcpRun> for ChildRun {
+    fn from(run: crate::acp_child::AcpRun) -> Self {
+        Self {
+            stdout: run.stdout,
+            stderr: run.stderr,
+            exit: run.exit,
+            capture_truncated: run.capture_truncated,
+            denied_permissions: run.denied_permissions,
+        }
+    }
+}
+
+fn child_permission_denial_reason(path: LaunchPath) -> &'static str {
+    match path {
+        LaunchPath::Acp => {
+            "denied immediately: the ACP request did not match the active session, an exact \
+             model-facing tool title in this launch's allowlist, and an offered allow_once option"
+        }
+        _ => {
+            "denied immediately: a child's Blocked bound is zero, because its only bound is the \
+             wall clock its contract records and M1 has no answerer to spend it on"
+        }
+    }
+}
+
 /// The `LaunchOnly` child, **unchanged**: the prompt is already in argv, so there is nothing to
 /// withhold and nothing to steer. codex, gemini and opencode all declare
 /// `launch_only_with_protocol_events()` and all take this path; §6.1 step 8 asserts their MCP
@@ -1583,22 +1608,11 @@ pub fn run_spawn_watched(
             inv: &inv,
             session_declaration: adapter.session_declaration(&launch, &ctx)?,
             prompt: &req.prompt,
+            allowed_tools: &launch.allowed_tools,
             bound,
             on_started: &announce_started,
         })
-        .map(|r| ChildRun {
-            stdout: r.stdout,
-            stderr: r.stderr,
-            exit: r.exit,
-            capture_truncated: r.capture_truncated,
-            // ACP has a permission surface (`session/request_permission`) and marion answers it
-            // permissively in the driver, so nothing is denied on this path yet. An empty vector
-            // here is therefore "marion refused nothing", which is true, and **not** the
-            // `LaunchOnly` arm's "no ask could reach marion at all". When a policy lands, this is
-            // the field it fills; §11 item 24's two axes are why the distinction is written down
-            // rather than left to look identical.
-            denied_permissions: vec![],
-        })
+        .map(ChildRun::from)
         .map_err(SpawnError::from),
         LaunchPath::Duplex => duplex_child(
             &inv,
@@ -1659,8 +1673,7 @@ pub fn run_spawn_watched(
         &env.project_dir,
         &agent_id,
         &run.denied_permissions,
-        "denied immediately: a child's Blocked bound is zero, because its only bound is the wall \
-         clock its contract records and M1 has no answerer to spend it on",
+        child_permission_denial_reason(path),
     );
     // §6.1 step 9, through the same seam as step 5. This was codex-JSONL-specific until now, so a
     // gemini or opencode child's report was unreadable and its contract said `Unreported` about a
@@ -1885,6 +1898,52 @@ mod tests {
     use marion_harness::adapter_for;
     use marion_testsupport::{Scratch, scratch};
     use std::sync::Mutex;
+
+    #[test]
+    fn acp_permission_denials_cross_child_run_into_the_existing_journal_boundary() {
+        let child = ChildRun::from(crate::acp_child::AcpRun {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit: ChildExit {
+                code: Some(0),
+                signal: None,
+                timed_out: false,
+            },
+            capture_truncated: false,
+            denied_permissions: vec!["bash".into()],
+        });
+        assert_eq!(
+            child.denied_permissions,
+            vec!["bash"],
+            "the ACP driver result must not be flattened before the common child path sees it"
+        );
+
+        let state = scratch("acp-denial-journal");
+        let project = ProjectDir::new(&state, Path::new("/repo/.git"));
+        std::fs::create_dir_all(project.path()).expect("the project journal directory exists");
+        let agent_id = AgentId("019facp0-0000-7000-8000-000000000001".into());
+        crate::journal::record_permission_denials(
+            &project,
+            &agent_id,
+            &child.denied_permissions,
+            child_permission_denial_reason(LaunchPath::Acp),
+        );
+
+        let denied = std::fs::read(project.journal())
+            .expect("the journal is readable")
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(marion_core::journal::decode)
+            .find_map(|record| match record.kind {
+                RecordKind::PermissionDenied(denied) => Some(denied),
+                _ => None,
+            })
+            .expect("the common journal boundary records the ACP denial");
+        assert_eq!(denied.agent_id, agent_id);
+        assert_eq!(denied.tool, "bash");
+        assert!(denied.reason.contains("active session"));
+        assert!(denied.reason.contains("exact model-facing tool title"));
+    }
 
     /// **The journal's terminal record is never durable before the contract it is about.**
     ///
