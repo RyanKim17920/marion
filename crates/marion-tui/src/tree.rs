@@ -77,7 +77,8 @@ pub struct Node {
     /// §7.5's immutable parent, or `None` for a root. A parent naming a node not in the same
     /// snapshot is treated as `None` — see the module doc.
     pub parent: Option<String>,
-    /// What to show. The node's name where it has one, its id where it does not.
+    /// What to show. The supervisor composes stable id context with a display label or agent type;
+    /// this renderer only fits that string into the available terminal cells.
     pub label: String,
     /// The node's state, already rendered. One short word.
     pub state: String,
@@ -269,9 +270,10 @@ pub fn nav(bytes: &[u8]) -> Vec<Nav> {
 /// pane on every drag, and the content pane is a node's pty — §5.3 gives it one `TIOCSWINSZ` per
 /// change and a harness repaints its whole screen for each.
 /// 36, which is what `codex-unversioned [spawning]` needs at depth 2 — the widest row §6.1's
-/// default `max_depth` of 3 can produce from marion's own state words. An `AgentId` is a UUID and
-/// does not fit at any width worth spending on a sidebar; the tree is navigated with the cursor,
-/// not by reading ids back, and `Enter` never asks the operator to type one.
+/// default `max_depth` of 3 can produce from marion's own state words. The supervisor places a
+/// stable id prefix before the human label; this seam preserves that leading context and
+/// ellipsizes the label tail while reserving hierarchy and state. Navigation and `Enter` still use
+/// the complete id stored outside the rendered label.
 pub const TREE_COLUMN: u16 = 36;
 
 /// The tree screen's three regions.
@@ -352,8 +354,9 @@ fn ellipsize(text: &str, width: u16) -> String {
 }
 
 /// Format a row for the width it will actually be given. State wins the finite-width budget,
-/// followed by hierarchy and then the human/UUID label: a long identity must never erase a state
-/// that could have fit. If even the suffix is wider than the viewport, it is clipped explicitly.
+/// followed by hierarchy and then the id-context/human label: a long label must never erase a
+/// state that could have fit. If even the suffix is wider than the viewport, it is clipped
+/// explicitly.
 fn row_at_width(node: &Node, depth: u16, width: u16) -> String {
     let raw_suffix = format!(" [{}]", node.state);
     let (suffix, suffix_width, suffix_clipped) = visible_prefix(&raw_suffix, width);
@@ -650,6 +653,28 @@ mod tests {
             child.ends_with(" [Waiting]"),
             "complete child state: {child:?}"
         );
+    }
+
+    /// The supervisor composes stable id context and a human label before this width-aware seam.
+    /// Long names lose their tail, never the id prefix, hierarchy, or reserved state suffix.
+    #[test]
+    fn composed_id_and_human_labels_keep_the_fixed_width_contract() {
+        let mut root = node("018f7b18-7f6a-7c61-9d4f-8e6c1d2a3b4c", None);
+        root.label = "018f7b18-7f6 · release shepherd".into();
+        root.state = "Running".into();
+        assert_eq!(
+            row_at_width(&root, 0, TREE_COLUMN),
+            "018f7b18-7f6 · release sh… [Running]"
+        );
+
+        let mut child = node("f17d2c04-88a1-4e2c-a6b9-3d5f7a9c0e12", Some(&root.id));
+        child.label = "f17d2c04-88a · OC-ACP".into();
+        child.state = "Waiting".into();
+        assert_eq!(
+            row_at_width(&child, 1, TREE_COLUMN),
+            "  └ f17d2c04-88a · OC-ACP [Waiting]"
+        );
+        assert_eq!(child.id, "f17d2c04-88a1-4e2c-a6b9-3d5f7a9c0e12");
     }
 
     #[test]

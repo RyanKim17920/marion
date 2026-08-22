@@ -269,10 +269,12 @@ fn no_node_is_missing_from_the_painted_tree() {
     let buf = draw(&tree, true);
     let painted = rows_of(&buf).join("\n");
     for n in &nodes {
+        let id_prefix: String = n.agent_id.0.chars().take(12).collect();
         assert!(
-            painted.contains(&n.agent_id.0),
-            "`{}` is in the supervisor's answer and not on the screen:\n{painted}",
-            n.agent_id.0
+            painted.contains(&id_prefix),
+            "the stable prefix `{id_prefix}` for `{}` is in the supervisor's answer and not on \
+             the screen:\n{painted}",
+            n.agent_id.0,
         );
     }
     assert_eq!(tree.rows(), nodes.len());

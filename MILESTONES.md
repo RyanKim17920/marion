@@ -1187,6 +1187,13 @@ acceptance evidence, so every marker remains unchanged.
     This foundation intentionally leaves the tree's prior id-only row presentation in place until
     the following width-aware identity-plus-label slice, so M3 and M5 remain `[partial]`.
 
+    **Identity-preserving label presentation in the following commit moves no milestone marker.**
+    Every tree row now begins with a stable twelve-character `AgentId` prefix, then ` · ` and the
+    immutable display name or canonical agent type. The existing cell-aware formatter continues
+    to reserve hierarchy and the state suffix before ellipsizing the label tail; selection,
+    navigation, and attach retain the complete id in the row key. M3 and M5 remain `[partial]`
+    pending the shipped named-child acceptance workflow below.
+
     What the tree does correct is a count this repo had written down twice and got wrong twice.
     `marion-tui/src/lib.rs` and `view.rs` both justified deferring the tree with *"M3's acceptance
     criteria (§9) mention a pane three times and a tree zero times"*. Re-counted against §9's M3

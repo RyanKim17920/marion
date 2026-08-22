@@ -107,14 +107,16 @@ pub fn key_of(node: &NodeSummary) -> (Harness, Option<&str>, Option<ExecutionSur
 
 /// One wire summary as one tree row.
 ///
-/// This persistence slice deliberately keeps the full id as the label. A spawn name is now durable,
-/// but it cannot replace identity in the sidebar; the presentation slice composes both within the
-/// fixed-width budget. Until then the previous id-only rendering remains the safe behavior.
+/// The first twelve id characters keep stable identity context visible beside the optional human
+/// label (or canonical agent type fallback). The complete id remains in [`tree::Node::id`], which
+/// is what selection, navigation, and attach use; the composed label is presentation only.
 pub fn row(node: &NodeSummary) -> tree::Node {
+    let id_prefix: String = node.agent_id.0.chars().take(12).collect();
+    let display = node.name.as_deref().unwrap_or(&node.agent_type);
     tree::Node {
         id: node.agent_id.0.clone(),
         parent: node.parent_id.as_ref().map(|p| p.0.clone()),
-        label: node.agent_id.0.clone(),
+        label: format!("{id_prefix} · {display}"),
         state: state_label(node.state, node.reap_state),
         actions: actions_for(node),
     }
@@ -600,6 +602,37 @@ mod tests {
         assert!(
             !capabilities_at(Harness::Codex, None, &app_server).resume,
             "a node with no recorded version is unmeasured, not optimistically resumable"
+        );
+    }
+
+    /// A human label is presentation only: the stable id prefix stays visible while the complete
+    /// id remains the row key used by selection and, downstream, attach.
+    #[test]
+    fn labels_keep_id_context_without_becoming_node_identity() {
+        let root_id = "018f7b18-7f6a-7c61-9d4f-8e6c1d2a3b4c";
+        let child_id = "f17d2c04-88a1-4e2c-a6b9-3d5f7a9c0e12";
+        let mut named = summary(root_id, Harness::Codex, false, None);
+        named.name = Some("release shepherd".into());
+        let mut unnamed = summary(child_id, Harness::Codex, false, None);
+        unnamed.parent_id = Some(AgentId(root_id.into()));
+
+        let named_row = row(&named);
+        assert_eq!(named_row.id, root_id, "selection keeps the complete id");
+        assert_eq!(
+            named_row.label, "018f7b18-7f6 · release shepherd",
+            "the display label is adjacent to stable id context"
+        );
+        assert_eq!(
+            row(&unnamed).label,
+            "f17d2c04-88a · codex-impl",
+            "unnamed nodes fall back to the canonical agent type, not a fabricated name"
+        );
+
+        let tree = build(&[named, unnamed], Some(child_id));
+        assert_eq!(
+            tree.selected().map(|node| node.id.as_str()),
+            Some(child_id),
+            "a composed label never changes full-id navigation"
         );
     }
 
