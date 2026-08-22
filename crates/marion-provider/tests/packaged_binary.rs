@@ -1,12 +1,45 @@
 use std::{
+    fs,
     io::{self, Read},
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 const EXIT_BOUND: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+struct OwnedScratch(PathBuf);
+
+impl OwnedScratch {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for OwnedScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn owned_scratch(label: &str) -> OwnedScratch {
+    loop {
+        let sequence = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "marion-provider-packaged-{}-{sequence}-{label}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => return OwnedScratch(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("cannot create owned scratch {}: {error}", path.display()),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct BoundedOutput {
@@ -86,6 +119,28 @@ fn run_bounded(command: &mut Command, bound: Duration) -> io::Result<BoundedOutp
     ChildOwner::spawn(command)?.finish(bound)
 }
 
+#[test]
+fn request_log_scratch_is_unique_and_removed_on_unwind() {
+    let first = owned_scratch("isolation");
+    let first_path = first.path().to_path_buf();
+    let second = owned_scratch("isolation");
+    let second_path = second.path().to_path_buf();
+    assert_ne!(first_path, second_path);
+
+    drop(first);
+    assert!(!first_path.exists(), "ordinary cleanup removes its scratch");
+
+    let unwound = std::panic::catch_unwind(move || {
+        let _owned_until_unwind = second;
+        panic!("exercise panic-safe scratch cleanup");
+    });
+    assert!(unwound.is_err());
+    assert!(
+        !second_path.exists(),
+        "unwind cleanup removes its distinct scratch"
+    );
+}
+
 /// What this catches: relying on Cargo's source-filename autobin while the shipped command and its
 /// own diagnostics promise `marion-canned`, or retaining a second accidental installed alias.
 #[test]
@@ -118,8 +173,14 @@ fn the_documented_canned_provider_is_the_only_packaged_binary() {
 /// long-lived, so the test process must bound, terminate, and reap it itself.
 #[test]
 fn a_long_lived_packaged_provider_is_bounded_and_reaped() {
+    let scratch = owned_scratch("long-lived");
     let run = run_bounded(
-        Command::new(env!("CARGO_BIN_EXE_marion-canned")).env("MARION_CANNED_PORT", "0"),
+        Command::new(env!("CARGO_BIN_EXE_marion-canned"))
+            .env("MARION_CANNED_PORT", "0")
+            .env(
+                "MARION_CANNED_REQLOG",
+                scratch.path().join("requests.jsonl"),
+            ),
         Duration::from_secs(1),
     )
     .expect("the packaged provider starts");
