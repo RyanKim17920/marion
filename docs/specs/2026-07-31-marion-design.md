@@ -85,17 +85,21 @@ limit and falling back to `/tmp/marion-<uid>/<12-hex>.sock` when it does not fit
 derives this path by the same rule**, since the harness spawns it as a separate process and it must
 independently find the supervisor its parent bound.
 
-**Client↔supervisor methods:** `tree/subscribe`, `node/get`, `node/attach`, `node/detach`,
+**Client↔supervisor method vocabulary:** `tree/subscribe`, `node/get`, `node/attach`, `node/detach`,
 `node/prompt`, `node/steer`, `node/cancel`, `node/kill`, `node/rename`, `permission/reply`,
 `elicitation/reply`, `policy/set`, `agent/spawn`, `doctor/run`, `session/quit`.
+
+`node/rename` is a **reserved wire name, not a current transition**. Keeping its typed protocol
+shape does not make display names mutable; the supervisor refuses specified-but-unbuilt methods.
 
 **Client→supervisor notifications:** `node/pty-write { agent_id, bytes }`, `node/resize { agent_id,
 cols, rows }`.
 
-These are **notifications, not methods**, and the method list above stays at fifteen. M3's display
-plane needs a route from an operator's keyboard to a node's pty master, and §5.2 already names the
-two operations it needs — `DisplayPlane::write_keys` and `DisplayPlane::resize` — as *plane*
-operations rather than RPC verbs. Neither is a request, because **neither has an answer**: the
+These are **notifications, not methods**, and the protocol method namespace above stays at fifteen,
+including the reserved rename shape. M3's display plane needs a route from an operator's keyboard
+to a node's pty master, and §5.2 already names the two operations it needs —
+`DisplayPlane::write_keys` and `DisplayPlane::resize` — as *plane* operations rather than RPC verbs.
+Neither is a request, because **neither has an answer**: the
 acknowledgement of a keystroke is the pty's own echo, which arrives as a `node/pty` notification
 whether marion replies or not, so a request would put a socket round trip between one key press and
 the next. The refusal that does need saying — a second attacher gets the read half only (§5.3) — is
@@ -122,11 +126,10 @@ that as the crash case (§7.3.1), not as a quit** — a dropped socket is indist
 SIGKILL from the supervisor's side, and guessing intent from a disconnect is how work gets killed
 by accident.
 
-`node/rename` sets `Node.name`, which is the address other agents use with `send` — **renaming a node never moves an `allow_peers` grant
-that has already bound to it**; an *unbound* grant, by contrast, resolves its name at first use, so
-renaming a node into a peer's `allow_peers` list before that peer's first call **does** confer the
-grant — the acknowledged cost of late binding (§5.4), bounded by binding happening once (§5.4) — renaming
-mid-run is how a user makes a tree readable without restarting anything.
+`spawn.name` is optional immutable display metadata. Duplicate display names are allowed, and a
+name is never an address, lookup key, authority, or `TaskContract` field: the full `AgentId` remains
+the sole identity for every operation. Rename, name routing, uniqueness, and any peer semantics are
+deferred product work rather than behavior specified by this bounded slice.
 
 `elicitation/reply` exists because ACP and Codex both have structured input requests distinct from
 permissions; harnesses lacking the concept simply never produce the event. It shares the permission
@@ -173,7 +176,7 @@ The example above is a *subset*. **The full key set, which is what a deserialize
 | `max_concurrent_children` | int | 4 | §6.1 step 2's concurrency gate: live (non-terminal, unreaped) children of *this* node. Excess `spawn`s are refused, not queued — a queued `spawn` would block a parent's turn on a bound marion never told it about |
 | `writable_scope` | list of globs | whole workspace | ceiling; `spawn` may narrow, never widen (§5.4) |
 | `inherit_user_config` | bool | `false` | §6.4; seeds only the named keys |
-| `allow_peers` | list of names | `[]` | grants sibling addressing (§5.4) |
+| `allow_peers` | list of names | `[]` | reserved for future peer policy; never display-name routing |
 
 Unknown keys are a load error surfaced by `marion doctor`, not silently ignored — the failure mode
 Codex's `hooks.json` has (§7.6) and which this project has already been bitten by.
@@ -1340,7 +1343,7 @@ a 53 MB Codex child.
   "writable_scope": ["src/**"],       // optional; repo-relative globs. Default: the whole
                                       //   workspace. Narrows the agent type's own
                                       //   writable_scope; may never widen it.
-  "name":        "impl-auth",         // optional; addressable name
+  "name":        "impl-auth",         // optional immutable display metadata; duplicates allowed
   "isolation":   "worktree",          // optional; overrides the agent type
   "timeout_secs": 900,                // optional
   "allow_concurrent_writes": false,   // optional, default false; §6.6's escape hatch for
@@ -1502,57 +1505,16 @@ Four consequences worth stating, since each closes a hole the flat rule left ope
 
 Resuming any node is therefore a **user**-initiated act (`node/prompt`, §2) or marion's own grace
 turn; it reuses the `AgentId` and re-enters `Running`, and the terminality invariant is scoped to
-agent-initiated transitions accordingly. Sibling addressing is denied by default and requires an explicit
-`allow_peers: [names]` grant in the agent type. Denied calls are logged and surfaced — a child
-attempting lateral addressing is worth seeing.
+agent-initiated transitions accordingly. Sibling addressing remains denied unless a separately
+implemented authority rule admits the full target `AgentId`; the strings in `allow_peers` are not
+resolved against display names by this slice.
 
-**`allow_peers` names are bound to an `AgentId` on first use, and never re-bound.** The naive rule
-— resolve everything at spawn — does not work, because siblings are spawned in sequence: the
-first-spawned node's `allow_peers` names a sibling that does not exist yet, so an at-spawn
-resolution would silently produce a permanently void grant, and peer messaging would work in only
-one direction. The rule is therefore:
-
-- at the **first authorization-bearing call that resolves a peer name — `send`, `status` or `wait`,
-  not `send` alone** (`list` is the exception treated below: it names nobody, so it binds nothing) —
-  resolve the name against **the granting node's siblings, live and terminal
-  alike**. Reading a peer's state is authority too, so binding only on `send` would let a rename
-  move it through the other three. Resolving against *live* nodes only would break the ordinary
-  fan-out shape: sibling A finishes before sibling B ever addresses it, and B — explicitly granted
-  access — could then never read A's result, which is precisely what `wait`'s "terminal included"
-  row exists to allow;
-- **pin** the resulting `AgentId` for the rest of the granting node's life;
-- an **unpinned** name that does not resolve to exactly one node **in that same live-and-terminal
-  sibling set** is **denied, logged, and surfaced** — never queued, never silently dropped. (One
-  candidate set throughout: a peer that has merely finished is resolvable, a peer never spawned is
-  not.) **`list` is the exception**: it names no specific peer, so it pins every `allow_peers` name
-  that resolves in that set and simply **omits the rest from its result without a denial** — a
-  sibling not yet spawned is not an error to a caller that asked "who can I reach?";
-- **once pinned, the `AgentId` is used directly**, so `status`/`wait` keep working against a peer
-  that has since terminated — which the verb table requires, and which name resolution alone could
-  not deliver, since uniqueness is guaranteed only among *live* nodes.
-
-This keeps the property that matters: **a rename can never move authority once a name is bound.**
-Before first use a name is still just a name, and `node/rename` could put a different node behind
-it — that is the unavoidable cost of late binding, and it is bounded by the fact that binding
-happens on the grantee's first call **naming that peer**. **Binding is per name, not per grant**: each entry in
-`allow_peers` binds independently, on the first call that *successfully* resolves that particular
-name, and a call that fails to resolve binds nothing. A grantee with three peers therefore
-accumulates three bindings at three different moments rather than snapshotting all of them at its
-first call — which matters because siblings appear in any order, and an atomic snapshot would
-permanently fail every name that did not yet exist. `Node.name` is mutable
-via `node/rename` (§2) and is the address `send` takes, so late binding *per call* would mean
-renaming a node into a peer's `allow_peers` hands that peer authority it was never granted, and
-renaming the grantee silently revokes it. Binding once, on first use, defeats both while still
-working for siblings that appear in any order. Correspondingly, **`Node.name` must be unique among
-live nodes plus any terminal node still named by an unpinned `allow_peers` grant** — so a finished
-sibling's name cannot be reused out from under a grant not yet exercised. **Name resolution applies only to a name that is not yet bound**: once a grant is pinned, calls
-under it route by the bound `AgentId` and the name is never re-resolved — otherwise a live node that
-later took the finished sibling's name would silently inherit the grant, which is precisely the
-rename-moves-authority failure pinning exists to prevent. For an unbound name, a call whose name does
-not resolve to exactly one node in that set is rejected as ambiguous rather than delivered to an
-arbitrary match. Without this, `send` would be a peer routing table
-with an LLM on both ends, i.e. a prompt-injection channel between siblings and the mesh the star
-topology forbids.
+**Deferred node-name routing design.** An earlier draft specified mutable unique names, first-use
+binding, and name-addressed peer calls here. That scheme is not the current contract and is
+withdrawn from normative present tense. If name routing or rename is reconsidered, it requires its
+own milestone and threat model; it must not retroactively turn immutable duplicate-safe display
+metadata into authority. Until then, every route and authorization continues to carry the full
+`AgentId` directly.
 
 **Wiring.** The server is registered as `marion`, producing the `mcp__marion__*` prefix **on Claude
 Code**; on Codex the tools arrive namespaced rather than flat (§3.1 item 1). **Any Codex
@@ -3370,11 +3332,11 @@ exponentially."* If gating every node proves expensive, that is the fallback sha
    its children receive text from agents in *other vendors' harnesses* whose trust level marion
    does not control.
 6. **Codex's canonical task paths** (`/root/task1/task_3`, relative-or-canonical addressing, the
-   child told its own canonical name) are the cleanest identity scheme of the four. Note this
-   **conflicts with marion's flat `send`-addressable `Node.name`** (§2, §5.4) and is *not* adopted
-   as-is. What is worth taking now is the cheap half: **tell each child its own position in the
-   tree** (§3.1 item 3). A hierarchical addressing scheme would be a real change to §5.4's
-   authorization model and is out of scope until something needs it.
+   child told its own canonical name) are the cleanest identity scheme of the four. Marion does not
+   adopt those paths as addresses: it routes by full `AgentId`, while `spawn.name` is display-only.
+   What is worth taking now is the cheap half: **tell each child its own position in the tree**
+   (§3.1 item 3). A hierarchical addressing scheme would be a real authorization change and is out
+   of scope until something needs it.
 7. **Codex's sibling-collision guidance** is the only such guidance found anywhere: *"tell workers
    they are not alone in the codebase… they should not revert the edits made by others"* plus
    explicit ownership assignment. That belongs in the prompt marion compiles for any `shared-cwd`
@@ -4968,11 +4930,12 @@ list usable as a triage surface. Nothing *unmarked* elsewhere is open.
       land later, whereas a caller that learned to read an empty `verification` as "verified"
       cannot be un-taught.
 
-    **Left accepted — dropped, but contradicting no answer any caller receives.**
-    - **`name`** (declared `bridge.rs:126`, "optional; addressable name"). `TaskContract` has no
-      `name` field (`marion-core/src/contract.rs:192-213`) and no verb addresses a node by one —
-      `status`/`wait`/`list` are undeclared (item 22's neighbouring note, and §9's `ntools=2`
-      measurement). Nothing consumes it and nothing contradicts it.
+    **Left accepted where dropping contradicted no answer at the time of this finding.**
+    - **~~`name` — CLOSED 2026-08-22.~~** The historical schema called it an "optional;
+      addressable name", but the bounded implementation deliberately does not: the accepted value
+      is immutable duplicate-safe display metadata persisted in `SpawnIntent` and projected on
+      `NodeSummary`. It remains absent from `TaskContract`, and no verb routes or authorizes by it;
+      the full `AgentId` is the sole address.
     - **`allow_concurrent_writes`** (declared `bridge.rs:129`). §6.6's escape hatch from the
       *"second write-capable spawn into an occupied cwd is refused, naming the holder"* rule — a
       refusal that **is not in code**: there is no holder registry and no such check anywhere. It
