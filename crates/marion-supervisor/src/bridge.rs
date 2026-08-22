@@ -337,12 +337,12 @@ pub fn tools() -> Value {
             // addressable only by a caller that had guessed one.
             //
             // **Narrower than §5.4, in the same way `wait` is.** §5.4 permits `status` against
-            // descendants *or the parent*, plus `allow_peers` siblings. This resolves through the
-            // same per-process table `wait` uses, which holds this node's direct children — so a
-            // grandchild, a parent and a peer are all outside it. That is marion's limit and
-            // [`status_unknown`] says so rather than implying the lookup was exhaustive; closing it
-            // needs a `task_id`-to-node lookup on the wire, which none of §2's fifteen methods has
-            // and which is a proto decision, not this file's.
+            // descendants *or the parent*, addressed by complete `AgentId`; siblings are denied.
+            // This resolves through the same per-process table `wait` uses, which holds this node's
+            // direct children — so a grandchild, a parent and a peer are all outside it. That is
+            // marion's limit, and [`status_unknown`] says so rather than implying the lookup was
+            // exhaustive; closing it needs a `task_id`-to-node lookup on the wire, which none of
+            // §2's fifteen methods has and which is a proto decision, not this file's.
             //
             // **It reads the supervisor every time.** `node/get` is a projection out of the
             // registry the supervisor wrote itself, and nothing here caches it. A `status` that
@@ -371,10 +371,10 @@ pub fn tools() -> Value {
             // only one of §2's fifteen methods that enumerates nodes is `tree/subscribe`, and it
             // answers with *every node in the project* — other roots, unrelated subtrees, the whole
             // fleet. Handing that to a child node would be wider than §5.4 authorizes by a long
-            // way, so `main::handle_tool_call` keeps only this caller's own subtree. §5.4's set
-            // also includes the parent and `allow_peers` siblings; the parent is included, and
-            // `allow_peers` is not built at all, so no sibling appears and the answer does not
-            // pretend one might.
+            // way, so `main::handle_tool_call` keeps only this caller's own subtree. §5.4's current
+            // set also includes the parent and denies siblings; `allow_peers` is reserved for a
+            // future full-`AgentId` authority design, so the answer does not pretend a lateral
+            // grant exists today.
             //
             // **A caller with no children gets an empty list and is told so in words**, rather than
             // an empty array it has to interpret. §7.6's rule about handles applies to lists too: a
@@ -710,10 +710,10 @@ pub fn background_result(id: &Value, started: &crate::background::Started) -> Va
 /// holds only the caller's **direct children, in this bridge process**. Two things therefore land
 /// here that are not caller mistakes at all:
 ///
-/// * a **grandchild or permitted peer** — inside §5.4, outside the table, because that handle was
-///   issued by a different bridge instance. The supervisor holds the whole tree since §11 item 28
-///   step 5, so the node is reachable; the *handle* is not, because no method on §2's fifteen
-///   resolves a `task_id` to a node and step 5 added none.
+/// * a **grandchild** — inside §5.4, outside the table, because that handle was issued by a
+///   different bridge instance. The supervisor holds the whole tree since §11 item 28 step 5, so
+///   the node is reachable; the *handle* is not, because no method on §2's fifteen resolves a
+///   `task_id` to a node and step 5 added none. Siblings are outside §5.4's current authority rule.
 /// * a handle this bridge really did issue and really has **lost**, because the bridge process was
 ///   restarted since. The table holds no journal and survives nothing.
 ///
@@ -727,8 +727,8 @@ pub fn wait_unknown(id: &Value, task_id: &str) -> Value {
         &bounded(&format!(
             "marion: this supervisor has no record of task_id {task_id:?}. It looked only at the \
              children it started itself, in this process — that is the whole of the lookup, and it \
-             is narrower than what §5.4 permits: a handle for a *grandchild* or for another node's \
-             child is not resolvable here even though waiting on it would be legitimate, and a \
+             is narrower than what §5.4 permits: a handle for a deeper *descendant* is not \
+             resolvable here even though waiting on it would be legitimate, and a \
              handle marion issued before this supervisor was restarted is gone with the table. So \
              this may be your mistake or it may be marion's, and marion cannot tell which. If the \
              handle came from your own `spawn {{ background: true }}` in this session, it should \

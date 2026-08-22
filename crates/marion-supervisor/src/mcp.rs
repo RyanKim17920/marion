@@ -1153,7 +1153,7 @@ mod tests {
             "the refusal names the id it was asked about, got: {text}"
         );
         assert!(
-            text.contains("grandchild"),
+            text.contains("descendant"),
             "and names the §5.4-permitted relationship this lookup cannot resolve, so `Unknown` is \
              not read as `you may not wait on that`, got: {text}"
         );
@@ -1714,15 +1714,15 @@ mod tests {
     ///
     /// The filter is the whole authorization boundary for this verb: `tree/subscribe` answers with
     /// every node in the project — other roots, unrelated subtrees, the whole fleet — and §5.4
-    /// permits `list` only *"descendants or parent, plus `allow_peers` siblings"*. An unfiltered
-    /// `list` would therefore not be a wider answer to the same question; it would be a different
-    /// question, answered without authorization.
+    /// permits `list` only for descendants or the parent, addressed by complete `AgentId`. An
+    /// unfiltered `list` would therefore not be a wider answer to the same question; it would be a
+    /// different question, answered without authorization.
     ///
     /// Four properties, each failing against a plausible wrong filter: a grandchild **is** included
     /// (descendants, not children — a `children_of` that stopped at one level would pass a weaker
-    /// test); an unrelated root and its child are **not**; a sibling is **not**, because
-    /// `allow_peers` is not built and a filter that admitted one would be granting what nothing
-    /// checks; and the caller itself is **not**, so a model cannot come to address its own handle.
+    /// test); an unrelated root and its child are **not**; a sibling is **not**, because lateral
+    /// authority is denied and `allow_peers` remains reserved for future design; and the caller
+    /// itself is **not**, so a model cannot come to address its own handle.
     #[test]
     fn list_answers_the_callers_own_subtree_and_not_the_fleet() {
         use marion_core::harness::Harness;
