@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsString,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -7,6 +8,11 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt;
 
 const EXIT_BOUND: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -195,6 +201,44 @@ fn empty_and_unknown_scenarios_are_refused_before_bind_or_log() {
         assert!(!stderr.contains("listening on"), "refusal preceded bind");
         assert!(!reqlog.exists(), "refusal must not create a request log");
     }
+}
+
+#[cfg(any(unix, windows))]
+fn invalid_utf8_os_string() -> OsString {
+    #[cfg(unix)]
+    {
+        OsString::from_vec(vec![0xff])
+    }
+    #[cfg(windows)]
+    {
+        OsString::from_wide(&[0xd800])
+    }
+}
+
+/// What this catches: accidentally replacing `var_os` with the lossy Unicode environment reader,
+/// which would admit a different scenario or report the setting as absent before serving.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_non_utf8_scenario_is_refused_before_bind_or_log() {
+    let scratch = owned_scratch("non-utf8-scenario");
+    let reqlog = scratch.path().join("requests.jsonl");
+    let run = run_bounded(
+        Command::new(env!("CARGO_BIN_EXE_marion-canned"))
+            .env("MARION_CANNED_PORT", "0")
+            .env("MARION_CANNED_REQLOG", &reqlog)
+            .env("MARION_CANNED_SCENARIO", invalid_utf8_os_string()),
+        EXIT_BOUND,
+    )
+    .expect("the packaged provider starts");
+
+    assert!(!run.timed_out, "non-UTF-8 must fail before serving");
+    assert_eq!(run.output.status.code(), Some(1));
+    assert!(run.output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert!(stderr.contains("MARION_CANNED_SCENARIO="), "{run:?}");
+    assert!(stderr.contains("is not valid UTF-8"), "{run:?}");
+    assert!(!stderr.contains("listening on"), "refusal preceded bind");
+    assert!(!reqlog.exists(), "refusal must not create a request log");
 }
 
 /// What this catches: making the packaging contract depend on a child that exits only while the
