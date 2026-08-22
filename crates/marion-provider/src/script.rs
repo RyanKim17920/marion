@@ -2073,6 +2073,10 @@ mod tests {
         assert_eq!(registered.name, "acp-claude");
         assert_eq!(registered.harness, marion_core::harness::Harness::Acp);
         assert_eq!(registered.acp_agent.as_deref(), Some("claude-acp"));
+        assert!(
+            registered.tools.is_empty(),
+            "report-only comes from empty tool availability and ACP session isolation"
+        );
 
         let script = scenario.script();
         let root_node = &script.nodes[0];
@@ -2082,10 +2086,6 @@ mod tests {
         assert!(
             spawn.get("model").is_none(),
             "the canned child has no model"
-        );
-        assert!(
-            spawn.get("writable_scope").is_none(),
-            "the child only reports; it has no writable task"
         );
         assert_eq!(
             spawn["acceptance_criteria"],
