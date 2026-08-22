@@ -1,4 +1,90 @@
-use std::process::Command;
+use std::{
+    io::{self, Read},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const EXIT_BOUND: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Debug)]
+struct BoundedOutput {
+    timed_out: bool,
+    output: Output,
+}
+
+/// A test-only direct-child owner. Any early return or panic terminates and synchronously reaps the
+/// provider before its handle is lost.
+struct ChildOwner {
+    child: Option<Child>,
+}
+
+impl ChildOwner {
+    fn spawn(command: &mut Command) -> io::Result<Self> {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.spawn().map(|child| Self { child: Some(child) })
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("the child remains owned")
+    }
+
+    fn finish(mut self, bound: Duration) -> io::Result<BoundedOutput> {
+        let deadline = Instant::now() + bound;
+        let (timed_out, status) = loop {
+            if let Some(status) = self.child().try_wait()? {
+                break (false, status);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // Recheck after the deadline before sending a signal so a naturally completed
+                // process is not misreported as a timeout because of the polling interval.
+                if let Some(status) = self.child().try_wait()? {
+                    break (false, status);
+                }
+                self.child().kill()?;
+                break (true, self.child().wait()?);
+            }
+            thread::sleep((deadline - now).min(POLL_INTERVAL));
+        };
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        self.child()
+            .stdout
+            .take()
+            .expect("stdout was piped")
+            .read_to_end(&mut stdout)?;
+        self.child()
+            .stderr
+            .take()
+            .expect("stderr was piped")
+            .read_to_end(&mut stderr)?;
+        self.child.take();
+        Ok(BoundedOutput {
+            timed_out,
+            output: Output {
+                status,
+                stdout,
+                stderr,
+            },
+        })
+    }
+}
+
+impl Drop for ChildOwner {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_bounded(command: &mut Command, bound: Duration) -> io::Result<BoundedOutput> {
+    ChildOwner::spawn(command)?.finish(bound)
+}
 
 /// What this catches: relying on Cargo's source-filename autobin while the shipped command and its
 /// own diagnostics promise `marion-canned`, or retaining a second accidental installed alias.
@@ -10,17 +96,40 @@ fn the_documented_canned_provider_is_the_only_packaged_binary() {
         "the historical source-filename autobin is not a second installed API"
     );
 
-    let output = Command::new(binary)
-        .env("MARION_CANNED_PORT", "not-a-port")
-        .output()
-        .expect("the packaged provider starts");
-    assert_eq!(output.status.code(), Some(1));
+    let run = run_bounded(
+        Command::new(binary).env("MARION_CANNED_PORT", "not-a-port"),
+        EXIT_BOUND,
+    )
+    .expect("the packaged provider starts");
+    assert!(!run.timed_out, "invalid configuration must exit on its own");
+    assert_eq!(run.output.status.code(), Some(1));
     assert!(
-        output.stdout.is_empty(),
+        run.output.stdout.is_empty(),
         "provider diagnostics stay on stderr"
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).starts_with("marion-canned: "),
-        "the packaged command names itself: {output:?}"
+        String::from_utf8_lossy(&run.output.stderr).starts_with("marion-canned: "),
+        "the packaged command names itself: {run:?}"
+    );
+}
+
+/// What this catches: making the packaging contract depend on a child that exits only while the
+/// expected validation failure still exists. A successfully started provider is deliberately
+/// long-lived, so the test process must bound, terminate, and reap it itself.
+#[test]
+fn a_long_lived_packaged_provider_is_bounded_and_reaped() {
+    let run = run_bounded(
+        Command::new(env!("CARGO_BIN_EXE_marion-canned")).env("MARION_CANNED_PORT", "0"),
+        Duration::from_secs(1),
+    )
+    .expect("the packaged provider starts");
+
+    assert!(
+        run.timed_out,
+        "a valid provider remains alive until owned cleanup"
+    );
+    assert!(
+        !run.output.status.success(),
+        "owned cleanup terminates the child"
     );
 }
