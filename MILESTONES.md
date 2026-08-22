@@ -1214,6 +1214,17 @@ acceptance evidence, so every marker remains unchanged.
     delegation script selectable by the shipped provider, so every milestone marker remains
     unchanged.
 
+    **Packaged user-runnable smoke evidence in this commit moves no milestone marker.** A
+    supervisor integration test builds `marion-canned` from its owning package with locked,
+    offline Cargo into a fresh owned target, parses its port-zero loopback readiness, and drives
+    the real built `marion` through a live detached supervisor with admitted installed Codex as
+    both root and child. It requires the exact scripted spawn and returned/persisted
+    `TaskContract`, successful journal and event bookends, client output-pipe EOF, and owned
+    provider/supervisor/node/socket/identity/worktree cleanup without ambient vendor credentials.
+    This proves one runnable deterministic vertical slice; it does not add a harness, broaden the
+    scenario, admit an unmeasured version, or close any remaining milestone criteria, so every
+    marker remains unchanged.
+
     **Durable safe node-label foundation in this commit moves no milestone marker.** Optional
     immutable display metadata now crosses both `marion run --name` and MCP `spawn.name`, is
     validated once at the supervisor ingress, and is written additively into each root or child
