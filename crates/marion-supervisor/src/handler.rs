@@ -10633,16 +10633,16 @@ mod tests {
         /// `spawn::make_worktree` runs `git -C <repo> rev-parse HEAD`, so the tree each child
         /// branches from is a property of *its own* root, not of the supervisor they share.
         ///
-        /// The assertion is on the branch `make_worktree` created, read back with `rev-parse` after
-        /// the run: refs live in the common dir, so both branches are visible from either tree and
-        /// the test cannot accidentally be asserting on "which repository has the ref". What
-        /// separates a correct implementation from the one this design replaced is only **what
-        /// commit** each branch points at.
+        /// The assertion reads each persisted [`TaskContract::base_commit`] retained in
+        /// [`NodeOutcome::Child`] after the run. Each contract also names its exact worktree and
+        /// task branch, and the test asserts both are absent, so the base proof cannot depend on
+        /// post-return branch residue.
         ///
         /// A supervisor-wide repository — of any spelling, including `launch.project_root` — makes
         /// both children branch from one commit and fails the inequality below. That failure is the
-        /// bug this whole change exists to prevent, and it is silent in production: a real branch,
-        /// off real commits, with a real worktree, and nothing anywhere reporting a problem.
+        /// bug this whole change exists to prevent, and it is silent in production: a real
+        /// worktree created from the wrong commit, with its contract recording that wrong base.
+        #[cfg(unix)]
         #[test]
         fn two_roots_in_different_worktrees_of_one_repository_branch_their_children_from_their_own_heads()
          {
@@ -10684,12 +10684,21 @@ mod tests {
                 );
             }
             live.refresh();
+            // Cross the existing readiness gate, then consume without answering so the five-second
+            // bound produces the contract this test reads below.
+            let bridge = dir.join("ready-bridge");
+            std::fs::write(
+                &bridge,
+                "#!/bin/sh\n: > \"${MARION_READY_FILE:?}\"\nwhile IFS= read -r line; do :; done\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
             let handle = RegistryHandle::owning(
                 live,
                 crate::run::Env {
                     project_dir: project.clone(),
                     state: state.clone(),
-                    bridge: std::path::PathBuf::from("/bin/marion-supervisor"),
+                    bridge,
                     base_url: Some("http://127.0.0.1:8099/v1".into()),
                     auth: marion_harness::Auth::Canned,
                 },
@@ -10729,38 +10738,62 @@ mod tests {
             let child_b = child_of("root-b", &side_b);
 
             let base_of = |child: &AgentId| -> String {
-                let task = fx
-                    .handle
-                    .owned_task_id(child)
-                    .expect("the supervisor owns this node and knows its contract");
-                // Read out of the **main** repository: refs are shared across every worktree of one
-                // repository, so this cannot be reading "the tree it was made in".
-                let out = std::process::Command::new("git")
+                let contract = {
+                    let nodes = lock(&fx.handle.nodes);
+                    match nodes.get(child).and_then(|node| node.outcome.as_ref()) {
+                        Some(NodeOutcome::Child(outcome)) => outcome
+                            .as_ref()
+                            .as_ref()
+                            .unwrap_or_else(|e| {
+                                panic!("the bounded child must persist a contract: {e}")
+                            })
+                            .clone(),
+                        other => panic!("settle must leave a completed child outcome: {other:?}"),
+                    }
+                };
+                let base = contract
+                    .base_commit
+                    .expect("a worktree contract records its creation base")
+                    .0;
+                let marion_core::contract::Workspace::Worktree {
+                    path: worktree,
+                    branch,
+                } = contract.workspace
+                else {
+                    panic!("the child must have a worktree contract")
+                };
+                assert!(
+                    !worktree.exists(),
+                    "the completed child's exact worktree must be removed: {}",
+                    worktree.display()
+                );
+                let task_ref = format!("refs/heads/{branch}");
+                let absent = std::process::Command::new("git")
                     .current_dir(&main)
-                    .args(["rev-parse", &format!("marion/{}", task.0)])
+                    .args(["show-ref", "--verify", "--quiet", &task_ref])
                     .output()
                     .expect("git runs");
-                assert!(
-                    out.status.success(),
-                    "`make_worktree` must have created marion/{}: {out:?}",
-                    task.0
+                assert_eq!(
+                    absent.status.code(),
+                    Some(1),
+                    "cleanup must remove the unchanged exact task ref {task_ref}: {absent:?}"
                 );
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
+                base
             };
 
+            let base_a = base_of(&child_a);
+            let base_b = base_of(&child_b);
+
             assert_eq!(
-                base_of(&child_a),
-                head_a,
+                base_a, head_a,
                 "a child of the root in worktree `a` branches from **worktree a's** HEAD"
             );
             assert_eq!(
-                base_of(&child_b),
-                head_b,
+                base_b, head_b,
                 "and a child of the root in worktree `b` branches from worktree b's"
             );
             assert_ne!(
-                base_of(&child_a),
-                base_of(&child_b),
+                base_a, base_b,
                 "one supervisor, two trees, two bases. A supervisor-wide repository makes these \
                  equal — which is a child silently branched off a tree its root is not in."
             );

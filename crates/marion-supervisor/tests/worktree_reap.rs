@@ -122,7 +122,10 @@ fn fixture_with_script(root: &Path, script: Script) -> Fixture {
     }
 }
 
-fn spawn_one(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> {
+fn spawn_one(
+    fx: &Fixture,
+    task_id: &str,
+) -> Result<TaskContract, marion_supervisor::spawn::SpawnError> {
     let req = SpawnRequest {
         agent_type: "codex-impl".into(),
         name: None,
@@ -140,7 +143,7 @@ fn spawn_one(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> {
         "root",
         marion_core::agent_type::builtin("claude").expect("the root type resolves"),
     );
-    run_spawn(&fx.env, &req, &TaskId(task_id.into()), &caller).map_err(|e| e.to_string())
+    run_spawn(&fx.env, &req, &TaskId(task_id.into()), &caller)
 }
 
 /// The contract marion wrote to disk — the **uncapped** copy (`cap_for_return` applies to the
@@ -278,6 +281,158 @@ fn require_codex() {
     assert!(
         on_path("codex"),
         "this file drives a REAL codex child; put `codex` on PATH"
+    );
+}
+
+/// The typed refusal hands the test the exact task-worktree path, so its cleanup oracle never has
+/// to infer an agent id or enumerate unrelated scratch state.
+#[test]
+fn a_pre_session_claude_refusal_removes_its_task_worktree_and_unchanged_branch() {
+    let _root = scratch("reap-claude-pre-session-refusal");
+    let fx = fixture(&_root, CREATE);
+    let settings = fx.repo.join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().expect("settings have a parent")).unwrap();
+    std::fs::write(&settings, "{}\n").unwrap();
+    git(&fx.repo, &["add", ".claude/settings.json"]);
+    git(
+        &fx.repo,
+        &[
+            "-c",
+            "user.email=marion@example.invalid",
+            "-c",
+            "user.name=marion",
+            "commit",
+            "-qm",
+            "fixture project settings",
+        ],
+    );
+
+    let task_id = "reap-claude-pre-session-refusal";
+    let req = SpawnRequest {
+        agent_type: "acp-claude".into(),
+        name: None,
+        prompt: "Report without changing the worktree.".into(),
+        repo: fx.repo.clone(),
+        acceptance_criteria: vec!["the child reports".into()],
+        writable_scope: Vec::new(),
+        timeout_secs: CHILD_TIMEOUT_SECS,
+        model: None,
+        isolation: Isolation::Worktree,
+        allow_concurrent_writes: false,
+    };
+    let caller = Caller::root(
+        "root",
+        marion_core::agent_type::builtin("claude").expect("the root type resolves"),
+    );
+    let refused_settings = match run_spawn(&fx.env, &req, &TaskId(task_id.into()), &caller)
+        .expect_err("the committed project settings directory is refused before an ACP session")
+    {
+        marion_supervisor::spawn::SpawnError::Harness(
+            marion_harness::HarnessError::ClaudeCanned(
+                marion_harness::acp::ClaudeCannedError::ProjectSettings { path },
+            ),
+        ) => path,
+        other => panic!("expected the typed pre-session Claude settings refusal, got {other:?}"),
+    };
+    let worktree = refused_settings
+        .parent()
+        .expect("the refused .claude directory is inside a task worktree");
+    assert_ne!(
+        worktree, fx.repo,
+        "the refusal must inspect the task worktree, not the operator's repository"
+    );
+    let branch = format!("marion/{task_id}");
+    let listed = git(&fx.repo, &["worktree", "list", "--porcelain"]);
+    let linked = listed.contains(&format!("worktree {}\n", worktree.display()));
+    let ref_exists = git_try(&fx.repo, &["rev-parse", "--verify", &branch]).is_ok();
+    assert!(
+        !worktree.exists() && !linked && !ref_exists,
+        "a typed refusal after worktree creation must remove the exact task worktree and its \
+         unchanged ref; path_exists={}, linked={linked}, ref_exists={ref_exists}\n{listed}",
+        worktree.exists(),
+    );
+}
+
+/// Once a child can execute, its worktree is the only durable recovery copy until the contract is
+/// written. A late persistence error must therefore preserve that tree and its exact task ref.
+#[cfg(unix)]
+#[test]
+fn a_contract_persistence_failure_preserves_the_childs_unrecorded_worktree() {
+    require_codex();
+    let _root = scratch("reap-contract-persistence-failure");
+    let state = _root.join("state");
+    assert!(
+        !state.to_string_lossy().contains('\''),
+        "the POSIX fixture command quotes the scratch path with single quotes"
+    );
+    let block_contract = format!(
+        "set -eu; found=0; for agent in '{}'/*/agents/*; do [ -d \"$agent\" ] || continue; : > \
+         \"$agent/contracts\"; found=$((found + 1)); done; test \"$found\" -eq 1",
+        state.display()
+    );
+    let child_exec_js = format!(
+        "const changed = await tools.apply_patch({});\n\
+         const blocked = await tools.exec_command({{cmd: {}, login: false}});\n\
+         text(JSON.stringify({{changed, blocked}}));",
+        serde_json::to_string(CREATE).expect("the patch is a string"),
+        serde_json::to_string(&block_contract).expect("the command is a string"),
+    );
+    let fx = fixture_with_script(
+        &_root,
+        Script {
+            child_exec_js: Some(child_exec_js),
+            child_narrative: NARRATIVE.into(),
+            ..Script::default()
+        },
+    );
+    let task_id = "reap-contract-persistence-failure";
+
+    let error = spawn_one(&fx, task_id)
+        .expect_err("the child replaces its contracts directory with a file before persistence");
+    assert!(
+        matches!(
+            &error,
+            marion_supervisor::spawn::SpawnError::Io(io)
+                if io.kind() == std::io::ErrorKind::AlreadyExists
+        ),
+        "the late failure must be the typed contracts-path collision, got: {error}"
+    );
+
+    let agents = fx.env.project_dir.path().join("agents");
+    let found: Vec<PathBuf> = std::fs::read_dir(&agents)
+        .unwrap_or_else(|e| panic!("{} does not enumerate: {e}", agents.display()))
+        .map(|entry| entry.expect("an agent entry").path())
+        .collect();
+    let [agent] = found.as_slice() else {
+        panic!("one real child must create one agent directory, found {found:?}")
+    };
+    let worktree = agent.join("worktree");
+    let marker = worktree.join("src/marion_m1.txt");
+    let branch = format!("marion/{task_id}");
+    let listed = git(&fx.repo, &["worktree", "list", "--porcelain"]);
+    let linked = listed.contains(&format!("worktree {}\n", worktree.display()));
+    let ref_exists = git_try(&fx.repo, &["rev-parse", "--verify", &branch]).is_ok();
+    let marker_bytes = std::fs::read_to_string(&marker).ok();
+    assert!(
+        worktree.exists()
+            && linked
+            && ref_exists
+            && marker_bytes
+                .as_deref()
+                .is_some_and(|bytes| bytes.contains("marion M1: written by the canned codex child")),
+        "a postlaunch/pre-contract failure must preserve the only copy of child work; \
+         path_exists={}, linked={linked}, ref_exists={ref_exists}, marker={marker_bytes:?}\n{listed}",
+        worktree.exists(),
+    );
+    assert!(
+        persisted_contracts(&fx.state)
+            .expect("the state tree remains enumerable")
+            .is_empty(),
+        "the collision must happen before any TaskContract becomes durable"
+    );
+    assert!(
+        !journal_kinds(&fx.env).contains(&"ContractPersisted"),
+        "the journal must not claim a contract that the collision prevented"
     );
 }
 

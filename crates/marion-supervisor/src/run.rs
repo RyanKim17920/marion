@@ -1072,6 +1072,50 @@ struct AbortOnDrop<'a> {
     armed: bool,
 }
 
+/// The exact repository mutations made by one successful [`make_worktree`] call.
+///
+/// Plain after launch: dropping it preserves the worktree until the success tail explicitly
+/// cleans it. Before launch [`WorktreeCleanup`] owns it so a refusal cannot strand those mutations.
+struct WorktreeCleanupTarget {
+    repo: PathBuf,
+    path: PathBuf,
+    branch: String,
+    base: Oid,
+}
+
+impl WorktreeCleanupTarget {
+    fn cleanup(self) {
+        cleanup(&self.repo, &self.path, &self.branch, &self.base);
+    }
+}
+
+/// Owns a worktree only while no admitted task turn executes in it; the bounded pre-admission
+/// version probe may run while armed.
+///
+/// Installed immediately after creation so every prelaunch return and unwind attempts to remove
+/// the linked worktree, then compare-and-deletes only the unchanged task ref. At the launch seam it
+/// yields a plain [`WorktreeCleanupTarget`], because the worktree may then be the only copy of child
+/// work until a contract is durable. A shared-cwd spawn constructs neither value.
+struct WorktreeCleanup {
+    target: Option<WorktreeCleanupTarget>,
+}
+
+impl WorktreeCleanup {
+    fn into_target(mut self) -> WorktreeCleanupTarget {
+        self.target
+            .take()
+            .expect("a prelaunch worktree owner yields its target once")
+    }
+}
+
+impl Drop for WorktreeCleanup {
+    fn drop(&mut self) {
+        if let Some(target) = self.target.take() {
+            target.cleanup();
+        }
+    }
+}
+
 impl Drop for AbortOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
@@ -1250,10 +1294,11 @@ pub fn run_spawn_watched(
     // "refusing to run outside git", but a `spawn` in a directory with no repository died on git's
     // own stderr several steps further in. The two arms below are the whole of that fix.
     //
-    // The order matters. Everything that can be refused is refused before `make_worktree`, because
-    // a worktree is the first *irreversible* thing a spawn does — a failed spawn that already added
-    // one leaves a directory, a `.git/worktrees/` entry and a branch behind.
-    let (workspace, base, cwd_claim) = match req.isolation {
+    // The order matters. Request-edge refusals above precede `make_worktree`; once it succeeds,
+    // `WorktreeCleanup` immediately owns the exact mutations through every remaining pre-admission
+    // refusal or unwind, so none can strand the linked directory, registration or unchanged task
+    // branch.
+    let (workspace, base, cwd_claim, worktree_cleanup) = match req.isolation {
         Isolation::Worktree => {
             // **Asked before it is attempted**, so the answer is marion's sentence and not git's.
             // `git_common_dir` is §2's own derivation, so "not a repository" here and "keyed on cwd"
@@ -1267,10 +1312,19 @@ pub fn run_spawn_watched(
             std::fs::create_dir_all(wt.parent().expect("agent worktree has a parent"))?;
             let branch = format!("marion/{}", task_id.0);
             let base = make_worktree(&req.repo, &wt, &branch)?;
+            let cleanup = WorktreeCleanup {
+                target: Some(WorktreeCleanupTarget {
+                    repo: req.repo.clone(),
+                    path: wt.clone(),
+                    branch: branch.clone(),
+                    base: base.clone(),
+                }),
+            };
             (
                 Workspace::Worktree { path: wt, branch },
                 Some(base),
                 crate::spawn::CwdClaim::none(),
+                Some(cleanup),
             )
         }
         Isolation::SharedCwd => {
@@ -1296,6 +1350,7 @@ pub fn run_spawn_watched(
                 },
                 base,
                 claim,
+                None,
             )
         }
     };
@@ -1304,18 +1359,6 @@ pub fn run_spawn_watched(
     // still compile, still be tested by a single-spawn test, and protect nothing.
     let _cwd_claim = cwd_claim;
     let wt = workspace.path().clone();
-    // Retained separately because `build_contract` below consumes the audit values, while cleanup
-    // must run only after that contract is durable. `SharedCwd` deliberately has no entry: it did
-    // not create a worktree or branch, so cleanup owns neither.
-    let worktree_cleanup = match (&workspace, &base) {
-        (Workspace::Worktree { path, branch }, Some(base)) => {
-            Some((path.clone(), branch.clone(), base.clone()))
-        }
-        (Workspace::Worktree { .. }, None) => {
-            unreachable!("make_worktree always records the commit it branched from")
-        }
-        (Workspace::SharedCwd { .. }, _) => None,
-    };
 
     // §6.1 step 5, through the seam, **dispatched on the agent type's harness**. This was a
     // constant until now, which meant a `claude` agent type wrote a Codex config, exec'd `codex`,
@@ -1629,6 +1672,16 @@ pub fn run_spawn_watched(
             }
         }
     };
+    // A contracted child cannot run in a terminal, and this refusal is still prelaunch: leave the
+    // cleanup owner armed so a surface mismatch cannot strand the worktree it never used.
+    if matches!(path, LaunchPath::Terminal) {
+        return Err(SpawnError::UnsupportedChildSurface(agent_type.harness));
+    }
+    // **The first-execution seam.** Every fallible launch prerequisite is complete — declaration,
+    // config files, compile and the exact version probe — and none of the calls below has run yet.
+    // From here a child may modify the worktree before marion can persist its contract, so Drop must
+    // preserve that only recovery copy. The plain target is cleaned exactly once on durable success.
+    let worktree_cleanup = worktree_cleanup.map(WorktreeCleanup::into_target);
     let run = match path {
         // **A contracted child does not get a pane, and the refusal is the design rather than a
         // gap.** A child is defined by §9's `TaskContract`: it is spawned to do a task and to
@@ -1636,9 +1689,7 @@ pub fn run_spawn_watched(
         // no turn at all until a human presses return — so a contracted child in a pane is a task
         // that can only ever time out, and the contract would record that as the child's failure.
         // A pane belongs to a **root**: a node an operator started and is watching.
-        LaunchPath::Terminal => {
-            return Err(SpawnError::UnsupportedChildSurface(agent_type.harness));
-        }
+        LaunchPath::Terminal => unreachable!("the terminal child surface is refused before launch"),
         LaunchPath::LaunchOnly => launch_only_child(&inv, env.auth, bound, &announce_started),
         // **The fifth harness, as a child.** §9's M5 clause 1 asks for ACP agents running *as
         // children through the single ACP adapter*, and until this arm existed the only thing that
@@ -1874,8 +1925,8 @@ pub fn run_spawn_watched(
     // The intent is resolved: `Spawned` and `Exited` are on the record above, so the abort this
     // guard would otherwise write would contradict them.
     resolution.armed = false;
-    if let Some((wt, branch, base)) = worktree_cleanup {
-        cleanup(&req.repo, &wt, &branch, &base);
+    if let Some(target) = worktree_cleanup {
+        target.cleanup();
     }
     Ok(returned)
 }
@@ -1891,7 +1942,7 @@ fn task_branch_ref(branch: &str) -> Option<String> {
     Some(format!("refs/heads/{branch}"))
 }
 
-/// The other half of [`crate::spawn::make_worktree`]'s serialization. The guard covers both git
+/// The other half of [`crate::spawn::make_worktree`]'s serialization. Cleanup covers both git
 /// mutations: a sibling may neither race the worktree removal nor recreate the same task branch in
 /// the gap before its old base-tip ref is removed.
 ///
