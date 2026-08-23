@@ -3,6 +3,7 @@
 //! Cargo exposes `CARGO_BIN_EXE_*` only for the package under test, so this supervisor integration
 //! builds `marion-canned` from its owning package into a fresh, scratch-owned target.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -21,14 +22,17 @@ use marion_core::journal::{RecordKind, decode};
 use marion_core::node::NodeState;
 use marion_core::paths::ProjectDir;
 use marion_core::registry::Replay;
+use marion_harness::acp::NO_TOOL_AVAILABILITY_SURFACE;
 use marion_provider::script::{
+    CODEX_ACP_CLAUDE_CHILD_MARKER, CODEX_ACP_CLAUDE_ROOT_MARKER,
     CODEX_OPENCODE_GEMINI_CHILD_MARKER, CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER,
-    CODEX_OPENCODE_GEMINI_ROOT_MARKER, CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO,
-    ROOT_CALL_ID,
+    CODEX_OPENCODE_GEMINI_ROOT_MARKER, CODEX_ROOT_ACP_CLAUDE_CHILD_SCENARIO,
+    CODEX_ROOT_OPENCODE_CHILD_GEMINI_GRANDCHILD_SCENARIO, ROOT_CALL_ID,
 };
 use marion_provider::{CODEX_ROOT_CODEX_CHILD_SCENARIO, CODEX_ROOT_MARKER, Script};
 use marion_supervisor::events::EventReader;
 use marion_supervisor::journal::read_path;
+use marion_supervisor::native_binding::resolve_declared_executable;
 use marion_supervisor::run::{CommandOutput, run_bounded};
 use marion_supervisor::socket::{project_root, read_identity, socket_paths};
 use marion_supervisor::spawn::SpawnError;
@@ -435,6 +439,16 @@ struct SmokeEvidence {
 }
 
 fn run_smoke(label: &str, scenario: &str, prompt: &str, timeout: &str) -> SmokeEvidence {
+    run_smoke_with(label, scenario, prompt, timeout, |_, _| {})
+}
+
+fn run_smoke_with(
+    label: &str,
+    scenario: &str,
+    prompt: &str,
+    timeout: &str,
+    configure: impl FnOnce(&Path, &mut Command),
+) -> SmokeEvidence {
     let scratch = scratch(label);
     let dir = scratch.to_path_buf();
     let provider_binary = build_packaged_provider(&dir.join("packaged-target"));
@@ -492,6 +506,7 @@ fn run_smoke(label: &str, scenario: &str, prompt: &str, timeout: &str) -> SmokeE
     ] {
         command.env_remove(key);
     }
+    configure(&dir, &mut command);
 
     cleanup.own_run(std::thread::spawn(move || {
         run_bounded(&mut command, RUN_BOUND)
@@ -595,6 +610,447 @@ fn run_smoke(label: &str, scenario: &str, prompt: &str, timeout: &str) -> SmokeE
         replay,
         node_pids,
     }
+}
+
+fn assert_direct_claude_acp_install() {
+    const SHIM_VERSION: &str = "0.66.0";
+    const SDK_VERSION: &str = "0.3.220";
+    const CLAUDE_VERSION: &str = "2.1.220";
+
+    let cwd = std::env::current_dir().expect("the test has a current directory");
+    let path = std::env::var_os("PATH").expect("the live test supplies PATH");
+    let resolved = PathBuf::from(
+        resolve_declared_executable(
+            "claude-agent-acp",
+            &cwd,
+            &[(OsString::from("PATH"), path.clone())],
+        )
+        .expect("production resolution finds the direct Claude ACP shim"),
+    );
+    assert_eq!(
+        resolved.parent(),
+        std::env::split_paths(&path).next().as_deref(),
+        "the explicitly prepended package bin wins PATH resolution"
+    );
+    let version = run_bounded(
+        Command::new(&resolved)
+            .arg("--version")
+            .stdin(Stdio::null()),
+        WAIT_BOUND,
+    )
+    .expect("the resolved shim version probe starts");
+    assert!(!version.timed_out && !version.capture_truncated);
+    assert_eq!(version.code, Some(0));
+    assert_eq!(version.stdout, format!("{SHIM_VERSION}\n").as_bytes());
+    assert!(version.stderr.is_empty());
+
+    let entry = fs::canonicalize(&resolved).expect("the resolved shim target exists");
+    let shim_root = entry
+        .parent()
+        .and_then(Path::parent)
+        .expect("the shim target is package/dist/index.js");
+    let node_modules = shim_root
+        .parent()
+        .and_then(Path::parent)
+        .expect("the scoped shim package is inside node_modules");
+    assert_eq!(
+        node_modules.file_name().and_then(|name| name.to_str()),
+        Some("node_modules")
+    );
+    let read_json = |path: &Path| -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap_or_else(|error| {
+            panic!(
+                "could not read resolved manifest {}: {error}",
+                path.display()
+            )
+        }))
+        .unwrap_or_else(|error| panic!("invalid resolved manifest {}: {error}", path.display()))
+    };
+
+    let shim = read_json(&shim_root.join("package.json"));
+    assert_eq!(shim["name"], "@agentclientprotocol/claude-agent-acp");
+    assert_eq!(shim["version"], SHIM_VERSION);
+    assert_eq!(shim["bin"]["claude-agent-acp"], "dist/index.js");
+    assert_eq!(
+        shim["dependencies"]["@anthropic-ai/claude-agent-sdk"],
+        SDK_VERSION
+    );
+
+    let sdk_root = node_modules.join("@anthropic-ai/claude-agent-sdk");
+    let sdk = read_json(&sdk_root.join("package.json"));
+    assert_eq!(sdk["name"], "@anthropic-ai/claude-agent-sdk");
+    assert_eq!(sdk["version"], SDK_VERSION);
+    assert_eq!(sdk["claudeCodeVersion"], CLAUDE_VERSION);
+    let manifest = read_json(&sdk_root.join("manifest.json"));
+    assert_eq!(manifest["version"], CLAUDE_VERSION);
+
+    let (platform, npm_os, npm_cpu) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => ("darwin-arm64", "darwin", "arm64"),
+        ("macos", "x86_64") => ("darwin-x64", "darwin", "x64"),
+        ("linux", "aarch64") if cfg!(target_env = "musl") => ("linux-arm64-musl", "linux", "arm64"),
+        ("linux", "x86_64") if cfg!(target_env = "musl") => ("linux-x64-musl", "linux", "x64"),
+        ("linux", "aarch64") => ("linux-arm64", "linux", "arm64"),
+        ("linux", "x86_64") => ("linux-x64", "linux", "x64"),
+        (os, arch) => panic!("no Claude SDK package mapping for {os}-{arch}"),
+    };
+    let platform_package = format!("@anthropic-ai/claude-agent-sdk-{platform}");
+    assert_eq!(sdk["optionalDependencies"][&platform_package], SDK_VERSION);
+    let platform_root = node_modules.join(&platform_package);
+    let installed_platform = read_json(&platform_root.join("package.json"));
+    assert_eq!(installed_platform["name"], platform_package);
+    assert_eq!(installed_platform["version"], SDK_VERSION);
+    assert_eq!(installed_platform["os"], serde_json::json!([npm_os]));
+    assert_eq!(installed_platform["cpu"], serde_json::json!([npm_cpu]));
+    let binary = manifest["platforms"][platform]["binary"]
+        .as_str()
+        .expect("the exact platform names its binary");
+    assert!(platform_root.join(binary).is_file());
+}
+
+fn unique_frame<'a>(
+    frames: &'a [Value],
+    label: &str,
+    matches: impl Fn(&Value) -> bool,
+) -> (usize, &'a Value) {
+    let found = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| matches(frame))
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "expected one {label}, saw {}", found.len());
+    (found[0].0, found[0].1)
+}
+
+#[test]
+fn the_packaged_provider_drives_an_isolated_claude_acp_child_through_shipped_marion() {
+    const ROOT_CALL: &str = "call_acp_claude_root_00";
+    const CHILD_PROMPT: &str = "MARION-CANNED-ACP-CLAUDE-CHILD-7f41: report that the isolated Claude ACP child started successfully. Do not modify files.";
+    const ACCEPTANCE: &str =
+        "the isolated Claude ACP child reports successful startup through marion";
+    const NARRATIVE: &str =
+        "The isolated Claude ACP child started and is reporting through marion.";
+    const HOSTILE_SETTINGS: &str = r#"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_MODEL":"hostile-model"},"model":"hostile-model"}"#;
+
+    assert_direct_claude_acp_install();
+    let _installed_codex = admitted_version_line("codex");
+    let prompt = format!("{CODEX_ACP_CLAUDE_ROOT_MARKER}: run the isolated ACP child task.");
+    let entry_names = |path: &Path| {
+        let mut names = fs::read_dir(path)
+            .unwrap_or_else(|error| panic!("could not list {}: {error}", path.display()))
+            .map(|entry| entry.expect("hostile directory entry").file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let mut hostile_entries_before = None;
+    let evidence = run_smoke_with(
+        "packaged-canned-claude-acp-smoke",
+        CODEX_ROOT_ACP_CLAUDE_CHILD_SCENARIO,
+        &prompt,
+        "120",
+        |dir, command| {
+            let hostile_home = dir.join("hostile-home");
+            let hostile_config = dir.join("hostile-claude-config");
+            for settings in [
+                hostile_home.join(".claude/settings.json"),
+                hostile_config.join("settings.json"),
+            ] {
+                fs::create_dir_all(settings.parent().expect("hostile settings parent"))
+                    .expect("hostile settings directory");
+                fs::write(settings, HOSTILE_SETTINGS).expect("hostile settings");
+            }
+            hostile_entries_before = Some([
+                entry_names(&hostile_home),
+                entry_names(&hostile_home.join(".claude")),
+                entry_names(&hostile_config),
+            ]);
+            command
+                .env("HOME", &hostile_home)
+                .env("CLAUDE_CONFIG_DIR", &hostile_config)
+                .env("CLAUDE_CODE_EXECUTABLE", dir.join("hostile-claude"))
+                .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+                .env("ANTHROPIC_AUTH_TOKEN", "hostile-auth-token")
+                .env("ANTHROPIC_MODEL", "hostile-model");
+        },
+    );
+    let requests = &evidence.requests;
+    let mut wires = requests
+        .iter()
+        .filter_map(|request| request["wire"].as_str())
+        .collect::<Vec<_>>();
+    wires.sort_unstable();
+    wires.dedup();
+    assert_eq!(wires, vec!["anthropic", "responses"]);
+    for wire in &wires {
+        let partition = requests
+            .iter()
+            .filter(|request| request["wire"] == *wire)
+            .collect::<Vec<_>>();
+        assert!(partition.iter().any(|request| {
+            ["authorization", "x-api-key"]
+                .iter()
+                .any(|header| request["headers"][header] == "<redacted>")
+        }));
+        assert!(!partition.iter().any(|request| {
+            ["authorization", "x-api-key"].iter().any(|header| {
+                request["headers"][header].is_string() && request["headers"][header] != "<redacted>"
+            })
+        }));
+    }
+
+    let spawn_args = requests
+        .iter()
+        .filter(|request| {
+            request["wire"] == "responses"
+                && request["body"]
+                    .to_string()
+                    .contains(CODEX_ACP_CLAUDE_ROOT_MARKER)
+        })
+        .filter_map(|request| request["body"]["input"].as_array())
+        .flatten()
+        .find(|item| {
+            item["type"] == "function_call"
+                && item["namespace"] == "mcp__marion"
+                && item["name"] == "spawn"
+                && item["call_id"] == ROOT_CALL
+        })
+        .and_then(|item| item["arguments"].as_str())
+        .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+        .expect("the admitted Codex root replays the exact ACP spawn");
+    assert_eq!(
+        spawn_args,
+        serde_json::json!({
+            "agent_type": "acp-claude",
+            "prompt": CHILD_PROMPT,
+            "acceptance_criteria": [ACCEPTANCE],
+            "timeout_secs": 90,
+        })
+    );
+    let anthropic_request = requests
+        .iter()
+        .find(|request| {
+            request["wire"] == "anthropic"
+                && request["body"]
+                    .to_string()
+                    .contains(CODEX_ACP_CLAUDE_CHILD_MARKER)
+                && request["body"]["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
+        })
+        .expect("the isolated child reaches the Anthropic wire");
+    let tools = anthropic_request["body"]["tools"]
+        .as_array()
+        .expect("the isolated child declares its tool catalog");
+    assert!(!tools.is_empty());
+    let mut tool_names = tools
+        .iter()
+        .map(|tool| {
+            tool["name"]
+                .as_str()
+                .expect("every Anthropic tool has a name")
+        })
+        .collect::<Vec<_>>();
+    tool_names.sort_unstable();
+    assert_eq!(
+        tool_names,
+        vec![
+            "mcp__marion__list",
+            "mcp__marion__report",
+            "mcp__marion__spawn",
+            "mcp__marion__status",
+            "mcp__marion__wait",
+        ]
+    );
+    assert!(
+        !anthropic_request["body"]
+            .to_string()
+            .contains("hostile-model")
+    );
+
+    assert_eq!(evidence.contracts.len(), 1);
+    let persisted: TaskContract =
+        serde_json::from_value(evidence.contracts[0].clone()).expect("the ACP contract decodes");
+    assert_eq!(
+        returned_responses_contract(requests, CODEX_ACP_CLAUDE_ROOT_MARKER, ROOT_CALL,),
+        persisted
+    );
+    assert_eq!(persisted.child.harness, Harness::Acp);
+    assert_eq!(persisted.child.version, "0.66.0");
+    assert_eq!(persisted.child.model, None);
+    let base = git(&evidence.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        persisted.base_commit.as_ref().map(|oid| oid.0.as_str()),
+        Some(base.trim())
+    );
+    assert_eq!(persisted.instructions.value, CHILD_PROMPT);
+    assert_eq!(persisted.acceptance_criteria.len(), 1);
+    assert_eq!(persisted.acceptance_criteria[0].value, ACCEPTANCE);
+    assert_eq!(
+        persisted.allowed_tools,
+        vec![NO_TOOL_AVAILABILITY_SURFACE.to_string()]
+    );
+    let completion = persisted
+        .completion
+        .as_ref()
+        .expect("terminal ACP contract");
+    assert_eq!(completion.status, ExitStatus::Ok);
+    assert_eq!(
+        completion
+            .narrative
+            .as_ref()
+            .map(|text| text.value.as_str()),
+        Some(NARRATIVE)
+    );
+    assert!(completion.changed_paths.is_empty());
+    assert!(
+        completion
+            .diff
+            .as_ref()
+            .is_none_or(|diff| diff.value.is_empty())
+    );
+    assert!(completion.scope_violations.is_empty());
+    assert!(completion.scope_enforced);
+
+    let tree = &evidence.replay;
+    assert_eq!(tree.nodes().len(), 2);
+    assert!(tree.unresolved().is_empty());
+    let root = tree.roots()[0];
+    let child = tree.children(&root.agent_id)[0];
+    assert_eq!(root.agent_type(), Some("codex-impl"));
+    assert_eq!(root.harness(), Some(Harness::Codex));
+    assert_eq!(root.state, NodeState::Exited(ExitStatus::Ok));
+    assert_eq!(child.parent_id(), Some(&root.agent_id));
+    assert_eq!(child.task_id(), Some(&persisted.task_id));
+    assert_eq!(child.agent_type(), Some("acp-claude"));
+    assert_eq!(child.harness(), Some(Harness::Acp));
+    assert_eq!(child.harness_version.as_deref(), Some("0.66.0"));
+    assert_eq!(child.state, NodeState::Exited(ExitStatus::Ok));
+    assert_eq!(persisted.requester, root.agent_id);
+
+    let child_events = EventReader::open_path(&evidence.project.agent(&child.agent_id).events())
+        .expect("Claude ACP child events")
+        .1;
+    let frames = child_events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::Vendor {
+                harness: Harness::Acp,
+                json,
+                ..
+            } => Some(json.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let (initialize_index, initialize) = unique_frame(&frames, "initialize response", |frame| {
+        frame["id"] == 0
+            && frame["result"]["agentInfo"]["name"] == "@agentclientprotocol/claude-agent-acp"
+    });
+    assert_eq!(initialize["result"]["protocolVersion"], 1);
+    assert_eq!(initialize["result"]["agentInfo"]["version"], "0.66.0");
+    let (session_index, session) = unique_frame(&frames, "session/new response", |frame| {
+        frame["id"] == 1 && frame["result"]["sessionId"].is_string()
+    });
+    let session_id = session["result"]["sessionId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .expect("session/new returned a nonblank id");
+    let (opening_index, opening) = unique_frame(&frames, "report opening", |frame| {
+        frame["method"] == "session/update"
+            && frame["params"]["sessionId"] == session_id
+            && frame["params"]["update"]["sessionUpdate"] == "tool_call"
+            && frame["params"]["update"]["title"] == "mcp__marion__report"
+            && frame["params"]["update"]["status"] == "pending"
+    });
+    let tool_call_id = opening["params"]["update"]["toolCallId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .expect("the report opening has a tool-call id");
+    let (permission_index, permission) = unique_frame(&frames, "report permission", |frame| {
+        frame["method"] == "session/request_permission"
+            && frame["params"]["sessionId"] == session_id
+            && frame["params"]["toolCall"]["toolCallId"] == tool_call_id
+            && frame["params"]["toolCall"]["title"] == "mcp__marion__report"
+    });
+    assert_eq!(
+        permission["params"]["toolCall"]["rawInput"]["narrative"],
+        NARRATIVE
+    );
+    let allow_once = permission["params"]["options"]
+        .as_array()
+        .expect("permission options")
+        .iter()
+        .filter(|option| option["kind"] == "allow_once")
+        .collect::<Vec<_>>();
+    assert_eq!(allow_once.len(), 1);
+    assert!(
+        allow_once[0]["optionId"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+    );
+    let (completed_index, _) = unique_frame(&frames, "report completion", |frame| {
+        frame["method"] == "session/update"
+            && frame["params"]["sessionId"] == session_id
+            && frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            && frame["params"]["update"]["toolCallId"] == tool_call_id
+            && frame["params"]["update"]["status"] == "completed"
+    });
+    let (end_index, _) = unique_frame(&frames, "session/prompt end_turn", |frame| {
+        frame["id"] == 2 && frame["result"]["stopReason"] == "end_turn"
+    });
+    assert!(
+        initialize_index < session_index
+            && session_index < opening_index
+            && opening_index < permission_index
+            && permission_index < completed_index
+            && completed_index < end_index
+    );
+
+    let scratch = evidence
+        ._cleanup
+        .scratch
+        .as_ref()
+        .expect("scratch remains owned through assertions");
+    let hostile_home = scratch.join("hostile-home");
+    let hostile_config = scratch.join("hostile-claude-config");
+    assert_eq!(
+        [
+            entry_names(&hostile_home),
+            entry_names(&hostile_home.join(".claude")),
+            entry_names(&hostile_config),
+        ],
+        hostile_entries_before.expect("the hostile trees were snapshotted")
+    );
+    for settings in [
+        "hostile-home/.claude/settings.json",
+        "hostile-claude-config/settings.json",
+    ] {
+        assert_eq!(
+            fs::read(scratch.join(settings)).unwrap(),
+            HOSTILE_SETTINGS.as_bytes()
+        );
+    }
+    let worktree = match &persisted.workspace {
+        Workspace::Worktree { path, .. } => path,
+        Workspace::SharedCwd { path } => panic!("ACP child used shared cwd: {}", path.display()),
+    };
+    assert!(!worktree.exists(), "ACP child worktree survived");
+    assert!(
+        git(&evidence.repo, &["status", "--short"])
+            .trim()
+            .is_empty()
+    );
+    assert_eq!(
+        git(&evidence.repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count(),
+        1
+    );
+    assert!(
+        git(&evidence.repo, &["branch", "--list", "marion/*"])
+            .trim()
+            .is_empty()
+    );
 }
 
 #[test]
