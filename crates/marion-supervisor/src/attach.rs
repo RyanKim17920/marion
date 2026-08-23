@@ -1295,6 +1295,7 @@ mod tests {
                     agent_type: "codex-impl".into(),
                     harness: Harness::Codex,
                     harness_version: None,
+                    capability_retractions: None,
                     depth: 0,
                     state: NodeState::Running,
                     reap_state: ReapState::Live,

@@ -6,7 +6,7 @@
 
 use marion_core::contract::AgentId;
 use marion_core::encoding::{Duration, Millis};
-use marion_core::harness::Harness;
+use marion_core::harness::{CapabilityRetractions, Harness};
 use marion_core::ir::SrcSeq;
 use marion_core::node::{BlockReason, NodeState, ReapState};
 use serde::{Deserialize, Serialize};
@@ -52,6 +52,10 @@ pub struct NodeSummary {
     /// must keep parsing, and reading `None` is exactly right for one that never knew to ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_version: Option<String>,
+    /// Agent-specific withdrawals proved by a validated stage-two handshake. `None` means no
+    /// refinement was recorded, so clients retain the stage-one harness answer unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_retractions: Option<CapabilityRetractions>,
     pub depth: u8,
     pub state: NodeState,
     pub reap_state: ReapState,
@@ -677,6 +681,7 @@ mod tests {
             agent_type: "codex-impl".into(),
             harness: Harness::Codex,
             harness_version: Some("0.146.0".into()),
+            capability_retractions: None,
             depth: 0,
             state: NodeState::Blocked(BlockReason::Permission),
             reap_state: ReapState::Live,
@@ -713,6 +718,10 @@ mod tests {
             "an unstated version is unmeasured, which `advertised` already treats as claiming \
              nothing"
         );
+        assert_eq!(
+            n.capability_retractions, None,
+            "absence preserves the stage-one capability answer"
+        );
         assert!(
             !n.pane,
             "an unstated surface role must be the node role, never the pane one: the pane row is \
@@ -724,6 +733,7 @@ mod tests {
         // an older build produced and the one this build produces for the same node are identical.
         let wire = serde_json::to_string(&n).unwrap();
         assert!(!wire.contains("harness_version"), "{wire}");
+        assert!(!wire.contains("capability_retractions"), "{wire}");
         assert!(wire.contains(r#""pane":false"#), "{wire}");
     }
 

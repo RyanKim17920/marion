@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 
 use crate::contract::{AgentId, ExitStatus, ProcessExit, ResultStatus, TaskId};
-use crate::harness::Harness;
+use crate::harness::{CapabilityRetractions, Harness};
 use crate::ir::SrcSeq;
 use crate::journal::{
     ContractPersisted, JournalRecord, PermissionDenied, RecordKind, SpawnIntent, WriterId, decode,
@@ -88,6 +88,13 @@ pub struct ReplayedNode {
     /// §9's grant, as the journal knew it **before the process started**. See
     /// [`Self::granted_without_a_record`] for the reading it makes possible.
     pub root_grant: Option<RootGrant>,
+    /// Withdrawals a validated harness handshake proved for this exact agent. `None` means the
+    /// journal has no stage-two reading, which is distinct from a reading that withdrew nothing.
+    /// Repeated records only add withdrawals; replay never widens an authority once removed.
+    pub capability_retractions: Option<CapabilityRetractions>,
+    /// The last record that changed [`Self::capability_retractions`]. A duplicate or subset does
+    /// not move it because it did not produce a new reading for a client to observe.
+    pub capability_retractions_ts: Option<crate::encoding::SystemTime>,
     /// How many records mentioned this node — the audit handle for "the journal says nothing
     /// more about it than that it started".
     pub records: usize,
@@ -134,6 +141,8 @@ impl ReplayedNode {
             denied_permissions: Vec::new(),
             root_change: None,
             root_grant: None,
+            capability_retractions: None,
+            capability_retractions_ts: None,
             records: 0,
             first_ts: None,
             state_ts: None,
@@ -417,7 +426,27 @@ impl Replay {
                 node.reap_state = ReapState::ReapedIdle;
                 node.reap_intent = None;
             }
-            RecordKind::KillIntent(_) | RecordKind::CapabilitiesRefined(_) => {}
+            RecordKind::KillIntent(_) => {}
+            RecordKind::CapabilitiesRefined(refined) => {
+                let changed = match node.capability_retractions.as_mut() {
+                    Some(current) => {
+                        let changed = (!current.fork && refined.retracted.fork)
+                            || (!current.resume && refined.retracted.resume)
+                            || (!current.view && refined.retracted.view);
+                        current.fork |= refined.retracted.fork;
+                        current.resume |= refined.retracted.resume;
+                        current.view |= refined.retracted.view;
+                        changed
+                    }
+                    None => {
+                        node.capability_retractions = Some(refined.retracted);
+                        true
+                    }
+                };
+                if changed {
+                    node.capability_retractions_ts = Some(ts);
+                }
+            }
             RecordKind::KillConfirmed(k) => {
                 node.state = NodeState::Exited(crate::contract::ExitStatus::Cancelled);
                 node.exit = Some(k.exit);
@@ -576,10 +605,11 @@ pub fn replay(bytes: &[u8]) -> Replay {
 mod tests {
     use super::*;
     use crate::encoding::SystemTime;
+    use crate::harness::CapabilityRetractions;
     use crate::ir::Provenance;
     use crate::journal::{
-        Exited, KillConfirmed, KillIntent, ReapConfirmed, ReapIntent, SpawnAborted, Spawned,
-        StateChanged, SupervisorExited, encode,
+        CapabilitiesRefined, Exited, KillConfirmed, KillIntent, ReapConfirmed, ReapIntent,
+        SpawnAborted, Spawned, StateChanged, SupervisorExited, encode,
     };
 
     fn record(seq: u64, kind: RecordKind) -> JournalRecord {
@@ -725,6 +755,59 @@ mod tests {
             }]
         );
         assert!(r.unresolved().is_empty(), "both nodes exited on the record");
+    }
+
+    #[test]
+    fn capability_retractions_are_or_monotone_and_only_effective_records_move_their_timestamp() {
+        let agent_id = id("acp");
+        let first_ts = SystemTime::from_unix_millis(1_000);
+        let effective_ts = SystemTime::from_unix_millis(2_000);
+        let mut replay = Replay::default();
+        let refinement = |seq, ms, fork, resume, view| {
+            let mut record = record(
+                seq,
+                RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                    agent_id: agent_id.clone(),
+                    retracted: CapabilityRetractions { fork, resume, view },
+                }),
+            );
+            record.ts = SystemTime::from_unix_millis(ms);
+            bytes(&[record])
+        };
+
+        replay.extend(&refinement(0, 1_000, false, false, false));
+        let node = replay
+            .get(&agent_id)
+            .expect("the refinement mentions its node");
+        assert_eq!(
+            node.capability_retractions,
+            Some(CapabilityRetractions {
+                fork: false,
+                resume: false,
+                view: false,
+            }),
+            "an all-false first reading still proves that refinement happened"
+        );
+        assert_eq!(node.capability_retractions_ts, Some(first_ts));
+
+        replay.extend(&refinement(1, 2_000, true, false, false));
+        replay.extend(&refinement(2, 3_000, false, false, false));
+
+        let node = replay.get(&agent_id).unwrap();
+        assert_eq!(
+            node.capability_retractions,
+            Some(CapabilityRetractions {
+                fork: true,
+                resume: false,
+                view: false,
+            }),
+            "a later false never widens a capability already withdrawn"
+        );
+        assert_eq!(
+            node.capability_retractions_ts,
+            Some(effective_ts),
+            "a duplicate or subset is not a new observable refinement"
+        );
     }
 
     /// Display labels are immutable intent metadata, not a lookup key: two distinct ids may carry

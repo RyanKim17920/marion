@@ -509,6 +509,7 @@ mod tests {
             agent_type: "codex-impl".into(),
             harness,
             harness_version: version.map(str::to_string),
+            capability_retractions: None,
             depth: 0,
             state: NodeState::Idle,
             reap_state: ReapState::Live,

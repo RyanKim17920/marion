@@ -340,6 +340,7 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
         // §3.3's middle key component, straight off `Spawned`. `None` until the process exists,
         // which is the honest answer for a node that has not launched: there is no version yet.
         harness_version: node.harness_version.clone(),
+        capability_retractions: node.capability_retractions.clone(),
         depth,
         state: node.state,
         reap_state: node.reap_state,
@@ -3987,9 +3988,10 @@ mod tests {
     use super::*;
     use marion_core::contract::{ExitStatus, ProcessExit};
     use marion_core::encoding::SystemTime;
-    use marion_core::harness::Harness;
+    use marion_core::harness::{CapabilityRetractions, Harness};
     use marion_core::journal::{
-        Exited, JournalRecord, RecordKind, SpawnIntent, Spawned, StateChanged, WriterId, encode,
+        CapabilitiesRefined, Exited, JournalRecord, RecordKind, SpawnIntent, Spawned, StateChanged,
+        WriterId, encode,
     };
     use marion_core::node::BlockReason;
     use marion_proto::Frame;
@@ -4082,6 +4084,87 @@ mod tests {
         assert_eq!(
             s.name, None,
             "this intent stated no optional display metadata, so projection must not invent any"
+        );
+        assert_eq!(
+            s.capability_retractions, None,
+            "no refinement record preserves the stage-one capability answer"
+        );
+        let wire = serde_json::to_value(s).expect("a node summary serializes");
+        assert!(
+            wire.get("capability_retractions").is_none(),
+            "absence must preserve the legacy wire shape: {wire}"
+        );
+    }
+
+    #[test]
+    fn a_summary_replays_capability_retractions_monotonically() {
+        let refined = |fork, resume, view| {
+            RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                agent_id: id("child"),
+                retracted: CapabilityRetractions { fork, resume, view },
+            })
+        };
+        let fx = fx_with(
+            "handler-capability-retractions",
+            vec![
+                intent("child", None, "acp-opencode", 0),
+                RecordKind::Spawned(Spawned {
+                    agent_id: id("child"),
+                    harness_version: "0.66.0".into(),
+                    model: None,
+                    pid: Some(9),
+                    start_id: None,
+                }),
+                refined(false, false, false),
+            ],
+        );
+        let summary = || {
+            fx.handle.live.read(|registry| {
+                summarize(
+                    registry
+                        .tree()
+                        .get(&id("child"))
+                        .expect("the real registry replayed the node"),
+                    false,
+                )
+                .expect("the replayed intent projects")
+            })
+        };
+        let all_false = summary();
+        assert_eq!(
+            all_false.capability_retractions,
+            Some(CapabilityRetractions {
+                fork: false,
+                resume: false,
+                view: false,
+            }),
+            "a validated refinement that withdrew nothing is still distinct from no refinement"
+        );
+        let wire = serde_json::to_value(all_false).expect("a node summary serializes");
+        assert_eq!(
+            wire["capability_retractions"],
+            serde_json::json!({
+                "fork": false,
+                "resume": false,
+                "view": false,
+            }),
+            "Some(all-false) must not be omitted as if no refinement happened"
+        );
+
+        append(&fx.path, &line(3, 1_003, refined(false, true, false)));
+        append(&fx.path, &line(4, 1_004, refined(true, false, false)));
+        assert_eq!(fx.handle.live.refresh(), 2);
+        let summary = summary();
+        let wire = serde_json::to_value(summary).expect("a node summary serializes");
+
+        assert_eq!(
+            wire["capability_retractions"],
+            serde_json::json!({
+                "fork": true,
+                "resume": true,
+                "view": false,
+            }),
+            "replay must never widen a capability that any durable refinement withdrew"
         );
     }
 
