@@ -13,8 +13,8 @@
 //! record ([`marion_core::journal::RecordKind::is_barrier`]) is fsynced before the call returns,
 //! and everything else is fsynced by the next barrier or by the first append after
 //! [`GROUP_COMMIT_INTERVAL`] has elapsed, whichever comes first. Losing a non-barrier record costs
-//! a slightly stale replay; losing a barrier costs an untracked live process, and §4.3 says only
-//! the latter is worth the syscall.
+//! a slightly stale replay; losing a barrier either costs process accountability or lets replay
+//! widen an opened session past a durable capability withdrawal. Both are worth the syscall.
 //!
 //! **The ordering inside a barrier is load-bearing** and the callers are written to it: *"append
 //! the record, fsync it, **then** perform and announce the transition."* For an act marion cannot
@@ -295,11 +295,11 @@ pub fn append_at(path: &Path, kind: RecordKind) -> Result<JournalRecord, Journal
 /// [`record`]'s destination with [`append_at`]'s failure policy: **one project's journal, and the
 /// caller is told when the record did not land.**
 ///
-/// The door for a record a caller has to *act* on the loss of, which today is `Spawned` and only
-/// `Spawned` — see [`record`] for why that record is not like the others. It exists as its own name
-/// rather than as `append_at(&project.journal(), …)` at each call site so that the set of records
-/// marion refuses to lose is greppable, and so that the two spawn paths cannot drift into spelling
-/// the same decision differently.
+/// The door for a record a caller has to *act* on the loss of: `Spawned`, whose loss makes a
+/// process unaccountable, and `CapabilitiesRefined`, whose loss would let replay widen an already
+/// opened session. See [`record`] for why those records are not like the others. It exists as its
+/// own name rather than as `append_at(&project.journal(), …)` at each call site so the records
+/// marion refuses to lose are greppable.
 pub fn append(project: &ProjectDir, kind: RecordKind) -> Result<JournalRecord, JournalError> {
     append_at(&project.journal(), kind)
 }
@@ -327,13 +327,17 @@ pub fn append(project: &ProjectDir, kind: RecordKind) -> Result<JournalRecord, J
 /// mid-edit over a full disk buys nothing against that, so those keep this policy and stay loud on
 /// stderr.
 ///
-/// **`Spawned` is the one record that is not like the others, and it does not come through here.**
-/// It is the only record that carries a pid, so losing it does not make the tree stale — it makes
+/// **`Spawned` and `CapabilitiesRefined` are not like the others, and do not come through here.**
+/// `Spawned` is the only record that carries a pid, so losing it does not make the tree stale — it makes
 /// the process *unnameable*. `procid::audit`'s scope is `node.pid.is_some()`, so a live child whose
 /// `Spawned` never landed is invisible to the audit, which is §11 item 30's untracked live process
 /// exactly — the shape §9's criterion 3 exists to exclude. Its call sites therefore use [`append`],
 /// take the error, and turn the unaccountable process back into no process; see
 /// `run::run_spawn_watched`'s `announce_started` and `root::launch_inner`'s `started`.
+/// `CapabilitiesRefined` similarly orders an irreversible side effect: if its withdrawals are not
+/// durable before `session/new`, a crash can replay the stage-one ceiling and re-enable an action
+/// the validated handshake had already withdrawn. Its caller also uses [`append`] and refuses the
+/// session when the append fails.
 pub fn record(project: &ProjectDir, kind: RecordKind) {
     let path = project.journal();
     let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());

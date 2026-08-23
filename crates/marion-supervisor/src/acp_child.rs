@@ -167,6 +167,9 @@ pub struct AcpChildSpec<'a> {
     /// after the handshake means the window in which a process exists and no durable record names
     /// it is one append and one fsync wide, instead of the node's whole first turn.
     pub on_started: &'a dyn Fn(i32),
+    /// Persist the validated handshake's capability withdrawals before the session is opened.
+    pub on_capabilities_refined:
+        &'a dyn Fn(marion_core::CapabilityRetractions) -> Result<(), crate::journal::JournalError>,
 }
 
 impl std::fmt::Debug for AcpChildSpec<'_> {
@@ -178,6 +181,7 @@ impl std::fmt::Debug for AcpChildSpec<'_> {
             .field("allowed_tools", &self.allowed_tools)
             .field("bound", &self.bound)
             .field("on_started", &"<on_started>")
+            .field("on_capabilities_refined", &"<on_capabilities_refined>")
             .finish()
     }
 }
@@ -238,6 +242,8 @@ pub enum AcpChildError {
         got_name: String,
         got_version: Option<String>,
     },
+    #[error("could not durably record the validated ACP capability refinement: {0}")]
+    CapabilityRecord(#[source] crate::journal::JournalError),
     #[error(
         "the agent completed `initialize` and then never answered `session/new` within {waited:?}, \
          so there is no session to prompt. It wrote {frames} frames. Its stderr: {stderr}"
@@ -255,6 +261,15 @@ pub enum AcpChildError {
     SessionRefused(#[source] acp::AcpError),
 }
 
+fn record_refinement_then_send_session(
+    retracted: marion_core::CapabilityRetractions,
+    record: &dyn Fn(marion_core::CapabilityRetractions) -> Result<(), crate::journal::JournalError>,
+    send: impl FnOnce() -> Result<(), AcpChildError>,
+) -> Result<(), AcpChildError> {
+    record(retracted).map_err(AcpChildError::CapabilityRecord)?;
+    send()
+}
+
 /// Drive one ACP turn and hand back the transcript.
 ///
 /// The order is ACP's, and each step is bounded and refuses by name rather than falling through to
@@ -265,9 +280,10 @@ pub enum AcpChildError {
 ///    inherits the agent's stdout write end;
 /// 2. [`AcpChildSpec::on_started`], before one byte goes out;
 /// 3. `initialize`, and a handshake marion can key on (§3.3's stage two);
-/// 4. `session/new`, carrying the adapter's declaration, correlated on that request's own id;
-/// 5. `session/prompt`, answering the agent's client-bound requests as they arrive;
-/// 6. on expiry, `session/cancel` and then the kill — with the frames collected so far kept, and an
+/// 4. [`AcpChildSpec::on_capabilities_refined`], before the session can widen on replay;
+/// 5. `session/new`, carrying the adapter's declaration, correlated on that request's own id;
+/// 6. `session/prompt`, answering the agent's client-bound requests as they arrive;
+/// 7. on expiry, `session/cancel` and then the kill — with the frames collected so far kept, and an
 ///    exit that says marion ended it.
 pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
     // Before the spawn: a declaration marion cannot correlate against is a hang, and a hang after a
@@ -324,7 +340,15 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
         });
     }
 
-    agent.send(&session_new, "session/new")?;
+    let session_sent = record_refinement_then_send_session(
+        handshake.capability_retractions(),
+        spec.on_capabilities_refined,
+        || agent.send(&session_new, "session/new"),
+    );
+    if matches!(&session_sent, Err(AcpChildError::CapabilityRecord(_))) {
+        let _ = agent.finish(true);
+    }
+    session_sent?;
     let opened = match agent.settle(session_new_id, clip(deadline, SESSION_BUDGET)) {
         Some(f) => f,
         None => {
@@ -879,6 +903,7 @@ fn wait_bounded(child: &mut Child, budget: Duration) -> Option<std::process::Exi
 mod tests {
     use super::*;
     use marion_testsupport::scratch;
+    use std::cell::{Cell, RefCell};
     use std::path::Path;
 
     /// A fake ACP agent, in `/bin/sh` — `duplex`'s technique, for its reason: the thing under test
@@ -902,7 +927,21 @@ mod tests {
     /// The `initialize` result, in the shape `AgentHandshake::parse` accepts — wire v1 and a named
     /// agent, since anything else is refused before a session is opened.
     const HELLO: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"fake-acp","version":"0.1"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}"#;
+    const MALFORMED_HELLO: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}"#;
     const OPENED: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_fake"}}"#;
+    const CALLBACK_REFUSAL: &str = "refused by the durable-record seam";
+
+    fn accept_capability_retractions(
+        _: marion_core::CapabilityRetractions,
+    ) -> Result<(), crate::journal::JournalError> {
+        Ok(())
+    }
+
+    fn unexpected_capability_retractions(
+        _: marion_core::CapabilityRetractions,
+    ) -> Result<(), crate::journal::JournalError> {
+        panic!("a refused handshake must not publish capability retractions")
+    }
 
     fn spec<'a>(
         inv: &'a Invocation,
@@ -916,7 +955,73 @@ mod tests {
             allowed_tools: &[],
             bound,
             on_started,
+            on_capabilities_refined: &accept_capability_retractions,
         }
+    }
+
+    #[test]
+    fn refinement_coordinator_records_before_sending_session_new() {
+        let events = RefCell::new(Vec::new());
+        let record = |_| {
+            events.borrow_mut().push("callback");
+            Ok(())
+        };
+
+        record_refinement_then_send_session(
+            marion_core::CapabilityRetractions {
+                fork: false,
+                resume: true,
+                view: false,
+            },
+            &record,
+            || {
+                events.borrow_mut().push("session/new");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(events.into_inner(), ["callback", "session/new"]);
+    }
+
+    #[test]
+    fn refinement_coordinator_returns_the_callback_error_without_sending() {
+        let sent = Cell::new(false);
+        let record = |_| {
+            Err(crate::journal::JournalError::Io(std::io::Error::other(
+                CALLBACK_REFUSAL,
+            )))
+        };
+
+        let error = record_refinement_then_send_session(
+            marion_core::CapabilityRetractions {
+                fork: false,
+                resume: true,
+                view: false,
+            },
+            &record,
+            || {
+                sent.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("the callback error must stop session/new");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "could not durably record the validated ACP capability refinement: journal io: \
+                 {CALLBACK_REFUSAL}"
+            )
+        );
+        match error {
+            AcpChildError::CapabilityRecord(crate::journal::JournalError::Io(source)) => {
+                assert_eq!(source.to_string(), CALLBACK_REFUSAL);
+            }
+            other => panic!("expected CapabilityRecord(Io), got {other:?}"),
+        }
+        assert!(
+            !sent.get(),
+            "session/new was sent after the callback failed"
+        );
     }
 
     /// **A whole turn, end to end**, including the two things a probe never does: a client-bound
@@ -1110,6 +1215,31 @@ sleep 15"#,
     }
 
     #[test]
+    fn a_malformed_handshake_is_refused_before_refinement_or_session_new() {
+        let dir = scratch("acp-malformed-handshake");
+        let session_seen = dir.join("session-seen");
+        let script = format!(
+            "read init\nprintf '%s\\n' '{MALFORMED_HELLO}'\nread new && printf seen > '{}'",
+            session_seen.display()
+        );
+        let inv = agent(&dir, &script);
+
+        let error = run_acp_child(AcpChildSpec {
+            on_capabilities_refined: &unexpected_capability_retractions,
+            ..spec(&inv, Duration::from_secs(5), &|_| {})
+        })
+        .expect_err("the anonymous handshake must be refused");
+        assert!(matches!(
+            error,
+            AcpChildError::Handshake(acp::AcpError::Anonymous)
+        ));
+        assert!(
+            !session_seen.exists(),
+            "session/new crossed the handshake gate"
+        );
+    }
+
+    #[test]
     fn a_pinned_identity_mismatch_is_refused_before_session_new() {
         let dir = scratch("acp-pin-identity");
         let session_seen = dir.join("session-seen");
@@ -1120,12 +1250,44 @@ sleep 15"#,
         let mut inv = agent(&dir, &script);
         inv.pin = acp::CannedRecipe::ClaudeAgentSdk.pin();
 
-        let error = run_acp_child(spec(&inv, Duration::from_secs(5), &|_| {}))
-            .expect_err("the fake identity must not receive session/new");
+        let error = run_acp_child(AcpChildSpec {
+            on_capabilities_refined: &unexpected_capability_retractions,
+            ..spec(&inv, Duration::from_secs(5), &|_| {})
+        })
+        .expect_err("the fake identity must not receive session/new");
         assert!(matches!(error, AcpChildError::UnexpectedIdentity { .. }));
         assert!(
             !session_seen.exists(),
             "session/new crossed the identity gate"
+        );
+    }
+
+    #[test]
+    fn a_capability_record_failure_reaps_the_agent() {
+        let dir = scratch("acp-capability-record");
+        let script = format!("read init\nprintf '%s\\n' '{HELLO}'\nsleep 15");
+        let inv = agent(&dir, &script);
+        let started = Mutex::new(None);
+        let on_started = |pid| *started.lock().unwrap() = Some(pid);
+        let refuse = |_| {
+            Err(crate::journal::JournalError::Io(std::io::Error::other(
+                CALLBACK_REFUSAL,
+            )))
+        };
+
+        let error = run_acp_child(AcpChildSpec {
+            on_capabilities_refined: &refuse,
+            ..spec(&inv, Duration::from_secs(5), &on_started)
+        })
+        .expect_err("a failed durable record must refuse the session");
+        assert!(matches!(error, AcpChildError::CapabilityRecord(_)));
+        let pid = started.lock().unwrap().expect("the process was started");
+        // Signal zero observes existence without changing process state. `finish(true)` owns both
+        // termination and wait, so the child must already be gone when the typed error returns.
+        assert_eq!(
+            unsafe { kill(pid, 0) },
+            -1,
+            "ACP child {pid} was not reaped"
         );
     }
 
@@ -1200,6 +1362,7 @@ sleep 15"#,
                 allowed_tools: &[],
                 bound: Duration::from_secs(5),
                 on_started: &|_| panic!("nothing may be spawned"),
+                on_capabilities_refined: &accept_capability_retractions,
             })
             .expect_err("refused")
         };

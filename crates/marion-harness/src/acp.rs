@@ -47,6 +47,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use marion_core::CapabilityRetractions;
+
 use crate::caps::Capabilities;
 use crate::stream::{
     CallOutcome, ChildExit, MarionCall, StreamOutcome, json_frames, report_commits,
@@ -202,6 +204,16 @@ impl AgentHandshake {
         }
     }
 
+    /// The three durable action withdrawals this handshake requires.
+    #[must_use]
+    pub fn capability_retractions(&self) -> CapabilityRetractions {
+        CapabilityRetractions {
+            fork: !self.session_capabilities.contains("fork"),
+            resume: !self.session_capabilities.contains("resume"),
+            view: !self.load_session,
+        }
+    }
+
     /// **Stage two.** What this handshake narrows `base` to.
     ///
     /// Only the fields the handshake *speaks to* are narrowed; the rest meet with `true` and so
@@ -215,10 +227,11 @@ impl AgentHandshake {
     /// be the same mistake as inventing `audio`.
     #[must_use]
     pub fn refine(&self, base: Capabilities) -> Capabilities {
+        let retracted = self.capability_retractions();
         base.meet(Capabilities {
-            fork: self.session_capabilities.contains("fork"),
-            resume: self.session_capabilities.contains("resume"),
-            view: self.load_session,
+            fork: !retracted.fork,
+            resume: !retracted.resume,
+            view: !retracted.view,
             ..Capabilities::ALL
         })
     }

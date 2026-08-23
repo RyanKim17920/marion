@@ -27,7 +27,7 @@ use marion_core::contract::*;
 use marion_core::encoding::{Duration, SystemTime};
 use marion_core::ids::new_agent_id;
 use marion_core::journal::{
-    ContractPersisted, Exited, RecordKind, SpawnAborted, SpawnIntent, Spawned,
+    CapabilitiesRefined, ContractPersisted, Exited, RecordKind, SpawnAborted, SpawnIntent, Spawned,
 };
 use marion_core::paths::{AgentDir, ProjectDir};
 use marion_core::scope::check_spawn_scope;
@@ -1672,6 +1672,16 @@ pub fn run_spawn_watched(
             }
         }
     };
+    let record_capabilities = |retracted| {
+        crate::journal::append(
+            &env.project_dir,
+            RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                agent_id: agent_id.clone(),
+                retracted,
+            }),
+        )
+        .map(|_| ())
+    };
     // A contracted child cannot run in a terminal, and this refusal is still prelaunch: leave the
     // cleanup owner armed so a surface mismatch cannot strand the worktree it never used.
     if matches!(path, LaunchPath::Terminal) {
@@ -1708,6 +1718,7 @@ pub fn run_spawn_watched(
             allowed_tools: &launch.allowed_tools,
             bound,
             on_started: &announce_started,
+            on_capabilities_refined: &record_capabilities,
         })
         .map(ChildRun::from)
         .map_err(SpawnError::from),
