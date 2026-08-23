@@ -719,7 +719,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                // The one built-in on the second typed path, and the reason that path exists.
+                // The two built-ins on the second typed path, and the reason that path exists.
+                ("acp-claude", Some(LaunchPath::Acp)),
                 ("acp-opencode", Some(LaunchPath::Acp)),
                 ("claude", Some(LaunchPath::Duplex)),
                 ("claude-impl", Some(LaunchPath::Duplex)),
