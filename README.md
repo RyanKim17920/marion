@@ -157,6 +157,29 @@ Gemini child versions. The root journal currently records its harness version as
 remaining audit limitation is not a claim that the root ran an unverified binary. Empty or unknown
 scenario values fail before a listener or request log is created.
 
+A third scenario drives a real Codex root into the isolated Claude ACP child. Put the package's
+direct executable on `PATH`; marion does not launch it through `npx`:
+
+```sh
+export PATH="/path/to/package/node_modules/.bin:$PATH"
+command -v claude-agent-acp
+claude-agent-acp --version  # must print exactly: 0.66.0
+
+MARION_CANNED_PORT=0 \
+MARION_CANNED_REQLOG=/tmp/marion-acp-claude-requests.jsonl \
+MARION_CANNED_SCENARIO=codex-root-acp-claude-child \
+target/debug/marion-canned
+
+marion run codex-impl --canned --base-url <printed-base-url> \
+  --prompt 'MARION-CANNED-ACP-CLAUDE-ROOT-7f41: run the isolated ACP child task.'
+```
+
+The child launch requires the direct `claude-agent-acp` program to report exactly `0.66.0`, then
+requires `initialize` to identify `@agentclientprotocol/claude-agent-acp` version `0.66.0` before
+opening a session. In the shipped integration test's package environment, that shim resolved
+`@anthropic-ai/claude-agent-sdk` 0.3.220 and its nested Claude 2.1.220. Those two versions are
+environment-qualified integration provenance only, not runtime pins or guarantees.
+
 ## Install the commit gate — one step, do it on clone
 
 ```sh
