@@ -204,6 +204,7 @@ fn kinds_of(bytes: &[u8]) -> Vec<&'static str> {
         .map(|r| match r.kind {
             RecordKind::SpawnIntent(_) => "SpawnIntent",
             RecordKind::Spawned(_) => "Spawned",
+            RecordKind::CapabilitiesRefined(_) => "CapabilitiesRefined",
             RecordKind::SpawnAborted(_) => "SpawnAborted",
             RecordKind::StateChanged(_) => "StateChanged",
             RecordKind::Exited(_) => "Exited",

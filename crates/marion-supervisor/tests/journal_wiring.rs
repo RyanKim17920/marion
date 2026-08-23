@@ -314,6 +314,7 @@ fn record_kinds(journal: &Path) -> Vec<&'static str> {
         .map(|r| match r.kind {
             RecordKind::SpawnIntent(_) => "SpawnIntent",
             RecordKind::Spawned(_) => "Spawned",
+            RecordKind::CapabilitiesRefined(_) => "CapabilitiesRefined",
             RecordKind::SpawnAborted(_) => "SpawnAborted",
             RecordKind::StateChanged(_) => "StateChanged",
             RecordKind::Exited(_) => "Exited",
@@ -863,6 +864,7 @@ fn a_real_run_journals_every_node_it_creates_and_replay_reconstructs_the_tree() 
         .map(|r| match r.kind {
             RecordKind::SpawnIntent(_) => "SpawnIntent",
             RecordKind::Spawned(_) => "Spawned",
+            RecordKind::CapabilitiesRefined(_) => "CapabilitiesRefined",
             RecordKind::SpawnAborted(_) => "SpawnAborted",
             RecordKind::StateChanged(_) => "StateChanged",
             RecordKind::Exited(_) => "Exited",
