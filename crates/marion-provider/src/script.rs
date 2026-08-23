@@ -54,7 +54,7 @@ pub const CODEX_OPENCODE_GEMINI_CHILD_MARKER: &str = "MARION-CANNED-RECURSIVE-CH
 /// Present in only the recursive scenario's Gemini grandchild task.
 pub const CODEX_OPENCODE_GEMINI_GRANDCHILD_MARKER: &str = "MARION-CANNED-RECURSIVE-GRANDCHILD-31de";
 
-/// The packaged report-only scenario: Codex root → isolated Claude Agent SDK ACP child.
+/// The packaged Claude ACP scenario; its only scripted MCP call is `mcp__marion__report`.
 pub const CODEX_ROOT_ACP_CLAUDE_CHILD_SCENARIO: &str = "codex-root-acp-claude-child";
 /// Present in only the ACP Claude scenario's Codex root task.
 pub const CODEX_ACP_CLAUDE_ROOT_MARKER: &str = "MARION-CANNED-ACP-CLAUDE-ROOT-7f41";
@@ -68,7 +68,8 @@ pub enum Scenario {
     CodexRootCodexChild,
     /// A Codex root delegates to an OpenCode child, which delegates to a Gemini grandchild.
     CodexRootOpenCodeChildGeminiGrandchild,
-    /// A Codex root delegates one report-only task to the isolated Claude ACP child.
+    /// A Codex root delegates to isolated Claude ACP with no harness-native availability entries,
+    /// the full Marion MCP catalog at runtime, and one scripted `mcp__marion__report` call.
     CodexRootAcpClaudeChild,
 }
 
@@ -2075,7 +2076,9 @@ mod tests {
         assert_eq!(registered.acp_agent.as_deref(), Some("claude-acp"));
         assert!(
             registered.tools.is_empty(),
-            "report-only comes from empty tool availability and ACP session isolation"
+            "`AgentType.tools` has zero harness-native availability entries; the ACP runtime still \
+             receives the full Marion MCP catalog, while only exact `mcp__marion__report` is \
+             launch-authorized and scripted"
         );
 
         let script = scenario.script();
