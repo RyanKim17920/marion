@@ -33,7 +33,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{AgentId, ExitStatus, ProcessExit, ResultStatus, TaskId};
-use crate::harness::Harness;
+use crate::harness::{CapabilityRetractions, Harness};
 use crate::ir::{Provenance, SrcSeq};
 use crate::node::NodeState;
 
@@ -141,6 +141,8 @@ pub enum RecordKind {
     /// §9 says so in as many words, because the node it happens to may be a root, and a root has
     /// no contract to record it in.
     PermissionDenied(PermissionDenied),
+    /// Actions the pinned harness handshake proved unavailable for this node.
+    CapabilitiesRefined(CapabilitiesRefined),
     /// §9: what a **root** did to the operator's own repository, and whether marion looked at all.
     ///
     /// The same shape as [`Self::ContractPersisted`], for the same reason: this record is O(1) in
@@ -163,10 +165,14 @@ pub enum RecordKind {
 }
 
 impl RecordKind {
-    /// §4.3's barrier set: *"`Spawned`, `Exited`, `ReapedIdle`"*, plus the **intent** records those
-    /// three are the confirmations of — §4.3 extends the barrier to the intent explicitly ("fsync
-    /// the intent, do the act, then append and fsync the confirmation"), and an intent that is not
-    /// durable before the act buys nothing at all.
+    /// Durability barriers for process accountability and authority narrowing.
+    ///
+    /// §4.3's process set is *"`Spawned`, `Exited`, `ReapedIdle`"*, plus the **intent** records
+    /// those three confirm — §4.3 extends the barrier to the intent explicitly ("fsync the intent,
+    /// do the act, then append and fsync the confirmation"), and an intent that is not durable
+    /// before the act buys nothing at all. `CapabilitiesRefined` is the authority counterpart: it
+    /// must survive before a session opens, because losing it on replay would restore actions the
+    /// pinned harness handshake had retracted.
     ///
     /// Everything else rides the ~50 ms group-commit timer. The cost of losing one of those is a
     /// slightly stale replay; the cost of losing a barrier record is an untracked live process,
@@ -182,6 +188,7 @@ impl RecordKind {
                 | RecordKind::ReapConfirmed(_)
                 | RecordKind::KillIntent(_)
                 | RecordKind::KillConfirmed(_)
+                | RecordKind::CapabilitiesRefined(_)
                 | RecordKind::SupervisorExited(_)
                 // A record whose *whole purpose* is to survive a crash, and which is therefore
                 // worth nothing on the ~50 ms group-commit timer: the window it exists to cover
@@ -205,6 +212,7 @@ impl RecordKind {
             RecordKind::KillConfirmed(r) => Some(&r.agent_id),
             RecordKind::ContractPersisted(r) => Some(&r.agent_id),
             RecordKind::PermissionDenied(r) => Some(&r.agent_id),
+            RecordKind::CapabilitiesRefined(r) => Some(&r.agent_id),
             RecordKind::RootChanged(r) => Some(&r.agent_id),
             RecordKind::RootGrantDecided(r) => Some(&r.agent_id),
             RecordKind::SupervisorExited(_) => None,
@@ -341,6 +349,12 @@ pub struct PermissionDenied {
     pub agent_id: AgentId,
     pub tool: String,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitiesRefined {
+    pub agent_id: AgentId,
+    pub retracted: CapabilityRetractions,
 }
 
 /// Encoding refused a record. Both variants are refusals rather than repairs, for the same reason:
@@ -480,6 +494,26 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_refined_is_an_exact_agent_barrier() {
+        let wire = serde_json::json!({
+            "CapabilitiesRefined": {
+                "agent_id": "a-1",
+                "retracted": {
+                    "fork": true,
+                    "resume": false,
+                    "view": true,
+                },
+            },
+        });
+
+        let kind: RecordKind = serde_json::from_value(wire.clone())
+            .expect("the capability-refinement record must deserialize");
+        assert_eq!(serde_json::to_value(&kind).unwrap(), wire);
+        assert_eq!(kind.agent_id(), Some(&AgentId("a-1".into())));
+        assert!(kind.is_barrier());
+    }
+
+    #[test]
     fn every_kind_round_trips_through_a_line() {
         let exit = ProcessExit {
             code: Some(0),
@@ -538,6 +572,14 @@ mod tests {
                 tool: "Bash".into(),
                 reason: "the root's Blocked bound expired unanswered".into(),
             }),
+            RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                agent_id: AgentId("a-1".into()),
+                retracted: CapabilityRetractions {
+                    fork: true,
+                    resume: false,
+                    view: true,
+                },
+            }),
             RecordKind::SupervisorExited(SupervisorExited {}),
         ];
         for kind in kinds {
@@ -549,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn the_barrier_set_is_section_4_3s_list_and_its_intents() {
+    fn barriers_cover_process_accountability_and_capability_retraction() {
         let a = AgentId("a".into());
         assert!(
             RecordKind::SpawnIntent(SpawnIntent {
@@ -590,6 +632,17 @@ mod tests {
                     code: None,
                     signal: Some(9),
                     description: "confirmed".into(),
+                },
+            })
+            .is_barrier()
+        );
+        assert!(
+            RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                agent_id: a.clone(),
+                retracted: CapabilityRetractions {
+                    fork: true,
+                    resume: false,
+                    view: true,
                 },
             })
             .is_barrier()

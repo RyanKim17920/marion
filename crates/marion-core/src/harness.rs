@@ -13,6 +13,14 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Agent actions that a harness handshake proved unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityRetractions {
+    pub fork: bool,
+    pub resume: bool,
+    pub view: bool,
+}
+
 /// The harnesses marion knows how to name. Naming one is not the same as having an adapter for it
 /// — `marion_harness::adapter_for` is where "known" narrows to "implemented".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

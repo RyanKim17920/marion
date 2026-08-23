@@ -417,7 +417,7 @@ impl Replay {
                 node.reap_state = ReapState::ReapedIdle;
                 node.reap_intent = None;
             }
-            RecordKind::KillIntent(_) => {}
+            RecordKind::KillIntent(_) | RecordKind::CapabilitiesRefined(_) => {}
             RecordKind::KillConfirmed(k) => {
                 node.state = NodeState::Exited(crate::contract::ExitStatus::Cancelled);
                 node.exit = Some(k.exit);

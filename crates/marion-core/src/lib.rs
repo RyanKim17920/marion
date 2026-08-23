@@ -27,7 +27,7 @@ pub use contract::{
     ProcessExit, RepoIdentity, ResultStatus, TaskContract, TaskId, TaskTimestamps, Workspace,
 };
 pub use event::{Event, EventLog, Lifecycle, Payload, PayloadKind};
-pub use harness::{Harness, UnknownHarness};
+pub use harness::{CapabilityRetractions, Harness, UnknownHarness};
 pub use ids::{new_agent_id, new_task_id, uuid_v7};
 pub use ir::{Completeness, EventId, Provenance, Source, SrcSeq, Transformation};
 pub use journal::{JournalRecord, RecordKind, WriterId};
