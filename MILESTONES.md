@@ -1470,11 +1470,13 @@ says a clause failed.
   `marion`, `codex` or `claude` process outlived the run, `git worktree list` holds only the
   checkout, and the run's scratch tree is gone; the two directories left under `/tmp/mn-501` are
   another test's, from 03:05, and predate this work.
-- **M5 [partial]** — ACP breadth, degrading per resolved capabilities. **Re-ruled 2026-08-08**,
+- **M5 [done]** — ACP breadth, degrading per resolved capabilities. **Re-ruled 2026-08-08**,
   after the ACP adapter landed and S21 drove a real `opencode acp` child to a marion tool call.
   **Production reachability re-checked 2026-08-22:** `acp-opencode` and `acp-claude` are
   child-spawnable through the shipped command and detached supervisor; ACP remains deliberately
   refused as a root harness.
+  **Closed 2026-08-23:** validated ACP initialize retractions now reach the selected live tree row
+  durably, and a shipped-process PTY acceptance proves the visible narrowing.
 
   **ACP client-request safety in this commit moves no milestone marker.** `initialize` now
   advertises neither filesystem nor terminal client authority. `session/request_permission`
@@ -1509,32 +1511,32 @@ says a clause failed.
   and untrusted ACP agents remain deferred. File-based project and managed settings fail closed,
   while machine-admin policy delivered by MDM or the Windows registry remains trusted host policy.
 
-  **Read the marker precisely: two of §9's three clauses are met, and the marker does not move.**
-  OpenCode and Claude now run as real children through the same adapter, so clause 1 is met without
-  depending on Gemini's vendor-blocked session. Clause 2 remains met. Clause 3 is the sole marker
-  blocker: the tree's capability key ignores the concrete agent type already present on a node,
-  and no live ACP refinement reaches that projection.
+  **All three of §9's clauses are now met.** OpenCode and Claude satisfy child breadth without
+  depending on Gemini's vendor-blocked session; doctor retains the measured per-agent capability
+  differences; and validated live ACP retractions now reach `marion tree` and narrow the selected
+  row without replacing it. This moves M5 to `[done]`.
 
   | §9's clause | status | why |
   | --- | --- | --- |
   | *"at least two ACP agents beyond the day-one set run as children through the single ACP adapter"* | **MET** | A real Codex root launched by shipped `marion run` can spawn both `acp-opencode` and `acp-claude` through the same `AcpAdapter`; each real child reaches `initialize`, `session/new`, `session/prompt`, its measured report spelling and `end_turn`, then returns its persisted contract synchronously. Gemini remains vendor-blocked but is no longer needed to satisfy this clause |
   | *"with `marion doctor` reporting their differing capabilities"* | **MET** | `marion-supervisor doctor --capabilities --harness acp` emits one row per named entry in `acp::AGENTS`, with each answering row keyed on its own live `initialize` identity and refined by that handshake (§3.3 stage two). The named OpenCode/Gemini `fork` and `resume` difference measured by S20 remains attributed rather than reduced to "some rows differ" |
-  | *"and the UI greying out what they cannot do"* | **NOT MET** — but the blocker moved, and the half that was missing is built | **Was:** *"out of reach by a standing decision"* — there was no tree UI, and `marion-tui` was deliberately one full-screen pane. **That decision is reversed as of 2026-08-08**: `marion tree` exists, is reachable from the shipped binary (`marion --help` lists it; `crates/marion-supervisor/src/bin/marion.rs`'s dispatch calls `tree_main`), renders §5.6's tree pane beside a content pane, and greys every capability a node's harness cannot do on its surfaces. **What is not met is the ACP-specific half**: `NodeSummary.agent_type` identifies `acp-opencode`, but `tree::key_of` and `actions_for` ignore that field and receive no live stage-two capability refinement from the child's handshake |
+  | *"and the UI greying out what they cannot do"* | **MET** | A validated ACP `initialize` produces typed `fork` / `resume` / `view` retractions, which are barrier-recorded before `session/new`, replayed monotonically into `NodeSummary`, delivered to existing subscribers as a same-id full-summary upsert, and applied only to ACP actions. A shipped PTY acceptance holds a selected ACP child at stage one, releases a handshake that omits `resume`, and proves that the same selected row greys only `resume` |
 
-  **Clause 3, ruled precisely: the greying is built and measured; the clause is still not met, for
-  one named reason.**
+  **Clause 3, ruled precisely: met across durable handshake publication, replay, live subscription,
+  and shipped UI.**
 
   What exists. `marion tree` draws every node `tree/subscribe` reports and, along the bottom, all
   ten of §3.3's capabilities for the selected node — the ones its harness cannot do on its surfaces
   in `DarkGray` + `CROSSED_OUT`, the rest plain. **The availability bit is not computed by the UI.**
   `marion_tui::tree` has no dependency that could reach a capability table and cannot name a
   harness; it receives an `Action { name, available }` and chooses a style.
-  `marion_supervisor::tree::actions_for` is what decides, through
-  **`doctor::capabilities_at` — the same function `marion doctor` builds its capability column
-  from**, extracted from `probe_one` in the same change so there is one call site's worth of
-  arithmetic and not two. The key is §3.3's whole key, and `NodeSummary` grew the two components it
-  was missing to carry it: `harness_version` (from the journal's `Spawned`) and `pane` (from the
-  supervisor's live pty map, the same source `node/attach` answers `PaneAttach` from).
+  `marion_supervisor::tree::actions_for` starts from **`doctor::capabilities_at` — the same function
+  `marion doctor` builds its capability column from** — and, only for `Harness::Acp`, meets that
+  stage-one answer with the node's replayed typed retractions. `NodeSummary` now carries
+  `capability_retractions` in addition to `harness_version` (from the journal's `Spawned`) and
+  `pane` (from the supervisor's live pty map, the same source `node/attach` answers `PaneAttach`
+  from). The withdrawals come from that exact process's validated initialize and are durably keyed
+  by `AgentId`, not inferred from `agent_type`.
 
   Measured by:
   - `marion_supervisor::tree::the_trees_greying_is_doctors_own_answer_at_every_key` — every harness
@@ -1568,30 +1570,50 @@ says a clause failed.
     before and after viewer exit, and the terminal replay retains them. `q` exits the viewer at zero
     and restores the screen while both nodes, the held turn, socket and supervisor identity remain
     live; releasing the gate then reaches the same exact contract, journal and cleanup verdict as
-    the shipped child acceptance.
+    the shipped child acceptance. Its terminal evidence remains visibly unchanged because real
+    OpenCode advertises `fork`, `resume`, and `loadSession`; the postflight now parses that exact
+    correlated initialize frame and requires replay to contain the same derived, all-false
+    retraction value.
+  - `tests/acp_capability_refinement.rs::validated_initialize_is_durable_when_session_new_arrives`
+    — an exact pinned initialize-derived retraction is already present in the durable journal when
+    the fake observes production's `session/new`, so publication order is evidence rather than an
+    in-memory callback assumption.
+  - `tests/acp_child.rs::a_live_refinement_greys_only_resume_without_replacing_the_selected_child`
+    — a command-local fake OpenCode holds `initialize` and `session/prompt` on caller-owned FIFOs
+    while the real shipped Codex root, detached supervisor, socket, and `marion tree` path run. The
+    selected child starts with ACP's five stage-one actions; after the validated handshake advertises
+    `fork` and `loadSession` but omits `resume`, the same identity and selection remain while only
+    `resume` becomes `DarkGray` + `CROSSED_OUT`. The fake is not counted as breadth or real-agent
+    provenance: it deliberately ends `Unreported`, the root exits 1 truthfully, and the test proves
+    the expected live-supervisor pre-cleanup state separately from a clean forced postflight.
 
   **`Enter` is not an inline details pane.** The right pane is a navigation hint until `Enter`
   first restores the operator terminal and invokes the same full-screen attach path as
-  `marion attach`; leaving that attach re-enters the tree. This live proof closes only the
-  shipped/open/navigate/quit evidence gap. Its action strip is the conservative stage-one
-  harness/surface answer, so the missing per-agent ACP handshake refinement below remains missing
-  and M5 remains **[partial]**.
+  `marion attach`; leaving that attach re-enters the tree. Real OpenCode's action strip still shows
+  all five stage-one ACP actions because its measured initialize retracts none; that same real run
+  now proves exact initialize-to-replay provenance, while the deterministic sibling supplies the
+  otherwise unavailable visible narrowing mutation without being counted as a real second agent.
 
-  **What remains not met.** `marion doctor` performs each ACP agent's own `initialize` and applies
-  §3.3's **stage two**. A tree does not: `NodeSummary` already carries `agent_type`, but
-  `tree::key_of` reduces the row to `(harness, harness_version, surfaces)` and `actions_for` calls
-  stage-one `capabilities_at` with no handshake refinement. `Harness::Acp` is one adapter over many
-  agents (§5.2), so that projection can publish the protocol's unrefined static set where doctor's
-  agent-specific row has narrowed capabilities away. The gap is in applying/carrying the live
-  refinement, not in identifying the built-in child type.
+  **How stage two reaches the tree.** `CapabilityRetractions` and
+  `RecordKind::CapabilitiesRefined` persist only withdrawals. After a validated (and, where
+  configured, pinned) initialize, the ACP coordinator appends that barrier before sending
+  `session/new`; callback failure prevents the send and reaps the child. Replay OR-merges
+  withdrawals, preserves `None` versus an observed all-false value, and records the effective
+  timestamp and revision. The live owner refreshes and flushes immediately; existing subscribers
+  receive a same-id `tree/node-added` full-summary upsert in journal order. The tree applies those
+  withdrawals only to ACP, so refinement cannot widen a capability or narrow a non-ACP node.
 
-  It is observable now: the shipped Codex-to-ACP acceptance records an `acp-opencode` child in the
-  production journal at depth 1 under its Codex root, with `Harness::Acp`, a successful terminal
-  state and a replayable ACP event stream. The remaining defect is narrower: its `NodeSummary`
-  already says `agent_type: acp-opencode`, but the tree drops that field from its key and no live
-  stage-two capability result is carried or applied. Closing clause 3 means feeding the resolved
-  agent/refinement into greying, not adding another identity field. **The marker does not move**
-  because stage-one-only greying still does not satisfy clause 3.
+  This closes only M5. M3 remains `[partial]` for its recorded real 10-minute Claude C1 session.
+  User-facing steer/resume/cancel controls and the comprehensive feature video are outside M5's
+  acceptance criteria and are not claimed complete here.
+
+  **Current verification (2026-08-23, HEAD `83d0fc4`).** The repository ran 1,337 Rust tests:
+  core 146; harness 236 including doctests; proto 114 including doctests; provider 100;
+  supervisor library 707; `acp_child` 8; `acp_capability_refinement` 1; `l45_tree` 10;
+  `worktree_reap` 11; and packaged 4. The hook passed 20/20, for 1,357 executions total.
+  Workspace all-target/all-feature check, Clippy with `-D warnings`, formatting, and diff checks
+  were green. An isolated Sentrux baseline/candidate scan stayed 6,924 -> 6,924 pass (delta 0),
+  with 0 cycles and unchanged coupling 0.06303724928366762. Postflight found zero residue.
 
   **What the adapter decided, and the argument for each.**
   - **Surfaces: `Typed(Acp)` / `StructuredUi` / `{ProtocolEvents}`** — §3.4's `headless` preset.
@@ -1679,8 +1701,8 @@ says a clause failed.
   no marion involved, and it is the same vendor-side block this file already records for bare
   `gemini -p` reaching the ACP surface too. A qualifying credential (`gemini-api-key`, Vertex or a
   gateway, none of which marion may choose, §6.4) would broaden the live matrix. A shim still would
-  not be real evidence, but clause 1 is already met by real OpenCode and Claude children; only
-  per-agent tree greying keeps M5 `[partial]`.
+  not be real evidence, but it is no longer a milestone dependency: real OpenCode and Claude meet
+  clause 1, doctor meets clause 2, and the live tree-refinement path meets clause 3. M5 is `[done]`.
 
   **Verified.** `cargo test --workspace`: **1 247 passed, 0 failed, 0 ignored** across 61 suites.
   The base was **measured, not restated**: `e091b28` checked out into a separate worktree with its

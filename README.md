@@ -8,8 +8,8 @@ Agent(harness, model, tools, prompt, …) -> handle
 handle: observe · steer · interrupt · result
 ```
 
-**Status:** design complete, **spikes S1–S6 all resolved**, **M1, M2 and M4 [done]**, and
-**M3 and M5 [partial]**. The delegation hop runs end to end: `spawn` creates a git worktree,
+**Status:** design complete, **spikes S1–S6 all resolved**, **M1, M2, M4 and M5 [done]**, and
+**M3 [partial]**. The delegation hop runs end to end: `spawn` creates a git worktree,
 launches a real `codex exec` against the canned provider, the child edits a file and calls `report`
 through marion's own stdio MCP bridge, and marion returns a task contract derived from git — with
 detective scope enforcement demonstrated on an out-of-scope write. Native command execution is not
@@ -103,8 +103,9 @@ are mutually exclusive for Claude Code children.
 M1's disposable vertical slice is complete: a real `claude` root calls
 `mcp__marion__spawn`, a real `codex` child edits a file in a worktree and reports, and the parent
 receives the structured task contract through marion's `report` tool over MCP. M2's supervisor
-split and M4's fan-in criteria are also complete. M3 and M5 remain partial; their exact remaining
-criteria and evidence live in `MILESTONES.md` and are deliberately not duplicated here.
+split, M4's fan-in, and M5's ACP breadth and capability-degradation criteria are also complete.
+M3 remains partial; its exact remaining criterion and evidence live in `MILESTONES.md` and are
+deliberately not duplicated here.
 
 Three debts fell due in M1, all of them designed on decompilation rather than measurement, and all
 three are now paid: the pty re-confirmation of S1's protocol (**S11**, `tests/fixtures/s11/`), a
