@@ -28,11 +28,11 @@ use std::time::{Duration, Instant};
 use marion_core::contract::Isolation;
 use marion_core::contract::{AgentId, ExitStatus, Glob, Oid, TaskContract, TaskId, Workspace};
 use marion_core::event::{Event, Lifecycle, Payload};
-use marion_core::harness::Harness;
+use marion_core::harness::{CapabilityRetractions, Harness};
 use marion_core::journal::{RecordKind, SupervisorExited, WriterId, decode};
 use marion_core::node::{NodeState, ReapState};
 use marion_core::paths::ProjectDir;
-use marion_harness::acp::NO_TOOL_AVAILABILITY_SURFACE;
+use marion_harness::acp::{AgentHandshake, NO_TOOL_AVAILABILITY_SURFACE};
 use marion_provider::script::ROOT_CALL_ID;
 use marion_provider::{CannedServer, Config, EditTurn, RootScript, RootTurn, Script, TurnGate};
 use marion_supervisor::events::EventReader;
@@ -123,9 +123,9 @@ fn one_acp_response<'a>(
 
 fn correlate_acp_proof(frames: &[Value], expected_agent_version: &str) -> Result<AcpProof, String> {
     let (initialize_index, initialize) = one_acp_response(frames, 0, "initialize")?;
-    if initialize["result"]["protocolVersion"].as_u64() != Some(1)
-        || initialize["result"]["agentInfo"]["name"] != "OpenCode"
-        || initialize["result"]["agentInfo"]["version"] != expected_agent_version
+    let handshake = AgentHandshake::parse(&initialize.to_string())
+        .map_err(|error| format!("ACP initialize response is not a handshake: {error}"))?;
+    if handshake.name != "OpenCode" || handshake.version.as_deref() != Some(expected_agent_version)
     {
         return Err("ACP initialize response is not OpenCode protocol v1".into());
     }
@@ -203,7 +203,8 @@ fn correlation_frames() -> Vec<Value> {
     vec![
         json!({"jsonrpc": "2.0", "id": 0, "result": {
             "protocolVersion": 1,
-            "agentInfo": {"name": "OpenCode", "version": "1.17.3"}
+            "agentInfo": {"name": "OpenCode", "version": "1.17.3"},
+            "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"fork": {}, "resume": {}}}
         }}),
         json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "ses_exact"}}),
         json!({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -519,12 +520,68 @@ struct ShippedEvidence {
     agent_worktree_link_left: bool,
     recorded_liveness: Vec<(String, i32, Liveness)>,
     process_group_members: Result<Vec<String>, String>,
-    leaked: Result<Vec<String>, String>,
+    leaked: Result<Vec<(i32, String)>, String>,
     cleanup_postflight: CleanupSnapshot,
     provider_closed: bool,
     repo_common_dir: PathBuf,
     base_commit: String,
     expected_worktree: Result<PathBuf, String>,
+}
+
+fn assert_shipped_cleanup(ev: &ShippedEvidence, supervisor: Liveness) {
+    let nodes = ev
+        .recorded_liveness
+        .iter()
+        .filter(|(label, _, _)| label != "supervisor")
+        .map(|(label, _, state)| (label.as_str(), *state))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        nodes,
+        vec![
+            ("codex-impl", Liveness::Gone),
+            ("acp-opencode", Liveness::Gone),
+        ]
+    );
+    let recorded_supervisor = ev
+        .recorded_liveness
+        .iter()
+        .filter_map(|(label, pid, state)| (label == "supervisor").then_some((*pid, *state)))
+        .collect::<Vec<_>>();
+    assert!(ev.process_group_members.as_ref().is_ok_and(Vec::is_empty));
+    if supervisor == Liveness::Alive {
+        let [(supervisor_pid, Liveness::Alive)] = recorded_supervisor.as_slice() else {
+            panic!("the failed run must retain one live supervisor: {recorded_supervisor:?}")
+        };
+        let leaked = ev.leaked.as_ref().expect("the natural leak witness runs");
+        assert_eq!(
+            leaked.len(),
+            1,
+            "only the supervisor may survive: {leaked:?}"
+        );
+        assert_eq!(
+            leaked[0].0, *supervisor_pid,
+            "the survivor row must name that PID"
+        );
+    } else {
+        assert_eq!(supervisor, Liveness::Gone);
+        assert!(
+            recorded_supervisor.len() <= 1
+                && recorded_supervisor
+                    .iter()
+                    .all(|(_, state)| *state == Liveness::Gone)
+        );
+        // A natural shutdown can remove its identity before PID capture. Its journaled exit and
+        // absent endpoints prove that fast path; a captured PID, when present, is still Gone.
+        assert!(ev.supervisor_exited.as_ref().is_ok_and(|exited| *exited));
+        assert!(!ev.socket_left && !ev.identity_left);
+        assert!(ev.leaked.as_ref().is_ok_and(Vec::is_empty));
+    }
+    assert!(
+        ev.cleanup_postflight.is_clean(),
+        "{:?}",
+        ev.cleanup_postflight
+    );
+    assert!(ev.provider_closed);
 }
 
 fn shipped_script() -> Script {
@@ -563,14 +620,16 @@ fn shipped_script() -> Script {
 /// assertion cannot strand CannedServer's connection thread on its condvar.
 struct HeldShippedRun {
     gate: Arc<TurnGate>,
+    release_before_join: Option<Box<dyn FnOnce()>>,
     handle: Option<JoinHandle<Result<CommandOutput, marion_supervisor::spawn::SpawnError>>>,
 }
 
 impl HeldShippedRun {
-    fn start(gate: Arc<TurnGate>, mut command: Command) -> Self {
+    fn start(gate: Arc<TurnGate>, release: Box<dyn FnOnce()>, mut command: Command) -> Self {
         let handle = std::thread::spawn(move || run_bounded(&mut command, RUN_BOUND));
         Self {
             gate,
+            release_before_join: Some(release),
             handle: Some(handle),
         }
     }
@@ -579,8 +638,15 @@ impl HeldShippedRun {
         self.gate.parked()
     }
 
+    fn release(&mut self) {
+        if let Some(release_before_join) = self.release_before_join.take() {
+            self.gate.release();
+            release_before_join();
+        }
+    }
+
     fn finish(&mut self) -> CommandOutput {
-        self.gate.release();
+        self.release();
         self.handle
             .take()
             .expect("the shipped run is joined once")
@@ -592,7 +658,7 @@ impl HeldShippedRun {
 
 impl Drop for HeldShippedRun {
     fn drop(&mut self) {
-        self.gate.release();
+        self.release();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -820,16 +886,102 @@ fn assert_action_strip(buffer: &ratatui::buffer::Buffer, offered: &[&str]) {
     );
 }
 
+#[cfg(unix)]
+fn retained_fifo(path: &Path) -> std::fs::File {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let path_bytes = CString::new(path.as_os_str().as_bytes()).expect("a FIFO path has no NUL");
+    let made = unsafe { libc::mkfifo(path_bytes.as_ptr(), 0o600) };
+    assert!(
+        made == 0,
+        "cannot create {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("the retained O_RDWR FIFO opens")
+}
+
+#[cfg(unix)]
+fn fifo_line(file: &mut std::fs::File, step: &str) -> String {
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+    let mut ready = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(
+        unsafe { libc::poll(&mut ready, 1, TREE_BOUND.as_millis() as i32) },
+        1,
+        "timed out waiting for fake OpenCode: {step}"
+    );
+    let mut line = String::new();
+    let read = std::io::BufReader::new(file).read_line(&mut line).unwrap();
+    assert!(
+        read > 0,
+        "fake OpenCode closed its witness FIFO before {step}"
+    );
+    line.trim_end().to_string()
+}
+
+#[cfg(unix)]
+fn fake_opencode(bin: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin).unwrap();
+    let program = bin.join("opencode");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf '%s\n' '@VERSION@'; exit 0; fi
+IFS= read -r initialize_request || exit 21
+printf 'initialize-waiting\n' > "$MARION_TEST_WITNESS_FIFO" || exit 22
+IFS= read -r release_initialize < "$MARION_TEST_CONTROL_FIFO" || exit 23
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"@VERSION@"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}'
+IFS= read -r session_new || exit 24
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_live_refinement"}}'
+IFS= read -r session_prompt || exit 25
+printf 'prompt-seen\n' > "$MARION_TEST_WITNESS_FIFO" || exit 26
+IFS= read -r release_turn < "$MARION_TEST_CONTROL_FIFO" || exit 27
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+IFS= read -r shutdown || exit 0
+"#
+    .replace("@VERSION@", version);
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn drive_shipped_path() -> ShippedEvidence {
     drive_shipped_path_while(|_| {})
 }
 
 fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> ShippedEvidence {
-    assert!(on_path("codex"), "this acceptance drives real pinned Codex");
     assert!(
         on_path("opencode"),
         "this acceptance drives real pinned OpenCode"
     );
+    drive_shipped_path_configured(
+        0,
+        |_| {},
+        || {},
+        |live| {
+            assert!(
+                wait_until(TREE_BOUND, || live.gate.parked() > 0),
+                "the real OpenCode child's first provider request must park before live inspection"
+            );
+            inspect(live);
+        },
+    )
+}
+
+fn drive_shipped_path_configured(
+    expected_root_status: i32,
+    configure_command: impl FnOnce(&mut Command),
+    release_before_join: impl FnOnce() + 'static,
+    inspect: impl FnOnce(&LiveShippedPath<'_>),
+) -> ShippedEvidence {
+    assert!(on_path("codex"), "this acceptance drives real pinned Codex");
 
     let mut cleanup = ShippedCleanup::new(scratch("shipped-acp-child"));
     let dir = cleanup.path().to_path_buf();
@@ -880,11 +1032,8 @@ fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> Shipp
         ])
         .current_dir(&*dir)
         .stdin(Stdio::null());
-    let mut run = HeldShippedRun::start(gate, command);
-    assert!(
-        wait_until(TREE_BOUND, || run.parked() > 0),
-        "the real OpenCode child's first provider request must park before live inspection"
-    );
+    configure_command(&mut command);
+    let mut run = HeldShippedRun::start(gate, Box::new(release_before_join), command);
     inspect(&LiveShippedPath {
         dir: &dir,
         repo: &repo,
@@ -976,6 +1125,16 @@ fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> Shipp
     let provider_closed =
         TcpStream::connect_timeout(&provider_addr, Duration::from_millis(100)).is_err();
     let cleanup_postflight = cleanup.finish();
+    drop(cleanup);
+    assert!(!paths.socket().exists(), "postflight socket survived");
+    assert!(!paths.identity().exists(), "postflight identity survived");
+    assert_eq!(
+        out.code,
+        Some(expected_root_status),
+        "unexpected shipped root status\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     ShippedEvidence {
         timed_out: out.timed_out,
@@ -996,9 +1155,7 @@ fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> Shipp
         process_group_members: normal_cleanup
             .process_group_members
             .map(|members| members.into_iter().map(|(_, line)| line).collect()),
-        leaked: normal_cleanup
-            .leaked
-            .map(|members| members.into_iter().map(|(_, line)| line).collect()),
+        leaked: normal_cleanup.leaked,
         cleanup_postflight,
         provider_closed,
         repo_common_dir: key,
@@ -1085,6 +1242,151 @@ fn spawn_acp_child(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> 
 fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
     let ev = drive_shipped_path();
     assert_shipped_evidence(&ev);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
+    use ratatui::style::Modifier;
+    use std::io::Write;
+    let fake = scratch("live-acp-refinement");
+    let bin = fake.join("bin");
+    let control_path = fake.join("control.fifo");
+    let witness_path = fake.join("witness.fifo");
+    let mut control = retained_fifo(&control_path);
+    let mut witness = retained_fifo(&witness_path);
+    fake_opencode(&bin, pinned_version("opencode"));
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let command_path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
+            .expect("the fake PATH joins");
+    let mut panic_release = control.try_clone().expect("the control FIFO clones");
+    let ev = drive_shipped_path_configured(
+        1,
+        move |command| {
+            command
+                .env("PATH", &command_path)
+                .env("MARION_TEST_CONTROL_FIFO", &control_path)
+                .env("MARION_TEST_WITNESS_FIFO", &witness_path);
+        },
+        move || {
+            let _ = panic_release.write_all(b"initialize\nturn\n");
+        },
+        move |live| {
+            assert_eq!(
+                fifo_line(&mut witness, "the pre-initialize hold"),
+                "initialize-waiting"
+            );
+            let journal = read_path(&live.project.journal()).expect("the held journal replays");
+            let root = journal.roots()[0];
+            let child = journal.children(&root.agent_id)[0];
+            assert_eq!(child.capability_retractions, None);
+            let child_id = child.agent_id.clone();
+
+            let operator = TreeOperator::open(live.dir, live.repo, live.state);
+            let render = || marion_term::render(&operator.term());
+            assert!(
+                wait_until(TREE_BOUND, || {
+                    let term = operator.term();
+                    term.on_alt_screen()
+                        && buffer_columns(&render(), 1, 0, marion_tui::tree::TREE_COLUMN)
+                            .ends_with("[spawning]")
+                }),
+                "the shipped tree never painted the held ACP child"
+            );
+            operator.type_in(b"j");
+            assert!(
+                wait_until(TREE_BOUND, || selected_style(
+                    &render(),
+                    1,
+                    Modifier::REVERSED
+                )),
+                "the operator could not select the held ACP child"
+            );
+            let stage_one = render();
+            let child_row = buffer_columns(&stage_one, 1, 0, marion_tui::tree::TREE_COLUMN);
+            assert_named_tree_row(
+                &child_row,
+                "  └ ",
+                &child_id.0,
+                CHILD_DISPLAY_NAME,
+                "spawning",
+            );
+            let assert_render = |buffer: &ratatui::buffer::Buffer, offered: &[&str]| {
+                assert_eq!(
+                    buffer_columns(buffer, 1, 0, marion_tui::tree::TREE_COLUMN),
+                    child_row
+                );
+                assert!(selected_style(buffer, 1, Modifier::REVERSED));
+                assert_action_strip(buffer, offered);
+            };
+            assert_render(
+                &stage_one,
+                &["fork", "resume", "view", "token_deltas", "usage"],
+            );
+
+            control.write_all(b"initialize\n").unwrap();
+            assert_eq!(
+                fifo_line(&mut witness, "session/prompt receipt"),
+                "prompt-seen"
+            );
+            let refined = read_path(&live.project.journal()).expect("the refined journal replays");
+            assert_eq!(
+                refined
+                    .get(&child_id)
+                    .expect("the child remains")
+                    .capability_retractions,
+                Some(CapabilityRetractions {
+                    fork: false,
+                    resume: true,
+                    view: false
+                })
+            );
+
+            assert!(
+                wait_until(TREE_BOUND, || render() != stage_one),
+                "the durable same-ID refinement never reached the selected live row"
+            );
+            let narrowed = render();
+            let offered = ["fork", "view", "token_deltas", "usage"];
+            assert_render(&narrowed, &offered);
+            let duplicate = render();
+            assert_render(&duplicate, &offered);
+            assert_eq!(
+                duplicate, narrowed,
+                "an unchanged duplicate render must be stable"
+            );
+
+            operator.type_in(b"q");
+            assert!(
+                wait_until(TREE_BOUND, || operator.exit_status().is_some()),
+                "the fake-run tree viewer did not reap"
+            );
+            control.write_all(b"turn\n").unwrap();
+        },
+    );
+
+    assert!(!ev.timed_out, "fake shipped run exceeded {RUN_BOUND:?}");
+    let persisted = ev
+        .persisted
+        .as_ref()
+        .expect("the fake contract walk succeeds");
+    let contract: TaskContract = serde_json::from_value(persisted[0].clone()).unwrap();
+    assert_eq!(contract.completion.unwrap().status, ExitStatus::Unreported);
+    let tree = ev.journal.as_ref().expect("the fake journal replays");
+    let root = tree.roots()[0];
+    assert_eq!(
+        tree.children(&root.agent_id)[0].state,
+        NodeState::Exited(ExitStatus::Unreported)
+    );
+    assert!(
+        ev.stderr.contains(
+            "not one of the 1 verb(s) it called was answered — spawn was refused: failed"
+        )
+    );
+    // This expected-Unreported fake leaves only its supervisor to the bounded cleanup owner; the
+    // real OpenCode sibling below owns the natural successful-shutdown proof.
+    assert_shipped_cleanup(&ev, Liveness::Alive);
 }
 
 /// The runnable M5 slice: the shipped tree opens over the shipped Codex -> real MCP spawn ->
@@ -1632,6 +1934,15 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
         .unwrap_or_else(|e| panic!("the real ACP transcript is not one correlated turn: {e}"));
     assert!(!acp_proof.session_id.trim().is_empty());
     assert!(!acp_proof.report_tool_call_id.trim().is_empty());
+    let initialize = one_acp_response(&acp_frames, 0, "initialize").unwrap().1;
+    let derived = AgentHandshake::parse(&initialize.to_string())
+        .expect("the correlated initialize parses")
+        .capability_retractions();
+    assert_eq!(
+        child.capability_retractions,
+        Some(derived),
+        "replay must retain the refinement derived from that exact correlated initialize"
+    );
 
     let returned: TaskContract = serde_json::from_str(&codex_spawn_result(&ev.requests))
         .expect("the root's function_call_output is the child TaskContract");
@@ -1649,34 +1960,7 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
         !ev.agent_worktree_link_left,
         "the agent-dir worktree link survived cleanup"
     );
-    assert!(!ev.socket_left, "the empty supervisor socket survived");
-    assert!(!ev.identity_left, "the supervisor identity survived");
-    assert!(
-        ev.recorded_liveness
-            .iter()
-            .all(|(_, _, state)| *state == Liveness::Gone),
-        "recorded root/child processes survived: {:?}",
-        ev.recorded_liveness
-    );
-    assert!(
-        ev.process_group_members.as_ref().is_ok_and(Vec::is_empty),
-        "a recorded node's process group still contains its harness or MCP bridge: {:?}",
-        ev.process_group_members
-    );
-    assert!(
-        ev.leaked.as_ref().is_ok_and(Vec::is_empty),
-        "scratch-path processes survived: {:?}",
-        ev.leaked
-    );
-    assert!(
-        ev.cleanup_postflight.is_clean(),
-        "panic-safe teardown did not synchronously observe every target gone: {:?}",
-        ev.cleanup_postflight
-    );
-    assert!(
-        ev.provider_closed,
-        "the loopback provider listener survived Drop"
-    );
+    assert_shipped_cleanup(ev, Liveness::Gone);
 }
 
 /// **The clause itself.** A real `opencode acp` agent, spawned as a child through `run_spawn`,
