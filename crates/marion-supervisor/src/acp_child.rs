@@ -48,8 +48,11 @@
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -97,6 +100,16 @@ const SESSION_BUDGET: Duration = Duration::from_secs(60);
 /// exactly the agent the kill below exists for.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
+/// Once the child and its process group are gone, a blocked pipe write should unwind immediately.
+/// This second ceiling keeps teardown truthful even if the platform fails to wake that writer.
+const WRITE_JOIN_BUDGET: Duration = Duration::from_millis(250);
+
+const CANCEL_IDLE: u8 = 0;
+const CANCEL_PENDING: u8 = 1;
+const CANCEL_EXECUTING: u8 = 2;
+const CANCEL_SENT: u8 = 4;
+const CANCEL_CLOSED: u8 = 5;
+
 /// How long the agent is given to go away on SIGINT before the process group is killed. doctor's
 /// number, for the same reason: §8 calls a binary that hangs on interrupt a distinct finding from a
 /// binary that is absent.
@@ -115,6 +128,374 @@ const DEATH_GRACE: Duration = Duration::from_millis(250);
 /// bounded because an error message is read by a person and an agent that fails at startup can
 /// write megabytes.
 const STDERR_EXCERPT: usize = 2000;
+
+/// The driver flushed marion's semantic cancellation notification to the active ACP session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcpCancelAck {
+    Sent,
+}
+
+/// Why a semantic cancellation request did not receive a definite acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[allow(
+    dead_code,
+    reason = "wired by the node/cancel owner in the next microcommit"
+)]
+pub(crate) enum AcpCancelError {
+    #[error("this ACP turn already has a cancellation request")]
+    Duplicate,
+    #[error("the ACP turn is no longer active")]
+    Stale,
+    #[error("the ACP driver did not begin cancellation before the acknowledgement bound")]
+    AckTimeout,
+    #[error("the ACP driver began cancellation but its acknowledgement was not observed")]
+    Indeterminate,
+}
+
+/// Why the prompt wait ended. This is separate from process shutdown: an ACP server normally
+/// outlives a turn, so its exit status cannot identify the turn's outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcpTurnOutcome {
+    Answered,
+    Cancelled,
+    TimedOut,
+    AgentExited,
+}
+
+/// One bounded, single-use request handle for an active ACP turn.
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "wired by the node/cancel owner in the next microcommit"
+)]
+pub(crate) struct AcpCancel {
+    commands: SyncSender<CancelCommand>,
+    state: Arc<AtomicU8>,
+}
+
+#[allow(
+    dead_code,
+    reason = "wired by the node/cancel owner in the next microcommit"
+)]
+impl AcpCancel {
+    const ACK_BUDGET: Duration = Duration::from_secs(1);
+    const ABANDONED: u8 = 3;
+
+    pub(crate) fn request(&self) -> Result<AcpCancelAck, AcpCancelError> {
+        let ack_deadline = Instant::now() + Self::ACK_BUDGET;
+        match self.state.compare_exchange(
+            CANCEL_IDLE,
+            CANCEL_PENDING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {}
+            Err(CANCEL_CLOSED) => return Err(AcpCancelError::Stale),
+            Err(_) => return Err(AcpCancelError::Duplicate),
+        }
+
+        let state = Arc::clone(&self.state);
+        let (ack, received) = sync_channel(1);
+        let command = CancelCommand {
+            state: Arc::clone(&state),
+            ack,
+            ack_deadline,
+        };
+        match self.commands.try_send(command) {
+            Ok(()) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                state.store(CANCEL_CLOSED, Ordering::Release);
+                return Err(AcpCancelError::Stale);
+            }
+            Err(TrySendError::Full(_)) => return Err(AcpCancelError::Duplicate),
+        }
+
+        match received.recv_timeout(ack_deadline.saturating_duration_since(Instant::now())) {
+            Ok(ack) => Ok(ack),
+            Err(RecvTimeoutError::Disconnected)
+                if state.load(Ordering::Acquire) == CANCEL_EXECUTING =>
+            {
+                Err(AcpCancelError::Indeterminate)
+            }
+            Err(RecvTimeoutError::Disconnected)
+                if state.load(Ordering::Acquire) == Self::ABANDONED =>
+            {
+                Err(AcpCancelError::AckTimeout)
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(AcpCancelError::Stale),
+            Err(RecvTimeoutError::Timeout)
+                if state
+                    .compare_exchange(
+                        CANCEL_PENDING,
+                        Self::ABANDONED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok() =>
+            {
+                Err(AcpCancelError::AckTimeout)
+            }
+            Err(RecvTimeoutError::Timeout) if state.load(Ordering::Acquire) == Self::ABANDONED => {
+                Err(AcpCancelError::AckTimeout)
+            }
+            Err(RecvTimeoutError::Timeout) if state.load(Ordering::Acquire) == CANCEL_CLOSED => {
+                Err(AcpCancelError::Stale)
+            }
+            Err(RecvTimeoutError::Timeout) => received
+                .try_recv()
+                .map_err(|_| AcpCancelError::Indeterminate),
+        }
+    }
+}
+
+struct CancelCommand {
+    state: Arc<AtomicU8>,
+    ack: SyncSender<AcpCancelAck>,
+    ack_deadline: Instant,
+}
+
+struct CancelControl {
+    commands: Receiver<CancelCommand>,
+    state: Arc<AtomicU8>,
+}
+
+struct WriteCommand {
+    frame: Value,
+    ack: SyncSender<std::io::Result<()>>,
+}
+
+/// The sole owner of the ACP child's stdin.
+///
+/// A dedicated thread is deliberately more portable than mutating pipe flags: every caller waits
+/// on a bounded acknowledgement, and a timeout poisons the owner so a partially written JSON frame
+/// can never be retried or followed by another frame.
+struct StdinWriter {
+    commands: Option<SyncSender<WriteCommand>>,
+    finished: Receiver<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    poisoned: bool,
+}
+
+impl StdinWriter {
+    fn start(stdin: ChildStdin) -> std::io::Result<Self> {
+        Self::start_with_serialization_hook(stdin, |_| {})
+    }
+
+    fn start_with_serialization_hook(
+        mut stdin: ChildStdin,
+        mut hook: impl FnMut(&Value) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (commands, received) = sync_channel::<WriteCommand>(1);
+        let (finished, completion) = sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("marion-acp-stdin".into())
+            .spawn(move || {
+                while let Ok(command) = received.recv() {
+                    hook(&command.frame);
+                    let result = serde_json::to_writer(&mut stdin, &command.frame)
+                        .map_err(|source| {
+                            std::io::Error::new(
+                                source
+                                    .io_error_kind()
+                                    .unwrap_or(std::io::ErrorKind::InvalidData),
+                                source,
+                            )
+                        })
+                        .and_then(|()| stdin.write_all(b"\n"))
+                        .and_then(|()| stdin.flush());
+                    let failed = result.is_err();
+                    let _ = command.ack.try_send(result);
+                    if failed {
+                        break;
+                    }
+                }
+                let _ = finished.try_send(());
+            })?;
+        Ok(Self {
+            commands: Some(commands),
+            finished: completion,
+            thread: Some(thread),
+            poisoned: false,
+        })
+    }
+
+    fn write(&mut self, frame: Value, deadline: Instant) -> std::io::Result<()> {
+        if self.poisoned {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "marion has poisoned the agent's stdin after an indeterminate write",
+            ));
+        }
+        let Some(commands) = self.commands.as_ref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "marion has already closed the agent's stdin",
+            ));
+        };
+
+        let (ack, received) = sync_channel(1);
+        match commands.try_send(WriteCommand { frame, ack }) {
+            Ok(()) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                self.poisoned = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the ACP stdin writer has stopped",
+                ));
+            }
+            Err(TrySendError::Full(_)) => {
+                self.poisoned = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "the ACP stdin writer still owns an earlier frame",
+                ));
+            }
+        }
+
+        let budget = deadline.saturating_duration_since(Instant::now());
+        match received.recv_timeout(budget) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(source)) => {
+                self.poisoned = true;
+                Err(source)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.poisoned = true;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the ACP stdin writer stopped before acknowledging the frame",
+                ))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.poisoned = true;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the ACP stdin write exceeded its wall-clock bound",
+                ))
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        self.commands.take();
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Called only after the child and its group have been reaped, so closing the pipe's read end
+    /// has already released any blocked operating-system write.
+    fn finish_after_reap(&mut self) {
+        self.close();
+        if self.thread.is_none() {
+            return;
+        }
+        if self.finished.recv_timeout(WRITE_JOIN_BUDGET).is_ok()
+            && let Some(thread) = self.thread.take()
+        {
+            let _ = thread.join();
+        } else {
+            // Detaching is the bounded last resort. The child and process group are already gone,
+            // so this thread owns no live process and cannot delay its reap.
+            self.thread.take();
+        }
+    }
+}
+
+fn start_stdout_reader(
+    out: ChildStdout,
+    sink: Arc<Mutex<Vec<String>>>,
+    eof: Arc<AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("marion-acp-stdout".into())
+        .spawn(move || {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                sink.lock().expect("frame sink").push(line);
+            }
+            eof.store(true, Ordering::Relaxed);
+        })
+}
+
+/// Owns every fallible post-spawn resource until a complete [`Driver`] can take them.
+struct DriverStartGuard {
+    armed: bool,
+    child: Option<Child>,
+    pid: i32,
+    stdin: Option<StdinWriter>,
+    stdout_thread: Option<std::thread::JoinHandle<()>>,
+    stderr: Option<Drain>,
+}
+
+impl DriverStartGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id() as i32;
+        Self {
+            armed: true,
+            child: Some(child),
+            pid,
+            stdin: None,
+            stdout_thread: None,
+            stderr: None,
+        }
+    }
+
+    fn complete(mut self) -> (Child, StdinWriter, Drain) {
+        assert!(self.child.is_some());
+        assert!(self.stdin.is_some());
+        assert!(self.stderr.is_some());
+        self.armed = false;
+        // The running Driver intentionally detaches its stdout reader: process-group teardown is
+        // what closes every inherited write end. Until this point the guard retains the handle so
+        // a later construction failure can prove that reader stopped.
+        drop(self.stdout_thread.take());
+        (
+            self.child.take().expect("construction owns the child"),
+            self.stdin.take().expect("construction owns stdin"),
+            self.stderr.take().expect("construction owns stderr"),
+        )
+    }
+}
+
+impl Drop for DriverStartGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(stdin) = self.stdin.as_mut() {
+            stdin.close();
+        }
+        kill_process_tree(self.pid);
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        kill_process_tree(self.pid);
+        if let Some(stdin) = self.stdin.as_mut() {
+            stdin.finish_after_reap();
+        }
+        if let Some(thread) = self.stdout_thread.take() {
+            let deadline = Instant::now() + WRITE_JOIN_BUDGET;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.finish(Instant::now() + DRAIN_GRACE);
+        }
+    }
+}
+
+enum SettleEvent {
+    Response(String),
+    Cancelled,
+    Deadline,
+    AgentExited,
+}
 
 /// What a driven ACP turn leaves behind, in the three fields every marion child path returns.
 #[derive(Debug)]
@@ -201,9 +582,13 @@ pub enum AcpChildError {
         #[source]
         source: std::io::Error,
     },
-    /// The pipe to the agent closed under marion's own write. Distinct from a silent agent: this
-    /// one says the request never went out, so no budget below it was ever really spent.
-    #[error("the agent's stdin closed while marion was writing `{step}`: {source}")]
+    /// A frame was not acknowledged as completely flushed before its deadline or pipe error.
+    /// Delivery is indeterminate: the agent may have received none, part, or all of it, so the
+    /// writer is poisoned and the frame is never retried or followed by another one.
+    #[error(
+        "could not confirm complete delivery of ACP frame for `{step}`; it may have been partially \
+         or fully delivered: {source}"
+    )]
     Unwritable {
         step: &'static str,
         #[source]
@@ -270,6 +655,16 @@ fn record_refinement_then_send_session(
     send()
 }
 
+fn send_prompt_then_publish<T, E>(
+    target: &mut T,
+    send_prompt: impl FnOnce(&mut T) -> Result<(), E>,
+    publish_cancel: impl FnOnce(&mut T),
+) -> Result<(), E> {
+    send_prompt(target)?;
+    publish_cancel(target);
+    Ok(())
+}
+
 /// Drive one ACP turn and hand back the transcript.
 ///
 /// The order is ACP's, and each step is bounded and refuses by name rather than falling through to
@@ -286,6 +681,54 @@ fn record_refinement_then_send_session(
 /// 7. on expiry, `session/cancel` and then the kill — with the frames collected so far kept, and an
 ///    exit that says marion ended it.
 pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
+    run_acp_child_with_policy(spec, |_| {}, FinishAttribution::AnyUnanswered).map(|(run, _)| run)
+}
+
+/// Drive one ACP turn and publish its single-use cancellation handle once the prompt is live.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired by the node/cancel owner in the next microcommit"
+    )
+)]
+pub(crate) fn run_acp_child_controlled(
+    spec: AcpChildSpec<'_>,
+    publish_cancel: impl FnOnce(AcpCancel),
+) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
+    run_acp_child_with_policy(spec, publish_cancel, FinishAttribution::DeadlineOnly)
+}
+
+#[derive(Clone, Copy)]
+enum FinishAttribution {
+    /// Compatibility with the original public driver: every unanswered prompt was attributed to
+    /// marion cutting the turn short because process death and deadline were not distinguished.
+    AnyUnanswered,
+    /// The controlled seam reports the exhaustive turn outcome and attributes only actual expiry.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "wired by the node/cancel owner in the next microcommit"
+        )
+    )]
+    DeadlineOnly,
+}
+
+impl FinishAttribution {
+    fn marion_cut_it_short(self, outcome: AcpTurnOutcome) -> bool {
+        match self {
+            Self::AnyUnanswered => outcome != AcpTurnOutcome::Answered,
+            Self::DeadlineOnly => outcome == AcpTurnOutcome::TimedOut,
+        }
+    }
+}
+
+fn run_acp_child_with_policy(
+    spec: AcpChildSpec<'_>,
+    publish_cancel: impl FnOnce(AcpCancel),
+    finish_attribution: FinishAttribution,
+) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     // Before the spawn: a declaration marion cannot correlate against is a hang, and a hang after a
     // process exists costs the whole wall clock to discover.
     let session_new = match spec.session_declaration {
@@ -306,16 +749,22 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
     let mut agent = Driver::spawn(spec.inv, spec.allowed_tools)?;
     (spec.on_started)(agent.pid);
 
-    agent.send(&acp::initialize_request(INITIALIZE_ID), "initialize")?;
-    let handshake = match agent.settle(INITIALIZE_ID, clip(deadline, HANDSHAKE_BUDGET)) {
-        Some(f) => f,
-        None => {
+    let handshake_deadline = clip(deadline, HANDSHAKE_BUDGET);
+    agent.send(
+        acp::initialize_request(INITIALIZE_ID),
+        "initialize",
+        handshake_deadline,
+    )?;
+    let handshake = match agent.settle(INITIALIZE_ID, handshake_deadline)? {
+        SettleEvent::Response(f) => f,
+        SettleEvent::Deadline | SettleEvent::AgentExited => {
             return Err(agent.refuse(|end, frames| AcpChildError::NoHandshake {
                 waited: HANDSHAKE_BUDGET,
                 frames,
                 stderr: excerpt(&end.stderr),
             }));
         }
+        SettleEvent::Cancelled => unreachable!("cancel control is unpublished before initialize"),
     };
     // Parsed, not merely received. §3.3's stage two is what narrows this agent's capabilities, and
     // an agent that answers with a wire version marion does not speak has to be refused here rather
@@ -340,24 +789,26 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
         });
     }
 
+    let session_deadline = clip(deadline, SESSION_BUDGET);
     let session_sent = record_refinement_then_send_session(
         handshake.capability_retractions(),
         spec.on_capabilities_refined,
-        || agent.send(&session_new, "session/new"),
+        || agent.send(session_new, "session/new", session_deadline),
     );
     if matches!(&session_sent, Err(AcpChildError::CapabilityRecord(_))) {
         let _ = agent.finish(true);
     }
     session_sent?;
-    let opened = match agent.settle(session_new_id, clip(deadline, SESSION_BUDGET)) {
-        Some(f) => f,
-        None => {
+    let opened = match agent.settle(session_new_id, session_deadline)? {
+        SettleEvent::Response(f) => f,
+        SettleEvent::Deadline | SettleEvent::AgentExited => {
             return Err(agent.refuse(|end, frames| AcpChildError::NoSession {
                 waited: SESSION_BUDGET,
                 frames,
                 stderr: excerpt(&end.stderr),
             }));
         }
+        SettleEvent::Cancelled => unreachable!("cancel control is unpublished before session/new"),
     };
     let session = match acp::session_id(&opened) {
         Ok(s) => s,
@@ -368,29 +819,47 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
     };
     agent.activate_session(&session);
 
-    agent.send(
-        &acp::prompt_request(PROMPT_ID, &session, spec.prompt),
-        "session/prompt",
+    let prompt = acp::prompt_request(PROMPT_ID, &session, spec.prompt);
+    send_prompt_then_publish(
+        &mut agent,
+        |agent| agent.send(prompt, "session/prompt", deadline),
+        |agent| agent.publish_cancel(publish_cancel),
     )?;
-    let answered = agent.settle(PROMPT_ID, deadline).is_some();
-    if !answered {
-        // §8's interrupt step in ACP's own vocabulary, and it runs *before* the signal because it
-        // is the cleaner one: the pending prompt answers a cancel with `stopReason: "cancelled"`,
-        // which is a frame in the transcript, where a SIGKILL is a hole in it. Written
-        // best-effort — an agent whose stdin has already closed is one the kill below handles.
-        let _ = agent.write(&acp::cancel_notification(&session));
-        agent.settle(PROMPT_ID, Instant::now() + CANCEL_GRACE);
-    }
+    let outcome = match agent.settle(PROMPT_ID, deadline)? {
+        SettleEvent::Response(_) => AcpTurnOutcome::Answered,
+        SettleEvent::Cancelled => {
+            // The request won before the wire write. Its outcome remains marion-enforced even if
+            // the agent subsequently reports its own `cancelled` response during this grace.
+            agent.settle(PROMPT_ID, Instant::now() + CANCEL_GRACE)?;
+            AcpTurnOutcome::Cancelled
+        }
+        SettleEvent::Deadline => {
+            // §8's interrupt step in ACP's own vocabulary, and it runs *before* the signal because
+            // it is the cleaner one. Best-effort on deadline: a closed stdin is handled by finish.
+            let cancel_deadline = Instant::now() + CANCEL_GRACE;
+            if agent
+                .write(acp::cancel_notification(&session), cancel_deadline)
+                .is_ok()
+            {
+                agent.settle(PROMPT_ID, cancel_deadline)?;
+            }
+            AcpTurnOutcome::TimedOut
+        }
+        SettleEvent::AgentExited => AcpTurnOutcome::AgentExited,
+    };
 
-    let (end, _) = agent.finish(!answered);
+    let (end, _) = agent.finish(finish_attribution.marion_cut_it_short(outcome));
     let denied_permissions = std::mem::take(&mut agent.denied_permissions);
-    Ok(AcpRun {
-        stdout: end.stdout,
-        stderr: end.stderr,
-        exit: end.exit,
-        capture_truncated: end.capture_truncated,
-        denied_permissions,
-    })
+    Ok((
+        AcpRun {
+            stdout: end.stdout,
+            stderr: end.stderr,
+            exit: end.exit,
+            capture_truncated: end.capture_truncated,
+            denied_permissions,
+        },
+        outcome,
+    ))
 }
 
 /// The id the adapter stamped on its `session/new`, or a refusal naming what arrived instead.
@@ -461,7 +930,7 @@ struct Finish {
 struct Driver {
     child: Child,
     pid: i32,
-    stdin: Option<ChildStdin>,
+    stdin: StdinWriter,
     /// Every line the agent has written, in order. Shared with the reader thread.
     frames: Arc<Mutex<Vec<String>>>,
     /// The reader thread reached EOF, i.e. every holder of the stdout write end let go. False at
@@ -476,6 +945,10 @@ struct Driver {
     /// belong to — so "the next line" is not the answer to anything, and an answer that arrives
     /// while marion is waiting on an earlier id must still be there when marion asks for it.
     responses: Vec<(u64, String)>,
+    /// Client-bound requests captured alongside a response are retained for the next settle step.
+    /// That lets the awaited response win immediately without losing independent bidirectional
+    /// work that the agent may still be waiting on.
+    pending_requests: Vec<Value>,
     /// `None` until `session/new` has returned. A permission request before that point is answered
     /// fail-closed because there is no active resource identity to authorize against.
     permission_session: Option<String>,
@@ -484,10 +957,43 @@ struct Driver {
     /// grant authorizes one request, not every later request that replays its id and title.
     granted_permission_ids: HashSet<String>,
     denied_permissions: Vec<String>,
+    cancel: Option<CancelControl>,
+}
+
+fn driver_start_error(
+    inv: &Invocation,
+    stage: &'static str,
+    source: std::io::Error,
+) -> AcpChildError {
+    let kind = source.kind();
+    AcpChildError::Spawn {
+        program: inv.program.clone(),
+        source: std::io::Error::new(kind, format!("could not start {stage}: {source}")),
+    }
 }
 
 impl Driver {
     fn spawn(inv: &Invocation, allowed_tools: &[String]) -> Result<Self, AcpChildError> {
+        Self::spawn_with_io(
+            inv,
+            allowed_tools,
+            |_, stdin| StdinWriter::start(stdin),
+            start_stdout_reader,
+            Drain::try_start,
+        )
+    }
+
+    fn spawn_with_io(
+        inv: &Invocation,
+        allowed_tools: &[String],
+        start_writer: impl FnOnce(i32, ChildStdin) -> std::io::Result<StdinWriter>,
+        start_stdout: impl FnOnce(
+            ChildStdout,
+            Arc<Mutex<Vec<String>>>,
+            Arc<AtomicBool>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+        start_stderr: impl FnOnce(ChildStderr) -> std::io::Result<Drain>,
+    ) -> Result<Self, AcpChildError> {
         let mut cmd = Command::new(&inv.program);
         inv.apply_environment(&mut cmd);
         cmd.args(&inv.args)
@@ -502,30 +1008,50 @@ impl Driver {
         // what closes them. `kill_process_tree` refuses marion's own pgid, so without a group of
         // its own the sweep would have nothing it is allowed to address.
         cmd.process_group(0);
-        let mut child = crate::spawn_receive_gate::SPAWN_RECEIVE_GATE
+        let child = crate::spawn_receive_gate::SPAWN_RECEIVE_GATE
             .spawn(&mut cmd)
             .map_err(|source| AcpChildError::Spawn {
                 program: inv.program.clone(),
                 source,
             })?;
-        let pid = child.id() as i32;
-        let stdin = child.stdin.take();
+        let mut construction = DriverStartGuard::new(child);
+        let pid = construction.pid;
+        let stdin_pipe = construction
+            .child
+            .as_mut()
+            .expect("construction owns the child")
+            .stdin
+            .take()
+            .expect("stdin was piped");
+        construction.stdin =
+            Some(start_writer(pid, stdin_pipe).map_err(|source| {
+                driver_start_error(inv, "the bounded ACP stdin writer", source)
+            })?);
         let frames = Arc::new(Mutex::new(Vec::new()));
         let stdout_eof = Arc::new(AtomicBool::new(false));
-        let out = child.stdout.take().expect("stdout was piped");
-        let sink = Arc::clone(&frames);
-        let eof = Arc::clone(&stdout_eof);
-        // Detached, and it has to be: the join is what would deadlock if anything the agent started
-        // outlives it, so the group kill above is this thread's exit condition rather than a join.
-        // Line-oriented because ACP's transport is newline-delimited and the driver answers
-        // requests mid-turn — a whole-pipe read has nothing to answer with until the pipe closes.
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-                sink.lock().expect("frame sink").push(line);
-            }
-            eof.store(true, Ordering::Relaxed);
-        });
-        let stderr = Drain::start(child.stderr.take().expect("stderr was piped"));
+        let out = construction
+            .child
+            .as_mut()
+            .expect("construction owns the child")
+            .stdout
+            .take()
+            .expect("stdout was piped");
+        construction.stdout_thread = Some(
+            start_stdout(out, Arc::clone(&frames), Arc::clone(&stdout_eof))
+                .map_err(|source| driver_start_error(inv, "the ACP stdout reader", source))?,
+        );
+        let stderr_pipe = construction
+            .child
+            .as_mut()
+            .expect("construction owns the child")
+            .stderr
+            .take()
+            .expect("stderr was piped");
+        construction.stderr = Some(
+            start_stderr(stderr_pipe)
+                .map_err(|source| driver_start_error(inv, "the ACP stderr drain", source))?,
+        );
+        let (child, stdin, stderr) = construction.complete();
         Ok(Self {
             child,
             pid,
@@ -535,10 +1061,12 @@ impl Driver {
             stderr: Some(stderr),
             cursor: 0,
             responses: Vec::new(),
+            pending_requests: Vec::new(),
             permission_session: None,
             allowed_tools: allowed_tools.to_vec(),
             granted_permission_ids: HashSet::new(),
             denied_permissions: Vec::new(),
+            cancel: None,
         })
     }
 
@@ -546,22 +1074,41 @@ impl Driver {
         self.permission_session = Some(session.to_string());
     }
 
+    fn publish_cancel(&mut self, publish: impl FnOnce(AcpCancel)) {
+        let (commands, received) = sync_channel(1);
+        let state = Arc::new(AtomicU8::new(CANCEL_IDLE));
+        self.cancel = Some(CancelControl {
+            commands: received,
+            state: Arc::clone(&state),
+        });
+        publish(AcpCancel { commands, state });
+    }
+
+    fn close_cancel(&mut self) {
+        if let Some(control) = self.cancel.take() {
+            let _ = control
+                .state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    matches!(state, CANCEL_IDLE | CANCEL_PENDING | CANCEL_SENT)
+                        .then_some(CANCEL_CLOSED)
+                });
+        }
+    }
+
     /// One frame, newline-terminated. The transport is newline-delimited, so a frame that contained
     /// one would be two frames; `serde_json`'s compact form never does.
-    fn write(&mut self, frame: &Value) -> std::io::Result<()> {
-        let Some(w) = self.stdin.as_mut() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "marion has already closed the agent's stdin",
-            ));
-        };
-        writeln!(w, "{frame}")?;
-        w.flush()
+    fn write(&mut self, frame: Value, deadline: Instant) -> std::io::Result<()> {
+        self.stdin.write(frame, deadline)
     }
 
     /// [`Self::write`], with the failure named after the step that could not be sent.
-    fn send(&mut self, frame: &Value, step: &'static str) -> Result<(), AcpChildError> {
-        match self.write(frame) {
+    fn send(
+        &mut self,
+        frame: Value,
+        step: &'static str,
+        deadline: Instant,
+    ) -> Result<(), AcpChildError> {
+        match self.write(frame, deadline) {
             Ok(()) => Ok(()),
             Err(source) => {
                 let _ = self.finish(true);
@@ -571,41 +1118,171 @@ impl Driver {
     }
 
     /// Wait for the response carrying `id`, **answering every client-bound request that arrives in
-    /// the meantime**. `None` is "not by the deadline".
+    /// the meantime**. The event distinguishes response, cancellation, deadline, and child exit.
     ///
     /// The answering is not a courtesy. ACP is bidirectional: the agent sends marion requests
     /// mid-turn, and a request marion never answers stops the turn dead — the agent is waiting on
     /// marion, marion is waiting on the agent, and the only thing that ends it is the wall clock.
     /// S21's probe grew `answer_agent_requests` for this; `doctor` has no equivalent only because
     /// its micro-prompt is chosen so nothing is ever asked.
-    fn settle(&mut self, id: u64, deadline: Instant) -> Option<String> {
+    fn settle(&mut self, id: u64, deadline: Instant) -> Result<SettleEvent, AcpChildError> {
         let mut gone: Option<Instant> = None;
         loop {
-            self.classify();
-            if let Some((_, frame)) = self.responses.iter().find(|(k, _)| *k == id) {
-                return Some(frame.clone());
+            self.capture();
+            if let Some(frame) = self.response(id) {
+                self.close_cancel();
+                return Ok(SettleEvent::Response(frame));
+            }
+            // Classify terminal state before replying. An agent can write a client-bound request
+            // and exit in the same breath; writing to its closed pipe is not a live-turn delivery
+            // failure, and must not replace the exact exit status already available from wait.
+            if gone.is_none() && matches!(self.child.try_wait(), Ok(Some(_))) {
+                self.close_cancel();
+                gone = Some(Instant::now());
+            }
+            if gone.is_none() && Instant::now() >= deadline {
+                self.close_cancel();
+                return Ok(SettleEvent::Deadline);
+            }
+            if gone.is_none() && self.poll_cancel(deadline)? {
+                return Ok(SettleEvent::Cancelled);
+            }
+            let reply_deadline = if self.cancel.is_some() {
+                clip(deadline, AcpCancel::ACK_BUDGET)
+            } else {
+                deadline
+            };
+            if gone.is_none()
+                && let Some(source) = self.answer_pending(reply_deadline)
+            {
+                // The pipe write had a bounded wait, during which the reader can capture the
+                // response that makes this best-effort reply irrelevant. Observe it once more
+                // before turning the indeterminate write into a turn error.
+                self.capture();
+                if let Some(frame) = self.response(id) {
+                    self.close_cancel();
+                    return Ok(SettleEvent::Response(frame));
+                }
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    self.close_cancel();
+                    gone = Some(Instant::now());
+                } else if Instant::now() >= deadline {
+                    self.close_cancel();
+                    return Ok(SettleEvent::Deadline);
+                } else {
+                    // Cancellation may have arrived while the client reply owned the writer. Poll
+                    // it before surfacing the original failure so its requester observes whether
+                    // execution began. A poisoned writer rejects the cancel before another frame
+                    // is admitted, and `send` performs the same bounded teardown as every write
+                    // failure.
+                    // A failed cancel send has already run `send`'s teardown. If there was no
+                    // command (or it had already been abandoned), this path still owns teardown.
+                    if self.poll_cancel(deadline).is_ok() {
+                        let _ = self.finish(true);
+                    }
+                    return Err(AcpChildError::Unwritable {
+                        step: "client response",
+                        source,
+                    });
+                }
             }
             // A dead agent will not answer, and waiting out a 60 s budget to discover that turns
             // "the agent crashed" into "the agent hung" — two findings §8 insists on telling apart.
             // The grace is because the process dying and its last frame arriving are not ordered:
             // the frame crosses a pipe and a mutex after the exit status is readable.
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                match gone {
-                    Some(t) if t.elapsed() >= DEATH_GRACE => return None,
-                    Some(_) => {}
-                    None => gone = Some(Instant::now()),
+            if let Some(gone) = gone {
+                if gone.elapsed() >= DEATH_GRACE || Instant::now() >= deadline {
+                    return Ok(SettleEvent::AgentExited);
                 }
-            }
-            if Instant::now() >= deadline {
-                return None;
+            } else {
+                if Instant::now() >= deadline {
+                    self.close_cancel();
+                    return Ok(SettleEvent::Deadline);
+                }
+                if self.poll_cancel(deadline)? {
+                    return Ok(SettleEvent::Cancelled);
+                }
             }
             std::thread::sleep(POLL);
         }
     }
 
-    /// Read every frame the agent has written since the last call: index the responses, answer the
-    /// requests, ignore the notifications.
-    fn classify(&mut self) {
+    /// Execute at most one live cancellation command. Only a successful
+    /// `Pending -> Executing` transition authorizes the wire write; a requester that first changed
+    /// it to `Abandoned` is guaranteed that this command cannot cancel later.
+    fn poll_cancel(&mut self, deadline: Instant) -> Result<bool, AcpChildError> {
+        let command = match self.cancel.as_ref() {
+            Some(control) => match control.commands.try_recv() {
+                Ok(command) => command,
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Disconnected) => {
+                    self.close_cancel();
+                    return Ok(false);
+                }
+            },
+            None => return Ok(false),
+        };
+        if Instant::now() >= command.ack_deadline {
+            let _ = command.state.compare_exchange(
+                CANCEL_PENDING,
+                AcpCancel::ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            self.cancel.take();
+            return Ok(false);
+        }
+        if command
+            .state
+            .compare_exchange(
+                CANCEL_PENDING,
+                CANCEL_EXECUTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.cancel.take();
+            return Ok(false);
+        }
+
+        // Control is published only after this exact opened session is activated and its prompt
+        // has been flushed. The live process test pins both prompt and cancel to the same id.
+        let session = self
+            .permission_session
+            .clone()
+            .expect("cancel control requires an active prompt session");
+        self.send(
+            acp::cancel_notification(&session),
+            "session/cancel",
+            deadline.min(command.ack_deadline),
+        )?;
+        command
+            .state
+            .compare_exchange(
+                CANCEL_EXECUTING,
+                CANCEL_SENT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .expect("an executing cancel remains owned until its wire flush finishes");
+        // Capacity one and nonblocking: a requester that stopped waiting cannot hold the process
+        // driver hostage merely by dropping its receive end.
+        let _ = command.ack.try_send(AcpCancelAck::Sent);
+        Ok(true)
+    }
+
+    fn response(&self, id: u64) -> Option<String> {
+        self.responses
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, frame)| frame.clone())
+    }
+
+    /// Read every frame the agent has written since the last call: index responses, retain
+    /// client-bound requests, and ignore notifications. No wire I/O happens here, so an awaited
+    /// response already in the sink is always observable before a later request can block.
+    fn capture(&mut self) {
         let new: Vec<String> = {
             let seen = self.frames.lock().expect("frame sink");
             if seen.len() <= self.cursor {
@@ -624,7 +1301,7 @@ impl Driver {
             };
             let has_id = frame.get("id").is_some();
             if has_id && frame.get("method").is_some() {
-                self.answer(&frame);
+                self.pending_requests.push(frame);
             } else if has_id
                 && (frame.get("result").is_some() || frame.get("error").is_some())
                 && let Some(k) = frame.get("id").and_then(Value::as_u64)
@@ -632,6 +1309,18 @@ impl Driver {
                 self.responses.push((k, line));
             }
         }
+    }
+
+    /// Answer each retained request once. The first indeterminate write poisons stdin, so the rest
+    /// are dropped rather than retried on a stream that may already contain a partial JSON frame.
+    fn answer_pending(&mut self, deadline: Instant) -> Option<std::io::Error> {
+        let requests = std::mem::take(&mut self.pending_requests);
+        for request in requests {
+            if let Err(source) = self.answer(&request, deadline) {
+                return Some(source);
+            }
+        }
+        None
     }
 
     /// Answer one client-bound request. Permissions are authorized only when the JSON-RPC request
@@ -643,7 +1332,7 @@ impl Driver {
     /// S22's Codex shim omitted the title from its permission request. ACP only says a preceding
     /// `tool_call` update SHOULD exist, so this driver deliberately does not borrow authority from
     /// one: a title-less request stays denied until a real shipped slice justifies safe correlation.
-    fn answer(&mut self, request: &Value) {
+    fn answer(&mut self, request: &Value, deadline: Instant) -> std::io::Result<()> {
         let id = request
             .get("id")
             .filter(|id| valid_request_id(id))
@@ -676,9 +1365,7 @@ impl Driver {
                 ),
             ),
         };
-        // Best-effort: an agent whose stdin has closed is being shut down anyway, and a write
-        // failure here must not take down a turn whose frames are already worth reading.
-        let _ = self.write(&reply);
+        self.write(reply, deadline)
     }
 
     /// Shut the agent down and collect everything.
@@ -686,16 +1373,30 @@ impl Driver {
     /// `marion_cut_it_short` is the caller's own statement that the turn did not finish, and it is
     /// what §6.7 calls an attributed kill — not something read off a signal number.
     fn finish(&mut self, marion_cut_it_short: bool) -> (Finish, usize) {
+        self.close_cancel();
         // EOF on the agent's stdin first: it is the polite end of a stdio session, and an agent
         // that honours it exits before the signal.
-        self.stdin.take();
-        let interruptible = matches!(self.child.try_wait(), Ok(None));
-        if interruptible {
-            unsafe { kill(self.pid, SIGINT) };
-        }
-        let status = wait_bounded(&mut self.child, INTERRUPT_GRACE);
-        let ended_on = if status.is_some() { SIGINT } else { SIGKILL };
-        if status.is_none() {
+        self.stdin.close();
+        let poisoned = self.stdin.is_poisoned();
+        let (status, ended_on) = if poisoned {
+            match self.child.try_wait() {
+                Ok(Some(status)) => (Some(status), SIGINT),
+                Ok(None) | Err(_) => {
+                    kill_process_tree(self.pid);
+                    let _ = self.child.kill();
+                    (self.child.wait().ok(), SIGKILL)
+                }
+            }
+        } else {
+            let interruptible = matches!(self.child.try_wait(), Ok(None));
+            if interruptible {
+                unsafe { kill(self.pid, SIGINT) };
+            }
+            let status = wait_bounded(&mut self.child, INTERRUPT_GRACE);
+            let ended_on = if status.is_some() { SIGINT } else { SIGKILL };
+            (status, ended_on)
+        };
+        if !poisoned && status.is_none() {
             kill_process_tree(self.pid);
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -704,6 +1405,7 @@ impl Driver {
         // here; what is not is whatever it started — marion's own MCP bridge, holding the write end
         // of both pipes. The group survives its leader, so `kill(-pgid)` still addresses them.
         kill_process_tree(self.pid);
+        self.stdin.finish_after_reap();
 
         let drain_deadline = Instant::now() + DRAIN_GRACE;
         while !self.stdout_eof.load(Ordering::Relaxed) && Instant::now() < drain_deadline {
@@ -757,6 +1459,8 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        self.close_cancel();
+        self.stdin.close();
         if matches!(self.child.try_wait(), Ok(None)) {
             unsafe { kill(self.pid, SIGKILL) };
             let _ = self.child.wait();
@@ -765,6 +1469,7 @@ impl Drop for Driver {
         // driver dropped on an error path has the same obligation as one that returned a
         // transcript.
         kill_process_tree(self.pid);
+        self.stdin.finish_after_reap();
     }
 }
 
@@ -905,6 +1610,8 @@ mod tests {
     use marion_testsupport::scratch;
     use std::cell::{Cell, RefCell};
     use std::path::Path;
+
+    mod cancel;
 
     /// A fake ACP agent, in `/bin/sh` — `duplex`'s technique, for its reason: the thing under test
     /// is a driver of a *process over pipes*, and a fake that is a Rust function tests the loop
@@ -1060,11 +1767,22 @@ sleep 15"#,
         );
         let inv = agent(&dir, &script);
         let allowed = vec!["marion_report".to_string()];
-        let run = run_acp_child(AcpChildSpec {
-            allowed_tools: &allowed,
-            ..spec(&inv, Duration::from_secs(20), &|_| {})
-        })
+        let cancel = RefCell::new(None);
+        let (run, outcome) = run_acp_child_controlled(
+            AcpChildSpec {
+                allowed_tools: &allowed,
+                ..spec(&inv, Duration::from_secs(20), &|_| {})
+            },
+            |handle| *cancel.borrow_mut() = Some(handle),
+        )
         .expect("the fake agent completes a turn");
+        assert_eq!(outcome, AcpTurnOutcome::Answered);
+        let cancel = cancel.into_inner().unwrap();
+        assert_eq!(
+            [cancel.request(), cancel.request()],
+            [Err(AcpCancelError::Stale), Err(AcpCancelError::Stale)],
+            "finish leaves every later request stale"
+        );
 
         // The prompt marion sent is ACP's own shape, and reached the agent.
         let sent: Value =
@@ -1153,8 +1871,10 @@ sleep 15"#,
         );
         let inv = agent(&dir, &script);
         let started = Instant::now();
-        let run = run_acp_child(spec(&inv, Duration::from_secs(2), &|_| {}))
-            .expect("an expired turn is a transcript, not an error");
+        let (run, outcome) =
+            run_acp_child_controlled(spec(&inv, Duration::from_secs(2), &|_| {}), |_| {})
+                .expect("an expired turn is a transcript, not an error");
+        assert_eq!(outcome, AcpTurnOutcome::TimedOut);
 
         assert!(
             started.elapsed() < Duration::from_secs(15),

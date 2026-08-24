@@ -322,44 +322,53 @@ pub(crate) struct Drain {
 }
 
 impl Drain {
-    pub(crate) fn start<R: Read + AsRawFd + Send + 'static>(mut pipe: R) -> Self {
+    pub(crate) fn start<R: Read + AsRawFd + Send + 'static>(pipe: R) -> Self {
+        Self::try_start(pipe).expect("could not start the bounded pipe drain")
+    }
+
+    pub(crate) fn try_start<R: Read + AsRawFd + Send + 'static>(
+        mut pipe: R,
+    ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            let fd = pipe.as_raw_fd();
-            let mut bytes = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                if flag.load(Ordering::Relaxed) {
-                    // Abandoned with the pipe still open: what we have is a prefix.
-                    return (bytes, false);
-                }
-                let mut pfd = PollFd {
-                    fd,
-                    events: POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { poll(&mut pfd, 1, DRAIN_POLL_MS) };
-                if ready < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+        let handle = thread::Builder::new()
+            .name("marion-pipe-drain".into())
+            .spawn(move || {
+                let fd = pipe.as_raw_fd();
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    if flag.load(Ordering::Relaxed) {
+                        // Abandoned with the pipe still open: what we have is a prefix.
+                        return (bytes, false);
+                    }
+                    let mut pfd = PollFd {
+                        fd,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    let ready = unsafe { poll(&mut pfd, 1, DRAIN_POLL_MS) };
+                    if ready < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        return (bytes, false);
+                    }
+                    if ready == 0 {
                         continue;
                     }
-                    return (bytes, false);
+                    // Readable, hung up, or errored. Only `read` can tell the three apart, and with
+                    // a single reader it cannot block now.
+                    match pipe.read(&mut buf) {
+                        Ok(0) => return (bytes, true), // EOF: every write end is closed.
+                        Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return (bytes, false),
+                    }
                 }
-                if ready == 0 {
-                    continue;
-                }
-                // Readable, hung up, or errored. Only `read` can tell the three apart, and with a
-                // single reader it cannot block now.
-                match pipe.read(&mut buf) {
-                    Ok(0) => return (bytes, true), // EOF: every write end is closed.
-                    Ok(n) => bytes.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => return (bytes, false),
-                }
-            }
-        });
-        Self { handle, stop }
+            })?;
+        Ok(Self { handle, stop })
     }
 
     /// Collect the drained bytes, waiting no later than `deadline` for a natural EOF.
