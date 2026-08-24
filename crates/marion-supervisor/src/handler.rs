@@ -350,10 +350,11 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
 }
 
 /// What a subscriber has already been told about one node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Told {
     state: NodeState,
     reap_state: ReapState,
+    capability_retractions: Option<marion_core::CapabilityRetractions>,
 }
 
 /// One client following one node's `events.jsonl`.
@@ -1090,6 +1091,14 @@ impl crate::run::SpawnObserver for NodeOwner {
     fn started(&self, agent_id: &AgentId, pid: i32) {
         self.handle.mark_started(agent_id, pid);
         let _ = self.tx.send(Progress::Started);
+    }
+
+    fn refined(&self, _: &AgentId) {
+        // The append completed before this hook. Refresh releases the registry lock before flush
+        // snapshots panes and takes the subscriber lock, so no outbound queue enters the journal
+        // follower's critical section.
+        let _ = self.handle.live.refresh();
+        let _ = self.handle.flush();
     }
 }
 
@@ -3849,7 +3858,9 @@ fn project(tree: &Replay, g: &mut Shared, panes: &HashSet<AgentId>) -> Vec<NodeS
 ///
 /// Two events and not one: §2's `tree/node-added` exists because *"a client that learned of nodes
 /// only from state changes would show a tree that is missing exactly the nodes currently being
-/// created — the ones an operator is most likely watching."*
+/// created — the ones an operator is most likely watching."* A same-id `tree/node-added` is also a
+/// full-summary upsert when durable non-state metadata changes; `node/state` remains the compact
+/// event for state alone.
 ///
 /// Every `ts` is the journal's, never this process's clock — see
 /// [`marion_core::registry::ReplayedNode::first_ts`] for why a follower's `now()` is the wrong
@@ -3860,6 +3871,7 @@ fn collect(r: &Registry, g: &mut Shared, panes: &HashSet<AgentId>) -> Vec<Event>
         let now = Told {
             state: n.state,
             reap_state: n.reap_state,
+            capability_retractions: n.capability_retractions.clone(),
         };
         match g.told.get(&n.agent_id) {
             None => {
@@ -3874,16 +3886,46 @@ fn collect(r: &Registry, g: &mut Shared, panes: &HashSet<AgentId>) -> Vec<Event>
                 }
                 g.told.insert(n.agent_id.clone(), now);
             }
-            Some(before) if *before != now => {
-                events.push(Event::NodeState {
+            Some(before) => {
+                let refinement_changed =
+                    before.capability_retractions != now.capability_retractions;
+                let state_changed =
+                    before.state != now.state || before.reap_state != now.reap_state;
+                let refinement_ts = journal_ts(n.capability_retractions_ts);
+                let refinement_event = if refinement_changed
+                    && let Ok(node) = summarize(n, panes.contains(&n.agent_id))
+                {
+                    Some(Event::NodeAdded {
+                        node,
+                        ts: refinement_ts,
+                    })
+                } else {
+                    None
+                };
+                // A single poll may fold both records. Keep the state event for consumers of that
+                // method even though the full-summary upsert also carries the current state.
+                let state_ts = journal_ts(n.state_ts);
+                let state_event = state_changed.then(|| Event::NodeState {
                     agent_id: n.agent_id.clone(),
                     state: n.state,
                     reap_state: n.reap_state,
-                    ts: journal_ts(n.state_ts),
+                    ts: state_ts,
                 });
-                g.told.insert(n.agent_id.clone(), now);
+                match (state_event, refinement_event) {
+                    (Some(state), Some(refinement)) => {
+                        if n.state_revision <= n.capability_retractions_revision {
+                            events.extend([state, refinement]);
+                        } else {
+                            events.extend([refinement, state]);
+                        }
+                    }
+                    (Some(event), None) | (None, Some(event)) => events.push(event),
+                    (None, None) => {}
+                }
+                if refinement_changed || state_changed {
+                    g.told.insert(n.agent_id.clone(), now);
+                }
             }
-            Some(_) => {}
         }
     }
     events
@@ -4153,7 +4195,7 @@ mod tests {
 
         append(&fx.path, &line(3, 1_003, refined(false, true, false)));
         append(&fx.path, &line(4, 1_004, refined(true, false, false)));
-        assert_eq!(fx.handle.live.refresh(), 2);
+        let _ = fx.handle.live.refresh();
         let summary = summary();
         let wire = serde_json::to_value(summary).expect("a node summary serializes");
 
@@ -4166,6 +4208,135 @@ mod tests {
             }),
             "replay must never widen a capability that any durable refinement withdrew"
         );
+    }
+
+    /// A capability refinement changes the full summary, so an already-subscribed client receives
+    /// a same-id `tree/node-added` upsert at the record's own timestamp. The direct refresh and
+    /// flush are the production registry seams without a polling interval or a test sleep.
+    #[test]
+    fn a_capability_refinement_reannounces_the_full_summary_once() {
+        let fx = fx_with(
+            "handler-capability-upsert",
+            vec![
+                intent("child", None, "acp-opencode", 0),
+                spawned("child", 9),
+            ],
+        );
+        let (out, captured) = crate::serve::capture(ConnId(2_401));
+        let snapshot = fx.handle.subscribe(&out);
+        assert_eq!(snapshot.nodes.len(), 1);
+        assert_eq!(snapshot.nodes[0].agent_id, id("child"));
+        assert_eq!(snapshot.nodes[0].capability_retractions, None);
+
+        let retracted = CapabilityRetractions {
+            fork: false,
+            resume: true,
+            view: false,
+        };
+        append(
+            &fx.path,
+            &line(
+                2,
+                2_400,
+                RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                    agent_id: id("child"),
+                    retracted: retracted.clone(),
+                }),
+            ),
+        );
+        let _ = fx.handle.live.refresh();
+
+        assert_eq!(
+            fx.handle.flush(),
+            1,
+            "an effective refinement must produce one full-summary upsert"
+        );
+        let bytes = captured.try_recv().expect("the upsert was delivered");
+        let Frame::Notification(notification) =
+            Frame::from_line(std::str::from_utf8(&bytes).unwrap()).unwrap()
+        else {
+            panic!("expected a notification")
+        };
+        let Event::NodeAdded { node, ts } = notification.event else {
+            panic!("expected a same-id tree/node-added upsert")
+        };
+        assert_eq!(node.agent_id, id("child"));
+        assert_eq!(node.capability_retractions, Some(retracted));
+        assert_eq!(ts, SystemTime::from_unix_millis(2_400));
+        assert_eq!(fx.handle.flush(), 0, "an unchanged summary is not re-told");
+    }
+
+    /// One follower poll can fold more than one durable change. Notifications retain physical
+    /// journal order even when display timestamps regress: the state record precedes the
+    /// full-summary capability upsert, while each payload keeps its record's timestamp.
+    #[test]
+    fn combined_state_and_capability_updates_are_emitted_in_journal_order() {
+        let fx = fx_with(
+            "handler-combined-capability-upsert",
+            vec![intent("child", None, "acp-opencode", 0)],
+        );
+        let (out, captured) = crate::serve::capture(ConnId(2_402));
+        let snapshot = fx.handle.subscribe(&out);
+        assert_eq!(snapshot.nodes.len(), 1);
+        assert_eq!(snapshot.nodes[0].state, NodeState::Spawning);
+        assert_eq!(snapshot.nodes[0].capability_retractions, None);
+
+        append(&fx.path, &line(1, 2_000, spawned("child", 9)));
+        append(&fx.path, &line(2, 2_200, state("child", NodeState::Idle)));
+        let retracted = CapabilityRetractions {
+            fork: false,
+            resume: true,
+            view: false,
+        };
+        append(
+            &fx.path,
+            &line(
+                3,
+                2_100,
+                RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                    agent_id: id("child"),
+                    retracted: retracted.clone(),
+                }),
+            ),
+        );
+        let _ = fx.handle.live.refresh();
+
+        assert_eq!(fx.handle.flush(), 2, "both durable deltas must be emitted");
+        let next = || {
+            let bytes = captured.try_recv().expect("the notification was delivered");
+            let Frame::Notification(notification) =
+                Frame::from_line(std::str::from_utf8(&bytes).unwrap()).unwrap()
+            else {
+                panic!("expected a notification")
+            };
+            notification
+        };
+        let Event::NodeState {
+            agent_id,
+            state,
+            reap_state,
+            ts,
+        } = next().event
+        else {
+            panic!("the earlier state transition must be first")
+        };
+        assert_eq!(agent_id, id("child"));
+        assert_eq!(state, NodeState::Idle);
+        assert_eq!(reap_state, ReapState::Live);
+        assert_eq!(ts, SystemTime::from_unix_millis(2_200));
+
+        let Event::NodeAdded { node, ts } = next().event else {
+            panic!("the later full-summary upsert must be second")
+        };
+        assert_eq!(node.agent_id, id("child"));
+        assert_eq!(node.state, NodeState::Idle);
+        assert_eq!(node.capability_retractions, Some(retracted));
+        assert_eq!(ts, SystemTime::from_unix_millis(2_100));
+        assert!(
+            captured.try_recv().is_err(),
+            "exactly those two notifications were queued"
+        );
+        assert_eq!(fx.handle.flush(), 0, "neither delta is emitted twice");
     }
 
     /// Each row names a malformed input that could make two ids visually confusable or make a

@@ -40,9 +40,10 @@ use crate::model::{ElicitationRequestId, NodeSummary, PermissionRequestId, Resid
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Event {
-    /// A node appeared. §6.1 step 7 journals the spawn intent *before* the process exists, so a
-    /// client that learned of nodes only from state changes would show a tree that is missing
-    /// exactly the nodes currently being created — the ones an operator is most likely watching.
+    /// A node appeared, or its full summary changed. A repeated `agent_id` is an upsert: clients
+    /// replace that summary without duplicating or reselecting the row. §6.1 step 7 journals the
+    /// spawn intent *before* the process exists, so a client that learned of nodes only from state
+    /// changes would show a tree missing exactly the nodes currently being created.
     #[serde(rename = "tree/node-added")]
     NodeAdded { node: NodeSummary, ts: SystemTime },
 

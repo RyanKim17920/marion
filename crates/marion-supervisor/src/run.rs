@@ -1142,7 +1142,7 @@ impl Drop for AbortOnDrop<'_> {
 /// learn it after the node had run: too late to answer `agent/spawn`, too late to mint the node a
 /// capability, and too late to hold a handle on it.
 ///
-/// So two facts are pushed out at the instant they become true, and each hook is placed *before*
+/// So three facts are pushed out at the instant they become true, and each hook is placed *before*
 /// the thing it is about becomes irreversible:
 ///
 /// * [`Self::identified`] — the node has an identity and nothing else. Its `SpawnIntent` is
@@ -1152,15 +1152,19 @@ impl Drop for AbortOnDrop<'_> {
 /// * [`Self::started`] — a process exists and this is its pid, at the same instant step 1's
 ///   `Spawned { pid: Some(_) }` is journaled. An owner that answers its caller when this fires is
 ///   making a claim the journal already backs, rather than one it is about to.
+/// * [`Self::refined`] — a validated ACP handshake has been durably narrowed, before `session/new`
+///   can open the session. It carries no capability data: the journal remains the authority and an
+///   owner only refreshes and publishes that durable reading.
 ///
 /// **Not a channel, and not a return value.** A channel would let the spawn proceed past a point
 /// the owner has not yet recorded; the declaration is written between the two hooks, so
 /// `identified` has to be answered *synchronously* or the token is decided after the file that
 /// carries it. `&dyn` for [`crate::duplex::DuplexSpec::on_started`]'s reason.
 ///
-/// Neither hook may block or panic. Both run on the spawning thread inside the node's own critical
-/// path — a hook that blocks delays a real process's launch, and one that panics unwinds through
-/// [`AbortOnDrop`], journaling `SpawnAborted` for a node that was fine.
+/// No hook may panic or wait on an external actor. All run on the spawning thread inside the node's
+/// own critical path. `refined` is deliberately synchronous and may perform the bounded local
+/// refresh and nonblocking publication that orders the durable summary before session open;
+/// `identified` and `started` must remain immediate.
 pub trait SpawnObserver: Sync {
     /// The node's identity, the instant it has one and nothing more. Returns §5.4's per-node
     /// capability token to write into its declaration, or `None` for an owner that mints none.
@@ -1168,6 +1172,9 @@ pub trait SpawnObserver: Sync {
     /// A process exists. `pid` is a signal target, not an identity — see the `Spawned` writer below
     /// and `restart.rs` for why those are different claims.
     fn started(&self, agent_id: &AgentId, pid: i32);
+    /// A validated ACP capability refinement is durable. Defaulted for callers that own no live
+    /// registry; the supervisor owner overrides it to publish the journal's full summary.
+    fn refined(&self, _agent_id: &AgentId) {}
 }
 
 /// The observer for a caller that owns the node **by holding this call** — which is every caller
@@ -1680,7 +1687,7 @@ pub fn run_spawn_watched(
                 retracted,
             }),
         )
-        .map(|_| ())
+        .map(|_| observer.refined(&agent_id))
     };
     // A contracted child cannot run in a terminal, and this refusal is still prelaunch: leave the
     // cleanup owner armed so a surface mismatch cannot strand the worktree it never used.

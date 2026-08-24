@@ -73,10 +73,19 @@ const POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// fallback would be the widening this whole module exists to prevent.
 pub fn actions_for(node: &NodeSummary) -> Vec<Action> {
     let (harness, version, surfaces) = key_of(node);
-    let caps = match surfaces {
+    let mut caps = match surfaces {
         Some(s) => capabilities_at(harness, version, &s),
         None => Capabilities::NONE,
     };
+    // Stage two can only narrow the static answer, only for ACP, and only in the three typed fields
+    // its validated handshake speaks to. `None` retains the legacy stage-one answer unchanged.
+    if harness == Harness::Acp
+        && let Some(retracted) = node.capability_retractions.as_ref()
+    {
+        caps.fork &= !retracted.fork;
+        caps.resume &= !retracted.resume;
+        caps.view &= !retracted.view;
+    }
     let granted = caps.granted();
     Capabilities::FIELDS
         .iter()
@@ -297,10 +306,12 @@ impl Session {
         Ok(())
     }
 
-    /// Fold one notification into the snapshot. **Unknown events are ignored and known ones are
-    /// never inferred**: a `node/state` for a node this client has not been told about is dropped
-    /// rather than used to invent a summary, because a summary invented here would have a fabricated
-    /// harness and would then be greyed from the wrong row of doctor's table.
+    /// Fold one notification into the snapshot. A same-id `tree/node-added` is a full-summary
+    /// upsert: replacement preserves row identity and selection while updating derived actions.
+    /// **Unknown events are ignored and known ones are never inferred**: a `node/state` for a node
+    /// this client has not been told about is dropped rather than used to invent a summary, because
+    /// a summary invented here would have a fabricated harness and would then be greyed from the
+    /// wrong row of doctor's table.
     fn absorb(&mut self, frame: Frame) {
         let Frame::Notification(n) = frame else {
             return;
@@ -620,6 +631,71 @@ mod tests {
             .find(|a| a.name == "permissions")
             .expect("`permissions` must still appear, greyed");
         assert!(!permissions.available);
+    }
+
+    /// A repeated `tree/node-added` id is a full-summary upsert: it neither duplicates the row nor
+    /// moves the cursor, and an ACP stage-two withdrawal can only narrow the three fields it types.
+    #[test]
+    fn a_same_id_capability_upsert_preserves_the_tree_and_greys_only_resume() {
+        let nodes = vec![
+            summary("root", Harness::Acp, false, Some("0.66.0")),
+            summary("selected", Harness::Acp, false, Some("0.66.0")),
+        ];
+        let tree = build(&nodes, Some("selected"));
+        let mut expected_actions = tree.selected().unwrap().actions.clone();
+        let resume = expected_actions
+            .iter_mut()
+            .find(|action| action.name == "resume")
+            .expect("stage one offers resume");
+        assert!(resume.available);
+        resume.available = false;
+
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let lines = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut session = Session {
+            stream,
+            lines,
+            nodes,
+            tree,
+            focus: Focus::Tree,
+        };
+        let mut refined = session.nodes[1].clone();
+        refined.capability_retractions = Some(marion_core::CapabilityRetractions {
+            fork: false,
+            resume: true,
+            view: false,
+        });
+        session.absorb(Frame::Notification(marion_proto::Notification::new(
+            Event::NodeAdded {
+                node: refined,
+                ts: marion_core::encoding::SystemTime::from_unix_millis(2_400),
+            },
+        )));
+
+        assert_eq!(session.nodes.len(), 2, "an upsert must not append a row");
+        assert_eq!(session.tree.rows(), 2);
+        let selected = session.tree.selected().expect("the cursor survives");
+        assert_eq!(selected.id, "selected");
+        assert_eq!(
+            selected.actions, expected_actions,
+            "only the typed resume withdrawal may narrow the stage-one answer"
+        );
+    }
+
+    #[test]
+    fn capability_retractions_do_not_narrow_a_non_acp_node() {
+        let mut node = summary("claude", Harness::ClaudeCode, false, Some("2.1.223"));
+        let stage_one = offered(&node);
+        node.capability_retractions = Some(marion_core::CapabilityRetractions {
+            fork: true,
+            resume: true,
+            view: true,
+        });
+        assert_eq!(
+            offered(&node),
+            stage_one,
+            "an ACP handshake record is not authority over another harness"
+        );
     }
 
     /// **The version is the middle third of §3.3's key, and this is the only test that can catch

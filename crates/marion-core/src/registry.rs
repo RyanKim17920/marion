@@ -95,6 +95,9 @@ pub struct ReplayedNode {
     /// The last record that changed [`Self::capability_retractions`]. A duplicate or subset does
     /// not move it because it did not produce a new reading for a client to observe.
     pub capability_retractions_ts: Option<crate::encoding::SystemTime>,
+    /// The replay ordinal of that effective capability change. Replay-only ordering evidence,
+    /// never a wire timestamp: journal file order is total while wall clocks may tie or regress.
+    pub capability_retractions_revision: Option<usize>,
     /// How many records mentioned this node — the audit handle for "the journal says nothing
     /// more about it than that it started".
     pub records: usize,
@@ -118,6 +121,9 @@ pub struct ReplayedNode {
     /// node that has only ever been mentioned — it is still `Spawning`, which is where every node
     /// starts, and no record moved it there.
     pub state_ts: Option<crate::encoding::SystemTime>,
+    /// The replay ordinal of the record that last moved [`Self::state`] or [`Self::reap_state`].
+    /// Like [`Self::capability_retractions_revision`], this is internal ordering evidence only.
+    pub state_revision: Option<usize>,
 }
 
 impl ReplayedNode {
@@ -143,9 +149,11 @@ impl ReplayedNode {
             root_grant: None,
             capability_retractions: None,
             capability_retractions_ts: None,
+            capability_retractions_revision: None,
             records: 0,
             first_ts: None,
             state_ts: None,
+            state_revision: None,
         }
     }
 
@@ -382,6 +390,7 @@ impl Replay {
             return;
         };
         let ts = r.ts;
+        let revision = self.records;
         let node = self.node_mut(&agent_id);
         node.records += 1;
         if node.first_ts.is_none() {
@@ -445,6 +454,7 @@ impl Replay {
                 };
                 if changed {
                     node.capability_retractions_ts = Some(ts);
+                    node.capability_retractions_revision = Some(revision);
                 }
             }
             RecordKind::KillConfirmed(k) => {
@@ -509,6 +519,7 @@ impl Replay {
         }
         if (node.state, node.reap_state) != before {
             node.state_ts = Some(ts);
+            node.state_revision = Some(revision);
         }
     }
 
@@ -758,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_retractions_are_or_monotone_and_only_effective_records_move_their_timestamp() {
+    fn capability_retractions_are_or_monotone_and_only_effective_records_move_their_evidence() {
         let agent_id = id("acp");
         let first_ts = SystemTime::from_unix_millis(1_000);
         let effective_ts = SystemTime::from_unix_millis(2_000);
@@ -789,6 +800,7 @@ mod tests {
             "an all-false first reading still proves that refinement happened"
         );
         assert_eq!(node.capability_retractions_ts, Some(first_ts));
+        assert_eq!(node.capability_retractions_revision, Some(0));
 
         replay.extend(&refinement(1, 2_000, true, false, false));
         replay.extend(&refinement(2, 3_000, false, false, false));
@@ -807,6 +819,11 @@ mod tests {
             node.capability_retractions_ts,
             Some(effective_ts),
             "a duplicate or subset is not a new observable refinement"
+        );
+        assert_eq!(
+            node.capability_retractions_revision,
+            Some(1),
+            "the no-op third record does not move physical ordering evidence"
         );
     }
 
@@ -1210,6 +1227,7 @@ mod tests {
             Some(SystemTime::from_unix_millis(3_000)),
             "`Spawned` at 2 000 confirmed a spawn; it did not move the state"
         );
+        assert_eq!(n.state_revision, Some(2));
 
         // A node the journal has only mentioned is `Spawning`, which is where every node starts —
         // so nothing moved it there and there is no transition to time.
@@ -1225,6 +1243,7 @@ mod tests {
         let b = mentioned.get(&id("b")).unwrap();
         assert_eq!(b.first_ts, Some(SystemTime::from_unix_millis(9_000)));
         assert_eq!(b.state_ts, None, "nothing moved it, so nothing timed it");
+        assert_eq!(b.state_revision, None);
 
         // And a record that changes nothing does not move the clock.
         let mut with_echo = j.clone();
@@ -1255,6 +1274,7 @@ mod tests {
             Some(SystemTime::from_unix_millis(4_000)),
             "the exit happened at 4 000; the record at 5 000 restated it and moved nothing"
         );
+        assert_eq!(r.get(&id("a")).unwrap().state_revision, Some(3));
     }
 
     #[test]
