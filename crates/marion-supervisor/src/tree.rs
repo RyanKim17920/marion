@@ -240,6 +240,8 @@ pub fn run(repo: &Path, state_dir: &Path) -> Result<(), Refusal> {
 struct Session {
     stream: UnixStream,
     lines: BufReader<UnixStream>,
+    /// Bytes carried across polls until a whole UTF-8 line is present.
+    pending_line: Vec<u8>,
     /// The snapshot, kept current from the subscription rather than re-fetched: §2's
     /// `tree/node-added` exists precisely so a client is not polling for nodes being created.
     nodes: Vec<NodeSummary>,
@@ -257,6 +259,7 @@ impl Session {
         let mut s = Session {
             stream,
             lines,
+            pending_line: Vec::new(),
             nodes: Vec::new(),
             tree: Tree::new(Vec::new()),
             focus: Focus::Tree,
@@ -346,12 +349,20 @@ impl Session {
     }
 
     fn next_frame(&mut self) -> Result<Option<Frame>, Refusal> {
-        let mut line = String::new();
-        match self.lines.read_line(&mut line) {
+        match self.lines.read_until(b'\n', &mut self.pending_line) {
             Ok(0) => Err("the supervisor closed the connection".into()),
-            Ok(_) => Frame::from_line(&line)
-                .map(Some)
-                .map_err(|e| format!("the supervisor sent a frame marion cannot read: {e}")),
+            Ok(_) if !self.pending_line.ends_with(b"\n") => {
+                Err("the supervisor closed the connection with an unfinished frame".into())
+            }
+            Ok(_) => {
+                let line = std::mem::take(&mut self.pending_line);
+                let line = std::str::from_utf8(&line).map_err(|_| {
+                    "reading from the supervisor: stream did not contain valid UTF-8".to_string()
+                })?;
+                Frame::from_line(line)
+                    .map(Some)
+                    .map_err(|e| format!("the supervisor sent a frame marion cannot read: {e}"))
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -537,6 +548,56 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn a_tree_frame_split_inside_utf8_by_a_socket_timeout_is_retained_and_decoded_once() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
+        let lines = BufReader::new(stream.try_clone().unwrap());
+        let mut session = Session {
+            stream,
+            lines,
+            pending_line: Vec::new(),
+            nodes: Vec::new(),
+            tree: Tree::new(Vec::new()),
+            focus: Focus::Tree,
+        };
+        let expected = Frame::Request(marion_proto::Request::new(
+            RequestId::Text("東京🙂".into()),
+            Call::TreeSubscribe(marion_proto::params::TreeSubscribeParams {}),
+        ));
+        let line = expected.to_line();
+        let scalar = line
+            .as_bytes()
+            .windows("🙂".len())
+            .position(|bytes| bytes == "🙂".as_bytes())
+            .expect("serde_json preserves safe Unicode in a JSON string");
+        let split = scalar + 1;
+        assert!(!line.is_char_boundary(split));
+
+        peer.write_all(&line.as_bytes()[..split]).unwrap();
+        assert_eq!(
+            session.next_frame().unwrap(),
+            None,
+            "a timeout after a partial frame is not a malformed frame"
+        );
+        peer.write_all(&line.as_bytes()[split..]).unwrap();
+        assert_eq!(session.next_frame().unwrap(), Some(expected));
+
+        let next = Frame::Request(marion_proto::Request::new(
+            RequestId::Number(3),
+            Call::TreeSubscribe(marion_proto::params::TreeSubscribeParams {}),
+        ));
+        peer.write_all(next.to_line().as_bytes()).unwrap();
+        assert_eq!(session.next_frame().unwrap(), Some(next));
+        assert_eq!(
+            session.next_frame().unwrap(),
+            None,
+            "one complete frame is never replayed from the retained buffer"
+        );
+    }
+
     /// **The clause-3 test, and the one that says the greying is not a second table.**
     ///
     /// It walks every key the tree can construct — every harness, both surface roles, and a version
@@ -655,6 +716,7 @@ mod tests {
         let mut session = Session {
             stream,
             lines,
+            pending_line: Vec::new(),
             nodes,
             tree,
             focus: Focus::Tree,
