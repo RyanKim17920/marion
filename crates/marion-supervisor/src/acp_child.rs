@@ -685,13 +685,6 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
 }
 
 /// Drive one ACP turn and publish its single-use cancellation handle once the prompt is live.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "wired by the node/cancel owner in the next microcommit"
-    )
-)]
 pub(crate) fn run_acp_child_controlled(
     spec: AcpChildSpec<'_>,
     publish_cancel: impl FnOnce(AcpCancel),

@@ -36,8 +36,11 @@ use marion_harness::{
 };
 
 use crate::duplex::{self, DuplexSpec, LaunchPath, launch_path};
+#[cfg(test)]
+use crate::spawn::build_contract;
 use crate::spawn::{
-    ChildOutcome, SpawnError, build_contract, changed_paths, diff_text, make_worktree,
+    ChildOutcome, ChildTerminalAttribution, SpawnError, build_contract_with_attribution,
+    changed_paths, diff_text, make_worktree,
 };
 
 pub use crate::id_source::{entropy, unix_millis};
@@ -709,6 +712,38 @@ fn persist_contract_then_record_exit(
     persisted
 }
 
+/// Publish one already-built terminal contract to every durable surface from that contract's one
+/// completion. The persisted file remains first; the journal terminal record retains the exact
+/// existing behavior of [`persist_contract_then_record_exit`], including its failure ordering.
+fn persist_contract_then_publish_terminal(
+    project_dir: &ProjectDir,
+    agent_dir: &AgentDir,
+    agent_id: &AgentId,
+    events: Option<&crate::events::EventSink>,
+    contract: &TaskContract,
+) -> Result<TaskContract, SpawnError> {
+    let returned = persist_contract_then_record_exit(project_dir, agent_dir, agent_id, contract)?;
+    if let (Some(completion), Some(events)) = (contract.completion.as_ref(), events) {
+        events.lifecycle(marion_core::event::Lifecycle::Exited {
+            status: completion.status,
+            exit: completion.exit.clone(),
+        });
+    }
+    crate::journal::record(
+        project_dir,
+        RecordKind::ContractPersisted(ContractPersisted {
+            agent_id: agent_id.clone(),
+            task_id: contract.task_id.clone(),
+            requester: contract.requester.clone(),
+            status: contract
+                .completion
+                .as_ref()
+                .map(|completion| completion.status),
+        }),
+    );
+    Ok(returned)
+}
+
 fn persist_then_cap(agent: &AgentDir, contract: &TaskContract) -> Result<TaskContract, SpawnError> {
     // **The one instant the ordering rule is about.** See [`at_contract_write`]: the test that
     // guards `Exited`-after-the-contract reads the journal from here, because the window is far
@@ -811,6 +846,10 @@ pub(crate) fn init_request_id(agent_id: &AgentId) -> String {
 /// failure). A pin makes the same bounded probe a launch gate: resolution, UTF-8 conversion,
 /// status and the one exact stdout line must all succeed before the child can start.
 fn harness_version(inv: &mut Invocation) -> Result<String, SpawnError> {
+    #[cfg(test)]
+    if let Some(version) = acp_spawn_test::version(inv) {
+        return Ok(version);
+    }
     if inv.pin.is_some() {
         if !inv.clear_env {
             return Err(crate::spawn::PinError::InheritedEnvironment.into());
@@ -880,6 +919,7 @@ struct ChildRun {
     stderr: String,
     exit: ChildExit,
     capture_truncated: bool,
+    terminal_attribution: ChildTerminalAttribution,
     /// `tool_name` of each permission marion denied on this child's behalf. Always empty on the
     /// `LaunchOnly` path, which has no control plane for an ask to arrive on; populated on the
     /// duplex path, where Claude Code really does ask (see [`duplex_child`]). Carried out here
@@ -888,15 +928,135 @@ struct ChildRun {
     denied_permissions: Vec<String>,
 }
 
-impl From<crate::acp_child::AcpRun> for ChildRun {
-    fn from(run: crate::acp_child::AcpRun) -> Self {
+impl From<(crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome)> for ChildRun {
+    fn from((run, outcome): (crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome)) -> Self {
+        let attribution = match outcome {
+            crate::acp_child::AcpTurnOutcome::Cancelled => {
+                ChildTerminalAttribution::MarionCancelled
+            }
+            crate::acp_child::AcpTurnOutcome::Answered
+            | crate::acp_child::AcpTurnOutcome::TimedOut
+            | crate::acp_child::AcpTurnOutcome::AgentExited => ChildTerminalAttribution::Process,
+        };
+        Self::from_acp(run, attribution)
+    }
+}
+
+impl ChildRun {
+    fn from_acp(run: crate::acp_child::AcpRun, attribution: ChildTerminalAttribution) -> Self {
         Self {
             stdout: run.stdout,
             stderr: run.stderr,
             exit: run.exit,
             capture_truncated: run.capture_truncated,
+            terminal_attribution: attribution,
             denied_permissions: run.denied_permissions,
         }
+    }
+
+    fn outcome(&self, adapter: &dyn marion_harness::HarnessAdapter) -> ChildOutcome {
+        ChildOutcome::from_stream(
+            adapter.parse_stream(&self.stdout, self.exit),
+            self.exit,
+            self.stderr.clone(),
+        )
+    }
+}
+
+fn controlled_acp_child(
+    spec: crate::acp_child::AcpChildSpec<'_>,
+) -> Result<
+    (crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome),
+    crate::acp_child::AcpChildError,
+> {
+    #[cfg(test)]
+    if let Some(run) = acp_spawn_test::take_run() {
+        return Ok(run);
+    }
+    crate::acp_child::run_acp_child_controlled(spec, |_| {})
+}
+
+/// Thread-local because library tests run concurrently and process-wide PATH/version overrides
+/// would let an unrelated spawn consume this exact ACP-dispatch fixture.
+#[cfg(test)]
+mod acp_spawn_test {
+    use std::cell::RefCell;
+
+    use marion_harness::Invocation;
+
+    struct Injection {
+        version: String,
+        version_observed: bool,
+        run: Option<(crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome)>,
+    }
+
+    thread_local! {
+        static NEXT: RefCell<Option<Injection>> = const { RefCell::new(None) };
+    }
+
+    pub(super) struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            let injection = NEXT.with(|next| next.borrow_mut().take());
+            if !std::thread::panicking() {
+                let injection = injection.expect("the installed ACP spawn fixture remains owned");
+                assert!(
+                    injection.version_observed,
+                    "run_spawn must traverse the ACP version gate"
+                );
+                assert!(
+                    injection.run.is_none(),
+                    "run_spawn must consume the controlled ACP turn through its dispatch arm"
+                );
+            }
+        }
+    }
+
+    pub(super) fn install(
+        version: &str,
+        run: crate::acp_child::AcpRun,
+        outcome: crate::acp_child::AcpTurnOutcome,
+    ) -> Installed {
+        NEXT.with(|next| {
+            let mut next = next.borrow_mut();
+            assert!(
+                next.is_none(),
+                "one test thread may inject only one ACP spawn"
+            );
+            *next = Some(Injection {
+                version: version.into(),
+                version_observed: false,
+                run: Some((run, outcome)),
+            });
+        });
+        Installed
+    }
+
+    pub(super) fn version(inv: &Invocation) -> Option<String> {
+        NEXT.with(|next| {
+            let mut next = next.borrow_mut();
+            let injection = next.as_mut()?;
+            assert_eq!(
+                inv.program, "opencode",
+                "the fixture may intercept only the ACP OpenCode dispatch it installed"
+            );
+            injection.version_observed = true;
+            Some(injection.version.clone())
+        })
+    }
+
+    pub(super) fn take_run() -> Option<(crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome)>
+    {
+        NEXT.with(|next| {
+            let mut next = next.borrow_mut();
+            let injection = next.as_mut()?;
+            assert!(
+                injection.version_observed,
+                "run_spawn must finish the version gate before entering ACP dispatch"
+            );
+            injection.run.take()
+        })
     }
 }
 
@@ -939,6 +1099,7 @@ fn launch_only_child(
             timed_out: output.timed_out,
         },
         capture_truncated: output.capture_truncated,
+        terminal_attribution: ChildTerminalAttribution::Process,
         // No control plane, so no ask can reach marion at all: the prompt is already in argv and
         // there is no channel afterwards. An absence by construction, not an empty measurement.
         denied_permissions: vec![],
@@ -1058,6 +1219,7 @@ fn duplex_child(
         // The duplex reader consumes the pipe inline and stops at the terminal frame, so there is
         // no abandoned drain and nothing to record as short.
         capture_truncated: false,
+        terminal_attribution: ChildTerminalAttribution::Process,
         denied_permissions: out.denied_permissions,
     })
 }
@@ -1727,7 +1889,7 @@ pub fn run_spawn_watched(
         // The declaration was asked of the adapter before the executable/version gate rather than
         // rebuilt in the driver, so the frame marion sends and the frame `McpRoute::Session`
         // verified are the same object.
-        LaunchPath::Acp => crate::acp_child::run_acp_child(crate::acp_child::AcpChildSpec {
+        LaunchPath::Acp => controlled_acp_child(crate::acp_child::AcpChildSpec {
             inv: &inv,
             session_declaration,
             prompt: &req.prompt,
@@ -1802,11 +1964,7 @@ pub fn run_spawn_watched(
     // §6.1 step 9, through the same seam as step 5. This was codex-JSONL-specific until now, so a
     // gemini or opencode child's report was unreadable and its contract said `Unreported` about a
     // run that had reported — the §12 silent-failure shape, one layer down from the dispatch bug.
-    let outcome = ChildOutcome::from_stream(
-        adapter.parse_stream(&run.stdout, run.exit),
-        run.exit,
-        run.stderr.clone(),
-    );
+    let outcome = run.outcome(adapter.as_ref());
 
     // **§6.7's honest degradation, and the `Option` is the whole of it.**
     //
@@ -1828,7 +1986,7 @@ pub fn run_spawn_watched(
         .as_ref()
         .and_then(|b| diff_text(&wt, b).ok())
         .filter(|d| !d.is_empty());
-    let mut contract = build_contract(
+    let mut contract = build_contract_with_attribution(
         task_id.clone(),
         AgentId(caller.agent_id.clone()),
         RepoIdentity {
@@ -1848,6 +2006,7 @@ pub fn run_spawn_watched(
         Duration::from_secs(bound.as_secs()),
         spawned_at,
         &outcome,
+        run.terminal_attribution,
         changed,
         diff,
         vec![],
@@ -1901,8 +2060,13 @@ pub fn run_spawn_watched(
     // from its own side: it cannot distinguish "not written yet" from "never written", which is the
     // absence-versus-silence distinction §4.1 exists to keep. Writing the file first makes the
     // bookend mean what a reader needs it to mean — *everything about this node is now on disk*.
-    let persisted =
-        persist_contract_then_record_exit(&env.project_dir, &agent_dir, &agent_id, &contract);
+    let persisted = persist_contract_then_publish_terminal(
+        &env.project_dir,
+        &agent_dir,
+        &agent_id,
+        events.as_ref(),
+        &contract,
+    );
     let returned = match persisted {
         Ok(returned) => returned,
         Err(e) => {
@@ -1924,31 +2088,6 @@ pub fn run_spawn_watched(
             return Err(e);
         }
     };
-    // The closing bookend, off the **same** `completion` the journal record above is read from: two
-    // derivations of one status are two chances to disagree about the same run. Without it a
-    // replayed stream cannot tell a node that finished from one whose stream stopped mid-turn,
-    // which is the single question §7.3.3's replay leg exists to answer about a node the client
-    // never saw.
-    if let (Some(completion), Some(es)) = (contract.completion.as_ref(), events.as_ref()) {
-        es.lifecycle(marion_core::event::Lifecycle::Exited {
-            status: completion.status,
-            exit: completion.exit.clone(),
-        });
-    }
-    // §4.3: the journal records **that a contract exists and how it ended**, never its contents —
-    // the file is the contract (§6.7), and copying it here would be a second source of truth.
-    // Written after `persist_then_cap` returns, so the record cannot claim a file that was never
-    // written; the node is `agent_id` (the child the contract is about) and `requester` is the
-    // caller, which is §6.7's own distinction, kept.
-    crate::journal::record(
-        &env.project_dir,
-        RecordKind::ContractPersisted(ContractPersisted {
-            agent_id: agent_id.clone(),
-            task_id: task_id.clone(),
-            requester: AgentId(caller.agent_id.clone()),
-            status: contract.completion.as_ref().map(|c| c.status),
-        }),
-    );
     // The intent is resolved: `Spawned` and `Exited` are on the record above, so the abort this
     // guard would otherwise write would contradict them.
     resolution.armed = false;
@@ -2064,17 +2203,20 @@ mod tests {
 
     #[test]
     fn acp_permission_denials_cross_child_run_into_the_existing_journal_boundary() {
-        let child = ChildRun::from(crate::acp_child::AcpRun {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit: ChildExit {
-                code: Some(0),
-                signal: None,
-                timed_out: false,
+        let child = ChildRun::from((
+            crate::acp_child::AcpRun {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit: ChildExit {
+                    code: Some(0),
+                    signal: None,
+                    timed_out: false,
+                },
+                capture_truncated: false,
+                denied_permissions: vec!["bash".into()],
             },
-            capture_truncated: false,
-            denied_permissions: vec!["bash".into()],
-        });
+            crate::acp_child::AcpTurnOutcome::Answered,
+        ));
         assert_eq!(
             child.denied_permissions,
             vec!["bash"],
@@ -2106,6 +2248,36 @@ mod tests {
         assert_eq!(denied.tool, "bash");
         assert!(denied.reason.contains("active session"));
         assert!(denied.reason.contains("exact model-facing tool title"));
+    }
+
+    #[test]
+    fn controlled_acp_cancellation_crosses_the_common_child_outcome_boundary() {
+        let child = ChildRun::from((
+            crate::acp_child::AcpRun {
+                stdout: String::new(),
+                stderr: "cancel diagnostic".into(),
+                exit: ChildExit {
+                    code: Some(17),
+                    signal: Some(15),
+                    timed_out: true,
+                },
+                capture_truncated: false,
+                denied_permissions: vec![],
+            },
+            crate::acp_child::AcpTurnOutcome::Cancelled,
+        ));
+        let adapter = adapter_for(Harness::Acp).expect("the ACP adapter exists");
+        let outcome = child.outcome(adapter.as_ref());
+
+        assert_eq!(
+            child.terminal_attribution,
+            ChildTerminalAttribution::MarionCancelled,
+            "dropping the controlled turn outcome would let timeout/nonzero/no-report relabel the cancellation",
+        );
+        assert_eq!(outcome.exit_code, Some(17));
+        assert_eq!(outcome.signal, Some(15));
+        assert!(outcome.timed_out);
+        assert_eq!(outcome.stderr, "cancel diagnostic");
     }
 
     /// **The journal's terminal record is never durable before the contract it is about.**
@@ -2209,6 +2381,128 @@ mod tests {
                 .iter()
                 .any(|n| n.agent_id == agent_id && n.state.is_exited()),
             "and the terminal record followed it"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_contract_has_one_terminal_truth_on_every_surface() {
+        use marion_core::event::{Lifecycle, Payload};
+
+        let root = scratch("run-cancelled-terminal-surfaces");
+        let repo = fixture_repo(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).expect("the state root exists");
+        let project = ProjectDir::new(&state, &repo);
+        let task_id = TaskId("019facdc-53c8-7c60-9f4c-12695a5e79fe".into());
+        let _injected = acp_spawn_test::install(
+            "1.17.3",
+            crate::acp_child::AcpRun {
+                stdout: String::new(),
+                stderr: "cancel shutdown".into(),
+                exit: ChildExit {
+                    code: Some(17),
+                    signal: Some(15),
+                    timed_out: true,
+                },
+                capture_truncated: false,
+                denied_permissions: vec![],
+            },
+            crate::acp_child::AcpTurnOutcome::Cancelled,
+        );
+        let returned = run_spawn_watched(
+            &Env {
+                project_dir: project.clone(),
+                state: state.clone(),
+                bridge: PathBuf::from("/bin/marion-supervisor"),
+                base_url: None,
+                auth: Auth::Inherited,
+            },
+            &SpawnRequest {
+                agent_type: "acp-opencode".into(),
+                name: Some("cancelled child".into()),
+                prompt: "cancel the active turn".into(),
+                repo,
+                acceptance_criteria: vec![],
+                writable_scope: vec!["src/**".into()],
+                timeout_secs: 900,
+                model: None,
+                isolation: Isolation::Worktree,
+                allow_concurrent_writes: false,
+            },
+            &task_id,
+            &Caller::root("root", builtin("opencode").unwrap()),
+            &Unwatched,
+        )
+        .expect("the injected controlled ACP turn reaches the common terminal path");
+        assert_eq!(returned.child.harness, Harness::Acp);
+        assert_eq!(returned.child.version, "1.17.3");
+        let expected = returned
+            .completion
+            .as_ref()
+            .expect("the contract is terminal")
+            .clone();
+        assert_eq!(expected.status, ExitStatus::Cancelled);
+
+        let journal = std::fs::read(project.journal()).expect("the journal exists");
+        let records: Vec<_> = journal
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(marion_core::journal::decode)
+            .collect();
+        let persisted_record = records
+            .iter()
+            .find_map(|record| match &record.kind {
+                RecordKind::ContractPersisted(persisted) if persisted.task_id == task_id => {
+                    Some(persisted.clone())
+                }
+                _ => None,
+            })
+            .expect("the actual spawn path records the persisted contract");
+        let agent_id = persisted_record.agent_id;
+        let agent_dir = project.agent(&agent_id);
+        let persisted: TaskContract = serde_json::from_slice(
+            &std::fs::read(agent_dir.contract(&task_id)).expect("the contract reached disk"),
+        )
+        .expect("the persisted contract parses");
+        let persisted_completion = persisted.completion.expect("disk stays terminal");
+        assert_eq!(persisted_completion.status, ExitStatus::Cancelled);
+        assert_eq!(persisted_completion.exit, expected.exit);
+
+        let (_, recorded_events) = marion_core::event::read(
+            &std::fs::read(agent_dir.events()).expect("the lifecycle stream exists"),
+        );
+        let lifecycle = recorded_events
+            .iter()
+            .find_map(|event| match &event.payload {
+                Payload::Lifecycle(Lifecycle::Exited { status, exit }) => {
+                    Some((*status, exit.clone()))
+                }
+                _ => None,
+            })
+            .expect("the lifecycle terminal bookend exists");
+        assert_eq!(lifecycle, (ExitStatus::Cancelled, expected.exit.clone()));
+
+        let exited = records
+            .iter()
+            .find_map(|record| match &record.kind {
+                RecordKind::Exited(exited) if exited.agent_id == agent_id => {
+                    Some((exited.status, exited.exit.clone()))
+                }
+                _ => None,
+            })
+            .expect("the journal terminal record exists");
+        assert_eq!(exited, (ExitStatus::Cancelled, expected.exit));
+        assert_eq!(persisted_record.status, Some(ExitStatus::Cancelled));
+
+        let replayed = marion_core::registry::replay(&journal);
+        let node = replayed
+            .nodes()
+            .iter()
+            .find(|node| node.agent_id == agent_id)
+            .expect("the cancelled node replays");
+        assert_eq!(
+            node.state,
+            marion_core::NodeState::Exited(ExitStatus::Cancelled)
         );
     }
 

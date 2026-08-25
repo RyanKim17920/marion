@@ -986,6 +986,15 @@ fn git_path(repo: &Path, leaf: &str) -> Result<PathBuf, SpawnError> {
     })
 }
 
+/// Private provenance for the terminal status marion assigns to an otherwise public child
+/// outcome. Only the supervisor's controlled ACP path can select `MarionCancelled`; public
+/// contract construction retains the process-attributed behavior it has always had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildTerminalAttribution {
+    Process,
+    MarionCancelled,
+}
+
 /// What marion knows about a finished child: what its stream said, plus what marion observed of
 /// the process.
 ///
@@ -1056,6 +1065,48 @@ pub fn build_contract(
     diff: Option<String>,
     evidence: Vec<CommandOutcome>,
 ) -> TaskContract {
+    build_contract_with_attribution(
+        task_id,
+        requester,
+        repo,
+        base,
+        workspace,
+        instructions,
+        criteria,
+        ceiling,
+        requested,
+        timeout,
+        spawned,
+        outcome,
+        ChildTerminalAttribution::Process,
+        changed,
+        diff,
+        evidence,
+    )
+}
+
+/// The supervisor-only contract boundary that accepts semantic terminal provenance. Keeping this
+/// distinct from [`build_contract`] preserves the public `ChildOutcome` shape and prevents callers
+/// outside marion from manufacturing Marion-owned cancellation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_contract_with_attribution(
+    task_id: TaskId,
+    requester: AgentId,
+    repo: RepoIdentity,
+    base: Option<Oid>,
+    workspace: Workspace,
+    instructions: &str,
+    criteria: &[String],
+    ceiling: &[Glob],
+    requested: &[Glob],
+    timeout: Duration,
+    spawned: SystemTime,
+    outcome: &ChildOutcome,
+    terminal_attribution: ChildTerminalAttribution,
+    changed: Option<Vec<PathBuf>>,
+    diff: Option<String>,
+    evidence: Vec<CommandOutcome>,
+) -> TaskContract {
     // **Both conditions, and neither is redundant.** §6.7's flag records whether the check *ran*,
     // and a check needs two things: a workspace that can answer "what changed" (`changed`), and a
     // pair of scope lists to judge the answer against (`scope`). Either missing means no check
@@ -1070,7 +1121,13 @@ pub fn build_contract(
         .unwrap_or_default();
     // A child that never reported is Unreported even if everything else looks clean — the status
     // is never silently promoted from a final message.
-    let status = if outcome.timed_out {
+    let cancelled_by_marion = matches!(
+        terminal_attribution,
+        ChildTerminalAttribution::MarionCancelled
+    );
+    let status = if cancelled_by_marion {
+        ExitStatus::Cancelled
+    } else if outcome.timed_out {
         ExitStatus::TimedOut
     } else if outcome.failure.is_some() {
         // Ahead of the `Unreported` arm on purpose: a child whose stream said *why* it failed has
@@ -1084,7 +1141,7 @@ pub fn build_contract(
     } else {
         ExitStatus::Ok
     };
-    let description = if outcome.timed_out {
+    let observed_exit = if outcome.timed_out {
         "child exceeded its timeout and its process group was killed".into()
     } else if let Some(signal) = outcome.signal {
         format!("child terminated by signal {signal}")
@@ -1092,6 +1149,11 @@ pub fn build_contract(
         format!("child exited with code {code}")
     } else {
         "child exit status was unavailable".into()
+    };
+    let description = if cancelled_by_marion {
+        format!("child turn was cancelled by marion; {observed_exit}")
+    } else {
+        observed_exit
     };
     // The harness's own words about the failure, kept verbatim beside marion's exit numbers. S13
     // measured an opencode failure arriving with an **empty stderr** and its whole description
@@ -1583,6 +1645,144 @@ mod tests {
             vec![],
         );
         assert_eq!(c.completion.unwrap().status, ExitStatus::TimedOut);
+    }
+
+    #[test]
+    fn child_outcome_keeps_its_legacy_public_literal_shape() {
+        let outcome = ChildOutcome {
+            narrative: Some("done".into()),
+            file_change_paths: vec![],
+            result_commits: vec![],
+            failure: None,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            stderr: String::new(),
+        };
+
+        assert_eq!(outcome.exit_code, Some(0));
+        let contract = build_contract(
+            TaskId("t".into()),
+            AgentId("r".into()),
+            RepoIdentity {
+                git_common_dir: Some("/r/.git".into()),
+                head_branch: None,
+            },
+            Some(Oid("a".repeat(40))),
+            Workspace::Worktree {
+                path: "/wt".into(),
+                branch: "b".into(),
+            },
+            "do it",
+            &[],
+            &[Glob("**".into())],
+            &[Glob("**".into())],
+            Duration::from_secs(900),
+            now(),
+            &outcome,
+            Some(vec![]),
+            None,
+            vec![],
+        );
+        assert_eq!(
+            contract.completion.unwrap().status,
+            ExitStatus::Ok,
+            "the public builder cannot assert marion-owned cancellation provenance"
+        );
+    }
+
+    /// Marion's semantic turn cancellation is the terminal authority. Process diagnostics remain
+    /// evidence about how the ACP server shut down, but none of them may relabel the turn after the
+    /// driver has explicitly classified it as cancelled.
+    #[test]
+    fn marion_cancellation_outranks_every_child_terminal_signal_without_erasing_evidence() {
+        let contract = |outcome: ChildOutcome| {
+            build_contract_with_attribution(
+                TaskId("t".into()),
+                AgentId("r".into()),
+                RepoIdentity {
+                    git_common_dir: Some("/r/.git".into()),
+                    head_branch: None,
+                },
+                Some(Oid("a".repeat(40))),
+                Workspace::Worktree {
+                    path: "/wt".into(),
+                    branch: "b".into(),
+                },
+                "do it",
+                &[],
+                &[Glob("**".into())],
+                &[Glob("**".into())],
+                Duration::from_secs(900),
+                now(),
+                &outcome,
+                ChildTerminalAttribution::MarionCancelled,
+                Some(vec![PathBuf::from("src/kept.rs")]),
+                Some("diff --git a/src/kept.rs b/src/kept.rs".into()),
+                vec![],
+            )
+        };
+        for (competitor, outcome) in [
+            (
+                "timeout",
+                ChildOutcome {
+                    narrative: Some("partial".into()),
+                    timed_out: true,
+                    ..ChildOutcome::default()
+                },
+            ),
+            (
+                "stream failure",
+                ChildOutcome {
+                    failure: Some("agent also reported failure".into()),
+                    ..ChildOutcome::default()
+                },
+            ),
+            ("missing report", ChildOutcome::default()),
+            (
+                "nonzero exit",
+                ChildOutcome {
+                    narrative: Some("partial".into()),
+                    exit_code: Some(17),
+                    ..ChildOutcome::default()
+                },
+            ),
+        ] {
+            assert_eq!(
+                contract(outcome).completion.unwrap().status,
+                ExitStatus::Cancelled,
+                "cancellation must outrank {competitor}"
+            );
+        }
+
+        let completion = contract(ChildOutcome {
+            narrative: Some("partial answer before cancellation".into()),
+            failure: Some("agent also reported failure".into()),
+            exit_code: Some(17),
+            signal: Some(15),
+            timed_out: true,
+            stderr: "shutdown diagnostic".into(),
+            ..ChildOutcome::default()
+        })
+        .completion
+        .expect("every terminal run has a completion");
+        assert_eq!(completion.status, ExitStatus::Cancelled);
+        assert_eq!(completion.exit.code, Some(17));
+        assert_eq!(completion.exit.signal, Some(15));
+        assert!(completion.exit.description.contains("cancelled by marion"));
+        assert!(completion.exit.description.contains("shutdown diagnostic"));
+        assert_eq!(
+            completion
+                .narrative
+                .as_ref()
+                .map(|value| value.value.as_str()),
+            Some("partial answer before cancellation")
+        );
+        assert_eq!(completion.changed_paths, vec![PathBuf::from("src/kept.rs")]);
+        assert_eq!(
+            completion.diff.as_ref().map(|value| value.value.as_str()),
+            Some("diff --git a/src/kept.rs b/src/kept.rs")
+        );
     }
 
     #[test]
