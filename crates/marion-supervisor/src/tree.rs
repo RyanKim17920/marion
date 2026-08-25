@@ -49,10 +49,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use marion_core::contract::AgentId;
 use marion_core::harness::Harness;
 use marion_core::node::{NodeState, ReapState};
 use marion_harness::{Capabilities, ExecutionSurfaces};
-use marion_proto::{Call, Event, Frame, MethodResult, NodeSummary, RequestId};
+use marion_proto::{Call, Event, Frame, Method, MethodResult, NodeSummary, RequestId};
 use marion_tui::tree::{self, Action, Focus, Nav, Tree};
 use marion_tui::{Screen, ScreenBackend, Sticky};
 use ratatui::Terminal;
@@ -91,6 +92,18 @@ pub fn actions_for(node: &NodeSummary) -> Vec<Action> {
         .iter()
         .map(|f| Action::new(*f, granted.contains(f)))
         .collect()
+}
+
+fn operator_actions(node: &NodeSummary) -> Vec<Action> {
+    let mut actions = actions_for(node);
+    let interrupt_reachable = node.harness == Harness::Acp
+        && node.parent_id.is_some()
+        && node.reap_state == ReapState::Live
+        && !node.state.is_exited();
+    if let Some(interrupt) = actions.iter_mut().find(|action| action.name == "interrupt") {
+        interrupt.available &= interrupt_reachable;
+    }
+    actions
 }
 
 /// **§3.3's key, read off one node summary** — `(harness, harness_version, surfaces)`.
@@ -171,7 +184,7 @@ fn row(node: &NodeSummary, identity_token: String) -> tree::Node {
         identity_token,
         label: display.to_owned(),
         state: state_label(node.state, node.reap_state),
-        actions: actions_for(node),
+        actions: operator_actions(node),
     }
 }
 
@@ -210,6 +223,15 @@ pub fn build(nodes: &[NodeSummary], keep: Option<&str>) -> Tree {
 /// `String`: one exit code, one shape of message, one caller that prints it.
 type Refusal = String;
 
+fn configure_socket(stream: &UnixStream) -> Result<(), Refusal> {
+    stream
+        .set_read_timeout(Some(POLL))
+        .map_err(|e| format!("setting a read bound on the supervisor socket: {e}"))?;
+    stream
+        .set_write_timeout(Some(POLL))
+        .map_err(|e| format!("setting a write bound on the supervisor socket: {e}"))
+}
+
 /// `marion tree [--repo <path>] [--state-dir <path>]`.
 ///
 /// Dials the supervisor the same way an attach does — §2 keys one on the git common dir — and, like
@@ -230,9 +252,7 @@ pub fn run(repo: &Path, state_dir: &Path) -> Result<(), Refusal> {
     }
     let stream = UnixStream::connect(paths.socket())
         .map_err(|e| format!("dialling the supervisor for `{}`: {e}", key.display()))?;
-    stream
-        .set_read_timeout(Some(POLL))
-        .map_err(|e| format!("setting a read bound on the supervisor socket: {e}"))?;
+    configure_socket(&stream)?;
     Session::open(stream)?.pump(repo, state_dir)
 }
 
@@ -247,6 +267,22 @@ struct Session {
     nodes: Vec<NodeSummary>,
     tree: Tree,
     focus: Focus,
+    next_request_id: i64,
+    pending_cancel: Option<PendingCancel>,
+    status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingCancel {
+    Request { id: i64, agent_id: AgentId },
+    AwaitingTerminal { agent_id: AgentId },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScreenAction {
+    Stay,
+    Quit,
+    Open(String),
 }
 
 impl Session {
@@ -263,6 +299,9 @@ impl Session {
             nodes: Vec::new(),
             tree: Tree::new(Vec::new()),
             focus: Focus::Tree,
+            next_request_id: 2,
+            pending_cancel: None,
+            status: None,
         };
         s.subscribe()?;
         Ok(s)
@@ -316,16 +355,26 @@ impl Session {
     /// a summary invented here would have a fabricated harness and would then be greyed from the
     /// wrong row of doctor's table.
     fn absorb(&mut self, frame: Frame) {
-        let Frame::Notification(n) = frame else {
-            return;
+        let event = match frame {
+            Frame::Notification(notification) => notification.event,
+            Frame::Response(response) => {
+                self.absorb_cancel_response(response);
+                return;
+            }
+            Frame::Request(_) | Frame::Input(_) => return,
         };
-        match n.event {
+        match event {
             Event::NodeAdded { node, .. } => {
+                let agent_id = node.agent_id.clone();
+                let terminal = node.state.is_exited();
                 match self.nodes.iter_mut().find(|n| n.agent_id == node.agent_id) {
                     Some(existing) => *existing = node,
                     None => self.nodes.push(node),
                 }
                 self.rebuild();
+                if terminal {
+                    self.clear_terminal_cancel(&agent_id);
+                }
             }
             Event::NodeState {
                 agent_id,
@@ -337,10 +386,82 @@ impl Session {
                     n.state = state;
                     n.reap_state = reap_state;
                     self.rebuild();
+                    if state.is_exited() {
+                        self.clear_terminal_cancel(&agent_id);
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    fn clear_terminal_cancel(&mut self, agent_id: &AgentId) {
+        if matches!(
+            self.pending_cancel.as_ref(),
+            Some(PendingCancel::AwaitingTerminal { agent_id: pending }) if pending == agent_id
+        ) {
+            self.pending_cancel = None;
+        }
+    }
+
+    fn absorb_cancel_response(&mut self, response: marion_proto::Response) {
+        let Some(PendingCancel::Request { id, agent_id }) = self.pending_cancel.as_ref() else {
+            return;
+        };
+        if response.id != RequestId::Number(*id) {
+            return;
+        }
+        let agent_id = agent_id.clone();
+        let (status, await_terminal) = match response.outcome {
+            marion_proto::Outcome::Error(error) => {
+                let kind = error
+                    .kind()
+                    .map(|kind| format!("{kind:?}"))
+                    .unwrap_or_else(|| format!("code {}", error.code));
+                (
+                    bounded_status(&format!("interrupt failed ({kind}): {}", error.message)),
+                    false,
+                )
+            }
+            marion_proto::Outcome::Result(body) => match Method::NodeCancel.decode_result(&body) {
+                Ok(MethodResult::NodeCancel(result))
+                    if result.state
+                        == NodeState::Exited(marion_core::contract::ExitStatus::Cancelled) =>
+                {
+                    (
+                        bounded_status(&format!("interrupted {} (exited:cancelled)", agent_id.0)),
+                        true,
+                    )
+                }
+                Ok(MethodResult::NodeCancel(result)) => (
+                    bounded_status(&format!(
+                        "interrupt failed: supervisor returned {:?}",
+                        result.state
+                    )),
+                    false,
+                ),
+                Ok(_) => (
+                    "interrupt failed: supervisor returned another method's result".into(),
+                    false,
+                ),
+                Err(error) => (
+                    bounded_status(&format!(
+                        "interrupt failed: supervisor returned an invalid result: {error}"
+                    )),
+                    false,
+                ),
+            },
+        };
+        let authoritative_terminal = self
+            .nodes
+            .iter()
+            .any(|node| node.agent_id == agent_id && node.state.is_exited());
+        self.pending_cancel = if await_terminal && !authoritative_terminal {
+            Some(PendingCancel::AwaitingTerminal { agent_id })
+        } else {
+            None
+        };
+        self.status = Some(status);
     }
 
     fn rebuild(&mut self) {
@@ -373,6 +494,69 @@ impl Session {
             }
             Err(e) => Err(format!("reading from the supervisor: {e}")),
         }
+    }
+
+    /// Apply one stdin chunk. Kept separate from terminal ownership so the byte-to-action path can
+    /// be exercised without replacing process stdin in a test.
+    fn dispatch_bytes(&mut self, bytes: &[u8]) -> Result<ScreenAction, Refusal> {
+        for action in tree::nav(bytes) {
+            match action {
+                Nav::Quit => return Ok(ScreenAction::Quit),
+                Nav::ToggleFocus => {
+                    self.focus = match self.focus {
+                        Focus::Tree => Focus::Content,
+                        Focus::Content => Focus::Tree,
+                    }
+                }
+                Nav::Up if self.focus == Focus::Tree => self.tree.move_by(-1),
+                Nav::Down if self.focus == Focus::Tree => self.tree.move_by(1),
+                Nav::Up | Nav::Down => {}
+                Nav::Interrupt if self.focus == Focus::Tree => self.interrupt_selected()?,
+                Nav::Interrupt => {}
+                Nav::Open => {
+                    if let Some(node) = self.tree.selected() {
+                        return Ok(ScreenAction::Open(node.id.clone()));
+                    }
+                }
+            }
+        }
+        Ok(ScreenAction::Stay)
+    }
+
+    fn interrupt_selected(&mut self) -> Result<(), Refusal> {
+        if self.pending_cancel.is_some() {
+            return Ok(());
+        }
+        let Some(selected) = self.tree.selected().map(|node| node.id.clone()) else {
+            return Ok(());
+        };
+        let Some(node) = self.nodes.iter().find(|node| {
+            node.agent_id.0 == selected
+                && operator_actions(node)
+                    .iter()
+                    .any(|action| action.name == "interrupt" && action.available)
+        }) else {
+            return Ok(());
+        };
+        let id = self.next_request_id;
+        let agent_id = node.agent_id.clone();
+        let frame = Frame::Request(marion_proto::Request::new(
+            RequestId::Number(id),
+            Call::NodeCancel(marion_proto::params::NodeCancelParams {
+                agent_id: agent_id.clone(),
+            }),
+        ));
+        self.stream
+            .write_all(frame.to_line().as_bytes())
+            .and_then(|()| self.stream.flush())
+            .map_err(|error| format!("sending node/cancel: {error}"))?;
+        self.next_request_id = self.next_request_id.checked_add(1).unwrap_or(2);
+        self.pending_cancel = Some(PendingCancel::Request { id, agent_id });
+        self.status = Some(bounded_status(&format!(
+            "interrupt requested for {}…",
+            node.agent_id.0
+        )));
+        Ok(())
     }
 
     /// The loop: paint, poll the socket, read the keyboard, repeat.
@@ -436,28 +620,15 @@ impl Session {
                 Ok(n) => n,
                 Err(_) => 0,
             };
-            for action in tree::nav(&buf[..n]) {
-                match action {
-                    Nav::Quit => {
-                        leave(&terminal);
-                        return Ok(None);
-                    }
-                    Nav::ToggleFocus => {
-                        self.focus = match self.focus {
-                            Focus::Tree => Focus::Content,
-                            Focus::Content => Focus::Tree,
-                        }
-                    }
-                    Nav::Up if self.focus == Focus::Tree => self.tree.move_by(-1),
-                    Nav::Down if self.focus == Focus::Tree => self.tree.move_by(1),
-                    Nav::Up | Nav::Down => {}
-                    Nav::Open => {
-                        if let Some(node) = self.tree.selected() {
-                            let id = node.id.clone();
-                            leave(&terminal);
-                            return Ok(Some(id));
-                        }
-                    }
+            match self.dispatch_bytes(&buf[..n])? {
+                ScreenAction::Stay => {}
+                ScreenAction::Quit => {
+                    leave(&terminal);
+                    return Ok(None);
+                }
+                ScreenAction::Open(id) => {
+                    leave(&terminal);
+                    return Ok(Some(id));
                 }
             }
         }
@@ -466,6 +637,7 @@ impl Session {
     fn paint(&mut self, terminal: &mut Terminal<ScreenBackend>) {
         let tree = &self.tree;
         let focus = self.focus;
+        let status = self.status.as_deref();
         let _ = terminal.draw(|f| {
             let panes = tree::split(f.area());
             f.render_widget(
@@ -481,9 +653,25 @@ impl Session {
                 },
                 panes.actions,
             );
-            f.render_widget(Hint, panes.content);
+            f.render_widget(Hint { status }, panes.content);
         });
     }
+}
+
+const STATUS_CHARS: usize = 160;
+
+fn bounded_status(message: &str) -> String {
+    let printable: String = message
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    printable
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(STATUS_CHARS)
+        .collect()
 }
 
 /// What the content pane says before anything is attached.
@@ -491,13 +679,16 @@ impl Session {
 /// A placeholder and named as one. §5.6's content pane is a node's terminal, and this screen
 /// deliberately does not open one until `Enter`: two panes both feeding a `marion_term::Term` would
 /// hold two [`marion_tui::MAX_SCROLLBACK`] budgets for a node the operator is only browsing past.
-struct Hint;
+struct Hint<'a> {
+    status: Option<&'a str>,
+}
 
-impl ratatui::widgets::Widget for Hint {
+impl ratatui::widgets::Widget for Hint<'_> {
     fn render(self, area: ratatui::layout::Rect, buf: &mut ratatui::buffer::Buffer) {
         for (i, line) in [
             "enter  attach to the selected node",
-            "j / k  move        tab  focus        q  quit",
+            "i interrupt  j/k move  tab focus  q quit",
+            self.status.unwrap_or(""),
         ]
         .into_iter()
         .enumerate()
@@ -522,6 +713,7 @@ mod tests {
     use super::*;
     use marion_core::contract::AgentId;
     use marion_core::harness::Harness;
+    use marion_proto::result::NodeCancelResult;
 
     fn summary(id: &str, harness: Harness, pane: bool, version: Option<&str>) -> NodeSummary {
         NodeSummary {
@@ -548,6 +740,438 @@ mod tests {
             .collect()
     }
 
+    fn tree_interrupt_available(node: &NodeSummary) -> bool {
+        build(std::slice::from_ref(node), None)
+            .selected()
+            .unwrap()
+            .actions
+            .iter()
+            .find(|action| action.name == "interrupt")
+            .expect("every capability is rendered")
+            .available
+    }
+
+    #[test]
+    fn native_claude_interrupt_is_grey_when_tree_has_no_executable_route() {
+        let mut node = summary("claude-child", Harness::ClaudeCode, false, Some("2.1.223"));
+        node.parent_id = Some(AgentId("root".into()));
+        node.state = NodeState::Spawning;
+
+        assert!(
+            !tree_interrupt_available(&node),
+            "advertised native capability is not an executable tree route"
+        );
+    }
+
+    #[test]
+    fn non_routable_acp_rows_grey_interrupt() {
+        let mut child = summary("acp-child", Harness::Acp, false, Some("1.17.3"));
+        child.parent_id = Some(AgentId("root".into()));
+        child.state = NodeState::Spawning;
+
+        let mut root = child.clone();
+        root.parent_id = None;
+        let mut orphan = child.clone();
+        orphan.reap_state = ReapState::Orphaned;
+        let mut reaped = child.clone();
+        reaped.reap_state = ReapState::ReapedIdle;
+        let mut exited = child;
+        exited.state = NodeState::Exited(marion_core::contract::ExitStatus::Cancelled);
+
+        for (why, node) in [
+            ("root", root),
+            ("orphan", orphan),
+            ("reaped", reaped),
+            ("exited", exited),
+        ] {
+            assert!(
+                !tree_interrupt_available(&node),
+                "{why} ACP row exposed an interrupt the operator cannot route"
+            );
+        }
+    }
+
+    #[test]
+    fn tree_socket_bounds_reads_and_writes_to_the_poll_interval() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+
+        configure_socket(&stream).unwrap();
+
+        assert_eq!(stream.read_timeout().unwrap(), Some(POLL));
+        assert_eq!(
+            stream.write_timeout().unwrap(),
+            Some(POLL),
+            "tree input and repaint must not wait forever on supervisor backpressure"
+        );
+    }
+
+    #[test]
+    fn default_width_tree_shows_the_complete_operator_hint() {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                let panes = tree::split(frame.area());
+                frame.render_widget(Hint { status: None }, panes.content);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let content = tree::split(buffer.area).content;
+        let hint: String = (content.x..content.x.saturating_add(content.width))
+            .map(|x| {
+                buffer[(x, content.y.saturating_add(1))]
+                    .symbol()
+                    .chars()
+                    .next()
+                    .unwrap_or(' ')
+            })
+            .collect();
+
+        assert_eq!(
+            hint.trim(),
+            "i interrupt  j/k move  tab focus  q quit",
+            "all operator controls must fit the default 80-column layout"
+        );
+    }
+
+    fn interrupt_session() -> (Session, std::io::BufReader<UnixStream>, AgentId) {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
+        let lines = BufReader::new(stream.try_clone().unwrap());
+        let agent_id = AgentId("0198d2e4-7a00-7000-8000-00000000cafe".into());
+        let mut child = summary(&agent_id.0, Harness::Acp, false, Some("1.17.3"));
+        child.parent_id = Some(AgentId("root".into()));
+        child.depth = 1;
+        child.state = NodeState::Spawning;
+        let tree = Tree::new(vec![tree::Node {
+            id: agent_id.0.clone(),
+            parent: None,
+            identity_token: "00cafe".into(),
+            label: "implementation".into(),
+            state: "spawning".into(),
+            actions: vec![Action::new("interrupt", true)],
+        }]);
+        (
+            Session {
+                stream,
+                lines,
+                pending_line: Vec::new(),
+                nodes: vec![child],
+                tree,
+                focus: Focus::Tree,
+                next_request_id: 2,
+                pending_cancel: None,
+                status: None,
+            },
+            BufReader::new(peer),
+            agent_id,
+        )
+    }
+
+    fn peer_frame(peer: &mut impl BufRead) -> Option<Frame> {
+        let mut line = String::new();
+        match peer.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(Frame::from_line(&line).expect("the tree writes one typed frame")),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                None
+            }
+            Err(error) => panic!("reading the tree's request: {error}"),
+        }
+    }
+
+    #[test]
+    fn lowercase_i_sends_exactly_one_typed_cancel_for_the_selected_full_agent_id() {
+        let (mut session, mut peer, agent_id) = interrupt_session();
+
+        assert_eq!(session.dispatch_bytes(b"ii").unwrap(), ScreenAction::Stay);
+        assert_eq!(
+            peer_frame(&mut peer),
+            Some(Frame::Request(marion_proto::Request::new(
+                RequestId::Number(2),
+                Call::NodeCancel(marion_proto::params::NodeCancelParams { agent_id }),
+            ))),
+            "lowercase i must cross selection and dispatch as the typed full-id request"
+        );
+        assert_eq!(
+            peer_frame(&mut peer),
+            None,
+            "key repeat while the first cancellation is pending must not send a duplicate"
+        );
+    }
+
+    fn assert_interrupt_sends_nothing(mut session: Session, mut peer: impl BufRead, why: &str) {
+        assert_eq!(session.dispatch_bytes(b"i").unwrap(), ScreenAction::Stay);
+        assert_eq!(peer_frame(&mut peer), None, "{why}");
+    }
+
+    #[test]
+    fn interrupt_dispatch_is_grey_at_every_unreachable_route() {
+        let (mut session, peer, _) = interrupt_session();
+        session.tree = Tree::new(Vec::new());
+        assert_interrupt_sends_nothing(session, peer, "no selection has no address");
+
+        let (mut session, peer, _) = interrupt_session();
+        session.focus = Focus::Content;
+        assert_interrupt_sends_nothing(session, peer, "content focus does not act on the tree");
+
+        let (mut session, peer, _) = interrupt_session();
+        session.nodes[0].pane = true;
+        session.rebuild();
+        assert!(
+            session
+                .tree
+                .selected()
+                .unwrap()
+                .actions
+                .iter()
+                .any(|action| action.name == "interrupt" && !action.available),
+            "an ACP shape with no static control surface must visibly grey interrupt"
+        );
+        assert_interrupt_sends_nothing(
+            session,
+            peer,
+            "an ACP shape with no static interrupt surface stays disabled",
+        );
+
+        let (mut session, peer, _) = interrupt_session();
+        session.nodes[0].harness = Harness::Codex;
+        session.rebuild();
+        assert_interrupt_sends_nothing(session, peer, "a disabled capability stays disabled");
+
+        let (mut session, peer, _) = interrupt_session();
+        session.nodes[0].harness = Harness::ClaudeCode;
+        session.rebuild();
+        assert_interrupt_sends_nothing(
+            session,
+            peer,
+            "native Claude capability truth is not this supervisor route",
+        );
+
+        let (mut session, peer, _) = interrupt_session();
+        session.nodes[0].parent_id = None;
+        session.rebuild();
+        assert_interrupt_sends_nothing(session, peer, "an ACP root has no cancel owner");
+
+        for reap_state in [ReapState::Orphaned, ReapState::ReapedIdle] {
+            let (mut session, peer, _) = interrupt_session();
+            session.nodes[0].reap_state = reap_state;
+            session.rebuild();
+            assert_interrupt_sends_nothing(
+                session,
+                peer,
+                "a non-live node has no reachable control owner",
+            );
+        }
+
+        let (mut session, peer, _) = interrupt_session();
+        session.nodes[0].state = NodeState::Exited(marion_core::contract::ExitStatus::Cancelled);
+        session.rebuild();
+        assert_interrupt_sends_nothing(session, peer, "a terminal row cannot be interrupted");
+    }
+
+    fn cancel_result(id: i64, state: NodeState) -> Frame {
+        Frame::Response(marion_proto::Response::ok(
+            RequestId::Number(id),
+            &MethodResult::NodeCancel(NodeCancelResult { state }),
+        ))
+    }
+
+    fn node_state(agent_id: AgentId, state: NodeState) -> Frame {
+        Frame::Notification(marion_proto::Notification::new(Event::NodeState {
+            agent_id,
+            state,
+            reap_state: ReapState::Live,
+            ts: marion_core::encoding::SystemTime::from_unix_millis(0),
+        }))
+    }
+
+    #[test]
+    fn successful_cancel_response_blocks_repeat_until_authoritative_terminal_event() {
+        let (mut session, mut peer, agent_id) = interrupt_session();
+        session.dispatch_bytes(b"i").unwrap();
+        assert!(peer_frame(&mut peer).is_some());
+
+        session.absorb(cancel_result(
+            2,
+            NodeState::Exited(marion_core::contract::ExitStatus::Cancelled),
+        ));
+        assert_eq!(session.nodes[0].state, NodeState::Spawning);
+        assert_eq!(
+            session.pending_cancel.as_ref(),
+            Some(&PendingCancel::AwaitingTerminal {
+                agent_id: agent_id.clone(),
+            })
+        );
+        session.dispatch_bytes(b"i").unwrap();
+        assert_eq!(
+            peer_frame(&mut peer),
+            None,
+            "an RPC result is not authoritative enough to permit a repeat cancel"
+        );
+
+        session.absorb(node_state(
+            agent_id,
+            NodeState::Exited(marion_core::contract::ExitStatus::Cancelled),
+        ));
+        assert!(session.pending_cancel.is_none());
+    }
+
+    #[test]
+    fn cancel_responses_are_correlated_without_optimistic_terminal_state() {
+        let (mut session, mut peer, agent_id) = interrupt_session();
+        let selected = agent_id.0.clone();
+        session.dispatch_bytes(b"i").unwrap();
+        assert!(peer_frame(&mut peer).is_some());
+        assert_eq!(session.nodes[0].state, NodeState::Spawning);
+        assert!(
+            session
+                .status
+                .as_deref()
+                .unwrap()
+                .contains("interrupt requested")
+        );
+
+        session.absorb(Frame::Response(marion_proto::Response::err(
+            RequestId::Number(99),
+            marion_proto::RpcError::conflict(&selected, "stale", "§6.7"),
+        )));
+        assert_eq!(
+            session.pending_cancel.as_ref(),
+            Some(&PendingCancel::Request {
+                id: 2,
+                agent_id: agent_id.clone(),
+            })
+        );
+        assert_eq!(session.nodes[0].state, NodeState::Spawning);
+        assert_eq!(session.tree.selected().unwrap().id, selected);
+
+        session.absorb(Frame::Response(marion_proto::Response::err(
+            RequestId::Number(2),
+            marion_proto::RpcError::conflict(
+                &agent_id.0,
+                format!("already answered\n{}", "x".repeat(240)),
+                "§6.7",
+            ),
+        )));
+        assert!(session.pending_cancel.is_none());
+        assert_eq!(session.nodes[0].state, NodeState::Spawning);
+        assert_eq!(session.tree.selected().unwrap().id, selected);
+        let failure = session.status.as_deref().unwrap();
+        assert!(failure.starts_with("interrupt failed (Conflict): already answered "));
+        assert!(failure.chars().all(|ch| !ch.is_control()));
+        assert!(failure.chars().count() <= 160);
+
+        session.dispatch_bytes(b"i").unwrap();
+        assert_eq!(
+            peer_frame(&mut peer),
+            Some(Frame::Request(marion_proto::Request::new(
+                RequestId::Number(3),
+                Call::NodeCancel(marion_proto::params::NodeCancelParams {
+                    agent_id: agent_id.clone(),
+                }),
+            )))
+        );
+        session.absorb(cancel_result(
+            3,
+            NodeState::Exited(marion_core::contract::ExitStatus::Cancelled),
+        ));
+        assert_eq!(
+            session.pending_cancel.as_ref(),
+            Some(&PendingCancel::AwaitingTerminal {
+                agent_id: agent_id.clone(),
+            })
+        );
+        assert_eq!(session.nodes[0].state, NodeState::Spawning);
+        assert_eq!(session.tree.selected().unwrap().id, selected);
+        assert!(
+            session
+                .status
+                .as_deref()
+                .unwrap()
+                .contains("exited:cancelled")
+        );
+
+        session.absorb(node_state(
+            agent_id,
+            NodeState::Exited(marion_core::contract::ExitStatus::Cancelled),
+        ));
+        assert_eq!(
+            session.nodes[0].state,
+            NodeState::Exited(marion_core::contract::ExitStatus::Cancelled)
+        );
+        assert!(session.pending_cancel.is_none());
+        assert_eq!(session.tree.selected().unwrap().id, selected);
+    }
+
+    #[test]
+    fn terminal_upsert_can_win_the_cancel_response_without_losing_selection() {
+        let (mut session, mut peer, agent_id) = interrupt_session();
+        session.dispatch_bytes(b"i").unwrap();
+        assert!(peer_frame(&mut peer).is_some());
+        let mut terminal = session.nodes[0].clone();
+        terminal.state = NodeState::Exited(marion_core::contract::ExitStatus::Cancelled);
+        session.absorb(Frame::Notification(marion_proto::Notification::new(
+            Event::NodeAdded {
+                node: terminal,
+                ts: marion_core::encoding::SystemTime::from_unix_millis(0),
+            },
+        )));
+        assert_eq!(session.tree.selected().unwrap().id, agent_id.0);
+        assert_eq!(
+            session.pending_cancel.as_ref(),
+            Some(&PendingCancel::Request {
+                id: 2,
+                agent_id: agent_id.clone(),
+            }),
+            "an authoritative notification arriving first must retain response correlation"
+        );
+        session.dispatch_bytes(b"i").unwrap();
+        assert_eq!(
+            peer_frame(&mut peer),
+            None,
+            "notification-before-response must not permit a duplicate cancel"
+        );
+
+        session.absorb(cancel_result(
+            2,
+            NodeState::Exited(marion_core::contract::ExitStatus::Cancelled),
+        ));
+        assert!(session.pending_cancel.is_none());
+        assert_eq!(
+            session.nodes[0].state,
+            NodeState::Exited(marion_core::contract::ExitStatus::Cancelled)
+        );
+        assert_eq!(session.tree.selected().unwrap().id, agent_id.0);
+    }
+
+    #[test]
+    fn a_non_cancelled_cancel_result_is_visible_but_never_applied_to_the_row() {
+        let (mut session, mut peer, agent_id) = interrupt_session();
+        session.dispatch_bytes(b"i").unwrap();
+        assert!(peer_frame(&mut peer).is_some());
+        session.absorb(cancel_result(
+            2,
+            NodeState::Exited(marion_core::contract::ExitStatus::Failed),
+        ));
+
+        assert!(session.pending_cancel.is_none());
+        assert_eq!(session.nodes[0].state, NodeState::Spawning);
+        assert_eq!(session.tree.selected().unwrap().id, agent_id.0);
+        assert!(
+            session
+                .status
+                .as_deref()
+                .unwrap()
+                .contains("returned Exited(Failed)")
+        );
+    }
+
     #[test]
     fn a_tree_frame_split_inside_utf8_by_a_socket_timeout_is_retained_and_decoded_once() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
@@ -562,6 +1186,9 @@ mod tests {
             nodes: Vec::new(),
             tree: Tree::new(Vec::new()),
             focus: Focus::Tree,
+            next_request_id: 2,
+            pending_cancel: None,
+            status: None,
         };
         let expected = Frame::Request(marion_proto::Request::new(
             RequestId::Text("東京🙂".into()),
@@ -720,6 +1347,9 @@ mod tests {
             nodes,
             tree,
             focus: Focus::Tree,
+            next_request_id: 2,
+            pending_cancel: None,
+            status: None,
         };
         let mut refined = session.nodes[1].clone();
         refined.capability_retractions = Some(marion_core::CapabilityRetractions {

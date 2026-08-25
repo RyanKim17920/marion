@@ -234,6 +234,8 @@ pub enum Nav {
     Open,
     /// Tab: move focus between the tree and the content pane.
     ToggleFocus,
+    /// `i`: ask the caller to interrupt the selected node.
+    Interrupt,
     /// `q`, or `^]` — the same escape the pane reserves, so an operator who has learned one way out
     /// of marion has learned both.
     Quit,
@@ -261,6 +263,7 @@ pub fn nav(bytes: &[u8]) -> Vec<Nav> {
             b'j' => out.push(Nav::Down),
             b'\r' | b'\n' => out.push(Nav::Open),
             b'\t' => out.push(Nav::ToggleFocus),
+            b'i' => out.push(Nav::Interrupt),
             b'q' | 0x1d => out.push(Nav::Quit),
             _ => {}
         }
@@ -606,6 +609,8 @@ mod tests {
         assert_eq!(nav(b"\r"), [Nav::Open]);
         assert_eq!(nav(b"\t"), [Nav::ToggleFocus]);
         assert_eq!(nav(b"q"), [Nav::Quit]);
+        assert_eq!(nav(b"i"), [Nav::Interrupt]);
+        assert_eq!(nav(b"I"), [], "only lowercase `i` means interrupt");
         assert_eq!(
             nav(b"\x1d"),
             [Nav::Quit],

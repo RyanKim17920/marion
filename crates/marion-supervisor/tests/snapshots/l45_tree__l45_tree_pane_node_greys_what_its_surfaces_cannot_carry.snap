@@ -28,6 +28,4 @@ Style::new().fg(Color::Reset).bg(Color::Reset)  ""
 Style::new().fg(Color::Reset).bg(Color::Reset)  ""
 Style::new().fg(Color::Reset).bg(Color::Reset)  ""
 --- action strip, one line per style run ---
-Style::new().dark_gray().bg(Color::Reset).crossed_out()  " steer "
-Style::new().fg(Color::Reset).bg(Color::Reset)  " interrupt "
-Style::new().dark_gray().bg(Color::Reset).crossed_out()  " fork  resume  view  permissions  elicitation  set_model  token_deltas  usage "
+Style::new().dark_gray().bg(Color::Reset).crossed_out()  " steer  interrupt  fork  resume  view  permissions  elicitation  set_model  token_deltas  usage "

@@ -265,7 +265,7 @@ pub fn advertised(harness: Harness, version: &str) -> Capabilities {
         // one of them has answered `initialize`. So `version` is deliberately unused: it keys the
         // *agent*, and the agent is stage two's business.
         //
-        // Five of the ten, and the five splits are three different arguments:
+        // Six of the ten, split across three kinds of evidence:
         //
         // * `token_deltas`, `usage` — **measured, S21.** A real `opencode acp` turn streamed
         //   `agent_message_chunk` frames one token at a time (`"The"`, `" user"`, `" wants"`) and
@@ -278,13 +278,16 @@ pub fn advertised(harness: Harness, version: &str) -> Capabilities {
         //   never be published and M5's *"differing capabilities"* would have nothing to differ on.
         //   That is the one place this table states a protocol's shape rather than a measurement,
         //   and it is stated only because the very next stage narrows it per agent.
-        // * `steer`, `interrupt`, `permissions`, `elicitation`, `set_model` — **not measured.** ACP
-        //   defines all five (`session/prompt` mid-turn, `session/cancel`,
-        //   `session/request_permission`, `session/request_input`, the `model` `configOption` S21
-        //   saw in a `session/new` result), and marion has driven none of them against a live
-        //   agent. §3.3's *degrade visibly*: a `false` here is "marion has not measured it", and
-        //   the honest cost is an understated tool rather than a greyed-in action that then fails.
+        // * `interrupt` — **measured, M6.3.** The shipped tree selected a held ACP child and drove
+        //   same-session `session/cancel` through the supervisor to an authoritative `Cancelled`.
+        // * `steer`, `permissions`, `elicitation`, `set_model` — **not measured.** ACP defines all
+        //   four (`session/prompt` mid-turn, `session/request_permission`, `session/request_input`,
+        //   the `model` `configOption` S21 saw in a `session/new` result), and marion has driven none
+        //   of them against a live agent. §3.3's *degrade visibly*: a `false` here is "marion has not
+        //   measured it", and the honest cost is an understated tool rather than a greyed-in action
+        //   that then fails.
         Harness::Acp => Capabilities {
+            interrupt: true,
             fork: true,
             resume: true,
             view: true,
@@ -376,12 +379,12 @@ mod tests {
 
     /// **The ACP row of `advertised`, field by field, with the reason each `true` is a `true`.**
     ///
-    /// Five entries and three different justifications, and they must not be collapsed. Asserting
+    /// Six entries and four different justifications, and they must not be collapsed. Asserting
     /// the whole struct in one `assert_eq!` would pass equally well for a row that had them right
-    /// for the wrong reasons, so each is named — and the five `false`s are named too, because
+    /// for the wrong reasons, so each is named — and the four `false`s are named too, because
     /// §3.3's *degrade visibly* makes an unmeasured capability's `false` a claim in its own right.
     #[test]
-    fn the_acp_row_claims_only_what_the_protocol_has_or_s21_measured() {
+    fn the_acp_row_claims_only_what_the_protocol_or_shipped_evidence_supports() {
         let a = advertised(Harness::Acp, "irrelevant");
         // Measured live in S21 (`tests/fixtures/s21/`): per-token `agent_message_chunk` frames, and
         // a `usage_update` frame plus a `usage` object on the `session/prompt` response.
@@ -390,10 +393,13 @@ mod tests {
         // final — a meet cannot widen — and `opencode acp`'s advertised `fork` could then never be
         // published, which is M5's second clause with nothing to report.
         assert!(a.fork && a.resume && a.view);
+        assert!(
+            a.interrupt,
+            "M6.3 drove shipped same-session ACP `session/cancel` through the supervisor"
+        );
         // Defined by ACP, driven against no live agent, therefore not claimed.
         for (name, on) in [
             ("steer", a.steer),
-            ("interrupt", a.interrupt),
             ("permissions", a.permissions),
             ("elicitation", a.elicitation),
             ("set_model", a.set_model),
@@ -402,7 +408,14 @@ mod tests {
         }
         assert_eq!(
             a.granted(),
-            vec!["fork", "resume", "view", "token_deltas", "usage"]
+            vec![
+                "interrupt",
+                "fork",
+                "resume",
+                "view",
+                "token_deltas",
+                "usage"
+            ]
         );
         // The version is genuinely not part of this key: for ACP the agent supplies its own
         // identity in the handshake, so `advertised` cannot look one up and must not pretend to.

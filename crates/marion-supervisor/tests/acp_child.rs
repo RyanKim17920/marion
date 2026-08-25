@@ -34,7 +34,10 @@ use marion_core::node::{NodeState, ReapState};
 use marion_core::paths::ProjectDir;
 use marion_harness::acp::{AgentHandshake, NO_TOOL_AVAILABILITY_SURFACE};
 use marion_provider::script::ROOT_CALL_ID;
-use marion_provider::{CannedServer, Config, EditTurn, RootScript, RootTurn, Script, TurnGate};
+use marion_provider::{
+    CannedServer, Config, EditTurn, NodeScript, RootScript, RootTurn, Script, ScriptedCall,
+    TurnGate,
+};
 use marion_supervisor::events::EventReader;
 use marion_supervisor::journal::{Journal, read_path};
 use marion_supervisor::pty::{PtyHost, PtyMaster, StdinPlan, WinSize, spawn_pty};
@@ -55,6 +58,7 @@ const NARRATIVE: &str = "Edited the worktree over ACP and reported back through 
 const RUN_BOUND: Duration = Duration::from_secs(180);
 const ROOT_TIMEOUT_SECS: &str = "120";
 const ROOT_MARKER: &str = "MARION-SHIPPED-ACP-ROOT-8f11";
+const CANCEL_ROOT_CALL_PREFIX: &str = "call_tree_cancel_root";
 const ROOT_DISPLAY_NAME: &str = "release";
 const CHILD_DISPLAY_NAME: &str = "OC-ACP";
 const SHIPPED_CHILD_PROMPT: &str =
@@ -268,14 +272,14 @@ fn loopback_addr(base_url: &str) -> SocketAddr {
         .unwrap_or_else(|| panic!("the canned endpoint is a loopback socket: {base_url}"))
 }
 
-fn codex_spawn_result(requests: &[Value]) -> String {
+fn codex_call_result(requests: &[Value], call_id: &str) -> String {
     let output = requests
         .iter()
         .rev()
         .filter(|r| r["wire"] == "responses" && carries(&r["body"], ROOT_MARKER))
         .filter_map(|r| r["body"]["input"].as_array())
         .flatten()
-        .find(|item| item["type"] == "function_call_output" && item["call_id"] == ROOT_CALL_ID)
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
         .and_then(|item| item["output"].as_str())
         .unwrap_or_else(|| {
             panic!("the real Codex root never replayed the result of its spawn call: {requests:#?}")
@@ -292,6 +296,10 @@ fn codex_spawn_result(requests: &[Value]) -> String {
         .flatten()
         .filter_map(|block| block["text"].as_str())
         .collect()
+}
+
+fn codex_spawn_result(requests: &[Value]) -> String {
+    codex_call_result(requests, ROOT_CALL_ID)
 }
 
 fn process_group_members(pgids: &[i32]) -> Result<Vec<(i32, String)>, String> {
@@ -518,6 +526,8 @@ struct ShippedEvidence {
     identity_left: bool,
     worktree_left: Option<PathBuf>,
     agent_worktree_link_left: bool,
+    worktree_registered: Option<bool>,
+    task_ref_left: Option<bool>,
     recorded_liveness: Vec<(String, i32, Liveness)>,
     process_group_members: Result<Vec<String>, String>,
     leaked: Result<Vec<(i32, String)>, String>,
@@ -529,6 +539,16 @@ struct ShippedEvidence {
 }
 
 fn assert_shipped_cleanup(ev: &ShippedEvidence, supervisor: Liveness) {
+    assert_eq!(
+        ev.worktree_registered,
+        Some(false),
+        "the child worktree remains registered"
+    );
+    assert_eq!(
+        ev.task_ref_left,
+        Some(false),
+        "the child task ref survived cleanup"
+    );
     let nodes = ev
         .recorded_liveness
         .iter()
@@ -613,6 +633,21 @@ fn shipped_script() -> Script {
         }),
         ..Script::default()
     }
+}
+
+fn shipped_cancel_script() -> Script {
+    let mut script = shipped_script();
+    let root = script.root.take().expect("the shipped script has a root");
+    script.nodes = vec![NodeScript {
+        marker: root.marker,
+        call_prefix: CANCEL_ROOT_CALL_PREFIX.into(),
+        turns: vec![
+            ScriptedCall::new(root.turn.tool, root.turn.args),
+            ScriptedCall::new("list", json!({})),
+        ],
+        final_text: "The ACP child was cancelled; marion confirmed its terminal state.".into(),
+    }];
+    script
 }
 
 /// The shipped run stays inside production's bounded process owner while this test inspects it.
@@ -952,6 +987,34 @@ IFS= read -r shutdown || exit 0
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(unix)]
+fn fake_cancellable_opencode(bin: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin).unwrap();
+    let program = bin.join("opencode");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf '%s\n' '@VERSION@'; exit 0; fi
+printf '%s\n' "$$" > "$MARION_TEST_FAKE_PID" || exit 21
+IFS= read -r initialize_request || exit 22
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"@VERSION@"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}'
+IFS= read -r session_new || exit 23
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_tree_cancel"}}'
+IFS= read -r session_prompt || exit 24
+printf 'prompt-seen\n' > "$MARION_TEST_WITNESS_FIFO" || exit 25
+IFS= read -r cancel_request || exit 26
+printf '%s\n' "$cancel_request" > "$MARION_TEST_CANCEL_WIRE" || exit 27
+printf 'cancel-seen\n' > "$MARION_TEST_WITNESS_FIFO" || exit 28
+IFS= read -r release_cancel < "$MARION_TEST_CONTROL_FIFO" || exit 29
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}'
+if IFS= read -r final_frame; then
+  printf '%s\n' "$final_frame" >> "$MARION_TEST_CANCEL_WIRE" || exit 30
+fi
+"#
+    .replace("@VERSION@", version);
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn drive_shipped_path() -> ShippedEvidence {
     drive_shipped_path_while(|_| {})
 }
@@ -963,6 +1026,7 @@ fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> Shipp
     );
     drive_shipped_path_configured(
         0,
+        shipped_script(),
         |_| {},
         || {},
         |live| {
@@ -977,6 +1041,7 @@ fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> Shipp
 
 fn drive_shipped_path_configured(
     expected_root_status: i32,
+    script: Script,
     configure_command: impl FnOnce(&mut Command),
     release_before_join: impl FnOnce() + 'static,
     inspect: impl FnOnce(&LiveShippedPath<'_>),
@@ -998,7 +1063,7 @@ fn drive_shipped_path_configured(
         Config {
             addr: ([127, 0, 0, 1], 0).into(),
             reqlog: dir.join("provider-requests.jsonl"),
-            script: shipped_script(),
+            script,
         },
         Some(Arc::clone(&gate)),
     )
@@ -1092,6 +1157,28 @@ fn drive_shipped_path_configured(
         .as_ref()
         .ok()
         .is_some_and(|child| std::fs::symlink_metadata(project.agent(child).worktree()).is_ok());
+    let worktree_registered = typed_contract.as_ref().map(|contract| {
+        let path = contract.workspace.path().to_string_lossy();
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .lines()
+            .any(|line| line.strip_prefix("worktree ") == Some(path.as_ref()))
+    });
+    let task_ref_left = typed_contract.as_ref().and_then(|contract| {
+        let Workspace::Worktree { branch, .. } = &contract.workspace else {
+            return None;
+        };
+        let reference = format!("refs/heads/{branch}");
+        let status = Command::new("git")
+            .args(["show-ref", "--verify", "--quiet", &reference])
+            .current_dir(&repo)
+            .status()
+            .expect("git show-ref witnesses task-ref cleanup");
+        assert!(
+            matches!(status.code(), Some(0 | 1)),
+            "git show-ref failed while checking {reference}: {status:?}"
+        );
+        Some(status.success())
+    });
 
     let recorded_pids: Vec<(String, i32)> = journal
         .as_ref()
@@ -1151,6 +1238,8 @@ fn drive_shipped_path_configured(
         identity_left,
         worktree_left,
         agent_worktree_link_left,
+        worktree_registered,
+        task_ref_left,
         recorded_liveness: normal_cleanup.recorded_liveness,
         process_group_members: normal_cleanup
             .process_group_members
@@ -1263,6 +1352,7 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
     let mut panic_release = control.try_clone().expect("the control FIFO clones");
     let ev = drive_shipped_path_configured(
         1,
+        shipped_script(),
         move |command| {
             command
                 .env("PATH", &command_path)
@@ -1322,7 +1412,14 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
             };
             assert_render(
                 &stage_one,
-                &["fork", "resume", "view", "token_deltas", "usage"],
+                &[
+                    "interrupt",
+                    "fork",
+                    "resume",
+                    "view",
+                    "token_deltas",
+                    "usage",
+                ],
             );
 
             control.write_all(b"initialize\n").unwrap();
@@ -1348,7 +1445,7 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
                 "the durable same-ID refinement never reached the selected live row"
             );
             let narrowed = render();
-            let offered = ["fork", "view", "token_deltas", "usage"];
+            let offered = ["interrupt", "fork", "view", "token_deltas", "usage"];
             assert_render(&narrowed, &offered);
             let duplicate = render();
             assert_render(&duplicate, &offered);
@@ -1387,6 +1484,336 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
     // This expected-Unreported fake leaves only its supervisor to the bounded cleanup owner; the
     // real OpenCode sibling below owns the natural successful-shutdown proof.
     assert_shipped_cleanup(&ev, Liveness::Alive);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
+    use ratatui::style::Modifier;
+    use std::io::Write;
+
+    let fake = scratch("tree-cancel-acp");
+    let bin = fake.join("bin");
+    let control_path = fake.join("control.fifo");
+    let witness_path = fake.join("witness.fifo");
+    let cancel_wire_path = fake.join("cancel-wire.jsonl");
+    let fake_pid_path = fake.join("fake.pid");
+    let mut control = retained_fifo(&control_path);
+    let mut witness = retained_fifo(&witness_path);
+    fake_cancellable_opencode(&bin, pinned_version("opencode"));
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let command_path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
+            .expect("the fake PATH joins");
+    let mut panic_release = control.try_clone().expect("the control FIFO clones");
+    let panic_pid = fake_pid_path.clone();
+
+    let ev = drive_shipped_path_configured(
+        0,
+        shipped_cancel_script(),
+        |command| {
+            command
+                .env("PATH", &command_path)
+                .env("MARION_TEST_CONTROL_FIFO", &control_path)
+                .env("MARION_TEST_WITNESS_FIFO", &witness_path)
+                .env("MARION_TEST_CANCEL_WIRE", &cancel_wire_path)
+                .env("MARION_TEST_FAKE_PID", &fake_pid_path);
+        },
+        move || {
+            let _ = panic_release.write_all(b"cancel\n");
+            if let Ok(pid) = std::fs::read_to_string(&panic_pid)
+                .map(|pid| pid.trim().to_string())
+                .and_then(|pid| {
+                    pid.parse::<i32>()
+                        .map_err(|error| std::io::Error::other(error.to_string()))
+                })
+                && liveness(pid) == Liveness::Alive
+            {
+                kill_hard(pid);
+            }
+        },
+        move |live| {
+            assert_eq!(
+                fifo_line(&mut witness, "session/prompt receipt"),
+                "prompt-seen"
+            );
+            let journal = read_path(&live.project.journal()).expect("the held journal replays");
+            let root = journal.roots()[0];
+            let child = journal.children(&root.agent_id)[0];
+            assert_eq!(child.state, NodeState::Spawning);
+            assert_eq!(child.reap_state, ReapState::Live);
+            let root_pid = root.pid.expect("the root has a recorded pid");
+            let child_pid = child.pid.expect("the ACP child has a recorded pid");
+            let child_id = child.agent_id.0.clone();
+            assert_eq!(liveness(root_pid), Liveness::Alive);
+            assert_eq!(liveness(child_pid), Liveness::Alive);
+
+            let operator = TreeOperator::open(live.dir, live.repo, live.state);
+            let render = || marion_term::render(&operator.term());
+            assert!(
+                wait_until(TREE_BOUND, || {
+                    let term = operator.term();
+                    term.on_alt_screen()
+                        && buffer_columns(&render(), 1, 0, marion_tui::tree::TREE_COLUMN)
+                            .ends_with("[spawning]")
+                        && buffer_row(&render(), TREE_SIZE.rows - 1).contains(" interrupt ")
+                }),
+                "the shipped tree never painted the interruptible live ACP child"
+            );
+            operator.type_in(b"j");
+            assert!(
+                wait_until(TREE_BOUND, || selected_style(
+                    &render(),
+                    1,
+                    Modifier::REVERSED
+                )),
+                "the operator could not select the live ACP child"
+            );
+            let selected = render();
+            let child_row = buffer_columns(&selected, 1, 0, marion_tui::tree::TREE_COLUMN);
+            let child_token = assert_named_tree_row(
+                &child_row,
+                "  └ ",
+                &child_id,
+                CHILD_DISPLAY_NAME,
+                "spawning",
+            );
+            assert_action_strip(
+                &selected,
+                &["interrupt", "fork", "view", "token_deltas", "usage"],
+            );
+
+            operator.type_in(b"i");
+            assert_eq!(
+                fifo_line(&mut witness, "the tree's cancel request"),
+                "cancel-seen"
+            );
+            let pending = read_path(&live.project.journal()).expect("the pending journal replays");
+            let pending_child = pending
+                .get(&AgentId(child_id.clone()))
+                .expect("the selected child remains while cancel is pending");
+            assert_eq!(pending_child.state, NodeState::Spawning);
+            assert!(pending_child.contracts.is_empty());
+            let pending_screen = render();
+            assert_eq!(
+                buffer_columns(&pending_screen, 1, 0, marion_tui::tree::TREE_COLUMN),
+                child_row,
+                "the UI claimed cancellation before the ACP response was durable"
+            );
+            assert!(selected_style(&pending_screen, 1, Modifier::REVERSED));
+
+            control.write_all(b"cancel\n").unwrap();
+            let cancelled_prefix = format!("  └ {child_token} · ");
+            let cancelled_suffix = " [exited:cancelled]";
+            assert!(
+                wait_until(TREE_BOUND, || {
+                    let screen = render();
+                    let row = buffer_columns(&screen, 1, 0, marion_tui::tree::TREE_COLUMN);
+                    row.starts_with(&cancelled_prefix)
+                        && row.ends_with(cancelled_suffix)
+                        && selected_style(&screen, 1, Modifier::REVERSED)
+                }),
+                "the durable Cancelled transition never reached the selected identity"
+            );
+            let cancelled = render();
+            let final_row = buffer_columns(&cancelled, 1, 0, marion_tui::tree::TREE_COLUMN);
+            assert!(
+                final_row.starts_with(&cancelled_prefix) && final_row.ends_with(cancelled_suffix),
+                "the selected child identity or terminal state changed: {final_row:?}"
+            );
+            assert!(selected_style(&cancelled, 1, Modifier::REVERSED));
+
+            operator.type_in(b"q");
+            assert!(
+                wait_until(TREE_BOUND, || operator.exit_status().is_some()),
+                "the cancelled-run tree viewer did not reap"
+            );
+            assert!(
+                wait_until(TREE_BOUND, || liveness(child_pid) == Liveness::Gone),
+                "the cancelled ACP child process was not reaped"
+            );
+        },
+    );
+
+    assert!(
+        !ev.timed_out,
+        "cancelled shipped run exceeded {RUN_BOUND:?}"
+    );
+    assert_eq!(
+        ev.code,
+        Some(0),
+        "the parent handled the cancelled child and exited normally: {}",
+        ev.stderr
+    );
+    assert!(
+        !ev.stderr.contains("not one of the") && !ev.stderr.contains("spawn was refused"),
+        "the answered list call must satisfy the root's semantic guard: {}",
+        ev.stderr
+    );
+    let persisted = ev.persisted.as_ref().expect("the contract walk succeeds");
+    assert_eq!(persisted.len(), 1, "one child produces one contract");
+    let contract: TaskContract = serde_json::from_value(persisted[0].clone()).unwrap();
+    let completion = contract
+        .completion
+        .as_ref()
+        .expect("cancellation is terminal");
+    assert_eq!(completion.status, ExitStatus::Cancelled);
+    assert!(completion.changed_paths.is_empty());
+    assert!(completion.scope_violations.is_empty());
+    assert!(completion.scope_enforced);
+    assert!(
+        completion
+            .diff
+            .as_ref()
+            .is_none_or(|diff| diff.value.is_empty())
+    );
+
+    let tree = ev.journal.as_ref().expect("the terminal journal replays");
+    assert_eq!(tree.nodes().len(), 2);
+    assert!(tree.unresolved().is_empty());
+    let root = tree.roots()[0];
+    let child = tree.children(&root.agent_id)[0];
+    assert_eq!(root.state, NodeState::Exited(ExitStatus::Ok));
+    assert_eq!(child.state, NodeState::Exited(ExitStatus::Cancelled));
+    assert_eq!(child.contracts.len(), 1, "ContractPersisted must replay");
+    assert_eq!(child.contracts[0].task_id, contract.task_id);
+    assert_eq!(child.contracts[0].requester, root.agent_id);
+    assert_eq!(child.contracts[0].status, Some(ExitStatus::Cancelled));
+    assert_eq!(contract.requester, root.agent_id);
+
+    let events = ev
+        .child_events
+        .as_ref()
+        .expect("the ACP event stream reads");
+    assert!(matches!(
+        events.first().map(|event| &event.payload),
+        Some(Payload::Lifecycle(Lifecycle::Opened))
+    ));
+    assert!(matches!(
+        events.last().map(|event| &event.payload),
+        Some(Payload::Lifecycle(Lifecycle::Exited {
+            status: ExitStatus::Cancelled,
+            ..
+        }))
+    ));
+    let acp_frames = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::Vendor {
+                harness: Harness::Acp,
+                json,
+                ..
+            } => Some(json.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    one_acp_response(&acp_frames, 0, "initialize").unwrap();
+    let opened = one_acp_response(&acp_frames, 1, "session/new").unwrap().1;
+    let session_id = opened["result"]["sessionId"]
+        .as_str()
+        .expect("session/new returns an id");
+    let prompted = one_acp_response(&acp_frames, 2, "session/prompt")
+        .unwrap()
+        .1;
+    assert_eq!(prompted["result"]["stopReason"], "cancelled");
+
+    let cancel_frames = std::fs::read_to_string(&cancel_wire_path)
+        .expect("the fake recorded its ACP stdin")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("recorded ACP stdin is JSON"))
+        .collect::<Vec<_>>();
+    let cancels = cancel_frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/cancel")
+        .collect::<Vec<_>>();
+    let [cancel] = cancels.as_slice() else {
+        panic!("exactly one session/cancel must cross the fake ACP stdin: {cancel_frames:#?}")
+    };
+    assert!(
+        cancel.get("id").is_none(),
+        "session/cancel is a notification"
+    );
+    assert_eq!(cancel["params"]["sessionId"], session_id);
+
+    let spawn_call_id = format!("{CANCEL_ROOT_CALL_PREFIX}_00");
+    let list_call_id = format!("{CANCEL_ROOT_CALL_PREFIX}_01");
+    let root_requests = ev
+        .requests
+        .iter()
+        .filter(|request| request["wire"] == "responses" && carries(&request["body"], ROOT_MARKER))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        root_requests.len(),
+        3,
+        "the root must request spawn, then list, then its final text: {root_requests:#?}"
+    );
+    let final_input = root_requests
+        .last()
+        .and_then(|request| request["body"]["input"].as_array())
+        .expect("the final Responses request carries the root transcript");
+    let root_calls = final_input
+        .iter()
+        .filter(|item| item["type"] == "function_call" && item["namespace"] == "mcp__marion")
+        .collect::<Vec<_>>();
+    let [spawn_call, list_call] = root_calls.as_slice() else {
+        panic!("the final root transcript must carry exactly spawn then list: {root_calls:#?}")
+    };
+    assert_eq!(spawn_call["call_id"].as_str(), Some(spawn_call_id.as_str()));
+    assert_eq!(spawn_call["name"], "spawn");
+    let spawn_args: Value = serde_json::from_str(
+        spawn_call["arguments"]
+            .as_str()
+            .expect("the spawn arguments are JSON text"),
+    )
+    .expect("the spawn arguments parse");
+    assert_eq!(spawn_args["agent_type"], "acp-opencode");
+    assert_eq!(spawn_args["name"], CHILD_DISPLAY_NAME);
+    assert_eq!(list_call["call_id"].as_str(), Some(list_call_id.as_str()));
+    assert_eq!(list_call["name"], "list");
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            list_call["arguments"]
+                .as_str()
+                .expect("the list arguments are JSON text")
+        )
+        .expect("the list arguments parse"),
+        json!({})
+    );
+    let output_ids = final_input
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .filter_map(|item| item["call_id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        output_ids,
+        vec![spawn_call_id.as_str(), list_call_id.as_str()],
+        "both calls must be answered in authored order"
+    );
+
+    let spawn_result = codex_call_result(&ev.requests, &spawn_call_id);
+    assert!(
+        spawn_result.starts_with("marion: the acp child was cancelled"),
+        "the parent must receive cancellation as the spawn result: {spawn_result}"
+    );
+    let returned: TaskContract = serde_json::from_str(
+        spawn_result
+            .split_once("\n\n")
+            .map(|(_, contract)| contract)
+            .expect("a cancelled spawn returns its persisted contract after the diagnosis"),
+    )
+    .expect("the root received a TaskContract");
+    assert_eq!(returned, contract);
+    let listed = codex_call_result(&ev.requests, &list_call_id);
+    assert!(
+        listed.contains("marion: 1 child agent of yours")
+            && listed.contains(&child.agent_id.0)
+            && listed.contains("acp-opencode")
+            && listed.contains("finished (Cancelled)"),
+        "list must truthfully report the cancelled descendant: {listed}"
+    );
+    assert!(ev.worktree_left.is_none());
+    assert!(!ev.agent_worktree_link_left);
+    assert_shipped_cleanup(&ev, Liveness::Gone);
 }
 
 /// The runnable M5 slice: the shipped tree opens over the shipped Codex -> real MCP spawn ->
@@ -1522,8 +1949,8 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         );
         assert!(
             buffer_columns(&initial, 1, marion_tui::tree::TREE_COLUMN, TREE_SIZE.cols)
-                .contains("j / k  move        tab  focus        q  quit"),
-            "the live screen shows navigation and quit hints"
+                .contains("i interrupt  j/k move  tab focus  q quit"),
+            "the live screen shows every interrupt, navigation, focus, and quit hint"
         );
         assert_action_strip(&initial, &[]);
 
@@ -1560,7 +1987,14 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         let child_selected = marion_term::render(&operator.term());
         assert_action_strip(
             &child_selected,
-            &["fork", "resume", "view", "token_deltas", "usage"],
+            &[
+                "interrupt",
+                "fork",
+                "resume",
+                "view",
+                "token_deltas",
+                "usage",
+            ],
         );
 
         assert!(
