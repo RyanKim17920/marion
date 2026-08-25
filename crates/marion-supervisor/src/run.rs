@@ -965,6 +965,7 @@ impl ChildRun {
 
 fn controlled_acp_child(
     spec: crate::acp_child::AcpChildSpec<'_>,
+    publish_cancel: impl FnOnce(crate::acp_child::AcpCancel),
 ) -> Result<
     (crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome),
     crate::acp_child::AcpChildError,
@@ -973,7 +974,7 @@ fn controlled_acp_child(
     if let Some(run) = acp_spawn_test::take_run() {
         return Ok(run);
     }
-    crate::acp_child::run_acp_child_controlled(spec, |_| {})
+    crate::acp_child::run_acp_child_controlled(spec, publish_cancel)
 }
 
 /// Thread-local because library tests run concurrently and process-wide PATH/version overrides
@@ -1364,6 +1365,37 @@ impl SpawnObserver for Unwatched {
     fn started(&self, _: &AgentId, _: i32) {}
 }
 
+/// Private control-plane hooks for the supervisor that owns a child thread. Kept separate from
+/// [`SpawnObserver`] so existing public callers neither gain methods nor need to understand an ACP
+/// turn capability.
+pub(crate) enum CancelUpdate {
+    Unsupported,
+    Awaiting,
+    Active(crate::acp_child::AcpCancel),
+    Closed,
+}
+
+pub(crate) trait CancelObserver: Sync {
+    fn update(&self, agent_id: &AgentId, update: CancelUpdate);
+}
+
+struct IgnoreCancel;
+
+impl CancelObserver for IgnoreCancel {
+    fn update(&self, _: &AgentId, _: CancelUpdate) {}
+}
+
+struct AcpCancelScope<'a> {
+    observer: &'a dyn CancelObserver,
+    agent_id: &'a AgentId,
+}
+
+impl Drop for AcpCancelScope<'_> {
+    fn drop(&mut self) {
+        self.observer.update(self.agent_id, CancelUpdate::Closed);
+    }
+}
+
 /// [`run_spawn_watched`] for a caller that owns the node by holding this call.
 ///
 /// Kept as the name with the plain signature — rather than making every caller pass [`Unwatched`] —
@@ -1386,6 +1418,17 @@ pub fn run_spawn_watched(
     task_id: &TaskId,
     caller: &Caller,
     observer: &dyn SpawnObserver,
+) -> Result<TaskContract, SpawnError> {
+    run_spawn_watched_controlled(env, req, task_id, caller, observer, &IgnoreCancel)
+}
+
+pub(crate) fn run_spawn_watched_controlled(
+    env: &Env,
+    req: &SpawnRequest,
+    task_id: &TaskId,
+    caller: &Caller,
+    observer: &dyn SpawnObserver,
+    cancel_observer: &dyn CancelObserver,
 ) -> Result<TaskContract, SpawnError> {
     let agent_type = builtin(&req.agent_type)
         .ok_or_else(|| SpawnError::UnknownAgentType(req.agent_type.clone()))?;
@@ -1560,6 +1603,12 @@ pub fn run_spawn_watched(
     // one with `"tools":[]` and exited 0 having called nothing.
     let path = launch_path(&adapter.surfaces())
         .ok_or(SpawnError::UnsupportedChildSurface(agent_type.harness))?;
+    match path {
+        LaunchPath::Acp => cancel_observer.update(&agent_id, CancelUpdate::Awaiting),
+        LaunchPath::Duplex | LaunchPath::LaunchOnly | LaunchPath::Terminal => {
+            cancel_observer.update(&agent_id, CancelUpdate::Unsupported);
+        }
+    }
     // Not one of §4.3's normative files: marion's own start-up handshake with a process it did not
     // spawn. Only the duplex path has a frame to withhold, so only it has a marker to wait on.
     let ready_file = match path {
@@ -1889,17 +1938,28 @@ pub fn run_spawn_watched(
         // The declaration was asked of the adapter before the executable/version gate rather than
         // rebuilt in the driver, so the frame marion sends and the frame `McpRoute::Session`
         // verified are the same object.
-        LaunchPath::Acp => controlled_acp_child(crate::acp_child::AcpChildSpec {
-            inv: &inv,
-            session_declaration,
-            prompt: &req.prompt,
-            allowed_tools: &launch.allowed_tools,
-            bound,
-            on_started: &announce_started,
-            on_capabilities_refined: &record_capabilities,
-        })
-        .map(ChildRun::from)
-        .map_err(SpawnError::from),
+        LaunchPath::Acp => {
+            let _cancel_scope = AcpCancelScope {
+                observer: cancel_observer,
+                agent_id: &agent_id,
+            };
+            controlled_acp_child(
+                crate::acp_child::AcpChildSpec {
+                    inv: &inv,
+                    session_declaration,
+                    prompt: &req.prompt,
+                    allowed_tools: &launch.allowed_tools,
+                    bound,
+                    on_started: &announce_started,
+                    on_capabilities_refined: &record_capabilities,
+                },
+                |cancel| {
+                    cancel_observer.update(&agent_id, CancelUpdate::Active(cancel));
+                },
+            )
+            .map(ChildRun::from)
+            .map_err(SpawnError::from)
+        }
         LaunchPath::Duplex => duplex_child(
             &inv,
             env.auth,
@@ -2388,6 +2448,19 @@ mod tests {
     fn a_cancelled_contract_has_one_terminal_truth_on_every_surface() {
         use marion_core::event::{Lifecycle, Payload};
 
+        struct CancelRecorder(Mutex<Vec<(&'static str, AgentId)>>);
+        impl CancelObserver for CancelRecorder {
+            fn update(&self, agent_id: &AgentId, update: CancelUpdate) {
+                let name = match update {
+                    CancelUpdate::Unsupported => "unsupported",
+                    CancelUpdate::Awaiting => "awaiting",
+                    CancelUpdate::Active(_) => "active",
+                    CancelUpdate::Closed => "closed",
+                };
+                self.0.lock().unwrap().push((name, agent_id.clone()));
+            }
+        }
+
         let root = scratch("run-cancelled-terminal-surfaces");
         let repo = fixture_repo(&root);
         let state = root.join("state");
@@ -2409,7 +2482,8 @@ mod tests {
             },
             crate::acp_child::AcpTurnOutcome::Cancelled,
         );
-        let returned = run_spawn_watched(
+        let cancel = CancelRecorder(Mutex::new(Vec::new()));
+        let returned = run_spawn_watched_controlled(
             &Env {
                 project_dir: project.clone(),
                 state: state.clone(),
@@ -2432,6 +2506,7 @@ mod tests {
             &task_id,
             &Caller::root("root", builtin("opencode").unwrap()),
             &Unwatched,
+            &cancel,
         )
         .expect("the injected controlled ACP turn reaches the common terminal path");
         assert_eq!(returned.child.harness, Harness::Acp);
@@ -2459,6 +2534,11 @@ mod tests {
             })
             .expect("the actual spawn path records the persisted contract");
         let agent_id = persisted_record.agent_id;
+        assert_eq!(
+            cancel.0.into_inner().unwrap(),
+            [("awaiting", agent_id.clone()), ("closed", agent_id.clone())],
+            "the injected ACP result still crosses the exact launch-path and RAII-close plumbing"
+        );
         let agent_dir = project.agent(&agent_id);
         let persisted: TaskContract = serde_json::from_slice(
             &std::fs::read(agent_dir.contract(&task_id)).expect("the contract reached disk"),

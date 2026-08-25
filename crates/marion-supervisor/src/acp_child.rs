@@ -137,10 +137,6 @@ pub(crate) enum AcpCancelAck {
 
 /// Why a semantic cancellation request did not receive a definite acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[allow(
-    dead_code,
-    reason = "wired by the node/cancel owner in the next microcommit"
-)]
 pub(crate) enum AcpCancelError {
     #[error("this ACP turn already has a cancellation request")]
     Duplicate,
@@ -164,19 +160,11 @@ pub(crate) enum AcpTurnOutcome {
 
 /// One bounded, single-use request handle for an active ACP turn.
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "wired by the node/cancel owner in the next microcommit"
-)]
 pub(crate) struct AcpCancel {
     commands: SyncSender<CancelCommand>,
     state: Arc<AtomicU8>,
 }
 
-#[allow(
-    dead_code,
-    reason = "wired by the node/cancel owner in the next microcommit"
-)]
 impl AcpCancel {
     const ACK_BUDGET: Duration = Duration::from_secs(1);
     const ABANDONED: u8 = 3;
@@ -245,6 +233,26 @@ impl AcpCancel {
                 .try_recv()
                 .map_err(|_| AcpCancelError::Indeterminate),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn controlled_for_test(
+        control: impl FnOnce() -> Option<AcpCancelAck> + Send + 'static,
+    ) -> Self {
+        let (commands, received) = sync_channel::<CancelCommand>(1);
+        let state = Arc::new(AtomicU8::new(CANCEL_IDLE));
+        std::thread::spawn(move || {
+            let Ok(command) = received.recv() else {
+                return;
+            };
+            if let Some(ack) = control() {
+                command.state.store(CANCEL_SENT, Ordering::Release);
+                let _ = command.ack.send(ack);
+            } else {
+                command.state.store(CANCEL_CLOSED, Ordering::Release);
+            }
+        });
+        Self { commands, state }
     }
 }
 
@@ -698,13 +706,6 @@ enum FinishAttribution {
     /// marion cutting the turn short because process death and deadline were not distinguished.
     AnyUnanswered,
     /// The controlled seam reports the exhaustive turn outcome and attributes only actual expiry.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "wired by the node/cancel owner in the next microcommit"
-        )
-    )]
     DeadlineOnly,
 }
 

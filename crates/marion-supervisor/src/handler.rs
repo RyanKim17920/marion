@@ -76,7 +76,7 @@ use marion_core::node::{NodeState, ReapState};
 use marion_core::registry::{Replay, ReplayedNode};
 use marion_proto::notify::Event;
 use marion_proto::result::{
-    NodeAttachResult, NodeGetResult, SessionQuitResult, TreeSubscribeResult,
+    NodeAttachResult, NodeCancelResult, NodeGetResult, SessionQuitResult, TreeSubscribeResult,
 };
 use marion_proto::{
     AttachMode, Call, ClientGone, DetachGuidance, FailureKind, KilledNode, MethodResult,
@@ -770,6 +770,87 @@ pub struct NodeHandle {
     /// What the node's own thread produced. `None` means **still running**, and that is the reading
     /// §5.7's exit predicate takes as a second guard beside the journal's.
     outcome: Option<NodeOutcome>,
+    /// Prompt-scoped cancellation authority for this exact owned node and turn.
+    cancel: CancelOwner,
+}
+
+enum CancelOwner {
+    /// The child is claimed, but `run_spawn` has not selected its launch path yet.
+    Unresolved,
+    /// This owned route cannot publish prompt-scoped ACP cancellation (including every root).
+    Unsupported,
+    /// ACP was selected, but the prompt has not yet been flushed.
+    Awaiting,
+    /// The prompt was flushed and the current ACP turn owns this single-use handle.
+    Active(Arc<crate::acp_child::AcpCancel>),
+    /// The current turn or node finished; no later caller may reuse its handle.
+    Closed,
+}
+
+const CANCEL_TERMINAL_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+const CANCEL_TERMINAL_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn cancel_request_error(id: &AgentId, failure: crate::acp_child::AcpCancelError) -> RpcError {
+    use crate::acp_child::AcpCancelError;
+
+    match failure {
+        AcpCancelError::Duplicate => RpcError::conflict(
+            &id.0,
+            format!(
+                "node `{}` already has a cancellation request for this ACP turn",
+                id.0
+            ),
+            "§2 node/cancel",
+        ),
+        AcpCancelError::Stale => RpcError::conflict(
+            &id.0,
+            format!(
+                "node `{}` closed this ACP turn before cancellation could begin",
+                id.0
+            ),
+            "§2 node/cancel",
+        ),
+        AcpCancelError::AckTimeout => RpcError::internal(format!(
+            "node `{}` did not acknowledge cancellation within one second. The single-use request \
+             is closed; do not retry it automatically.",
+            id.0
+        )),
+        AcpCancelError::Indeterminate => RpcError::internal(format!(
+            "node `{}` may have begun cancellation, but its acknowledgement was lost. The result \
+             is indeterminate; do not retry it automatically.",
+            id.0
+        )),
+    }
+}
+
+/// Interpret only journal-backed terminal truth. `finished` may reject a missing record early,
+/// but can never manufacture success; the journal remains the sole success authority.
+fn cancel_terminal_truth(
+    id: &AgentId,
+    state: &NodeState,
+    finished: bool,
+    expired: bool,
+) -> Result<Option<NodeCancelResult>, RpcError> {
+    use marion_core::contract::ExitStatus;
+
+    match state {
+        NodeState::Exited(ExitStatus::Cancelled) => Ok(Some(NodeCancelResult { state: *state })),
+        NodeState::Exited(status) => Err(RpcError::internal(format!(
+            "node `{}` acknowledged cancellation but durably exited as {status:?}, not Cancelled",
+            id.0
+        ))),
+        _ if finished => Err(RpcError::internal(format!(
+            "node `{}` finished after acknowledging cancellation without a durable Exited record",
+            id.0
+        ))),
+        _ if expired => Err(RpcError::internal(format!(
+            "node `{}` acknowledged cancellation but did not durably reach Exited(Cancelled) \
+             within {} seconds",
+            id.0,
+            CANCEL_TERMINAL_BOUND.as_secs()
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// What a node's thread produced, in the vocabulary of the kind of node it was.
@@ -1039,6 +1120,10 @@ impl NodeOwner {
     fn identified_id(&self) -> Option<AgentId> {
         lock(&self.identified).clone()
     }
+
+    fn owns(&self, agent_id: &AgentId) -> bool {
+        lock(&self.identified).as_ref() == Some(agent_id)
+    }
 }
 
 /// **The pane's half of the same ownership**, on §3.4's display axis (§9's M3 criterion C1).
@@ -1099,6 +1184,14 @@ impl crate::run::SpawnObserver for NodeOwner {
         // follower's critical section.
         let _ = self.handle.live.refresh();
         let _ = self.handle.flush();
+    }
+}
+
+impl crate::run::CancelObserver for NodeOwner {
+    fn update(&self, agent_id: &AgentId, update: crate::run::CancelUpdate) {
+        if self.owns(agent_id) {
+            self.handle.update_cancel(agent_id, update);
+        }
     }
 }
 
@@ -1311,6 +1404,8 @@ pub struct RegistryHandle {
     pane_delivery_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     pane_attach_selection_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    cancel_wait_between_reads_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// **What `agent/spawn` runs a node in**, or `None` for a supervisor that cannot spawn.
     ///
     /// **Production fills this.** `detach.rs`'s stage 3 builds [`RegistryHandle::owning`] from what
@@ -1437,6 +1532,8 @@ impl RegistryHandle {
             pane_delivery_hook: Mutex::new(None),
             #[cfg(test)]
             pane_attach_selection_hook: Mutex::new(None),
+            #[cfg(test)]
+            cancel_wait_between_reads_hook: Mutex::new(None),
             spawn_decision: Mutex::new(()),
             quit: Mutex::new(()),
             quit_waived_grace: AtomicBool::new(false),
@@ -1581,6 +1678,99 @@ impl RegistryHandle {
                 .map(|node| NodeGetResult { node })
                 .map_err(|e| e.as_error(id)),
         })
+    }
+
+    fn node_cancel(&self, id: &AgentId) -> Result<NodeCancelResult, RpcError> {
+        self.live.refresh();
+        let node = self.node_get(id)?.node;
+        if node.state.is_exited() {
+            return Err(RpcError::refused(
+                &id.0,
+                format!("node `{}` is already terminal ({:?})", id.0, node.state),
+                "§2 node/cancel",
+            ));
+        }
+        let cancel = {
+            let nodes = lock(&self.nodes);
+            let Some(owned) = nodes.get(id) else {
+                return Err(RpcError::refused(
+                    &id.0,
+                    format!(
+                        "node `{}` is known, but this supervisor has no live cancellation authority \
+                         for it (for example after a restart)",
+                        id.0
+                    ),
+                    "§2 node/cancel",
+                ));
+            };
+            match &owned.cancel {
+                CancelOwner::Unsupported => {
+                    return Err(RpcError::unsupported(
+                        &id.0,
+                        format!(
+                            "node `{}` runs on a route that does not expose prompt-scoped \
+                             cancellation",
+                            id.0
+                        ),
+                        "§2 node/cancel",
+                    ));
+                }
+                CancelOwner::Unresolved | CancelOwner::Awaiting => {
+                    return Err(RpcError::refused(
+                        &id.0,
+                        format!(
+                            "node `{}` has not published prompt-scoped cancellation authority yet",
+                            id.0
+                        ),
+                        "§2 node/cancel",
+                    ));
+                }
+                CancelOwner::Closed => {
+                    return Err(RpcError::conflict(
+                        &id.0,
+                        format!(
+                            "node `{}` closed its prompt-scoped cancellation authority before this \
+                             request could claim it",
+                            id.0
+                        ),
+                        "§2 node/cancel",
+                    ));
+                }
+                CancelOwner::Active(cancel) => Arc::clone(cancel),
+            }
+        };
+
+        match cancel.request() {
+            Ok(crate::acp_child::AcpCancelAck::Sent) => {}
+            Err(failure) => return Err(cancel_request_error(id, failure)),
+        }
+
+        let deadline = std::time::Instant::now() + CANCEL_TERMINAL_BOUND;
+        loop {
+            let finished = lock(&self.nodes)
+                .get(id)
+                .is_none_or(|owned| !owned.running());
+            #[cfg(test)]
+            if let Some(hook) = lock(&self.cancel_wait_between_reads_hook).clone() {
+                hook();
+            }
+            self.live.refresh();
+            let state = self
+                .live
+                .read(|registry| registry.tree().get(id).map(|node| node.state))
+                .ok_or_else(|| {
+                    RpcError::internal(format!(
+                        "node `{}` acknowledged cancellation, but its durable state disappeared \
+                         during refresh",
+                        id.0
+                    ))
+                })?;
+            let now = std::time::Instant::now();
+            if let Some(result) = cancel_terminal_truth(id, &state, finished, now >= deadline)? {
+                return Ok(result);
+            }
+            std::thread::sleep(CANCEL_TERMINAL_POLL.min(deadline.saturating_duration_since(now)));
+        }
     }
 
     /// §2's `node/attach` — §7.3.3's re-attach, **both legs and no seam between them**.
@@ -2460,6 +2650,11 @@ impl RegistryHandle {
         repo: PathBuf,
     ) -> String {
         let token = mint_token();
+        let cancel = if task_id.is_some() {
+            CancelOwner::Unresolved
+        } else {
+            CancelOwner::Unsupported
+        };
         lock(&self.nodes).insert(
             agent_id.clone(),
             NodeHandle {
@@ -2471,9 +2666,41 @@ impl RegistryHandle {
                 started_at: None,
                 join: None,
                 outcome: None,
+                cancel,
             },
         );
         token
+    }
+
+    fn update_cancel(&self, agent_id: &AgentId, update: crate::run::CancelUpdate) {
+        let mut nodes = lock(&self.nodes);
+        let Some(node) = nodes.get_mut(agent_id) else {
+            return;
+        };
+        match update {
+            crate::run::CancelUpdate::Unsupported
+                if matches!(node.cancel, CancelOwner::Unresolved) =>
+            {
+                node.cancel = CancelOwner::Unsupported;
+            }
+            crate::run::CancelUpdate::Awaiting
+                if matches!(node.cancel, CancelOwner::Unresolved) =>
+            {
+                node.cancel = CancelOwner::Awaiting;
+            }
+            crate::run::CancelUpdate::Active(cancel)
+                if matches!(node.cancel, CancelOwner::Awaiting) =>
+            {
+                node.cancel = CancelOwner::Active(Arc::new(cancel));
+            }
+            crate::run::CancelUpdate::Closed
+                if matches!(node.cancel, CancelOwner::Awaiting | CancelOwner::Active(_)) =>
+            {
+                node.cancel = CancelOwner::Closed;
+            }
+            crate::run::CancelUpdate::Closed if matches!(node.cancel, CancelOwner::Closed) => {}
+            _ => {}
+        }
     }
 
     /// A process exists for a node this supervisor owns. Called from
@@ -2495,6 +2722,7 @@ impl RegistryHandle {
     /// rather than membership.
     fn mark_finished(&self, agent_id: &AgentId, outcome: NodeOutcome) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
+            node.cancel = CancelOwner::Closed;
             node.outcome = Some(outcome);
         }
     }
@@ -2906,7 +3134,9 @@ impl RegistryHandle {
             // **A panic here must still resolve the node.** See [`caught`]: without this the
             // outcome stays `None` for ever and the supervisor can never exit.
             let outcome = caught(&agent_type, spawn_panicked, || {
-                crate::run::run_spawn_watched(&env, &req, &task_id, &caller, &observer)
+                crate::run::run_spawn_watched_controlled(
+                    &env, &req, &task_id, &caller, &observer, &observer,
+                )
             });
             // The agent id is known only if `identified` fired. A spawn refused above it — an
             // unknown agent type, a scope outside the ceiling — never minted a node, so there is
@@ -3657,6 +3887,7 @@ impl Handle for RegistryHandle {
             Call::NodeAttach(p) => self
                 .node_attach(&p.agent_id, p.pane_stream.is_some(), out)
                 .map(MethodResult::NodeAttach),
+            Call::NodeCancel(p) => self.node_cancel(&p.agent_id).map(MethodResult::NodeCancel),
             // **Not keyed by the connection**, and that is §7.3.1 restated on the way *in*
             // rather than defended on the way out: a node this supervisor owns is not a resource
             // of the client that asked for it, so nothing here records which connection called.
@@ -3675,8 +3906,9 @@ impl Handle for RegistryHandle {
                 other.method().as_str(),
                 format!(
                     "`{}` is specified (§2) and not built. This supervisor answers `node/get`, \
-                     `tree/subscribe`, `node/attach`, `agent/spawn` and `session/quit`; the \
-                     remaining ten methods land with the milestone that needs them.",
+                     `tree/subscribe`, `node/attach`, `node/cancel`, `agent/spawn` and \
+                     `session/quit`; the remaining nine methods land with the milestone that \
+                     needs them.",
                     other.method().as_str()
                 ),
                 "§2",
@@ -6452,11 +6684,38 @@ mod tests {
         );
     }
 
-    /// A method that is specified and not built says so — `Unimplemented`, not `Unsupported`, and
-    /// not silence.
+    /// `node/cancel` crosses the real socket dispatcher before it decides ownership.
     #[test]
-    fn a_specified_but_unbuilt_method_is_refused_with_the_milestone_named() {
-        let w = Wired::new("handler-unimpl");
+    fn node_cancel_for_an_unknown_id_is_not_found_over_the_socket() {
+        let w = Wired::new("handler-cancel-missing");
+        let mut c = w.dial();
+        let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+        call(
+            &mut c,
+            Call::NodeCancel(marion_proto::params::NodeCancelParams {
+                agent_id: id("missing"),
+            }),
+            1,
+        );
+        let Frame::Response(resp) = next_frame(&mut r) else {
+            panic!("expected a response")
+        };
+        let marion_proto::Outcome::Error(e) = resp.outcome else {
+            panic!("expected a refusal")
+        };
+        assert_eq!(e.kind(), Some(FailureKind::NotFound));
+        assert!(e.message.contains("missing"), "{e}");
+    }
+
+    #[test]
+    fn node_cancel_reports_an_owned_root_as_unsupported_over_the_socket() {
+        let w = Wired::new("handler-cancel-root");
+        let restarted =
+            w.fx.handle
+                .node_cancel(&id("root"))
+                .expect_err("journal knowledge is not live cancellation authority");
+        assert_eq!(restarted.kind(), Some(FailureKind::Refused));
+        w.fx.handle.claim(&id("root"), None, PathBuf::from("/r"));
         let mut c = w.dial();
         let mut r = std::io::BufReader::new(c.try_clone().unwrap());
         call(
@@ -6472,8 +6731,255 @@ mod tests {
         let marion_proto::Outcome::Error(e) = resp.outcome else {
             panic!("expected a refusal")
         };
-        assert_eq!(e.kind(), Some(FailureKind::Unimplemented));
-        assert!(e.message.contains("node/cancel"), "{e}");
+        assert_eq!(e.kind(), Some(FailureKind::Unsupported));
+        assert!(e.message.contains("root"), "{e}");
+    }
+
+    #[test]
+    fn node_cancel_request_failures_have_deterministic_protocol_kinds() {
+        use crate::acp_child::AcpCancelError;
+
+        for (failure, expected, phrase) in [
+            (AcpCancelError::Duplicate, FailureKind::Conflict, "already"),
+            (AcpCancelError::Stale, FailureKind::Conflict, "closed"),
+            (
+                AcpCancelError::AckTimeout,
+                FailureKind::Internal,
+                "do not retry",
+            ),
+            (
+                AcpCancelError::Indeterminate,
+                FailureKind::Internal,
+                "indeterminate",
+            ),
+        ] {
+            let error = cancel_request_error(&id("agent"), failure);
+            assert_eq!(error.kind(), Some(expected), "{failure:?}: {error}");
+            assert!(error.message.contains(phrase), "{failure:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn node_cancel_terminal_truth_rejects_timeout_and_the_wrong_status() {
+        use marion_core::contract::ExitStatus;
+
+        let accepted = cancel_terminal_truth(
+            &id("agent"),
+            &NodeState::Exited(ExitStatus::Cancelled),
+            false,
+            false,
+        )
+        .unwrap()
+        .expect("cancelled is terminal truth");
+        assert_eq!(accepted.state, NodeState::Exited(ExitStatus::Cancelled));
+
+        let wrong = cancel_terminal_truth(
+            &id("agent"),
+            &NodeState::Exited(ExitStatus::Failed),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(wrong.kind(), Some(FailureKind::Internal));
+        assert!(wrong.message.contains("Failed"), "{wrong}");
+
+        let timeout =
+            cancel_terminal_truth(&id("agent"), &NodeState::Running, false, true).unwrap_err();
+        assert_eq!(timeout.kind(), Some(FailureKind::Internal));
+        assert!(timeout.message.contains("20"), "{timeout}");
+
+        let missing =
+            cancel_terminal_truth(&id("agent"), &NodeState::Running, true, false).unwrap_err();
+        assert_eq!(missing.kind(), Some(FailureKind::Internal));
+        assert!(missing.message.contains("durable Exited"), "{missing}");
+
+        let terminal = fx_with(
+            "handler-cancel-terminal",
+            vec![
+                intent("done", None, "claude", 0),
+                RecordKind::Exited(Exited {
+                    agent_id: id("done"),
+                    status: ExitStatus::Ok,
+                    exit: ProcessExit {
+                        code: Some(0),
+                        signal: None,
+                        description: "already done".into(),
+                    },
+                }),
+            ],
+        );
+        let refused = terminal
+            .handle
+            .node_cancel(&id("done"))
+            .expect_err("a terminal node is not cancellable");
+        assert_eq!(refused.kind(), Some(FailureKind::Refused));
+    }
+
+    #[test]
+    fn node_cancel_refreshes_durable_truth_after_observing_completion() {
+        let agent_id = id("agent");
+        let fx = fx_with(
+            "handler-cancel-finish-before-refresh",
+            vec![intent("agent", None, "claude", 0)],
+        );
+        fx.handle.claim(
+            &agent_id,
+            Some(TaskId("task-agent".into())),
+            PathBuf::from("/r"),
+        );
+        let cancel = crate::acp_child::AcpCancel::controlled_for_test(|| {
+            Some(crate::acp_child::AcpCancelAck::Sent)
+        });
+        lock(&fx.handle.nodes).get_mut(&agent_id).unwrap().cancel =
+            CancelOwner::Active(Arc::new(cancel));
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_in_hook = Arc::clone(&fired);
+        let path = fx.path.clone();
+        let handle = Arc::downgrade(&fx.handle);
+        let completed = agent_id.clone();
+        *lock(&fx.handle.cancel_wait_between_reads_hook) = Some(Arc::new(move || {
+            if fired_in_hook.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            append(
+                &path,
+                &line(
+                    1,
+                    2_000,
+                    RecordKind::Exited(Exited {
+                        agent_id: completed.clone(),
+                        status: ExitStatus::Cancelled,
+                        exit: ProcessExit {
+                            code: None,
+                            signal: Some(2),
+                            description: "cancelled".into(),
+                        },
+                    }),
+                ),
+            );
+            handle
+                .upgrade()
+                .unwrap()
+                .mark_finished(&completed, NodeOutcome::Root(Ok(())));
+        }));
+
+        let result = fx
+            .handle
+            .node_cancel(&agent_id)
+            .expect("a completion observation is followed by a durable refresh");
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(result.state, NodeState::Exited(ExitStatus::Cancelled));
+    }
+
+    #[test]
+    fn node_cancel_releases_the_nodes_mutex_while_ack_is_pending() {
+        let agent_id = id("agent");
+        let fx = fx_with(
+            "handler-cancel-pending-ack-lock",
+            vec![intent("agent", None, "claude", 0)],
+        );
+        fx.handle.claim(
+            &agent_id,
+            Some(TaskId("task-agent".into())),
+            PathBuf::from("/r"),
+        );
+        let (pending, request_pending) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let cancel = crate::acp_child::AcpCancel::controlled_for_test(move || {
+            let _ = pending.send(());
+            let _ = released.recv_timeout(Duration::from_secs(1));
+            None
+        });
+        lock(&fx.handle.nodes).get_mut(&agent_id).unwrap().cancel =
+            CancelOwner::Active(Arc::new(cancel));
+
+        let handle = Arc::clone(&fx.handle);
+        let cancelled = agent_id.clone();
+        let request = std::thread::spawn(move || handle.node_cancel(&cancelled));
+        request_pending
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the ACP request is waiting for its acknowledgement");
+        let read_handle = Arc::clone(&fx.handle);
+        let (read, read_done) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = read.send(read_handle.owned_nodes());
+        });
+        assert_eq!(
+            read_done.recv_timeout(Duration::from_millis(250)),
+            Ok(1),
+            "node/cancel held the global nodes mutex during its acknowledgement wait"
+        );
+        release.send(()).unwrap();
+        let error = request
+            .join()
+            .unwrap()
+            .expect_err("dropping a pending test command makes the request stale");
+        assert_eq!(error.kind(), Some(FailureKind::Conflict));
+    }
+
+    #[test]
+    fn node_owner_scopes_cancel_phase_to_its_claim_and_finish_revokes_it() {
+        use crate::run::CancelObserver as _;
+
+        let fx = fx_with(
+            "handler-cancel-owner-phase",
+            vec![
+                intent("claimed", None, "claude", 0),
+                intent("unrelated", None, "claude", 0),
+            ],
+        );
+        let claimed = id("claimed");
+        let unrelated = id("unrelated");
+        fx.handle.claim(
+            &claimed,
+            Some(TaskId("task-claimed".into())),
+            PathBuf::from("/r"),
+        );
+        fx.handle.claim(
+            &unrelated,
+            Some(TaskId("task-unrelated".into())),
+            PathBuf::from("/r"),
+        );
+        let (tx, _) = std::sync::mpsc::channel();
+        let owner = NodeOwner {
+            handle: Arc::clone(&fx.handle),
+            task_id: Some(TaskId("task-claimed".into())),
+            repo: PathBuf::from("/r"),
+            tx,
+            identified: Mutex::new(Some(claimed.clone())),
+        };
+
+        owner.update(&unrelated, crate::run::CancelUpdate::Awaiting);
+        assert!(matches!(
+            lock(&fx.handle.nodes).get(&unrelated).unwrap().cancel,
+            CancelOwner::Unresolved
+        ));
+        owner.update(&claimed, crate::run::CancelUpdate::Awaiting);
+        assert!(matches!(
+            lock(&fx.handle.nodes).get(&claimed).unwrap().cancel,
+            CancelOwner::Awaiting
+        ));
+        assert_eq!(
+            fx.handle
+                .node_cancel(&claimed)
+                .expect_err("an unflushed prompt has no authority")
+                .kind(),
+            Some(FailureKind::Refused)
+        );
+
+        fx.handle.mark_finished(&claimed, NodeOutcome::Root(Ok(())));
+        assert!(matches!(
+            lock(&fx.handle.nodes).get(&claimed).unwrap().cancel,
+            CancelOwner::Closed
+        ));
+        assert_eq!(
+            fx.handle
+                .node_cancel(&claimed)
+                .expect_err("a closed turn is stale")
+                .kind(),
+            Some(FailureKind::Conflict)
+        );
     }
 
     /// **NC — a subscriber is told about a change exactly once, and a subscription that starts late
@@ -9966,6 +10472,288 @@ mod tests {
             std::fs::read_to_string(fx.project.journal())
                 .map(|s| s.lines().count())
                 .unwrap_or(0)
+        }
+
+        fn cancel(
+            handle: &RegistryHandle,
+            agent_id: &AgentId,
+        ) -> Result<marion_proto::result::NodeCancelResult, RpcError> {
+            let out = crate::serve::sink(ConnId(4));
+            match handle.call(
+                ConnId(4),
+                &Call::NodeCancel(marion_proto::params::NodeCancelParams {
+                    agent_id: agent_id.clone(),
+                }),
+                &out,
+            )? {
+                MethodResult::NodeCancel(result) => Ok(result),
+                other => panic!("wrong result: {}", other.method().as_str()),
+            }
+        }
+
+        const CANCEL_PROBE_MODE: &str = "MARION_NODE_CANCEL_PROBE";
+        const CANCEL_PROMPT_PATH: &str = "MARION_NODE_CANCEL_PROMPT";
+        const CANCEL_WIRE_PATH: &str = "MARION_NODE_CANCEL_WIRE";
+
+        fn eventually_json(path: &Path, what: &str) -> serde_json::Value {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Ok(bytes) = std::fs::read(path)
+                    && let Ok(value) = serde_json::from_slice(&bytes)
+                {
+                    return value;
+                }
+                assert!(std::time::Instant::now() < deadline, "{what} never arrived");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        fn isolated_cancel_probe(test_name: &str, mode: &str) {
+            if std::env::var(CANCEL_PROBE_MODE).as_deref() == Ok(mode) {
+                run_cancel_probe(mode);
+                return;
+            }
+
+            let dir = scratch(&format!("owns-cancel-{mode}-process"));
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let program = bin.join("opencode");
+            std::fs::write(
+                &program,
+                r#"#!/bin/sh
+set -eu
+if [ "${1-}" = "--version" ]; then
+  printf '1.17.3\n'
+  exit 0
+fi
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"fake-acp","version":"0.1"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}'
+IFS= read -r session_new
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_cancel"}}'
+IFS= read -r prompt
+printf '%s\n' "$prompt" > "$MARION_NODE_CANCEL_PROMPT"
+if [ "$MARION_NODE_CANCEL_PROBE" = "happy" ]; then
+  IFS= read -r cancel
+  printf '%s\n' "$cancel" > "$MARION_NODE_CANCEL_WIRE"
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}'
+  IFS= read -r done || exit 0
+else
+  printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+  if IFS= read -r extra; then
+    printf '%s\n' "$extra" > "$MARION_NODE_CANCEL_WIRE"
+  fi
+fi
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let prompt = dir.join("prompt.json");
+            let cancel = dir.join("cancel.json");
+            let mut path = vec![bin];
+            if let Some(inherited) = std::env::var_os("PATH") {
+                path.extend(std::env::split_paths(&inherited));
+            }
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", test_name, "--nocapture"])
+                .env(CANCEL_PROBE_MODE, mode)
+                .env(CANCEL_PROMPT_PATH, &prompt)
+                .env(CANCEL_WIRE_PATH, &cancel)
+                .env("PATH", std::env::join_paths(path).unwrap())
+                .env("RUST_TEST_THREADS", "1");
+            let output = crate::run::run_bounded(&mut command, Duration::from_secs(60))
+                .expect("the isolated unit-test process starts");
+            assert!(
+                !output.timed_out && output.code == Some(0),
+                "isolated {mode} probe failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn run_cancel_probe(mode: &str) {
+            let fx = owning(
+                &format!("owns-cancel-{mode}"),
+                vec![intent("root", None, "claude", 0)],
+            );
+            let token = fx.handle.claim(&id("root"), None, fx.repo.clone());
+            let mut request = params(
+                Some(SpawnCaller {
+                    agent_id: id("root"),
+                    node_token: token,
+                }),
+                30,
+            );
+            request.agent_type = "acp-opencode".into();
+
+            let (at_write, at_write_seen) = std::sync::mpsc::sync_channel(1);
+            let (release, released) = std::sync::mpsc::sync_channel(1);
+            let _hook = crate::run::at_contract_write::install(move || {
+                let _ = at_write.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(3));
+            });
+            let spawned = spawn(&fx, request).expect("the fake ACP child starts");
+            let agent_id = spawned.agent_id;
+            let task_id = spawned.task_id.expect("a child has a contract id");
+            let pid = fx
+                .handle
+                .owned_pid(&agent_id)
+                .expect("the fake ACP process was observed");
+            let prompt_path = PathBuf::from(std::env::var_os(CANCEL_PROMPT_PATH).unwrap());
+            let cancel_path = PathBuf::from(std::env::var_os(CANCEL_WIRE_PATH).unwrap());
+            let prompt = eventually_json(&prompt_path, "the ACP prompt");
+            assert_eq!(prompt["method"], "session/prompt");
+            assert_eq!(prompt["params"]["sessionId"], "ses_cancel");
+
+            if mode == "happy" {
+                assert!(until(|| {
+                    matches!(
+                        lock(&fx.handle.nodes)
+                            .get(&agent_id)
+                            .map(|node| &node.cancel),
+                        Some(CancelOwner::Active(_))
+                    )
+                }));
+                let handle = Arc::clone(&fx.handle);
+                let cancelled = agent_id.clone();
+                let (answer, answered) = std::sync::mpsc::sync_channel(1);
+                let request = std::thread::spawn(move || {
+                    let _ = answer.send(cancel(&handle, &cancelled));
+                });
+
+                let cancel_wire = eventually_json(&cancel_path, "session/cancel");
+                assert_eq!(cancel_wire["method"], "session/cancel");
+                assert_eq!(
+                    cancel_wire["params"]["sessionId"],
+                    prompt["params"]["sessionId"]
+                );
+                assert!(cancel_wire.get("id").is_none());
+                let owned = Arc::clone(&fx.handle);
+                let (read, read_done) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let _ = read.send(owned.owned_nodes());
+                });
+                assert_eq!(
+                    read_done.recv_timeout(std::time::Duration::from_millis(250)),
+                    Ok(2),
+                    "node/cancel held the global nodes mutex during its request or terminal wait"
+                );
+                at_write_seen
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the cancelled run reached contract persistence");
+                assert!(
+                    answered.try_recv().is_err(),
+                    "Ack::Sent must not become RPC success before durable terminal truth"
+                );
+                release.send(()).unwrap();
+                let result = answered
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("node/cancel returns after durable terminal truth")
+                    .expect("the cancellation request succeeds");
+                request.join().unwrap();
+                assert_eq!(result.state, NodeState::Exited(ExitStatus::Cancelled));
+            } else {
+                at_write_seen
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the answered turn reached contract persistence");
+                let error = cancel(&fx.handle, &agent_id).expect_err("the answered turn is stale");
+                assert_eq!(error.kind(), Some(FailureKind::Conflict));
+                assert!(
+                    !cancel_path.exists(),
+                    "a response-winning turn got cancel wire"
+                );
+                release.send(()).unwrap();
+            }
+
+            settle(&fx, &agent_id);
+            fx.handle.join_finished_nodes();
+            let contract: TaskContract = serde_json::from_slice(
+                &std::fs::read(fx.project.agent(&agent_id).contract(&task_id))
+                    .expect("the contract is durable"),
+            )
+            .unwrap();
+            let expected = if mode == "happy" {
+                ExitStatus::Cancelled
+            } else {
+                assert_ne!(
+                    contract
+                        .completion
+                        .as_ref()
+                        .map(|completion| completion.status),
+                    Some(ExitStatus::Cancelled)
+                );
+                contract.completion.as_ref().unwrap().status
+            };
+            assert_eq!(contract.completion.as_ref().unwrap().status, expected);
+
+            let journal = std::fs::read(fx.project.journal()).unwrap();
+            let replay = marion_core::registry::replay(&journal);
+            assert_eq!(
+                replay.get(&agent_id).unwrap().state,
+                NodeState::Exited(expected)
+            );
+            let records: Vec<_> = journal
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .filter_map(marion_core::journal::decode)
+                .collect();
+            assert!(records.iter().any(|record| matches!(
+                &record.kind,
+                RecordKind::Exited(exited)
+                    if exited.agent_id == agent_id && exited.status == expected
+            )));
+            assert!(records.iter().any(|record| matches!(
+                &record.kind,
+                RecordKind::ContractPersisted(persisted)
+                    if persisted.agent_id == agent_id
+                        && persisted.task_id == task_id
+                        && persisted.status == Some(expected)
+            )));
+            let (_, events) =
+                crate::events::EventReader::open_path(&fx.project.agent(&agent_id).events())
+                    .unwrap();
+            assert!(events.iter().any(|event| matches!(
+                &event.payload,
+                marion_core::event::Payload::Lifecycle(
+                    marion_core::event::Lifecycle::Exited { status, .. }
+                ) if *status == expected
+            )));
+
+            assert_eq!(
+                marion_testsupport::liveness(pid),
+                marion_testsupport::Liveness::Gone,
+                "the ACP process is reaped"
+            );
+            if let marion_core::contract::Workspace::Worktree { path, branch } = &contract.workspace
+            {
+                assert!(!path.exists(), "the child worktree was removed");
+                let reference = format!("refs/heads/{branch}");
+                let absent = std::process::Command::new("git")
+                    .current_dir(&fx.repo)
+                    .args(["show-ref", "--verify", "--quiet", &reference])
+                    .status()
+                    .unwrap();
+                assert_eq!(absent.code(), Some(1), "the unchanged task ref was removed");
+            } else {
+                panic!("the child must run in a worktree");
+            }
+        }
+
+        #[test]
+        fn node_cancel_waits_for_durable_cancelled_truth_through_the_real_acp_driver() {
+            isolated_cancel_probe(
+                "handler::tests::owns_nodes::node_cancel_waits_for_durable_cancelled_truth_through_the_real_acp_driver",
+                "happy",
+            );
+        }
+
+        #[test]
+        fn an_acp_response_that_wins_before_cancel_is_conflict_and_sends_no_cancel() {
+            isolated_cancel_probe(
+                "handler::tests::owns_nodes::an_acp_response_that_wins_before_cancel_is_conflict_and_sends_no_cancel",
+                "response",
+            );
         }
 
         /// The pure validator is not enough: malformed metadata must stop at the actual shared
