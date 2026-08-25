@@ -107,6 +107,11 @@ split, M4's fan-in, and M5's ACP breadth and capability-degradation criteria are
 M3 remains partial; its exact remaining criterion and evidence live in `MILESTONES.md` and are
 deliberately not duplicated here.
 
+In `marion tree`, `i` requests cancellation of the selected live ACP child. The row changes only
+after journal-backed `Exited(Cancelled)` truth; non-live and non-ACP rows remain unavailable.
+Steer/resume implementation remains deferred while this narrow operator path is exercised on real
+work.
+
 Three debts fell due in M1, all of them designed on decompilation rather than measurement, and all
 three are now paid: the pty re-confirmation of S1's protocol (**S11**, `tests/fixtures/s11/`), a
 live `SubagentStop` check (**S10**, `tests/fixtures/s10/`), and a real `can_use_tool` round-trip

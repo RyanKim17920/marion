@@ -1564,7 +1564,7 @@ says a clause failed.
     shipped `marion tree` runs on a real 96×12 operator PTY. The decoded terminal grid proves the
     two live PID-backed rows, exact distinct `entropy-bearing AgentId suffix · display name` labels
     (`release` for the CLI root and `OC-ACP` for the MCP child), complete state suffixes, hierarchy,
-    focus/navigation, all ten action labels, LaunchOnly Codex greying, and ACP's five stage-one
+    focus/navigation, all ten action labels, LaunchOnly Codex greying, and ACP's six stage-one
     offered actions. Each visible token is verified against its complete row-key `AgentId`. The
     structured Codex call carries the child name, both names replay from their immutable intents
     before and after viewer exit, and the terminal replay retains them. `q` exits the viewer at zero
@@ -1581,7 +1581,7 @@ says a clause failed.
   - `tests/acp_child.rs::a_live_refinement_greys_only_resume_without_replacing_the_selected_child`
     — a command-local fake OpenCode holds `initialize` and `session/prompt` on caller-owned FIFOs
     while the real shipped Codex root, detached supervisor, socket, and `marion tree` path run. The
-    selected child starts with ACP's five stage-one actions; after the validated handshake advertises
+    selected child starts with ACP's six stage-one actions; after the validated handshake advertises
     `fork` and `loadSession` but omits `resume`, the same identity and selection remain while only
     `resume` becomes `DarkGray` + `CROSSED_OUT`. The fake is not counted as breadth or real-agent
     provenance: it deliberately ends `Unreported`, the root exits 1 truthfully, and the test proves
@@ -1590,7 +1590,7 @@ says a clause failed.
   **`Enter` is not an inline details pane.** The right pane is a navigation hint until `Enter`
   first restores the operator terminal and invokes the same full-screen attach path as
   `marion attach`; leaving that attach re-enters the tree. Real OpenCode's action strip still shows
-  all five stage-one ACP actions because its measured initialize retracts none; that same real run
+  all six stage-one ACP actions because its measured initialize retracts none; that same real run
   now proves exact initialize-to-replay provenance, while the deterministic sibling supplies the
   otherwise unavailable visible narrowing mutation without being counted as a real second agent.
 
@@ -1604,8 +1604,9 @@ says a clause failed.
   withdrawals only to ACP, so refinement cannot widen a capability or narrow a non-ACP node.
 
   This closes only M5. M3 remains `[partial]` for its recorded real 10-minute Claude C1 session.
-  User-facing steer/resume/cancel controls and the comprehensive feature video are outside M5's
-  acceptance criteria and are not claimed complete here.
+  The selected live ACP-child interrupt path shipped post-M5 through the tree `i` action.
+  Steer/resume implementation remains deferred, and comprehensive video proof is paused while
+  Marion is used on real tasks.
 
   **Current verification (2026-08-23, HEAD `83d0fc4`).** The repository ran 1,337 Rust tests:
   core 146; harness 236 including doctests; proto 114 including doctests; provider 100;
@@ -1614,6 +1615,21 @@ says a clause failed.
   Workspace all-target/all-feature check, Clippy with `-D warnings`, formatting, and diff checks
   were green. An isolated Sentrux baseline/candidate scan stayed 6,924 -> 6,924 pass (delta 0),
   with 0 cycles and unchanged coupling 0.06303724928366762. Postflight found zero residue.
+
+  **Post-M5 selected-child cancellation evidence (2026-08-25; milestone markers unchanged).**
+  `a03c091` bounded ACP cancellation; `b8188c9` persisted its terminal outcome; `360dd4a` wired
+  `node/cancel`; `1b345f5` retained split tree frames; and `ac5e539` shipped the tree action.
+  `tests/acp_child.rs::a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree` crosses a real
+  `marion tree` PTY and detached supervisor into a command-local fake ACP process. It proves one
+  same-session `session/cancel`, child `Exited(Cancelled)`, root `Exited(Ok)`, natural supervisor
+  `Gone`, and zero named-process, worktree, ref, socket, or identity residue.
+
+  The fake proves Marion's process boundary, not real-vendor cancellation breadth. The route is
+  limited to a selected live ACP child; roots, native harnesses, orphans, reaped nodes, and terminal
+  nodes remain unavailable. A cancelled spawn with no successful parent follow-up still has the
+  known `SpawnOutstanding` root-lifecycle edge. There is no current Sentrux score because policy
+  blocked repository ingestion; no workaround was attempted. No video proof or generalized
+  real-harness cancellation claim is made.
 
   **What the adapter decided, and the argument for each.**
   - **Surfaces: `Typed(Acp)` / `StructuredUi` / `{ProtocolEvents}`** — §3.4's `headless` preset.
@@ -1627,15 +1643,16 @@ says a clause failed.
     per-protocol. `pane_surfaces()` is `None` and a pane request is refused by name.
   - **The ceiling is `Typed` + `ProtocolEvents`, which permits all ten** — so on this row the
     ceiling limits nothing, and §3.3's stage two is doing the whole job. That is stated rather than
-    glossed: `advertised(Acp, _)` claims **five**. `token_deltas` and `usage` are S21 measurements
+    glossed: `advertised(Acp, _)` claims **six**. `token_deltas` and `usage` are S21 measurements
     (per-token `agent_message_chunk`; a `usage_update` frame and a `usage` object on the prompt
     response). `fork`, `resume` and `view` state *the protocol's* shape precisely so the handshake
     can narrow them per agent — a `false` there would be final, because a meet cannot widen, and
     `opencode acp`'s advertised `fork` could then never be published. `steer`, `interrupt`,
     `permissions`, `elicitation` and `set_model` are all defined by ACP. The permission client
-    boundary is now fail-closed and process-tested, and the real Claude child exercised one allowed
-    request; interactive permission UI/capability remains deferred. The other four are likewise
-    undriven, so all five stay `false` (§3.3's *degrade visibly*).
+    boundary is fail-closed and process-tested, and the real Claude child exercised one allowed
+    request; interactive permission UI/capability remains deferred. `interrupt` is measured through
+    the shipped ACP-child operator path; only `steer`, interactive `permissions`, `elicitation`, and
+    `set_model` remain `false` (§3.3's *degrade visibly*).
   - **`writes_without_a_declaration() == true`**, decided rather than copied from a neighbour.
     ACP has no tool-availability surface anywhere, so marion compiles no constraint; S21's session
     had `write`, `edit` and `bash` in scope with marion asking for nothing. Marion now advertises
