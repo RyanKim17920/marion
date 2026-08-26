@@ -728,7 +728,7 @@ fi
 printf '%s\n' "$line" > {input}
 case "$line" in
   exit) ;;
-  "{mouse_line}") ;;
+  "{mouse_press}{mouse_release}exit") ;;
   {tree_ping})
     printf '%s\n' '{tree_pong}'
     while [ ! -s {release} ]; do
@@ -754,7 +754,8 @@ exit 0
         sleep_bin = shell_quote(&sleep_bin),
         watchdog_secs = SHIM_WATCHDOG_SECS,
         ready = NATURAL_READY,
-        mouse_line = format!("{MOUSE_PRESS}{MOUSE_RELEASE}exit"),
+        mouse_press = MOUSE_PRESS,
+        mouse_release = MOUSE_RELEASE,
         tree_ping = TREE_PING,
         tree_pong = TREE_PONG,
         done = NATURAL_DONE,
