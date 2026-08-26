@@ -83,18 +83,26 @@ and the alt-screen/`/diff` capture, 0.146.0 for S5**. (The 0.146.0 captures cont
 all; the alt-screen evidence is the 0.145.0 file.) Qwen Code and Amp claims are **unstamped and unverified locally**.
 
 **A version here names the binary a behaviour was measured on, not the binary that will run.** The
-installed `claude` on this machine is **2.1.224**, not the 2.1.220 stamped above and throughout this
+installed `claude` on this machine is **2.1.246**, not the 2.1.220 stamped above and throughout this
 file. `5792140` replaced the exact pin with a **set** — `marion_testsupport::PINNED_HARNESSES`, the
 one table every version check in the workspace reads — whose **entry zero never moves**, because
 entry zero is what the prose claims, and whose tail carries versions since observed green with the
-evidence beside each. claude's set is `["2.1.220", "2.1.222", "2.1.223", "2.1.224"]` and codex's is
-`["0.146.0", "0.146.1", "0.147.0"]` — both auto-updated mid-session on 2026-08-06 and codex again
-on 2026-08-07, §7.7's hazard arriving live, and each new version was admitted only after its probes
-were re-run and compared against the committed captures field for field; gemini and opencode each
-pin exactly one. So
-read "2.1.220" as *"the version the turn-one `\"tools\":[]` shape and the
-`tests/fixtures/s9` `can_use_tool` frame were captured from"*, and read a green suite as *"and
-2.1.222, 2.1.223 and 2.1.224 were checked against them too."*
+evidence beside each. After `90267a9`, claude's exact set is `["2.1.220", "2.1.222", "2.1.223",
+"2.1.224", "2.1.225", "2.1.226", "2.1.246"]`; codex's remains `["0.146.0", "0.146.1",
+"0.147.0"]`, while gemini and opencode each pin exactly one. Read "2.1.220" as *"the version the
+turn-one `\"tools\":[]` shape and the `tests/fixtures/s9` `can_use_tool` frame were captured from"*,
+not as the only accepted binary.
+
+**Claude 2.1.246 admission (`90267a9`, measured 2026-08-26).** The exact binary passed the 17/17
+cross-product and a bare workspace run of 68 top-level suites / 1,828 tests, then the canned,
+loopback, fake-token, no-vendor-auth, $0 S10, S11, S14 and S16 probes. S10/S11 were compared with
+committed 2.1.220 captures; S14/S16 with committed 2.1.222 captures. S14's six explicit `--tools`
+cells were stable. Its equal absent/default surface broadened in the body from 11 to 27 tools while
+`system/init` narrowed from 28 to 27 tools, but that default is unreachable because both shipped
+Claude compilers always emit explicit `--tools`. The prior admitted 2.1.226 binary was unavailable,
+so this is not an exact 2.1.226 side-by-side or timing claim. Nothing was re-recorded; the detailed
+evidence stays beside
+the accepted set in `marion-testsupport` rather than being duplicated here.
 
 **How fast this goes stale, now that there is a rate rather than an anecdote.** On 2026-08-06 two
 of the four pinned harnesses auto-updated underneath a single session — codex 0.146.0 → 0.146.1 in
@@ -107,12 +115,13 @@ makes this necessary is that only `tests/fixtures/s9` and codex's `s6`/`s7` shap
 a test at all — `s10`, `s11`, `s14` and `s16` are prose, and `child_stream`, `child_events` and
 `node_attach` drive real harnesses without going through the gate — so a green suite is always the
 weaker half of the evidence. Two conveniences make the re-measurement cheap and are worth
-preserving: every spike keeps a runnable probe under `spikes/`, and both CLIs keep old releases
-side by side under a repointed symlink, so **the previous version is still on disk and one axis can
-be varied at a time**. That is how s11's `system/hook_progress` divergence was told apart from a
-protocol change — and, on 2026-08-07, how 2.1.223's supposedly widened SIGKILL grace was found to
-be machine load after all: re-run on the same machine an hour apart, 2.1.223 gave 347–549 ms and
-2.1.224 gave 363–458 ms, so the 477–539 ms attributed to 2.1.223 was never a version property.
+preserving: every spike keeps a runnable probe under `spikes/`, and an old release can be selected
+through a repointed symlink when it remains available, so **an old-release side-by-side is
+conditional, not an admission guarantee**. That is how s11's `system/hook_progress` divergence was
+told apart from a protocol change — and, on 2026-08-07, how 2.1.223's supposedly widened SIGKILL
+grace was found to be machine load after all: re-run on the same machine an hour apart, 2.1.223
+gave 347–549 ms and 2.1.224 gave 363–458 ms, so the 477–539 ms attributed to 2.1.223 was never a
+version property.
 **Two runs one minute apart are enough to separate versions but not enough to separate a version
 from the machine** — where the reading is a duration rather than a shape, take the spread on both
 versions before attributing the difference to either.
@@ -624,7 +633,7 @@ acceptance evidence, so every marker remains unchanged.
     | pre-alt-screen trust dialog on the main screen | yes | same test: the dialog text is read off the **operator's** emulated grid, and the node's recorded output up to that point must contain no `?1049h` — the second half was added here, since "the text is visible" alone would pass for a dialog drawn *after* a switch |
     | alt-screen switch handled | yes, split | live: marion's grid must be on whichever screen the node's own bytes put it on, taking the switch when told and inventing none when not. Positive direction: `marion-term/tests/replay.rs::the_alt_screen_switch_is_handled_including_the_restore_that_never_arrives`, over the committed 2.1.220 captures that switch at bytes 67 and 1900 — one restores at 5866, the other **never does**, which is the absent-restore case. Both directions asserted, plus marion's own restore firing when the node's never comes |
     | resize clean | yes | same live test, and it was already there: the node's cast carries an `r` record with the operator's geometry, at least two geometries exist so a pane born at the operator's size cannot pass, and the operator's screen still renders the node at the **new** width afterwards |
-    | mouse through | yes, split | the deterministic shipped Codex pane writes an SGR-1006 press **and** release to the operator's pty master before `exit`, and its far-end shim accepts only that exact combined line. Live Claude instead proves input through observable composer/UI consequences: the trust dialog disappears, the seeded prompt appears, and the typed marker echoes. The enabling leg — putting the operator's terminal into the modes the node asked for — is `attach.rs::the_nodes_mouse_modes_are_mirrored_onto_the_operators_terminal`, over the mode sequences the 2.1.220 capture carries at bytes 98–122 |
+    | mouse through | yes, split | At `4456358`, the deterministic shipped Codex pane writes an SGR-1006 press **and** release to the operator's pty master before `exit`, and its far-end shim accepts only that exact combined line; `ead432b` only inlines the same bytes in the shim format for Clippy and is byte-equivalent. Live Claude instead proves input through observable composer/UI consequences: the trust dialog disappears, the seeded prompt appears, and the typed marker echoes. The enabling leg — putting the operator's terminal into the modes the node asked for — is `attach.rs::the_nodes_mouse_modes_are_mirrored_onto_the_operators_terminal`, over the mode sequences the 2.1.220 capture carries at bytes 98–122 |
     | permission prompt correct | **no**, and the reading is stated — *corrected 2026-08-08, see below* | this is the *harness's own* in-TUI dialog, not marion's `permission/request` queue — §11 item 22's queue is the duplex `can_use_tool` path, and `compile_pane` deliberately omits `--permission-prompt-tool stdio` so the ask stays in the pane. That omission is asserted (`marion-harness::the_pane_argv_is_a_tui_with_the_headless_shape_isolation`, and now also `…::a_paned_node_compiles_its_grant_on_both_axes_and_names_no_permission_prompt_tool`). The dialog itself needs a paned node **granted a tool it must ask about**, and marion cannot compile one — not because a pane withholds tools, but because it grants them on **both** axes at once |
     | over a recorded 10-minute manual session | **no** | nothing can stand in for it |
 
@@ -1605,11 +1614,9 @@ says a clause failed.
 
   This closes only M5. M3 remains `[partial]` for its recorded real 10-minute Claude C1 session.
   The selected live ACP-child interrupt path shipped post-M5 through the tree `i` action.
-  Steer/resume implementation remains deferred, and comprehensive video proof is paused while
-  Marion is used on real tasks.
 
-  **Current verification (2026-08-23, HEAD `83d0fc4`).** The repository ran 1,337 Rust tests:
-  core 146; harness 236 including doctests; proto 114 including doctests; provider 100;
+  **Historical M5-close verification (2026-08-23, HEAD `83d0fc4`).** The repository ran 1,337 Rust
+  tests: core 146; harness 236 including doctests; proto 114 including doctests; provider 100;
   supervisor library 707; `acp_child` 8; `acp_capability_refinement` 1; `l45_tree` 10;
   `worktree_reap` 11; and packaged 4. The hook passed 20/20, for 1,357 executions total.
   Workspace all-target/all-feature check, Clippy with `-D warnings`, formatting, and diff checks
@@ -1627,9 +1634,45 @@ says a clause failed.
   The fake proves Marion's process boundary, not real-vendor cancellation breadth. The route is
   limited to a selected live ACP child; roots, native harnesses, orphans, reaped nodes, and terminal
   nodes remain unavailable. A cancelled spawn with no successful parent follow-up still has the
-  known `SpawnOutstanding` root-lifecycle edge. There is no current Sentrux score because policy
-  blocked repository ingestion; no workaround was attempted. No video proof or generalized
-  real-harness cancellation claim is made.
+  known `SpawnOutstanding` root-lifecycle edge.
+
+  **ACP report-recovery evidence (2026-08-26, `22ab8ad`; milestone markers unchanged).** After an
+  exact `end_turn`, the shipped-path proof keeps the child live and spends only the original
+  deadline, with zero observed report attempt before recovery is admitted. No recovery ping is sent
+  while a turn remains pending. Exactly one same-session prompt tells an agent still waiting on
+  monitors or subagents to keep that recovery turn open; there is no request ID 4, and the same
+  cancel handle spans both prompts. The exact `MARION_REPORT_DECLINED` sentinel produces durable
+  `Unreported`; the positive path reports and completes. These are ACP process/fake-backed positive
+  and explicit-decline proofs, not real-vendor recovery breadth.
+
+  **Authentic operator cancellation demo (2026-08-26, source `22ab8ad`; milestone markers
+  unchanged).** One real Codex root spawned one real OpenCode 1.17.3 ACP child. The operator sent
+  `j`, `i`, then `q` through the shipped tree; one sleeping turn was aborted, the child contract was
+  `Cancelled` with signal 2, the root was `Ok` and issued `list` once, and journal sequences 0
+  through 10, an unchanged repository, and absent residue agreed. The retained temporary evidence
+  manifest has 20 entries and SHA-256 prefix `0b6ca2`; the operator keystrokes and screens
+  are explicitly outside that manifest. This proves one route only, not current-HEAD, native, root,
+  or all-vendor cancellation breadth.
+
+  **Behavior-preserving ownership splits (2026-08-26; milestone markers unchanged).** `8128a4a`
+  extracted the private ACP stdin writer, `3432e52` encapsulated private cancellation state, and
+  `ca22a37`, `cd64edf`, and `81a21d4` split the concrete run/process, tree-operator, and fake-agent
+  test fixtures. These are private ownership or test-support changes only, not new behavior or a
+  broadened public API.
+
+  **Compatibility evidence and admission (2026-08-26; milestone markers unchanged).** `2bcfa3a`
+  repairs only the M1 Claude-result test oracle; `4456358` aligns pane-v1 acceptance evidence and
+  `ead432b` is its byte-equivalent Clippy-only inline; `90267a9` admits Claude Code 2.1.246. The bare
+  workspace count of 68 top-level suites / 1,828 tests belongs to `4456358` plus the temporary pin,
+  not to a current-HEAD workspace run.
+
+  **No post-change Sentrux claim.** Repository ingestion lacks explicit privacy/export
+  authorization, so no post-change scan ran: no repository content was submitted, no workaround
+  was attempted, and no current score is claimed.
+
+  **Feature-work pause.** Marion now returns to real-task observation. Steer/resume remains
+  deferred, and no final screenshots, comprehensive video, or recorded ten-minute Claude session
+  is claimed.
 
   **What the adapter decided, and the argument for each.**
   - **Surfaces: `Typed(Acp)` / `StructuredUi` / `{ProtocolEvents}`** — §3.4's `headless` preset.
@@ -1744,7 +1787,8 @@ says a clause failed.
   only the checkout, and `/tmp` gained nothing — the two directories under `/tmp/mn-501` are another
   test's, from 03:05, and predate this work.
 
-Post-M5: ModelProxy translation. Acceptance criteria for each: design doc §9.
+Post-M5: ModelProxy translation is deferred until after the feature-work pause. Acceptance criteria
+for each: design doc §9.
 
 ### M1 — where it actually stands (2026-08-03)
 
@@ -1758,7 +1802,8 @@ out-of-scope write is caught detectively; the whole run is canned. `cargo test -
 The contract criterion is asserted on the
 **request** side as §9 requires — the recorded `tool_result` is not a `<persisted-output>` stub, it
 deserializes, and it equals the persisted `contracts/<task_id>.json` modulo the cap rules'
-shortening and the metadata recording it.
+shortening and the metadata recording it. `2bcfa3a` keeps this test-only oracle exact for Claude's
+array-form, exact-ID tool result even when an earlier message has string-form content.
 
 **All six functional criteria are met.** The last to land was §9's timed-out-descendant criterion
 — `kill(pid, 0)` returns `ESRCH` for every pid in a **non-empty** enumerated descendant set —
