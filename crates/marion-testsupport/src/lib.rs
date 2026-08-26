@@ -462,8 +462,44 @@ pub const PINNED_HARNESSES: &[PinnedHarness] = &[
         // fixture still does not say, and that remains a finding about the probe.
         //
         // **Nothing was re-recorded.** Every capture was compared, not refreshed.
+        //
+        // 2.1.246: admitted on 2026-08-26 on macOS 26.5.1 (darwin 25.5.0, arm64),
+        // using the fixed `~/.local/share/claude/versions/2.1.246` binary at SHA-256
+        // `7b09f01cb76a38e0e3a7c47c5d698d382162a5ff26538fc778683770caf9218b`. Bare
+        // `cargo test --workspace` passed 68 top-level suites / 1,827 tests (log SHA-256
+        // `ebf46fc49d109100721313a48ee56c127b1bdea81668ddca5a7eb81c899569d7`), and
+        // `cross_product` passed 17/17. The packaged Claude path used the exact cached
+        // `@agentclientprotocol/claude-agent-acp@0.66.0` under npm cache
+        // `3eb23f87e75affb3` (`dist/index.js` SHA-256
+        // `260aac90bf75f197b93640087c1de66441761d43c2784efa035fdcee60b5dacd`).
+        //
+        // The four version-specific spikes were re-run only against canned loopback providers,
+        // with literal fake tokens, no vendor authentication and total spend **$0.00**. **s10**
+        // retained the 14-key `SubagentStop` / 11-key `Stop` shapes, 17-hex agent-id
+        // correlations, the blocked hook's second fire and injected `parent_tool_use_id`,
+        // `num_turns: 2`, and zero bad-shape fires. **s11** retained equal 38-entry collapsed
+        // pipe/pty protocol sequences, the 1,024-byte pty ceiling with fragmentation and no
+        // 4,096-byte reads, `OPOST` CRLF versus raw LF, the exact pty-input exit-1 error, and
+        // `control_response` / `aborted_streaming` / completed-followup interrupt semantics;
+        // latency is a distribution only, not a version boundary.
+        //
+        // **s14** retained all six production-relevant explicit cells exactly: `[]`, `[Read]`,
+        // bogus `[]`, `Read` plus bogus `[Read]`, `[Bash, Read]`, and lowercase `read` `[]`;
+        // unknown names are still silently ignored. The absent/default cells remained equal but
+        // drifted from 11 to 27 body tools and from 28 to 27 `system/init` tools, broadening the
+        // default surface across cron, design, worktree, monitor, notification, task and web
+        // capabilities. That default is unreachable because both shipped Claude compilers always
+        // emit explicit `--tools`; the historical 2.1.222 fixtures were compared, not refreshed.
+        // **s16** retained the control's EOF-and-survival proof and all harness and own-process-
+        // group shapes: no harness EOF, pid-targeted SIGINT then SIGTERM at a nominal ~100 ms,
+        // the uncatchable-kill signature, and an unsignalled grandchild reparented to pid 1,
+        // continuing until explicit cleanup left no survivor.
+        //
+        // The prior admitted 2.1.226 binary was unavailable. These are current 2.1.246 readings
+        // compared with committed 2.1.220 (`s10`/`s11`) and 2.1.222 (`s14`/`s16`) captures, not
+        // an exact 2.1.226 side-by-side or timing claim. **Nothing was re-recorded.**
         accepted: &[
-            "2.1.220", "2.1.222", "2.1.223", "2.1.224", "2.1.225", "2.1.226",
+            "2.1.220", "2.1.222", "2.1.223", "2.1.224", "2.1.225", "2.1.226", "2.1.246",
         ],
     },
     PinnedHarness {
