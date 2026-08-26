@@ -494,8 +494,8 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_refined_is_an_exact_agent_barrier() {
-        let wire = serde_json::json!({
+    fn a_legacy_capabilities_refined_record_decodes_to_a_conservative_agent_barrier() {
+        let legacy_wire = serde_json::json!({
             "CapabilitiesRefined": {
                 "agent_id": "a-1",
                 "retracted": {
@@ -506,9 +506,11 @@ mod tests {
             },
         });
 
-        let kind: RecordKind = serde_json::from_value(wire.clone())
+        let kind: RecordKind = serde_json::from_value(legacy_wire.clone())
             .expect("the capability-refinement record must deserialize");
-        assert_eq!(serde_json::to_value(&kind).unwrap(), wire);
+        let mut current_wire = legacy_wire;
+        current_wire["CapabilitiesRefined"]["retracted"]["steer"] = true.into();
+        assert_eq!(serde_json::to_value(&kind).unwrap(), current_wire);
         assert_eq!(kind.agent_id(), Some(&AgentId("a-1".into())));
         assert!(kind.is_barrier());
     }
@@ -578,6 +580,7 @@ mod tests {
                     fork: true,
                     resume: false,
                     view: true,
+                    steer: true,
                 },
             }),
             RecordKind::SupervisorExited(SupervisorExited {}),
@@ -643,6 +646,7 @@ mod tests {
                     fork: true,
                     resume: false,
                     view: true,
+                    steer: true,
                 },
             })
             .is_barrier()

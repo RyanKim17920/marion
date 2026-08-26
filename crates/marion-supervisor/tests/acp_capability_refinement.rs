@@ -190,6 +190,7 @@ fn validated_initialize_is_durable_when_session_new_arrives() {
             fork: false,
             resume: true,
             view: false,
+            steer: true,
         }
     );
     assert!(

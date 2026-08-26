@@ -1011,7 +1011,8 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
                 Some(CapabilityRetractions {
                     fork: false,
                     resume: true,
-                    view: false
+                    view: false,
+                    steer: true,
                 })
             );
 

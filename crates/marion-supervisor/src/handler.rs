@@ -4375,7 +4375,12 @@ mod tests {
         let refined = |fork, resume, view| {
             RecordKind::CapabilitiesRefined(CapabilitiesRefined {
                 agent_id: id("child"),
-                retracted: CapabilityRetractions { fork, resume, view },
+                retracted: CapabilityRetractions {
+                    fork,
+                    resume,
+                    view,
+                    steer: true,
+                },
             })
         };
         let fx = fx_with(
@@ -4411,6 +4416,7 @@ mod tests {
                 fork: false,
                 resume: false,
                 view: false,
+                steer: true,
             }),
             "a validated refinement that withdrew nothing is still distinct from no refinement"
         );
@@ -4421,8 +4427,9 @@ mod tests {
                 "fork": false,
                 "resume": false,
                 "view": false,
+                "steer": true,
             }),
-            "Some(all-false) must not be omitted as if no refinement happened"
+            "a recorded refinement must not be omitted as if no refinement happened"
         );
 
         append(&fx.path, &line(3, 1_003, refined(false, true, false)));
@@ -4437,6 +4444,7 @@ mod tests {
                 "fork": true,
                 "resume": true,
                 "view": false,
+                "steer": true,
             }),
             "replay must never widen a capability that any durable refinement withdrew"
         );
@@ -4464,6 +4472,7 @@ mod tests {
             fork: false,
             resume: true,
             view: false,
+            steer: true,
         };
         append(
             &fx.path,
@@ -4519,6 +4528,7 @@ mod tests {
             fork: false,
             resume: true,
             view: false,
+            steer: true,
         };
         append(
             &fx.path,

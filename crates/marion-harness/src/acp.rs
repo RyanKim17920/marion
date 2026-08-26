@@ -211,6 +211,7 @@ impl AgentHandshake {
             fork: !self.session_capabilities.contains("fork"),
             resume: !self.session_capabilities.contains("resume"),
             view: !self.load_session,
+            steer: true,
         }
     }
 

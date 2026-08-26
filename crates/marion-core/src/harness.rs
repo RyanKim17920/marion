@@ -19,6 +19,13 @@ pub struct CapabilityRetractions {
     pub fork: bool,
     pub resume: bool,
     pub view: bool,
+    /// A missing historical field is unmeasured, so it must remain unavailable rather than widen.
+    #[serde(default = "retracted_by_default")]
+    pub steer: bool,
+}
+
+const fn retracted_by_default() -> bool {
+    true
 }
 
 /// The harnesses marion knows how to name. Naming one is not the same as having an adapter for it
@@ -158,6 +165,44 @@ impl<'de> Deserialize<'de> for Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steer_retraction_defaults_safe_for_legacy_bytes_and_is_explicit_on_new_bytes() {
+        let cases = [
+            (
+                serde_json::json!({"fork": false, "resume": false, "view": false}),
+                true,
+                "a legacy record that predates steer remains retracted",
+            ),
+            (
+                serde_json::json!({
+                    "fork": false,
+                    "resume": false,
+                    "view": false,
+                    "steer": false,
+                }),
+                false,
+                "an explicit measured allowance remains explicit",
+            ),
+            (
+                serde_json::json!({
+                    "fork": false,
+                    "resume": false,
+                    "view": false,
+                    "steer": true,
+                }),
+                true,
+                "an explicit withdrawal remains explicit",
+            ),
+        ];
+
+        for (wire, expected, reason) in cases {
+            let decoded: CapabilityRetractions =
+                serde_json::from_value(wire).expect("the compatibility payload decodes");
+            let encoded = serde_json::to_value(decoded).expect("the refinement encodes");
+            assert_eq!(encoded.get("steer"), Some(&expected.into()), "{reason}");
+        }
+    }
 
     #[test]
     fn every_harness_round_trips_through_its_wire_spelling() {

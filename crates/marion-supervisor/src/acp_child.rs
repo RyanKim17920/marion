@@ -1572,6 +1572,7 @@ mod tests {
                 fork: false,
                 resume: true,
                 view: false,
+                steer: true,
             },
             &record,
             || {
@@ -1597,6 +1598,7 @@ mod tests {
                 fork: false,
                 resume: true,
                 view: false,
+                steer: true,
             },
             &record,
             || {

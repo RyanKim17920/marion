@@ -441,10 +441,12 @@ impl Replay {
                     Some(current) => {
                         let changed = (!current.fork && refined.retracted.fork)
                             || (!current.resume && refined.retracted.resume)
-                            || (!current.view && refined.retracted.view);
+                            || (!current.view && refined.retracted.view)
+                            || (!current.steer && refined.retracted.steer);
                         current.fork |= refined.retracted.fork;
                         current.resume |= refined.retracted.resume;
                         current.view |= refined.retracted.view;
+                        current.steer |= refined.retracted.steer;
                         changed
                     }
                     None => {
@@ -774,12 +776,22 @@ mod tests {
         let first_ts = SystemTime::from_unix_millis(1_000);
         let effective_ts = SystemTime::from_unix_millis(2_000);
         let mut replay = Replay::default();
+        assert_eq!(
+            ReplayedNode::new(agent_id.clone()).capability_retractions,
+            None,
+            "no refinement remains distinct from a recorded all-false refinement"
+        );
         let refinement = |seq, ms, fork, resume, view| {
             let mut record = record(
                 seq,
                 RecordKind::CapabilitiesRefined(CapabilitiesRefined {
                     agent_id: agent_id.clone(),
-                    retracted: CapabilityRetractions { fork, resume, view },
+                    retracted: CapabilityRetractions {
+                        fork,
+                        resume,
+                        view,
+                        steer: true,
+                    },
                 }),
             );
             record.ts = SystemTime::from_unix_millis(ms);
@@ -796,6 +808,7 @@ mod tests {
                 fork: false,
                 resume: false,
                 view: false,
+                steer: true,
             }),
             "an all-false first reading still proves that refinement happened"
         );
@@ -812,6 +825,7 @@ mod tests {
                 fork: true,
                 resume: false,
                 view: false,
+                steer: true,
             }),
             "a later false never widens a capability already withdrawn"
         );
@@ -825,6 +839,52 @@ mod tests {
             Some(1),
             "the no-op third record does not move physical ordering evidence"
         );
+    }
+
+    #[test]
+    fn steer_retraction_replay_is_or_monotone_in_both_directions() {
+        let agent_id = id("acp");
+        let mut replay = Replay::default();
+        let refinement = |seq, ms, steer| {
+            let mut record = record(
+                seq,
+                RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                    agent_id: agent_id.clone(),
+                    retracted: CapabilityRetractions {
+                        fork: false,
+                        resume: false,
+                        view: false,
+                        steer,
+                    },
+                }),
+            );
+            record.ts = SystemTime::from_unix_millis(ms);
+            bytes(&[record])
+        };
+
+        let mut observed = Vec::new();
+        for (seq, ms, steer) in [(0, 1_000, false), (1, 2_000, true), (2, 3_000, false)] {
+            replay.extend(&refinement(seq, ms, steer));
+            observed.push(
+                replay
+                    .get(&agent_id)
+                    .and_then(|node| node.capability_retractions.as_ref())
+                    .map(|retracted| retracted.steer),
+            );
+        }
+
+        assert_eq!(
+            observed,
+            [Some(false), Some(true), Some(true)],
+            "false to true retracts steer, and a later false cannot widen it again"
+        );
+        let node = replay.get(&agent_id).unwrap();
+        assert_eq!(
+            node.capability_retractions_ts,
+            Some(SystemTime::from_unix_millis(2_000)),
+            "only the effective false-to-true record moves the refinement time"
+        );
+        assert_eq!(node.capability_retractions_revision, Some(1));
     }
 
     /// Display labels are immutable intent metadata, not a lookup key: two distinct ids may carry

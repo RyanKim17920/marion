@@ -1356,6 +1356,7 @@ mod tests {
             fork: false,
             resume: true,
             view: false,
+            steer: true,
         });
         session.absorb(Frame::Notification(marion_proto::Notification::new(
             Event::NodeAdded {
@@ -1382,6 +1383,7 @@ mod tests {
             fork: true,
             resume: true,
             view: true,
+            steer: true,
         });
         assert_eq!(
             offered(&node),
