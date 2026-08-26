@@ -55,7 +55,10 @@ const IN_SCOPE: &str = "src/marion_m1.txt";
 /// The text of the `tool_result` the root sent back for `tool_use_id`, from a recorded request.
 fn tool_result_text(request: &Value, tool_use_id: &str) -> Option<String> {
     for message in request.pointer("/body/messages")?.as_array()? {
-        for block in message.get("content")?.as_array()? {
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in blocks {
             if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
             }
@@ -77,6 +80,30 @@ fn tool_result_text(request: &Value, tool_use_id: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[test]
+fn tool_result_text_skips_string_content_before_the_exact_array_result() {
+    let request = serde_json::json!({
+        "body": {
+            "messages": [
+                {"role": "system", "content": "status"},
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": ROOT_TOOL_USE_ID,
+                        "content": [{"type": "text", "text": "contract"}]
+                    }]
+                }
+            ]
+        }
+    });
+
+    assert_eq!(
+        tool_result_text(&request, ROOT_TOOL_USE_ID).as_deref(),
+        Some("contract")
+    );
 }
 
 fn calls_spawn(request: &Value) -> bool {
