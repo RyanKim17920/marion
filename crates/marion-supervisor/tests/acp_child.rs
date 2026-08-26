@@ -18,8 +18,7 @@
 //! probe return zero frames — so they stay out of the default suite deliberately.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus as ProcessExitStatus};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use marion_core::contract::Isolation;
 use marion_core::contract::{AgentId, ExitStatus, Glob, Oid, TaskContract, TaskId, Workspace};
@@ -34,7 +33,7 @@ use marion_provider::{
     CannedServer, Config, EditTurn, NodeScript, RootScript, RootTurn, Script, ScriptedCall,
 };
 use marion_supervisor::journal::{Journal, read_path};
-use marion_supervisor::pty::{PtyHost, PtyMaster, StdinPlan, WinSize, spawn_pty};
+use marion_supervisor::pty::WinSize;
 use marion_supervisor::run::{Caller, Env, SpawnRequest, run_spawn};
 use marion_supervisor::socket::read_identity;
 use marion_testsupport::{
@@ -43,9 +42,12 @@ use marion_testsupport::{
 };
 use serde_json::{Value, json};
 
+#[path = "acp_child/operator_fixture.rs"]
+mod operator_fixture;
 #[path = "acp_child/run_fixture.rs"]
 mod run_fixture;
 
+use operator_fixture::{TreeOperator, buffer_columns, buffer_row, selected_style};
 use run_fixture::{
     LiveShippedPath, ShippedEvidence, drive_shipped_path_configured, supervisor_exited_in_journal,
     wait_until,
@@ -509,128 +511,6 @@ fn shipped_cancel_script() -> Script {
     script
 }
 
-/// A shipped `marion tree`, with its stdin/stdout attached to a real operator PTY and its output
-/// durably recorded as asciicast. `PtyHost` owns and reaps the process even if an assertion fails.
-struct TreeOperator {
-    host: PtyHost,
-    cast: PathBuf,
-}
-
-impl TreeOperator {
-    fn open(dir: &Path, repo: &Path, state: &Path) -> Self {
-        let cast = dir.join("tree-operator.cast");
-        let master = PtyMaster::open(TREE_SIZE).expect("the tree operator's PTY opens");
-        let host = PtyHost::start(
-            AgentId("tree-operator".into()),
-            master,
-            &cast,
-            TREE_SIZE,
-            "xterm-256color",
-            Instant::now(),
-        )
-        .expect("the tree operator's asciicast starts");
-
-        let mut command = Command::new(env!("CARGO_BIN_EXE_marion"));
-        command
-            .args([
-                "tree",
-                "--repo",
-                &repo.to_string_lossy(),
-                "--state-dir",
-                &state.to_string_lossy(),
-            ])
-            .current_dir(dir)
-            .env("TERM", "xterm-256color");
-        let witness = marion_harness::ExecutionSurfaces::opaque()
-            .display_plane()
-            .expect("a full-screen operator client has a display plane");
-        let child = spawn_pty(
-            witness,
-            &mut command,
-            host.master(),
-            StdinPlan::TerminalSlave,
-            None,
-        )
-        .expect("the shipped tree starts on the operator PTY");
-        host.adopt(child);
-        Self { host, cast }
-    }
-
-    fn type_in(&self, bytes: &[u8]) {
-        self.host
-            .master()
-            .write_all(bytes)
-            .expect("the operator types into the tree PTY");
-    }
-
-    fn term(&self) -> marion_term::Term {
-        let mut term = marion_term::Term::with_options(
-            marion_term::Size::new(TREE_SIZE.cols as usize, TREE_SIZE.rows as usize),
-            marion_tui::grid_options(),
-        );
-        for (code, data) in tree_cast_records(&self.cast) {
-            match code.as_str() {
-                "o" => term.advance(data.as_bytes()),
-                "r" => {
-                    if let Some((cols, rows)) = data.split_once('x')
-                        && let (Ok(cols), Ok(rows)) = (cols.parse(), rows.parse())
-                    {
-                        term.resize(marion_term::Size::new(cols, rows));
-                    }
-                }
-                _ => {}
-            }
-        }
-        term
-    }
-
-    fn exit_status(&self) -> Option<ProcessExitStatus> {
-        if !self
-            .host
-            .poll_exited_unreaped()
-            .expect("the tree client can be polled")
-        {
-            return None;
-        }
-        self.host
-            .shutdown()
-            .expect("the exited tree client is reaped")
-    }
-}
-
-fn tree_cast_records(path: &Path) -> Vec<(String, String)> {
-    let Ok(cast) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    cast.lines()
-        .skip(1)
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter_map(|record| {
-            let fields = record.as_array()?;
-            Some((
-                fields.get(1)?.as_str()?.to_string(),
-                fields.get(2)?.as_str()?.to_string(),
-            ))
-        })
-        .collect()
-}
-
-fn buffer_row(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
-    let mut row = (0..buffer.area.width)
-        .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
-        .collect::<String>();
-    row.truncate(row.trim_end().len());
-    row
-}
-
-fn buffer_columns(buffer: &ratatui::buffer::Buffer, y: u16, from: u16, to: u16) -> String {
-    let mut text = (from..to)
-        .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
-        .collect::<String>();
-    text.truncate(text.trim_end().len());
-    text
-}
-
 fn assert_named_tree_row(
     row: &str,
     hierarchy: &str,
@@ -658,15 +538,6 @@ fn assert_named_tree_row(
         "visible token {token:?} does not come from the full id {full_id:?}"
     );
     token.to_string()
-}
-
-fn selected_style(
-    buffer: &ratatui::buffer::Buffer,
-    row: u16,
-    modifier: ratatui::style::Modifier,
-) -> bool {
-    (0..marion_tui::tree::TREE_COLUMN)
-        .all(|x| buffer[(x, row)].style().add_modifier.contains(modifier))
 }
 
 fn assert_action_strip(buffer: &ratatui::buffer::Buffer, offered: &[&str]) {
@@ -2033,9 +1904,7 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
             "q must restore the operator's main screen"
         );
         assert!(
-            tree_cast_records(&operator.cast)
-                .iter()
-                .any(|(code, _)| code == "o"),
+            operator.records().iter().any(|(code, _)| code == "o"),
             "the real PTY produced decoded asciicast output events"
         );
 
