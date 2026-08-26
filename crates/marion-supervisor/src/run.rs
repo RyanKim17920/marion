@@ -934,6 +934,9 @@ impl From<(crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome)> for Chil
             crate::acp_child::AcpTurnOutcome::Cancelled => {
                 ChildTerminalAttribution::MarionCancelled
             }
+            crate::acp_child::AcpTurnOutcome::ReportDeclined => {
+                ChildTerminalAttribution::ReportDeclined
+            }
             crate::acp_child::AcpTurnOutcome::Answered
             | crate::acp_child::AcpTurnOutcome::TimedOut
             | crate::acp_child::AcpTurnOutcome::AgentExited => ChildTerminalAttribution::Process,
@@ -965,6 +968,7 @@ impl ChildRun {
 
 fn controlled_acp_child(
     spec: crate::acp_child::AcpChildSpec<'_>,
+    recovery: Option<crate::acp_child::AcpRecovery<'_>>,
     publish_cancel: impl FnOnce(crate::acp_child::AcpCancel),
 ) -> Result<
     (crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome),
@@ -974,7 +978,32 @@ fn controlled_acp_child(
     if let Some(run) = acp_spawn_test::take_run() {
         return Ok(run);
     }
-    crate::acp_child::run_acp_child_controlled(spec, publish_cancel)
+    match recovery {
+        Some(recovery) => {
+            crate::acp_child::run_acp_child_controlled_with_recovery(spec, recovery, publish_cancel)
+        }
+        None => crate::acp_child::run_acp_child_controlled(spec, publish_cancel),
+    }
+}
+
+fn acp_report_recovery_prompt(report_tool: &str) -> String {
+    let decline_sentinel = crate::acp_child::REPORT_DECLINED_SENTINEL;
+    format!(
+        "Your previous turn ended without any observed call to `{report_tool}`. If the task is \
+         complete, call `{report_tool}` now with the truthful result. If you explicitly decline to \
+         report, make your entire assistant message exactly `{decline_sentinel}`; add no \
+         character before or after it, do not wrap it in quotes or a code block, and do not call a \
+         tool. If you are still waiting on monitors or subagents, keep this same turn open; do not \
+         send a final answer, and call `{report_tool}` when the awaited work finishes. Marion will \
+         not send another recovery prompt."
+    )
+}
+
+fn acp_has_report_attempt(adapter: &dyn marion_harness::HarnessAdapter, transcript: &str) -> bool {
+    adapter
+        .marion_calls(transcript)
+        .iter()
+        .any(|call| call.verb == "report")
 }
 
 /// Thread-local because library tests run concurrently and process-wide PATH/version overrides
@@ -1634,6 +1663,7 @@ pub(crate) fn run_spawn_watched_controlled(
         // contracted child does not get one at all.
         LaunchPath::LaunchOnly | LaunchPath::Terminal => None,
     };
+    let report_tool = adapter.marion_tool_name("report");
     let launch = LaunchSpec {
         cwd: wt.clone(),
         // Was a hard `None` until now, which is why a gemini or opencode agent type could be named,
@@ -1674,7 +1704,7 @@ pub(crate) fn run_spawn_watched_controlled(
         // doing the union at the one place both axes are compiled is what makes them unable to
         // disagree. Appending here instead would grant permission without availability — the mirror
         // of item 24's dead end, and just as silent.
-        allowed_tools: vec![adapter.marion_tool_name("report")],
+        allowed_tools: vec![report_tool.clone()],
         mcp: McpDeclaration::Marion,
         base_url: env.base_url.clone(),
         // **Present, and deliberately a placeholder.** The endpoint is marion's own, so this
@@ -1943,6 +1973,9 @@ pub(crate) fn run_spawn_watched_controlled(
                 observer: cancel_observer,
                 agent_id: &agent_id,
             };
+            let recovery_prompt = acp_report_recovery_prompt(&report_tool);
+            let no_report =
+                |transcript: &str| !acp_has_report_attempt(adapter.as_ref(), transcript);
             controlled_acp_child(
                 crate::acp_child::AcpChildSpec {
                     inv: &inv,
@@ -1953,6 +1986,10 @@ pub(crate) fn run_spawn_watched_controlled(
                     on_started: &announce_started,
                     on_capabilities_refined: &record_capabilities,
                 },
+                Some(crate::acp_child::AcpRecovery::new(
+                    &recovery_prompt,
+                    &no_report,
+                )),
                 |cancel| {
                     cancel_observer.update(&agent_id, CancelUpdate::Active(cancel));
                 },
@@ -2220,7 +2257,72 @@ mod tests {
     use marion_core::harness::Harness;
     use marion_harness::adapter_for;
     use marion_testsupport::{Scratch, scratch};
+    use serde_json::json;
     use std::sync::Mutex;
+
+    fn acp_report_transcript(report_tool: &str, status: Option<&str>) -> String {
+        let mut frames = vec![json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "ses_fake", "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "report-policy",
+                "title": report_tool,
+                "status": "pending"
+            }}
+        })];
+        if let Some(status) = status {
+            frames.push(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "ses_fake", "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "report-policy",
+                    "title": "",
+                    "status": status,
+                    "content": [{"type": "content", "content": {
+                        "type": "text", "text": "report refused"
+                    }}]
+                }}
+            }));
+        }
+        frames
+            .into_iter()
+            .map(|frame| frame.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn acp_recovery_counts_a_report_attempt_regardless_of_its_outcome() {
+        let adapter = marion_harness::adapter_for_type(Harness::Acp, Some("opencode"))
+            .expect("the shipped ACP OpenCode adapter binds");
+        let report_tool = adapter.marion_tool_name("report");
+        for (name, status, outcome) in [
+            ("opening", None, marion_harness::CallOutcome::Unknown),
+            (
+                "failed",
+                Some("failed"),
+                marion_harness::CallOutcome::Refused("report refused".into()),
+            ),
+            (
+                "completed",
+                Some("completed"),
+                marion_harness::CallOutcome::Answered,
+            ),
+        ] {
+            let transcript = acp_report_transcript(&report_tool, status);
+            let calls = adapter.marion_calls(&transcript);
+            assert_eq!(calls.len(), 1, "case={name}");
+            assert_eq!(calls[0].verb, "report", "case={name}");
+            assert_eq!(calls[0].outcome, outcome, "case={name}");
+            assert!(
+                acp_has_report_attempt(adapter.as_ref(), &transcript),
+                "case={name}"
+            );
+        }
+        assert!(!acp_has_report_attempt(adapter.as_ref(), ""));
+    }
 
     #[test]
     fn a_canned_pin_resolves_once_and_returns_the_exact_measured_version() {

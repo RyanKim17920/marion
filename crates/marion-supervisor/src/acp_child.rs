@@ -78,6 +78,8 @@ const INITIALIZE_ID: u64 = 0;
 /// loudly; they would wait out the whole session budget for an answer that had already arrived
 /// under a different id.
 const PROMPT_ID: u64 = 2;
+const RECOVERY_PROMPT_ID: u64 = 3;
+pub(crate) const REPORT_DECLINED_SENTINEL: &str = "MARION_REPORT_DECLINED";
 
 /// How long the agent is given to answer `initialize`. A process start and one frame.
 ///
@@ -153,6 +155,7 @@ pub(crate) enum AcpCancelError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AcpTurnOutcome {
     Answered,
+    ReportDeclined,
     Cancelled,
     TimedOut,
     AgentExited,
@@ -505,6 +508,12 @@ enum SettleEvent {
     AgentExited,
 }
 
+#[derive(Clone, Copy)]
+enum ResponseCancel {
+    Close,
+    Keep,
+}
+
 /// What a driven ACP turn leaves behind, in the three fields every marion child path returns.
 #[derive(Debug)]
 pub struct AcpRun {
@@ -572,6 +581,21 @@ impl std::fmt::Debug for AcpChildSpec<'_> {
             .field("on_started", &"<on_started>")
             .field("on_capabilities_refined", &"<on_capabilities_refined>")
             .finish()
+    }
+}
+
+/// One optional, same-session prompt after an otherwise completed primary turn.
+///
+/// The driver owns only timing and ACP correlation. The caller renders the harness-specific words
+/// and supplies the transcript predicate, so this module does not acquire a second tool parser.
+pub(crate) struct AcpRecovery<'a> {
+    prompt: &'a str,
+    eligible: &'a dyn Fn(&str) -> bool,
+}
+
+impl<'a> AcpRecovery<'a> {
+    pub(crate) fn new(prompt: &'a str, eligible: &'a dyn Fn(&str) -> bool) -> Self {
+        Self { prompt, eligible }
     }
 }
 
@@ -689,7 +713,8 @@ fn send_prompt_then_publish<T, E>(
 /// 7. on expiry, `session/cancel` and then the kill — with the frames collected so far kept, and an
 ///    exit that says marion ended it.
 pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
-    run_acp_child_with_policy(spec, |_| {}, FinishAttribution::AnyUnanswered).map(|(run, _)| run)
+    run_acp_child_with_policy(spec, |_| {}, FinishAttribution::AnyUnanswered, None)
+        .map(|(run, _)| run)
 }
 
 /// Drive one ACP turn and publish its single-use cancellation handle once the prompt is live.
@@ -697,7 +722,20 @@ pub(crate) fn run_acp_child_controlled(
     spec: AcpChildSpec<'_>,
     publish_cancel: impl FnOnce(AcpCancel),
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
-    run_acp_child_with_policy(spec, publish_cancel, FinishAttribution::DeadlineOnly)
+    run_acp_child_with_policy(spec, publish_cancel, FinishAttribution::DeadlineOnly, None)
+}
+
+pub(crate) fn run_acp_child_controlled_with_recovery(
+    spec: AcpChildSpec<'_>,
+    recovery: AcpRecovery<'_>,
+    publish_cancel: impl FnOnce(AcpCancel),
+) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
+    run_acp_child_with_policy(
+        spec,
+        publish_cancel,
+        FinishAttribution::DeadlineOnly,
+        Some(recovery),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -712,7 +750,10 @@ enum FinishAttribution {
 impl FinishAttribution {
     fn marion_cut_it_short(self, outcome: AcpTurnOutcome) -> bool {
         match self {
-            Self::AnyUnanswered => outcome != AcpTurnOutcome::Answered,
+            Self::AnyUnanswered => matches!(
+                outcome,
+                AcpTurnOutcome::Cancelled | AcpTurnOutcome::TimedOut | AcpTurnOutcome::AgentExited
+            ),
             Self::DeadlineOnly => outcome == AcpTurnOutcome::TimedOut,
         }
     }
@@ -722,6 +763,7 @@ fn run_acp_child_with_policy(
     spec: AcpChildSpec<'_>,
     publish_cancel: impl FnOnce(AcpCancel),
     finish_attribution: FinishAttribution,
+    recovery: Option<AcpRecovery<'_>>,
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     // Before the spawn: a declaration marion cannot correlate against is a hang, and a hang after a
     // process exists costs the whole wall clock to discover.
@@ -819,30 +861,18 @@ fn run_acp_child_with_policy(
         |agent| agent.send(prompt, "session/prompt", deadline),
         |agent| agent.publish_cancel(publish_cancel),
     )?;
-    let outcome = match agent.settle(PROMPT_ID, deadline)? {
-        SettleEvent::Response(_) => AcpTurnOutcome::Answered,
-        SettleEvent::Cancelled => {
-            // The request won before the wire write. Its outcome remains marion-enforced even if
-            // the agent subsequently reports its own `cancelled` response during this grace.
-            agent.settle(PROMPT_ID, Instant::now() + CANCEL_GRACE)?;
-            AcpTurnOutcome::Cancelled
-        }
-        SettleEvent::Deadline => {
-            // §8's interrupt step in ACP's own vocabulary, and it runs *before* the signal because
-            // it is the cleaner one. Best-effort on deadline: a closed stdin is handled by finish.
-            let cancel_deadline = Instant::now() + CANCEL_GRACE;
-            if agent
-                .write(acp::cancel_notification(&session), cancel_deadline)
-                .is_ok()
-            {
-                agent.settle(PROMPT_ID, cancel_deadline)?;
-            }
-            AcpTurnOutcome::TimedOut
-        }
-        SettleEvent::AgentExited => AcpTurnOutcome::AgentExited,
-    };
+    let final_recovery_eligible = recovery.as_ref().map(|recovery| recovery.eligible);
+    let outcome = agent.settle_prompt_turn(&session, deadline, recovery)?;
 
     let (end, _) = agent.finish(finish_attribution.marion_cut_it_short(outcome));
+    let outcome = if outcome == AcpTurnOutcome::ReportDeclined
+        && (end.capture_truncated
+            || !final_recovery_eligible.is_some_and(|eligible| eligible(&end.stdout)))
+    {
+        AcpTurnOutcome::Answered
+    } else {
+        outcome
+    };
     let denied_permissions = std::mem::take(&mut agent.denied_permissions);
     Ok((
         AcpRun {
@@ -854,6 +884,14 @@ fn run_acp_child_with_policy(
         },
         outcome,
     ))
+}
+
+fn response_ended_turn(frame: &str) -> bool {
+    serde_json::from_str::<Value>(frame)
+        .ok()
+        .is_some_and(|frame| {
+            frame.pointer("/result/stopReason").and_then(Value::as_str) == Some("end_turn")
+        })
 }
 
 /// The id the adapter stamped on its `session/new`, or a refusal naming what arrived instead.
@@ -1120,11 +1158,22 @@ impl Driver {
     /// S21's probe grew `answer_agent_requests` for this; `doctor` has no equivalent only because
     /// its micro-prompt is chosen so nothing is ever asked.
     fn settle(&mut self, id: u64, deadline: Instant) -> Result<SettleEvent, AcpChildError> {
+        self.settle_with_response_cancel(id, deadline, ResponseCancel::Close)
+    }
+
+    fn settle_with_response_cancel(
+        &mut self,
+        id: u64,
+        deadline: Instant,
+        response_cancel: ResponseCancel,
+    ) -> Result<SettleEvent, AcpChildError> {
         let mut gone: Option<Instant> = None;
         loop {
             self.capture();
             if let Some(frame) = self.response(id) {
-                self.close_cancel();
+                if matches!(response_cancel, ResponseCancel::Close) {
+                    self.close_cancel();
+                }
                 return Ok(SettleEvent::Response(frame));
             }
             // Classify terminal state before replying. An agent can write a client-bound request
@@ -1154,7 +1203,9 @@ impl Driver {
                 // before turning the indeterminate write into a turn error.
                 self.capture();
                 if let Some(frame) = self.response(id) {
-                    self.close_cancel();
+                    if matches!(response_cancel, ResponseCancel::Close) {
+                        self.close_cancel();
+                    }
                     return Ok(SettleEvent::Response(frame));
                 }
                 if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -1186,6 +1237,7 @@ impl Driver {
             // the frame crosses a pipe and a mutex after the exit status is readable.
             if let Some(gone) = gone {
                 if gone.elapsed() >= DEATH_GRACE || Instant::now() >= deadline {
+                    self.close_cancel();
                     return Ok(SettleEvent::AgentExited);
                 }
             } else {
@@ -1271,6 +1323,168 @@ impl Driver {
             .iter()
             .find(|(key, _)| *key == id)
             .map(|(_, frame)| frame.clone())
+    }
+
+    fn transcript_snapshot(&self) -> String {
+        let frames = self.frames.lock().expect("frame sink");
+        let mut transcript = frames.join("\n");
+        if !transcript.is_empty() {
+            transcript.push('\n');
+        }
+        transcript
+    }
+
+    fn is_live_before(&mut self, deadline: Instant) -> bool {
+        Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn settle_prompt_turn(
+        &mut self,
+        session: &str,
+        deadline: Instant,
+        recovery: Option<AcpRecovery<'_>>,
+    ) -> Result<AcpTurnOutcome, AcpChildError> {
+        let response_cancel = if recovery.is_some() {
+            ResponseCancel::Keep
+        } else {
+            ResponseCancel::Close
+        };
+        let mut active_prompt_id = PROMPT_ID;
+        let mut report_declined = false;
+        let mut settled = self.settle_with_response_cancel(PROMPT_ID, deadline, response_cancel)?;
+        if let SettleEvent::Response(primary) = &settled
+            && let Some(recovery) = recovery
+        {
+            (settled, active_prompt_id, report_declined) =
+                self.settle_recovery_after_primary(primary, session, deadline, recovery)?;
+        }
+        match settled {
+            SettleEvent::Response(_) if report_declined => Ok(AcpTurnOutcome::ReportDeclined),
+            SettleEvent::Response(_) => Ok(AcpTurnOutcome::Answered),
+            SettleEvent::Cancelled => {
+                // The request won before the wire write. Its outcome remains marion-enforced even
+                // if the agent subsequently reports its own `cancelled` response during this grace.
+                self.settle(active_prompt_id, Instant::now() + CANCEL_GRACE)?;
+                Ok(AcpTurnOutcome::Cancelled)
+            }
+            SettleEvent::Deadline => {
+                // §8's interrupt step in ACP's own vocabulary, and it runs *before* the signal
+                // because it is the cleaner one. Best-effort on deadline: a closed stdin is handled
+                // by finish.
+                let cancel_deadline = Instant::now() + CANCEL_GRACE;
+                if self
+                    .write(acp::cancel_notification(session), cancel_deadline)
+                    .is_ok()
+                {
+                    self.settle(active_prompt_id, cancel_deadline)?;
+                }
+                Ok(AcpTurnOutcome::TimedOut)
+            }
+            SettleEvent::AgentExited => Ok(AcpTurnOutcome::AgentExited),
+        }
+    }
+
+    fn settle_recovery_after_primary(
+        &mut self,
+        primary: &str,
+        session: &str,
+        deadline: Instant,
+        recovery: AcpRecovery<'_>,
+    ) -> Result<(SettleEvent, u64, bool), AcpChildError> {
+        let transcript = self.transcript_snapshot();
+        if !response_ended_turn(primary)
+            || !self.is_live_before(deadline)
+            || !(recovery.eligible)(&transcript)
+        {
+            self.close_cancel();
+            return Ok((SettleEvent::Response(primary.to_string()), PROMPT_ID, false));
+        }
+        if let Some(terminal) = self.terminal_before_recovery_prompt(deadline) {
+            return Ok((terminal, PROMPT_ID, false));
+        }
+        let frame_fence = self.frames.lock().expect("frame sink").len();
+        self.send(
+            acp::prompt_request(RECOVERY_PROMPT_ID, session, recovery.prompt),
+            "recovery session/prompt",
+            deadline,
+        )?;
+        let settled = self.settle(RECOVERY_PROMPT_ID, deadline)?;
+        let report_declined = match &settled {
+            SettleEvent::Response(response) => {
+                self.recovery_message_declined(frame_fence, session, response)
+            }
+            _ => false,
+        };
+        Ok((settled, RECOVERY_PROMPT_ID, report_declined))
+    }
+
+    fn recovery_message_declined(&self, frame_fence: usize, session: &str, response: &str) -> bool {
+        if !response_ended_turn(response) {
+            return false;
+        }
+        let frames = self.frames.lock().expect("frame sink");
+        let Some(window) = frames.get(frame_fence..) else {
+            return false;
+        };
+        let Some(response_index) = window.iter().position(|frame| frame == response) else {
+            return false;
+        };
+        let mut message = String::with_capacity(REPORT_DECLINED_SENTINEL.len());
+        for line in &window[..response_index] {
+            let Ok(frame) = serde_json::from_str::<Value>(line) else {
+                return false;
+            };
+            if frame.get("method").and_then(Value::as_str) != Some("session/update")
+                || frame
+                    .pointer("/params/update/sessionUpdate")
+                    .and_then(Value::as_str)
+                    != Some("agent_message_chunk")
+            {
+                continue;
+            }
+            let Some(frame_session) = frame.pointer("/params/sessionId").and_then(Value::as_str)
+            else {
+                return false;
+            };
+            if frame_session != session {
+                continue;
+            }
+            if frame
+                .pointer("/params/update/content/type")
+                .and_then(Value::as_str)
+                != Some("text")
+            {
+                return false;
+            }
+            let Some(text) = frame
+                .pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+            else {
+                return false;
+            };
+            let Some(next_len) = message.len().checked_add(text.len()) else {
+                return false;
+            };
+            if next_len > REPORT_DECLINED_SENTINEL.len() {
+                return false;
+            }
+            message.push_str(text);
+        }
+        message == REPORT_DECLINED_SENTINEL
+    }
+
+    fn terminal_before_recovery_prompt(&mut self, deadline: Instant) -> Option<SettleEvent> {
+        let terminal = if matches!(self.child.try_wait(), Ok(Some(_))) {
+            Some(SettleEvent::AgentExited)
+        } else if Instant::now() >= deadline {
+            Some(SettleEvent::Deadline)
+        } else {
+            None
+        };
+        if terminal.is_some() {
+            self.close_cancel();
+        }
+        terminal
     }
 
     /// Read every frame the agent has written since the last call: index responses, retain
@@ -1606,6 +1820,7 @@ mod tests {
     use std::path::Path;
 
     mod cancel;
+    mod recovery;
 
     /// A fake ACP agent, in `/bin/sh` — `duplex`'s technique, for its reason: the thing under test
     /// is a driver of a *process over pipes*, and a fake that is a Rust function tests the loop

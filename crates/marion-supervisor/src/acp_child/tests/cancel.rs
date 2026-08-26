@@ -1615,6 +1615,122 @@ sleep 15"#,
 }
 
 #[test]
+fn recovery_eligibility_that_crosses_the_original_deadline_sends_no_prompt_and_times_out() {
+    let dir = scratch("acp-recovery-eligibility-deadline");
+    let wire = dir.join("wire.jsonl");
+    let script = format!(
+        r#"read init
+printf '%s\n' "$init" >> '{wire}'
+printf '%s\n' '{HELLO}'
+read new
+printf '%s\n' "$new" >> '{wire}'
+printf '%s\n' '{OPENED}'
+read prompt
+printf '%s\n' "$prompt" >> '{wire}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
+while IFS= read -r frame; do
+  printf '%s\n' "$frame" >> '{wire}'
+done"#,
+        wire = wire.display(),
+    );
+    let inv = agent(&dir, &script);
+    let bound = Duration::from_secs(1);
+    let after_deadline = Duration::from_millis(100);
+    let started = Cell::new(None);
+    let predicate_returned = Cell::new(None);
+    let live_before_wait = Cell::new(false);
+    let live_after_wait = Cell::new(false);
+    let eligibility_transcript = RefCell::new(String::new());
+    let eligible = |transcript: &str| {
+        eligibility_transcript.replace(transcript.to_string());
+        let (leader, started_at) = started
+            .get()
+            .expect("the child start is published before recovery eligibility");
+        live_before_wait.set(unsafe { kill(leader, 0) } == 0);
+        let release_at = started_at + bound + after_deadline;
+        while Instant::now() < release_at {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        live_after_wait.set(unsafe { kill(leader, 0) } == 0);
+        predicate_returned.set(Some(Instant::now()));
+        true
+    };
+    let cancel = RefCell::new(None);
+
+    let result = run_acp_child_controlled_with_recovery(
+        spec(&inv, bound, &|pid| started.set(Some((pid, Instant::now())))),
+        AcpRecovery::new("report now", &eligible),
+        |handle| {
+            cancel.replace(Some(handle));
+        },
+    );
+    drop(cancel.into_inner());
+
+    let (leader, started_at) = started.get().expect("the fake child started");
+    let leader_gone = process_gone_within(leader, Duration::from_secs(1));
+    if !leader_gone {
+        kill_process_tree(leader);
+        unsafe {
+            kill(leader, SIGKILL);
+            let mut status = 0;
+            waitpid(leader, &mut status, 0);
+        }
+    }
+    assert!(leader_gone, "the deadline-crossing child survived teardown");
+    assert!(
+        live_before_wait.get() && live_after_wait.get(),
+        "the child must stay live throughout blocked eligibility"
+    );
+    assert!(
+        predicate_returned
+            .get()
+            .expect("the eligibility predicate returned")
+            >= started_at + bound,
+        "eligibility must return after the original absolute deadline"
+    );
+
+    let transcript = eligibility_transcript.into_inner();
+    let frames = transcript
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect::<Vec<_>>();
+    let primary = frames
+        .iter()
+        .find(|frame| frame.get("id").and_then(Value::as_u64) == Some(PROMPT_ID))
+        .expect("the predicate sees the exact primary response");
+    assert_eq!(
+        primary,
+        &json!({"jsonrpc": "2.0", "id": PROMPT_ID, "result": {"stopReason": "end_turn"}})
+    );
+    assert!(
+        !transcript.contains("marion_report"),
+        "the primary transcript must contain no report attempt"
+    );
+
+    let requests = std::fs::read_to_string(&wire)
+        .expect("the fake records every request admitted to its stdin")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("recorded request is JSON"))
+        .collect::<Vec<_>>();
+    let prompt_ids = requests
+        .iter()
+        .filter(|frame| frame.get("method").and_then(Value::as_str) == Some("session/prompt"))
+        .map(|frame| frame.get("id").and_then(Value::as_u64))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prompt_ids,
+        [Some(PROMPT_ID)],
+        "no recovery prompt may be admitted after the original deadline"
+    );
+
+    let (run, outcome) = result.unwrap_or_else(|error| {
+        panic!("expired recovery eligibility must take the normal timeout path, got {error:?}")
+    });
+    assert_eq!(outcome, AcpTurnOutcome::TimedOut);
+    assert!(run.exit.timed_out);
+}
+
+#[test]
 fn a_blocked_deadline_cancel_terminates_without_resetting_grace() {
     let _stress = real_pipe_stress_guard();
     if std::env::var_os(BLOCKED_DEADLINE_CANCEL_CHILD).is_none() {

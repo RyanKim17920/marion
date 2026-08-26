@@ -64,6 +64,24 @@ const CHILD_DISPLAY_NAME: &str = "OC-ACP";
 const SHIPPED_CHILD_PROMPT: &str =
     "Create the ACP marker file under src/ and report back through marion.";
 const SHIPPED_ACCEPTANCE: &str = "the ACP marker file exists under src/";
+const REPORT_RECOVERY_CHILD_PROMPT: &str =
+    "Complete a read-only check and report the outcome. Do not modify files.";
+const REPORT_RECOVERY_ACCEPTANCE: &str = "the child reports the read-only check's outcome";
+const REPORT_RECOVERY_NARRATIVE: &str =
+    "The read-only check completed successfully; no changes were needed.";
+const REPORT_DECLINED_SENTINEL: &str = "MARION_REPORT_DECLINED";
+const REPORT_DECLINED_ROOT_CALL_PREFIX: &str = "call_report_declined_root";
+const REPORT_DECLINED_EXIT_DESCRIPTION: &str =
+    "child exited with code 0; child explicitly declined to report after marion's recovery prompt";
+const REPORT_RECOVERY_PROMPT: &str = concat!(
+    "Your previous turn ended without any observed call to `marion_report`. If the task is ",
+    "complete, call `marion_report` now with the truthful result. If you explicitly decline to ",
+    "report, make your entire assistant message exactly `MARION_REPORT_DECLINED`; add no character ",
+    "before or after it, do not wrap it in quotes or a code block, and do not call a tool. If you ",
+    "are still waiting on monitors or subagents, keep this same turn open; do not send a final ",
+    "answer, and call `marion_report` when the awaited work finishes. Marion will not send another ",
+    "recovery prompt."
+);
 const TREE_SIZE: WinSize = WinSize { cols: 96, rows: 12 };
 const TREE_BOUND: Duration = Duration::from_secs(30);
 const ACTIONS: [&str; 10] = [
@@ -635,6 +653,50 @@ fn shipped_script() -> Script {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReportRecoveryReply {
+    Report,
+    Decline,
+}
+
+fn shipped_report_recovery_script(reply: ReportRecoveryReply) -> Script {
+    let mut script = Script {
+        root: Some(RootScript {
+            marker: ROOT_MARKER.into(),
+            turn: RootTurn {
+                tool: "spawn".into(),
+                args: json!({
+                    "agent_type": "acp-opencode",
+                    "name": CHILD_DISPLAY_NAME,
+                    "prompt": REPORT_RECOVERY_CHILD_PROMPT,
+                    "acceptance_criteria": [REPORT_RECOVERY_ACCEPTANCE],
+                    "writable_scope": [],
+                    "timeout_secs": CHILD_TIMEOUT_SECS,
+                }),
+                final_text: "The ACP child completed its read-only check and reported.".into(),
+            },
+        }),
+        child_narrative: REPORT_RECOVERY_NARRATIVE.into(),
+        openai_report_tool: "marion_report".into(),
+        openai_report_args: json!({ "narrative": REPORT_RECOVERY_NARRATIVE }),
+        ..Script::default()
+    };
+    if matches!(reply, ReportRecoveryReply::Decline) {
+        let root = script.root.take().expect("the recovery script has a root");
+        script.nodes = vec![NodeScript {
+            marker: root.marker,
+            call_prefix: REPORT_DECLINED_ROOT_CALL_PREFIX.into(),
+            turns: vec![
+                ScriptedCall::new(root.turn.tool, root.turn.args),
+                ScriptedCall::new("list", json!({})),
+            ],
+            final_text: "The ACP child declined to report; marion confirmed its terminal state."
+                .into(),
+        }];
+    }
+    script
+}
+
 fn shipped_cancel_script() -> Script {
     let mut script = shipped_script();
     let root = script.root.take().expect("the shipped script has a root");
@@ -964,6 +1026,19 @@ fn fifo_line(file: &mut std::fs::File, step: &str) -> String {
 }
 
 #[cfg(unix)]
+fn assert_fifo_quiet(file: &std::fs::File, budget: Duration, step: &str) {
+    use std::os::fd::AsRawFd;
+    let mut ready = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let observed = unsafe { libc::poll(&mut ready, 1, budget.as_millis() as i32) };
+    assert!(observed >= 0, "failed to poll fake OpenCode: {step}");
+    assert_eq!(observed, 0, "unexpected fake OpenCode marker: {step}");
+}
+
+#[cfg(unix)]
 fn fake_opencode(bin: &Path, version: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(bin).unwrap();
@@ -983,6 +1058,67 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
 IFS= read -r shutdown || exit 0
 "#
     .replace("@VERSION@", version);
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn fake_report_recovery_opencode(bin: &Path, version: &str, reply: ReportRecoveryReply) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(bin).unwrap();
+    let program = bin.join("opencode");
+    let recovery_update = match reply {
+        ReportRecoveryReply::Report => {
+            r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_report_recovery","update":{"sessionUpdate":"tool_call","toolCallId":"report-recovery-1","title":"marion_report","status":"pending","rawInput":{}}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_report_recovery","update":{"sessionUpdate":"tool_call_update","toolCallId":"report-recovery-1","title":"marion_report","status":"completed","rawInput":{"narrative":"@NARRATIVE@"}}}}'"#
+        }
+        ReportRecoveryReply::Decline => {
+            r#"printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_report_recovery","update":{"sessionUpdate":"agent_message_chunk","messageId":"msg_report_declined","content":{"type":"text","text":"MARION_REPORT_DECLINED"}}}}'"#
+        }
+    };
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf '%s\n' '@VERSION@'; exit 0; fi
+trap '' INT
+printf '%s\n' "$$" > "$MARION_TEST_FAKE_PID" || exit 20
+: > "$MARION_TEST_ACP_WIRE" || exit 21
+IFS= read -r initialize_request || exit 22
+printf '%s\n' "$initialize_request" >> "$MARION_TEST_ACP_WIRE" || exit 23
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"@VERSION@"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}'
+IFS= read -r session_new || exit 24
+printf '%s\n' "$session_new" >> "$MARION_TEST_ACP_WIRE" || exit 25
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_report_recovery"}}'
+IFS= read -r primary_prompt || exit 26
+printf '%s\n' "$primary_prompt" >> "$MARION_TEST_ACP_WIRE" || exit 27
+exec 3<&0 || exit 28
+(
+  IFS= read -r recovery_prompt <&3 || exit 0
+  printf '%s\n' "$recovery_prompt" >> "$MARION_TEST_ACP_WIRE" || exit 29
+  (
+    if IFS= read -r after_recovery <&3; then
+      printf '%s\n' "$after_recovery" >> "$MARION_TEST_ACP_WIRE" || exit 30
+    else
+      printf 'recovery-stdin-closed\n' > "$MARION_TEST_STDIN_WITNESS_FIFO" || exit 31
+    fi
+  ) &
+  stdin_reader=$!
+  printf 'recovery-prompt-seen\n' > "$MARION_TEST_WITNESS_FIFO" || exit 30
+  IFS= read -r release_recovery < "$MARION_TEST_RECOVERY_CONTROL_FIFO" || exit 31
+  @RECOVERY_UPDATE@
+  printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+  kill "$stdin_reader" 2>/dev/null || :
+  wait "$stdin_reader" 2>/dev/null || :
+) &
+recovery_reader=$!
+printf 'primary-prompt-seen\n' > "$MARION_TEST_WITNESS_FIFO" || exit 33
+IFS= read -r release_primary < "$MARION_TEST_CONTROL_FIFO" || exit 34
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
+printf 'primary-response-sent\n' > "$MARION_TEST_RESPONSE_WITNESS_FIFO" || exit 35
+wait "$recovery_reader"
+IFS= read -r release_exit < "$MARION_TEST_EXIT_CONTROL_FIFO" || exit 0
+"#
+    .replace("@VERSION@", version)
+    .replace("@RECOVERY_UPDATE@", recovery_update)
+    .replace("@NARRATIVE@", REPORT_RECOVERY_NARRATIVE);
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -1484,6 +1620,347 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
     // This expected-Unreported fake leaves only its supervisor to the bounded cleanup owner; the
     // real OpenCode sibling below owns the natural successful-shutdown proof.
     assert_shipped_cleanup(&ev, Liveness::Alive);
+}
+
+#[cfg(unix)]
+fn drive_shipped_report_recovery_path(reply: ReportRecoveryReply) -> ShippedEvidence {
+    use std::io::Write;
+
+    let fake = scratch(match reply {
+        ReportRecoveryReply::Report => "acp-report-recovery",
+        ReportRecoveryReply::Decline => "acp-report-decline",
+    });
+    let bin = fake.join("bin");
+    let control_path = fake.join("control.fifo");
+    let recovery_control_path = fake.join("recovery-control.fifo");
+    let witness_path = fake.join("witness.fifo");
+    let response_witness_path = fake.join("response-witness.fifo");
+    let stdin_witness_path = fake.join("stdin-witness.fifo");
+    let exit_control_path = fake.join("exit-control.fifo");
+    let fake_pid_path = fake.join("fake.pid");
+    let wire_path = fake.join("requests.jsonl");
+    let mut control = retained_fifo(&control_path);
+    let mut recovery_control = retained_fifo(&recovery_control_path);
+    let mut witness = retained_fifo(&witness_path);
+    let mut response_witness = retained_fifo(&response_witness_path);
+    let stdin_witness = retained_fifo(&stdin_witness_path);
+    let exit_control = retained_fifo(&exit_control_path);
+    fake_report_recovery_opencode(&bin, pinned_version("opencode"), reply);
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let command_path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
+            .expect("the fake PATH joins");
+    let mut panic_release = control.try_clone().expect("the control FIFO clones");
+    let mut panic_recovery_release = recovery_control
+        .try_clone()
+        .expect("the recovery control FIFO clones");
+    let mut panic_exit_release = exit_control
+        .try_clone()
+        .expect("the exit control FIFO clones");
+    let command_wire = wire_path.clone();
+    let command_response_witness = response_witness_path.clone();
+    let command_exit_control = exit_control_path.clone();
+    let command_fake_pid = fake_pid_path.clone();
+    let inspect_wire = wire_path.clone();
+    let inspect_fake_pid = fake_pid_path.clone();
+    let ev = drive_shipped_path_configured(
+        0,
+        shipped_report_recovery_script(reply),
+        move |command| {
+            command
+                .env("PATH", &command_path)
+                .env("MARION_TEST_CONTROL_FIFO", &control_path)
+                .env("MARION_TEST_RECOVERY_CONTROL_FIFO", &recovery_control_path)
+                .env("MARION_TEST_WITNESS_FIFO", &witness_path)
+                .env(
+                    "MARION_TEST_RESPONSE_WITNESS_FIFO",
+                    &command_response_witness,
+                )
+                .env("MARION_TEST_STDIN_WITNESS_FIFO", &stdin_witness_path)
+                .env("MARION_TEST_EXIT_CONTROL_FIFO", &command_exit_control)
+                .env("MARION_TEST_FAKE_PID", &command_fake_pid)
+                .env("MARION_TEST_ACP_WIRE", &command_wire);
+        },
+        move || {
+            let _ = panic_release.write_all(b"release\n");
+            let _ = panic_recovery_release.write_all(b"report\n");
+            let _ = panic_exit_release.write_all(b"exit\n");
+        },
+        move |live| {
+            assert_eq!(
+                fifo_line(&mut witness, "the primary prompt"),
+                "primary-prompt-seen"
+            );
+            let before_response = std::fs::read_to_string(&inspect_wire)
+                .expect("the fake records requests before answering the primary turn")
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("ACP request is JSON"))
+                .filter(|frame| frame["method"] == "session/prompt")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                before_response
+                    .iter()
+                    .map(|frame| frame["id"].as_u64())
+                    .collect::<Vec<_>>(),
+                vec![Some(2)],
+                "the recovery prompt must not be sent before the primary end_turn response"
+            );
+            assert_eq!(
+                before_response[0]["params"]["prompt"],
+                json!([{"type": "text", "text": REPORT_RECOVERY_CHILD_PROMPT}])
+            );
+
+            control.write_all(b"release\n").unwrap();
+            assert_eq!(
+                fifo_line(&mut response_witness, "the primary end_turn response"),
+                "primary-response-sent"
+            );
+            let fake_pid = std::fs::read_to_string(&inspect_fake_pid)
+                .expect("the fake records its pid before accepting ACP requests")
+                .trim()
+                .parse::<i32>()
+                .expect("the fake pid is numeric");
+            assert_eq!(
+                liveness(fake_pid),
+                Liveness::Alive,
+                "the live ACP child must still exist after sending the primary end_turn response"
+            );
+            assert_eq!(
+                fifo_line(&mut witness, "the recovery prompt"),
+                "recovery-prompt-seen"
+            );
+            let recovery = std::fs::read_to_string(&inspect_wire)
+                .expect("the fake records the recovery request before reporting")
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("ACP request is JSON"))
+                .filter(|frame| frame["method"] == "session/prompt")
+                .collect::<Vec<_>>();
+            assert_eq!(recovery.len(), 2, "only one recovery prompt may be sent");
+            assert_eq!(recovery[1]["id"].as_u64(), Some(3));
+            assert_eq!(
+                recovery[1]["params"]["sessionId"].as_str(),
+                Some("ses_report_recovery")
+            );
+            assert_eq!(
+                recovery[1]["params"]["prompt"],
+                json!([{"type": "text", "text": REPORT_RECOVERY_PROMPT}])
+            );
+            let held =
+                read_path(&live.project.journal()).expect("the held recovery journal replays");
+            let root = held.roots()[0];
+            let children = held.children(&root.agent_id);
+            let [child] = children.as_slice() else {
+                panic!("the held recovery journal must contain one child")
+            };
+            assert_eq!(child.state, NodeState::Spawning);
+            assert_eq!(child.reap_state, ReapState::Live);
+            assert_eq!(child.pid, Some(fake_pid));
+            assert!(child.contracts.is_empty());
+            assert!(
+                persisted_contracts(live.state)
+                    .expect("the held contract store is readable")
+                    .is_empty(),
+                "no child contract may exist while ID3 is awaiting its report"
+            );
+            assert_eq!(
+                liveness(fake_pid),
+                Liveness::Alive,
+                "the fake ACP child must stay alive while ID3 is held"
+            );
+            assert_fifo_quiet(
+                &stdin_witness,
+                Duration::from_secs(1),
+                "Marion closed the live ID3 session",
+            );
+            recovery_control.write_all(b"reply\n").unwrap();
+        },
+    );
+
+    let requests = std::fs::read_to_string(&wire_path)
+        .expect("the fake records every ACP request")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("recorded ACP request is JSON"))
+        .collect::<Vec<_>>();
+    let prompts = requests
+        .iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prompts
+            .iter()
+            .map(|frame| frame["id"].as_u64())
+            .collect::<Vec<_>>(),
+        vec![Some(2), Some(3)],
+        "one primary prompt and one recovery prompt must cross the live ACP session"
+    );
+    ev
+}
+
+#[cfg(unix)]
+#[test]
+fn an_acp_child_that_ends_without_reporting_gets_one_same_session_recovery_prompt() {
+    let ev = drive_shipped_report_recovery_path(ReportRecoveryReply::Report);
+
+    let persisted = ev
+        .persisted
+        .as_ref()
+        .expect("the recovered report contract is persisted");
+    let [value] = persisted.as_slice() else {
+        panic!("one child must produce one contract: {persisted:#?}")
+    };
+    let contract: TaskContract =
+        serde_json::from_value(value.clone()).expect("the recovered report contract deserializes");
+    let completion = contract
+        .completion
+        .as_ref()
+        .expect("the recovered child has a completion");
+    assert_eq!(completion.status, ExitStatus::Ok);
+    assert_eq!(
+        completion
+            .narrative
+            .as_ref()
+            .map(|narrative| narrative.value.as_str()),
+        Some(REPORT_RECOVERY_NARRATIVE)
+    );
+
+    let tree = ev.journal.as_ref().expect("the recovered journal replays");
+    let root = tree.roots()[0];
+    let child = tree.children(&root.agent_id)[0];
+    assert_eq!(child.state, NodeState::Exited(ExitStatus::Ok));
+    let events = ev
+        .child_events
+        .as_ref()
+        .expect("the recovered child events replay");
+    assert!(matches!(
+        events.last().map(|event| &event.payload),
+        Some(Payload::Lifecycle(Lifecycle::Exited {
+            status: ExitStatus::Ok,
+            ..
+        }))
+    ));
+    let frames = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::Vendor {
+                harness: Harness::Acp,
+                json,
+                ..
+            } => Some(json),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(frames.iter().any(|frame| {
+        frame["params"]["update"]["toolCallId"] == "report-recovery-1"
+            && frame["params"]["update"]["status"] == "completed"
+            && frame["params"]["update"]["rawInput"]["narrative"] == REPORT_RECOVERY_NARRATIVE
+    }));
+    assert_shipped_cleanup(&ev, Liveness::Gone);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_acp_child_can_explicitly_decline_the_one_report_recovery_prompt() {
+    assert_eq!(REPORT_DECLINED_SENTINEL.len(), 22);
+    let ev = drive_shipped_report_recovery_path(ReportRecoveryReply::Decline);
+
+    assert!(!ev.timed_out, "decline run exceeded {RUN_BOUND:?}");
+    assert_eq!(
+        ev.code,
+        Some(0),
+        "the root must handle an explicit decline and exit normally: {}",
+        ev.stderr
+    );
+    assert!(
+        !ev.stderr.contains("not one of the") && !ev.stderr.contains("spawn was refused"),
+        "the answered list call must satisfy the root's semantic guard: {}",
+        ev.stderr
+    );
+
+    let persisted = ev
+        .persisted
+        .as_ref()
+        .expect("the explicitly declined contract is persisted");
+    let [value] = persisted.as_slice() else {
+        panic!("one child must produce one contract: {persisted:#?}")
+    };
+    let contract: TaskContract = serde_json::from_value(value.clone())
+        .expect("the explicitly declined contract deserializes");
+    let completion = contract
+        .completion
+        .as_ref()
+        .expect("an explicit decline is terminal");
+    assert_eq!(completion.status, ExitStatus::Unreported);
+    assert!(completion.narrative.is_none());
+    assert_eq!(contract.timestamps.reported, None);
+    assert_eq!(
+        completion.exit.description,
+        REPORT_DECLINED_EXIT_DESCRIPTION
+    );
+
+    let tree = ev
+        .journal
+        .as_ref()
+        .expect("the explicitly declined journal replays");
+    let root = tree.roots()[0];
+    let child = tree.children(&root.agent_id)[0];
+    assert_eq!(child.state, NodeState::Exited(ExitStatus::Unreported));
+    assert_eq!(child.contracts.len(), 1);
+    assert_eq!(child.contracts[0].status, Some(ExitStatus::Unreported));
+
+    let events = ev
+        .child_events
+        .as_ref()
+        .expect("the explicitly declined child events replay");
+    let terminal_exit = match events.last().map(|event| &event.payload) {
+        Some(Payload::Lifecycle(Lifecycle::Exited {
+            status: ExitStatus::Unreported,
+            exit,
+        })) => exit,
+        terminal => panic!("the child must durably exit Unreported: {terminal:#?}"),
+    };
+    assert_eq!(terminal_exit.description, REPORT_DECLINED_EXIT_DESCRIPTION);
+    let frames = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::Vendor {
+                harness: Harness::Acp,
+                json,
+                ..
+            } => Some(json),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let message_chunks = frames
+        .iter()
+        .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .map(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .expect("an ACP message chunk carries text")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(message_chunks, [REPORT_DECLINED_SENTINEL]);
+    assert_eq!(message_chunks.join(""), REPORT_DECLINED_SENTINEL);
+    assert!(
+        !frames.iter().any(|frame| {
+            frame["params"]["update"]["sessionUpdate"] == "tool_call"
+                && frame["params"]["update"]["title"] == "marion_report"
+        }),
+        "an explicit decline must contain no report call: {frames:#?}"
+    );
+
+    let list_call_id = format!("{REPORT_DECLINED_ROOT_CALL_PREFIX}_01");
+    let listed = codex_call_result(&ev.requests, &list_call_id);
+    assert!(
+        listed.contains("marion: 1 child agent of yours")
+            && listed.contains(&child.agent_id.0)
+            && listed.contains("acp-opencode")
+            && listed.contains("finished (Unreported)"),
+        "list must truthfully report the explicitly declined child: {listed}"
+    );
+    assert!(ev.worktree_left.is_none());
+    assert!(!ev.agent_worktree_link_left);
+    assert_shipped_cleanup(&ev, Liveness::Gone);
 }
 
 #[cfg(unix)]

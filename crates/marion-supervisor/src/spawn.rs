@@ -987,12 +987,13 @@ fn git_path(repo: &Path, leaf: &str) -> Result<PathBuf, SpawnError> {
 }
 
 /// Private provenance for the terminal status marion assigns to an otherwise public child
-/// outcome. Only the supervisor's controlled ACP path can select `MarionCancelled`; public
+/// outcome. Only the supervisor's controlled ACP path can select a Marion-owned variant; public
 /// contract construction retains the process-attributed behavior it has always had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChildTerminalAttribution {
     Process,
     MarionCancelled,
+    ReportDeclined,
 }
 
 /// What marion knows about a finished child: what its stream said, plus what marion observed of
@@ -1125,6 +1126,10 @@ pub(crate) fn build_contract_with_attribution(
         terminal_attribution,
         ChildTerminalAttribution::MarionCancelled
     );
+    let report_declined = matches!(
+        terminal_attribution,
+        ChildTerminalAttribution::ReportDeclined
+    );
     let status = if cancelled_by_marion {
         ExitStatus::Cancelled
     } else if outcome.timed_out {
@@ -1154,6 +1159,11 @@ pub(crate) fn build_contract_with_attribution(
         format!("child turn was cancelled by marion; {observed_exit}")
     } else {
         observed_exit
+    };
+    let description = if report_declined && status == ExitStatus::Unreported {
+        format!("{description}; child explicitly declined to report after marion's recovery prompt")
+    } else {
+        description
     };
     // The harness's own words about the failure, kept verbatim beside marion's exit numbers. S13
     // measured an opencode failure arriving with an **empty stderr** and its whole description

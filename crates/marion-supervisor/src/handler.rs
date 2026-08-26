@@ -10538,6 +10538,7 @@ if [ "$MARION_NODE_CANCEL_PROBE" = "happy" ]; then
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}'
   IFS= read -r done || exit 0
 else
+  printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_cancel","update":{"sessionUpdate":"tool_call","toolCallId":"response-report","title":"marion_report","status":"pending","rawInput":{}}}}'
   printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'
   if IFS= read -r extra; then
     printf '%s\n' "$extra" > "$MARION_NODE_CANCEL_WIRE"
