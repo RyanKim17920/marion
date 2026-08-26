@@ -28,7 +28,7 @@ use marion_core::journal::{RecordKind, SupervisorExited, WriterId};
 use marion_core::node::{NodeState, ReapState};
 use marion_core::paths::ProjectDir;
 use marion_harness::acp::{AgentHandshake, NO_TOOL_AVAILABILITY_SURFACE};
-use marion_provider::script::ROOT_CALL_ID;
+use marion_provider::script::{ROOT_CALL_ID, ROOT_TOOL_USE_ID};
 use marion_provider::{
     CannedServer, Config, EditTurn, NodeScript, RootScript, RootTurn, Script, ScriptedCall,
 };
@@ -117,6 +117,35 @@ const ACTIONS: [&str; 10] = [
 /// `changed_paths` for exactly that reason.
 const CHILD_FILE: &str = "src/marion_acp.txt";
 const CHILD_FILE_CONTENT: &str = "marion M5: written by the canned opencode ACP child\n";
+
+#[derive(Clone, Copy)]
+struct ShippedRoot {
+    run_agent_type: &'static str,
+    journal_agent_type: &'static str,
+    journal_harness: Harness,
+    wire: &'static str,
+    spawn_tool: &'static str,
+    call_id: &'static str,
+}
+
+const CODEX_ROOT: ShippedRoot = ShippedRoot {
+    run_agent_type: "codex",
+    journal_agent_type: "codex-impl",
+    journal_harness: Harness::Codex,
+    wire: "responses",
+    spawn_tool: "spawn",
+    call_id: ROOT_CALL_ID,
+};
+
+const CLAUDE_ROOT: ShippedRoot = ShippedRoot {
+    run_agent_type: "claude",
+    journal_agent_type: "claude",
+    journal_harness: Harness::ClaudeCode,
+    wire: "anthropic",
+    spawn_tool: "mcp__marion__spawn",
+    call_id: ROOT_TOOL_USE_ID,
+};
+
 fn carries(value: &Value, needle: &str) -> bool {
     match value {
         Value::String(s) => s.contains(needle),
@@ -316,8 +345,109 @@ fn codex_call_result(requests: &[Value], call_id: &str) -> String {
         .collect()
 }
 
-fn codex_spawn_result(requests: &[Value]) -> String {
-    codex_call_result(requests, ROOT_CALL_ID)
+#[derive(Debug)]
+struct RootSpawnExchange {
+    args: Value,
+    result: String,
+}
+
+fn mcp_blocks_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => {
+            let mut text = String::new();
+            for block in blocks {
+                if block["type"] != "text" {
+                    return None;
+                }
+                text.push_str(block["text"].as_str()?);
+            }
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+fn is_root_turn(request: &Value, root: ShippedRoot) -> bool {
+    request["wire"] == root.wire
+        && carries(&request["body"], ROOT_MARKER)
+        && (root.journal_harness != Harness::ClaudeCode
+            || request["body"]["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()))
+}
+
+fn anthropic_items(request: &Value) -> Vec<&Value> {
+    request["body"]["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .collect()
+}
+
+fn root_items(request: &Value, root: ShippedRoot) -> Vec<&Value> {
+    match root.journal_harness {
+        Harness::Codex => request["body"]["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .collect(),
+        Harness::ClaudeCode => anthropic_items(request),
+        harness => panic!("{harness} is not a shipped root in this ACP acceptance"),
+    }
+}
+
+fn root_spawn_exchange(root: ShippedRoot, requests: &[Value]) -> RootSpawnExchange {
+    let items = requests
+        .iter()
+        .filter(|request| is_root_turn(request, root))
+        .flat_map(|request| root_items(request, root))
+        .collect::<Vec<_>>();
+    let (call_kind, call_id_key) = match root.journal_harness {
+        Harness::Codex => ("function_call", "call_id"),
+        Harness::ClaudeCode => ("tool_use", "id"),
+        harness => panic!("{harness} is not a shipped root in this ACP acceptance"),
+    };
+    let call = items
+        .iter()
+        .find(|item| {
+            item["type"] == call_kind
+                && item[call_id_key] == root.call_id
+                && item["name"] == root.spawn_tool
+                && (root.journal_harness != Harness::Codex || item["namespace"] == "mcp__marion")
+        })
+        .unwrap_or_else(|| panic!("the root never replayed the exact spawn call: {requests:#?}"));
+    let args = match root.journal_harness {
+        Harness::Codex => call["arguments"]
+            .as_str()
+            .and_then(|arguments| serde_json::from_str(arguments).ok())
+            .unwrap_or_else(|| panic!("Codex changed its spawn arguments: {call:#?}")),
+        Harness::ClaudeCode => call["input"].clone(),
+        _ => unreachable!(),
+    };
+    let result = match root.journal_harness {
+        Harness::Codex => codex_call_result(requests, root.call_id),
+        Harness::ClaudeCode => {
+            let item = items
+                .iter()
+                .find(|item| item["type"] == "tool_result" && item["tool_use_id"] == root.call_id)
+                .unwrap_or_else(|| {
+                    panic!("Claude never replayed the exact-id MCP result: {requests:#?}")
+                });
+            assert_ne!(
+                item["is_error"].as_bool(),
+                Some(true),
+                "Claude replayed the exact-id MCP result as an error: {item:#?}"
+            );
+            mcp_blocks_text(&item["content"]).unwrap_or_else(|| {
+                panic!("Claude changed its exact-id MCP result content: {item:#?}")
+            })
+        }
+        _ => unreachable!(),
+    };
+    RootSpawnExchange { args, result }
 }
 
 #[test]
@@ -345,6 +475,10 @@ fn cleanup_wait_rechecks_until_the_witness_says_every_process_is_gone() {
 }
 
 fn assert_shipped_cleanup(ev: &ShippedEvidence, supervisor: Liveness) {
+    assert_shipped_cleanup_for(ev, CODEX_ROOT, supervisor);
+}
+
+fn assert_shipped_cleanup_for(ev: &ShippedEvidence, root: ShippedRoot, supervisor: Liveness) {
     assert_eq!(
         ev.worktree_registered,
         Some(false),
@@ -364,7 +498,7 @@ fn assert_shipped_cleanup(ev: &ShippedEvidence, supervisor: Liveness) {
     assert_eq!(
         nodes,
         vec![
-            ("codex-impl", Liveness::Gone),
+            (root.journal_agent_type, Liveness::Gone),
             ("acp-opencode", Liveness::Gone),
         ]
     );
@@ -430,11 +564,15 @@ fn assert_shipped_cleanup(ev: &ShippedEvidence, supervisor: Liveness) {
 }
 
 fn shipped_script() -> Script {
+    shipped_script_for(CODEX_ROOT)
+}
+
+fn shipped_script_for(root: ShippedRoot) -> Script {
     Script {
         root: Some(RootScript {
             marker: ROOT_MARKER.into(),
             turn: RootTurn {
-                tool: "spawn".into(),
+                tool: root.spawn_tool.into(),
                 args: json!({
                     "agent_type": "acp-opencode",
                     "name": CHILD_DISPLAY_NAME,
@@ -620,12 +758,20 @@ fn assert_shipped_root_status(ev: &ShippedEvidence, expected: i32) {
 }
 
 fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> ShippedEvidence {
+    drive_shipped_root_path_while(CODEX_ROOT, inspect)
+}
+
+fn drive_shipped_root_path_while(
+    root: ShippedRoot,
+    inspect: impl FnOnce(&LiveShippedPath<'_>),
+) -> ShippedEvidence {
     assert!(
         on_path("opencode"),
         "this acceptance drives real pinned OpenCode"
     );
     let ev = drive_shipped_path_configured(
-        shipped_script(),
+        root.run_agent_type,
+        shipped_script_for(root),
         |_| {},
         || {},
         |live| {
@@ -720,6 +866,48 @@ fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
     assert_shipped_evidence(&ev);
 }
 
+#[test]
+fn a_shipped_claude_run_spawns_an_acp_child_and_receives_its_contract() {
+    let ev = drive_shipped_root_path_while(CLAUDE_ROOT, |_| {});
+    assert_shipped_evidence_for(&ev, CLAUDE_ROOT);
+
+    let tree = ev
+        .journal
+        .as_ref()
+        .unwrap_or_else(|e| panic!("the Claude-root journal does not replay: {e}"));
+    let roots = tree.roots();
+    let [root] = roots.as_slice() else {
+        panic!("the Claude run must persist exactly one root: {roots:#?}");
+    };
+    assert_eq!(root.agent_type(), Some("claude"));
+    assert_eq!(root.harness(), Some(Harness::ClaudeCode));
+    assert_eq!(root.harness_version.as_deref(), Some("unknown"));
+
+    let requests = ev
+        .requests
+        .iter()
+        .filter(|request| request["wire"] == "anthropic" && carries(&request["body"], ROOT_MARKER))
+        .collect::<Vec<_>>();
+    let tool_turns = requests
+        .iter()
+        .filter_map(|request| request["body"]["tools"].as_array())
+        .filter(|tools| !tools.is_empty())
+        .collect::<Vec<_>>();
+    assert!(
+        tool_turns.len() >= 2
+            && tool_turns.iter().all(|tools| tools
+                .iter()
+                .any(|tool| tool["name"] == "mcp__marion__spawn")),
+        "both marker-correlated Claude tool turns must offer literal mcp__marion__spawn: {requests:#?}"
+    );
+    let call = requests
+        .iter()
+        .flat_map(|request| anthropic_items(request))
+        .find(|item| item["type"] == "tool_use" && item["id"] == ROOT_TOOL_USE_ID)
+        .unwrap_or_else(|| panic!("Claude never replayed the literal spawn call: {requests:#?}"));
+    assert_eq!(call["name"], "mcp__marion__spawn");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
@@ -738,6 +926,7 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
             .expect("the fake PATH joins");
     let mut panic_release = control.try_clone().expect("the control FIFO clones");
     let ev = drive_shipped_path_configured(
+        CODEX_ROOT.run_agent_type,
         shipped_script(),
         move |command| {
             command
@@ -915,6 +1104,7 @@ fn drive_shipped_report_recovery_path(reply: ReportRecoveryReply) -> ShippedEvid
     let inspect_wire = wire_path.clone();
     let inspect_fake_pid = fake_pid_path.clone();
     let ev = drive_shipped_path_configured(
+        CODEX_ROOT.run_agent_type,
         shipped_report_recovery_script(reply),
         move |command| {
             command
@@ -1237,6 +1427,7 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
     let panic_pid = fake_pid_path.clone();
 
     let ev = drive_shipped_path_configured(
+        CODEX_ROOT.run_agent_type,
         shipped_cancel_script(),
         |command| {
             command
@@ -1802,6 +1993,10 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
 /// verdict as the direct shipped-path acceptance, rather than weakening the second half of the
 /// run after proving its interactive middle.
 fn assert_shipped_evidence(ev: &ShippedEvidence) {
+    assert_shipped_evidence_for(ev, CODEX_ROOT);
+}
+
+fn assert_shipped_evidence_for(ev: &ShippedEvidence, root_spec: ShippedRoot) {
     let run = format!("stdout:\n{}\nstderr:\n{}", ev.stdout, ev.stderr);
 
     assert!(!ev.timed_out, "marion run exceeded {RUN_BOUND:?}\n{run}");
@@ -1828,7 +2023,7 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
     let root_requests = ev
         .requests
         .iter()
-        .filter(|request| request["wire"] == "responses" && carries(&request["body"], ROOT_MARKER))
+        .filter(|request| is_root_turn(request, root_spec))
         .collect::<Vec<_>>();
     let child_requests = ev
         .requests
@@ -1839,7 +2034,8 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
         .collect::<Vec<_>>();
     assert!(
         root_requests.len() >= 2,
-        "Codex must call spawn and take another turn with its result: {:#?}",
+        "the {} root must call spawn and take another turn with its result: {:#?}",
+        root_spec.journal_harness,
         ev.requests
     );
     assert!(
@@ -1847,25 +2043,18 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
         "the real OpenCode ACP child never reached the loopback provider: {:#?}",
         ev.requests
     );
-    assert!(
-        root_requests.iter().any(|request| {
-            request["body"]["input"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|item| {
-                    item["type"] == "function_call"
-                        && item["name"] == "spawn"
-                        && item["namespace"] == "mcp__marion"
-                        && item["call_id"] == ROOT_CALL_ID
-                        && item["arguments"]
-                            .as_str()
-                            .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
-                            .is_some_and(|arguments| arguments["name"] == CHILD_DISPLAY_NAME)
-                })
+    let root_exchange = root_spawn_exchange(root_spec, &ev.requests);
+    assert_eq!(
+        root_exchange.args,
+        json!({
+            "agent_type": "acp-opencode",
+            "name": "OC-ACP",
+            "prompt": "Create the ACP marker file under src/ and report back through marion.",
+            "acceptance_criteria": ["the ACP marker file exists under src/"],
+            "writable_scope": ["src/**"],
+            "timeout_secs": 90,
         }),
-        "the real root request did not replay marion's structured spawn call: {:#?}",
-        ev.requests
+        "the root did not replay the exact full spawn input on its own wire"
     );
 
     let persisted = ev
@@ -1873,6 +2062,24 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
         .as_ref()
         .unwrap_or_else(|e| panic!("the contract walk failed after cleanup: {e}"));
     assert_eq!(persisted.len(), 1, "one child produces one contract");
+    let persisted_bytes = ev
+        .persisted_bytes
+        .as_ref()
+        .unwrap_or_else(|e| panic!("the persisted contract bytes were unreadable: {e}"));
+    let [persisted_bytes] = persisted_bytes.as_slice() else {
+        panic!(
+            "one child produces one persisted contract byte stream: {}",
+            persisted_bytes.len()
+        );
+    };
+    let persisted_payload = persisted_bytes
+        .strip_suffix(b"\n")
+        .expect("the persisted contract has its required final newline");
+    assert_eq!(
+        root_exchange.result.as_bytes(),
+        persisted_payload,
+        "the root's later exact-id tool result must be byte-identical to the persisted contract"
+    );
     let contract: TaskContract = serde_json::from_value(persisted[0].clone())
         .expect("the persisted child contract deserializes");
     let completion = contract
@@ -2019,8 +2226,13 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
     let children = tree.children(&root.agent_id);
     assert_eq!(children.len(), 1);
     let child = children[0];
-    assert_eq!(root.agent_type(), Some("codex-impl"));
-    assert_eq!(root.harness(), Some(Harness::Codex));
+    assert_eq!(root.agent_type(), Some(root_spec.journal_agent_type));
+    assert_eq!(root.harness(), Some(root_spec.journal_harness));
+    assert_eq!(
+        root.harness_version.as_deref(),
+        Some("unknown"),
+        "the journal retains the root version Marion actually records"
+    );
     assert_eq!(root.depth(), Some(0));
     assert_eq!(
         root.intent
@@ -2104,11 +2316,11 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
         "replay must retain the refinement derived from that exact correlated initialize"
     );
 
-    let returned: TaskContract = serde_json::from_str(&codex_spawn_result(&ev.requests))
-        .expect("the root's function_call_output is the child TaskContract");
+    let returned: TaskContract = serde_json::from_str(&root_exchange.result)
+        .expect("the root's exact-id tool result is the child TaskContract");
     assert_eq!(
         returned, contract,
-        "the Codex root must receive the same contract marion persisted"
+        "the root must receive the same contract marion persisted"
     );
 
     assert!(
@@ -2120,7 +2332,16 @@ fn assert_shipped_evidence(ev: &ShippedEvidence) {
         !ev.agent_worktree_link_left,
         "the agent-dir worktree link survived cleanup"
     );
-    assert_shipped_cleanup(ev, Liveness::Gone);
+    assert!(
+        ev.base_repo_status.is_empty(),
+        "the child or root escaped into the base repository: {:?}",
+        ev.base_repo_status
+    );
+    assert_eq!(
+        ev.base_repo_head_after, ev.base_commit,
+        "the child or root moved the clean base repository HEAD"
+    );
+    assert_shipped_cleanup_for(ev, root_spec, Liveness::Gone);
 }
 
 /// **The clause itself.** A real `opencode acp` agent, spawned as a child through `run_spawn`,

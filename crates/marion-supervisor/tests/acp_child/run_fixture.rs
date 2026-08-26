@@ -227,6 +227,7 @@ pub(super) struct ShippedEvidence {
     pub(super) stderr: String,
     pub(super) requests: Vec<Value>,
     pub(super) persisted: Result<Vec<Value>, String>,
+    pub(super) persisted_bytes: Result<Vec<Vec<u8>>, String>,
     pub(super) journal: Result<marion_core::registry::Replay, String>,
     pub(super) child_events: Result<Vec<Event>, String>,
     pub(super) supervisor_log: bool,
@@ -244,6 +245,8 @@ pub(super) struct ShippedEvidence {
     pub(super) provider_closed: bool,
     pub(super) repo_common_dir: PathBuf,
     pub(super) base_commit: String,
+    pub(super) base_repo_head_after: String,
+    pub(super) base_repo_status: String,
     pub(super) expected_worktree: Result<PathBuf, String>,
 }
 
@@ -309,12 +312,16 @@ pub(super) struct LiveShippedPath<'a> {
 }
 
 pub(super) fn drive_shipped_path_configured(
+    root_agent_type: &str,
     script: Script,
     configure_command: impl FnOnce(&mut Command),
     release_before_join: impl FnOnce() + 'static,
     inspect: impl FnOnce(&LiveShippedPath<'_>),
 ) -> ShippedEvidence {
-    assert!(on_path("codex"), "this acceptance drives real pinned Codex");
+    assert!(
+        on_path(root_agent_type),
+        "this acceptance drives real pinned {root_agent_type}"
+    );
 
     let mut cleanup = ShippedCleanup::new(scratch("shipped-acp-child"));
     let dir = cleanup.path().to_path_buf();
@@ -348,7 +355,7 @@ pub(super) fn drive_shipped_path_configured(
     command
         .args([
             "run",
-            "codex",
+            root_agent_type,
             "--name",
             ROOT_DISPLAY_NAME,
             "--prompt",
@@ -406,6 +413,16 @@ pub(super) fn drive_shipped_path_configured(
         .map(|child| project.agent(child).worktree());
     let supervisor_log = paths.log().exists();
 
+    let persisted_bytes = walked.as_ref().map_err(Clone::clone).and_then(|contracts| {
+        contracts
+            .iter()
+            .map(|contract| {
+                std::fs::read(&contract.path).map_err(|e| {
+                    format!("{} cannot be read as bytes: {e}", contract.path.display())
+                })
+            })
+            .collect()
+    });
     let persisted = walked.and_then(|contracts| {
         contracts
             .into_iter()
@@ -480,6 +497,11 @@ pub(super) fn drive_shipped_path_configured(
     let provider_closed =
         TcpStream::connect_timeout(&provider_addr, Duration::from_millis(100)).is_err();
     let cleanup_postflight = cleanup.finish();
+    let base_repo_status = git(
+        &repo,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    );
+    let base_repo_head_after = git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
     drop(cleanup);
     assert!(!paths.socket().exists(), "postflight socket survived");
     assert!(!paths.identity().exists(), "postflight identity survived");
@@ -491,6 +513,7 @@ pub(super) fn drive_shipped_path_configured(
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         requests,
         persisted,
+        persisted_bytes,
         journal,
         child_events,
         supervisor_log,
@@ -510,6 +533,8 @@ pub(super) fn drive_shipped_path_configured(
         provider_closed,
         repo_common_dir: key,
         base_commit,
+        base_repo_head_after,
+        base_repo_status,
         expected_worktree,
     }
 }
