@@ -46,7 +46,7 @@
 //! detached reader thread per pipe and a poll loop, exactly as `doctor` and `run_bounded` do it.
 
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -61,6 +61,11 @@ use serde_json::{Value, json};
 use marion_harness::{AgentHandshake, ChildExit, Invocation, acp};
 
 use crate::run::{DRAIN_GRACE, Drain, kill_process_tree};
+
+mod writer;
+use writer::StdinWriter;
+#[cfg(test)]
+use writer::WriteCommand;
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -268,150 +273,6 @@ struct CancelCommand {
 struct CancelControl {
     commands: Receiver<CancelCommand>,
     state: Arc<AtomicU8>,
-}
-
-struct WriteCommand {
-    frame: Value,
-    ack: SyncSender<std::io::Result<()>>,
-}
-
-/// The sole owner of the ACP child's stdin.
-///
-/// A dedicated thread is deliberately more portable than mutating pipe flags: every caller waits
-/// on a bounded acknowledgement, and a timeout poisons the owner so a partially written JSON frame
-/// can never be retried or followed by another frame.
-struct StdinWriter {
-    commands: Option<SyncSender<WriteCommand>>,
-    finished: Receiver<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    poisoned: bool,
-}
-
-impl StdinWriter {
-    fn start(stdin: ChildStdin) -> std::io::Result<Self> {
-        Self::start_with_serialization_hook(stdin, |_| {})
-    }
-
-    fn start_with_serialization_hook(
-        mut stdin: ChildStdin,
-        mut hook: impl FnMut(&Value) + Send + 'static,
-    ) -> std::io::Result<Self> {
-        let (commands, received) = sync_channel::<WriteCommand>(1);
-        let (finished, completion) = sync_channel(1);
-        let thread = std::thread::Builder::new()
-            .name("marion-acp-stdin".into())
-            .spawn(move || {
-                while let Ok(command) = received.recv() {
-                    hook(&command.frame);
-                    let result = serde_json::to_writer(&mut stdin, &command.frame)
-                        .map_err(|source| {
-                            std::io::Error::new(
-                                source
-                                    .io_error_kind()
-                                    .unwrap_or(std::io::ErrorKind::InvalidData),
-                                source,
-                            )
-                        })
-                        .and_then(|()| stdin.write_all(b"\n"))
-                        .and_then(|()| stdin.flush());
-                    let failed = result.is_err();
-                    let _ = command.ack.try_send(result);
-                    if failed {
-                        break;
-                    }
-                }
-                let _ = finished.try_send(());
-            })?;
-        Ok(Self {
-            commands: Some(commands),
-            finished: completion,
-            thread: Some(thread),
-            poisoned: false,
-        })
-    }
-
-    fn write(&mut self, frame: Value, deadline: Instant) -> std::io::Result<()> {
-        if self.poisoned {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "marion has poisoned the agent's stdin after an indeterminate write",
-            ));
-        }
-        let Some(commands) = self.commands.as_ref() else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "marion has already closed the agent's stdin",
-            ));
-        };
-
-        let (ack, received) = sync_channel(1);
-        match commands.try_send(WriteCommand { frame, ack }) {
-            Ok(()) => {}
-            Err(TrySendError::Disconnected(_)) => {
-                self.poisoned = true;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "the ACP stdin writer has stopped",
-                ));
-            }
-            Err(TrySendError::Full(_)) => {
-                self.poisoned = true;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "the ACP stdin writer still owns an earlier frame",
-                ));
-            }
-        }
-
-        let budget = deadline.saturating_duration_since(Instant::now());
-        match received.recv_timeout(budget) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(source)) => {
-                self.poisoned = true;
-                Err(source)
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                self.poisoned = true;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "the ACP stdin writer stopped before acknowledging the frame",
-                ))
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                self.poisoned = true;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the ACP stdin write exceeded its wall-clock bound",
-                ))
-            }
-        }
-    }
-
-    fn close(&mut self) {
-        self.commands.take();
-    }
-
-    fn is_poisoned(&self) -> bool {
-        self.poisoned
-    }
-
-    /// Called only after the child and its group have been reaped, so closing the pipe's read end
-    /// has already released any blocked operating-system write.
-    fn finish_after_reap(&mut self) {
-        self.close();
-        if self.thread.is_none() {
-            return;
-        }
-        if self.finished.recv_timeout(WRITE_JOIN_BUDGET).is_ok()
-            && let Some(thread) = self.thread.take()
-        {
-            let _ = thread.join();
-        } else {
-            // Detaching is the bounded last resort. The child and process group are already gone,
-            // so this thread owns no live process and cannot delay its reap.
-            self.thread.take();
-        }
-    }
 }
 
 fn start_stdout_reader(
@@ -1821,6 +1682,15 @@ mod tests {
 
     mod cancel;
     mod recovery;
+    mod writer_tests;
+
+    static REAL_PIPE_STRESS: Mutex<()> = Mutex::new(());
+
+    fn real_pipe_stress_guard() -> std::sync::MutexGuard<'static, ()> {
+        REAL_PIPE_STRESS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// A fake ACP agent, in `/bin/sh` — `duplex`'s technique, for its reason: the thing under test
     /// is a driver of a *process over pipes*, and a fake that is a Rust function tests the loop
