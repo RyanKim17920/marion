@@ -17,9 +17,10 @@
 //!   The node's `pty.cast` proves claude wrote something; only the operator's master proves marion
 //!   emulated it and painted it back out. Those are different failures and one of them is
 //!   `marion attach` rendering a blank screen for ever.
-//! * **a keystroke arriving** — asserted at the far end, in the node's `pty.cast` `i` record. A
-//!   `node/pty-write` that the supervisor accepted and never wrote to the master would satisfy any
-//!   assertion made on the client side.
+//! * **a keystroke arriving** — opaque pane-v1 input deliberately records byte counts rather than
+//!   legacy `pty.cast` `i` payloads. Enter is therefore proved by claude dismissing its already
+//!   observed trust dialog and painting the seeded prompt; a typed marker is proved by its exact
+//!   echo on the rendered screen.
 //! * **a resize taking effect** — asserted as an `r` record carrying the operator's geometry. Not
 //!   the client's local grid: §5.3 gives the node one writer and the geometry is part of what that
 //!   means, so the thing being tested is that `TIOCSWINSZ` reached the one master.
@@ -28,17 +29,18 @@
 //! * **the alt-screen switch handled** — asserted as an *agreement*: marion's grid must be on
 //!   whichever screen the node's own bytes put it on, taking the switch when told and inventing
 //!   none when not. Stated that way because the harness moved — see the clause in the test.
-//! * **the mouse through** — asserted as an SGR-1006 press and release written to the operator's
-//!   pty master and read back out of the node's `i` record, press and release both.
+//! * **the mouse through** — the deterministic production-pane case writes an SGR-1006 press and
+//!   release to the operator's pty master before `exit`, and its far-end shim accepts only that
+//!   exact combined line. Live claude exposes no stable consequence for those bytes.
 //!
 //! # What this file does not cover, and where it is covered instead
 //!
 //! **Covered here**: a real `claude` in a marion-owned pane; a client attaching; bytes rendering;
 //! the pre-alt-screen trust dialog rendered on the main screen (§9 names that clause explicitly,
 //! and it is this file's render anchor); a keystroke arriving *and changing what the node does*; a
-//! resize reaching the one master and the client repainting at the new geometry; a click reaching
-//! the node intact; marion's own alternate-screen restore not depending on the node's; and detach
-//! leaving the node running.
+//! resize reaching the one master and the client repainting at the new geometry; a deterministic
+//! pane's far end receiving an exact mouse press/release sequence; marion's own alternate-screen
+//! restore not depending on the node's; and detach leaving the node running.
 //!
 //! **Not covered here, named rather than left to be assumed:**
 //!
@@ -726,6 +728,7 @@ fi
 printf '%s\n' "$line" > {input}
 case "$line" in
   exit) ;;
+  "{mouse_line}") ;;
   {tree_ping})
     printf '%s\n' '{tree_pong}'
     while [ ! -s {release} ]; do
@@ -751,6 +754,7 @@ exit 0
         sleep_bin = shell_quote(&sleep_bin),
         watchdog_secs = SHIM_WATCHDOG_SECS,
         ready = NATURAL_READY,
+        mouse_line = format!("{MOUSE_PRESS}{MOUSE_RELEASE}exit"),
         tree_ping = TREE_PING,
         tree_pong = TREE_PONG,
         done = NATURAL_DONE,
@@ -1071,26 +1075,35 @@ fn a_user_can_run_codex_in_a_pane_attach_and_reach_natural_exit() {
         "the shim must inherit the isolated config directory production generated for this node"
     );
 
+    op.type_in(MOUSE_PRESS.as_bytes());
+    op.type_in(MOUSE_RELEASE.as_bytes());
     op.type_in(b"exit\r");
     // Opaque pane-v1 input deliberately carries byte-count evidence in `pty.stream`, not the
     // compatibility cast's UTF-8 `i` record. The far end is the stronger oracle here: only the
-    // child reading one exact canonical line can create this file.
+    // child reading this exact combined line can create this file.
     assert!(
-        until(|| std::fs::read_to_string(&shim.input).is_ok_and(|line| line == "exit\n")),
-        "the real attach never delivered one exact `exit` line to the shim's PTY stdin"
+        until(|| std::fs::read_to_string(&shim.input)
+            .is_ok_and(|line| line == format!("{MOUSE_PRESS}{MOUSE_RELEASE}exit\n"))),
+        "the real attach never delivered one exact mouse press/release plus `exit` line to the \
+         shim's PTY stdin"
+    );
+    assert!(
+        until(|| cast_records(&node_cast).iter().any(|(code, _)| code == "x")),
+        "the node cast never published a terminal x record: {:?}",
+        cast_records(&node_cast).last()
+    );
+    let records = cast_records(&node_cast);
+    assert_eq!(
+        records
+            .last()
+            .map(|(code, status)| (code.as_str(), status.as_str())),
+        Some(("x", "0")),
+        "the node cast must be sealed by the child's successful terminal record"
     );
     assert!(
         until(|| op.seen().contains(NATURAL_DONE)),
         "the shim's DONE marker was lost before terminal EOF reached attach. Operator bytes:\n{}",
         tail(&op.seen())
-    );
-    assert!(
-        until(|| matches!(
-            cast_records(&node_cast).last(),
-            Some((code, status)) if code == "x" && status == "0"
-        )),
-        "the node cast never sealed with final x=0: {:?}",
-        cast_records(&node_cast).last()
     );
 
     let mut attach_status = None;
@@ -1299,10 +1312,16 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
 
     let operator = Operator::tree(&root_dir, &repo, &state);
     let tree_pid = operator.child_pid();
-    let id_prefix = agent
+    let compact_id = agent
         .0
-        .get(..12)
-        .expect("production AgentIds carry a compact UUID prefix");
+        .chars()
+        .filter(|character| *character != '-')
+        .collect::<Vec<_>>();
+    let token_start = compact_id
+        .len()
+        .checked_sub(6)
+        .expect("production AgentIds carry at least six compact UUID characters");
+    let id_token = compact_id[token_start..].iter().collect::<String>();
     assert!(
         until(|| {
             let term = operator.term();
@@ -1312,7 +1331,7 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
                         TREE_OPERATOR_SIZE.cols as usize,
                         TREE_OPERATOR_SIZE.rows as usize,
                     )
-                && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).starts_with(id_prefix)
+                && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).starts_with(&id_token)
                 && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).ends_with("[spawning]")
                 && tree_row_is_selected(&term, 0)
         }),
@@ -1322,7 +1341,7 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
     assert!(initial.on_alt_screen());
     let initial_row = term_columns(&initial, 0, 0, marion_tui::tree::TREE_COLUMN);
     assert!(
-        initial_row.starts_with(id_prefix) && initial_row.ends_with("[spawning]"),
+        initial_row.starts_with(&id_token) && initial_row.ends_with("[spawning]"),
         "the compact live row must preserve identity and state: {initial_row:?}"
     );
     assert!(tree_row_is_selected(&initial, 0));
@@ -1392,7 +1411,7 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
             let term = operator.term();
             let switches = screen_switches(&operator.seen());
             term.on_alt_screen()
-                && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).starts_with(id_prefix)
+                && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).starts_with(&id_token)
                 && term_columns(&term, 0, 0, marion_tui::tree::TREE_COLUMN).ends_with("[spawning]")
                 && tree_row_is_selected(&term, 0)
                 && switches.0 > switches_before_detach.0
@@ -1606,16 +1625,14 @@ fn a_user_can_enter_a_live_pane_from_tree_detach_and_return() {
 ///
 /// * `root::launch_terminal`: skip `owner.opened(...)`. The attach is refused for having no display
 ///   plane and the operator's screen carries marion's own refusal instead of claude's TUI.
-/// * `handler::deliver_input`, `Input::NodePtyWrite` arm: drop the write. The `i` record never
-///   appears.
+/// * `handler::deliver_input`, `Input::NodePaneWrite` opaque-input arm: drop the write. The already
+///   observed trust dialog remains and neither the seeded prompt nor the typed marker can render.
 /// * `handler::deliver_input`, `Input::NodeResize` arm: drop the resize. No `r` record carries the
 ///   operator's geometry.
 /// * `attach::Session::start_keyboard`, `Action::Detach`: fall through to `Forward` instead of
 ///   setting `leaving`. The client never exits.
 /// * `root::launch_terminal`: kill the node when the pane is forgotten. The node is gone after the
 ///   detach and §7.3.1 is broken.
-/// * `attach::View::mirror_modes`: drop the `screen().mirror(...)` call, or return early. The
-///   operator's terminal is never put into a tracking mode and the mouse clause fails.
 /// * `marion_tui::guard::leave_bytes`: drop the `?1049l`. The operator is left on the alternate
 ///   screen by a node that never sent a `?1049l` of its own, which is the whole absent-restore
 ///   case.
@@ -1726,29 +1743,25 @@ fn a_real_claude_runs_in_a_pane_a_client_attaches_types_resizes_and_detaches_wit
 
     // ---- a keystroke arrives, and changes what the node does ----
     //
-    // Asserted twice over, because the two halves fail separately. The `i` record is the far end:
-    // a `node/pty-write` the supervisor accepted and never wrote to the master would satisfy
-    // anything asserted on the client side. The screen is the *consequence*: claude dismissed its
-    // dialog and drew the composer, with the prompt `compile_pane` seeded into argv in it.
+    // Opaque pane-v1 input records only byte counts, so a legacy cast `i` payload is not an oracle.
+    // The screen carries the stronger consequence: after the trust dialog was observed above,
+    // claude must dismiss it and draw the composer with the prompt `compile_pane` seeded into argv.
     op.type_in(b"\r");
     assert!(
-        until(|| cast_text(&node_cast, "i").contains('\r')),
-        "the keystroke never reached the node's pty. Its recorded input was {:?}",
-        cast_text(&node_cast, "i")
-    );
-    assert!(
-        until(|| op.screen().contains(PROMPT_MARK)),
-        "the node never got past its trust dialog, so the keystroke reached the pty and did \
-         nothing — or the prompt marion seeded into the composer was never drawn. What the \
-         operator saw:\n{}",
+        until(|| {
+            let screen = op.screen();
+            !screen.contains("trust this folder") && screen.contains(PROMPT_MARK)
+        }),
+        "the observed trust dialog did not disappear and yield to the seeded prompt after Enter. \
+         What the operator saw:\n{}",
         op.screen()
     );
 
     op.type_in(TYPED_MARK.as_bytes());
     assert!(
-        until(|| cast_text(&node_cast, "i").contains(TYPED_MARK)),
-        "the typed marker never reached the node's pty. Its recorded input was {:?}",
-        cast_text(&node_cast, "i")
+        until(|| op.screen().contains(TYPED_MARK)),
+        "the exact typed marker never rendered on the operator's screen:\n{}",
+        op.screen()
     );
 
     // ---- the alt-screen switch is handled ----
@@ -1777,41 +1790,6 @@ fn a_real_claude_runs_in_a_pane_a_client_attaches_types_resizes_and_detaches_wit
         "marion's grid disagrees with the node about which screen the node is on. The node's own \
          bytes {} it on the alternate screen",
         if switched { "put" } else { "do not put" }
-    );
-
-    // ---- the mouse goes through ----
-    //
-    // **What is asserted live is the forwarding leg, and the reason the enabling leg is not is a
-    // measurement rather than a gap.** A mouse report is input: the operator's terminal produces
-    // it and `Keys` forwards it to `node/pty-write` untouched. What puts a terminal into a
-    // tracking mode is `attach::View::mirror_modes`, which mirrors whatever modes the node asked
-    // for — and **no harness marion can pane asks for one today**. 2.1.225 enables none (probed
-    // above); codex enables none and never has (§5.3). 2.1.220 enabled all four, at bytes 98–122,
-    // and the committed captures still carry them, so the mirror is unit-tested against those
-    // sequences in `attach.rs` rather than left to a harness that stopped sending them.
-    //
-    // The bytes below are what an SGR-1006 terminal emits when the left button goes down and comes
-    // up at one cell. The test stands in for the operator's mouse exactly as `type_in` stands in
-    // for their keyboard, and at the same seam: a write to the master of the pty `marion attach`
-    // is reading. Nothing here calls into marion.
-    op.type_in(MOUSE_PRESS.as_bytes());
-    op.type_in(MOUSE_RELEASE.as_bytes());
-    assert!(
-        until(|| cast_text(&node_cast, "i").contains(MOUSE_PRESS)),
-        "the click never reached the node's pty. `Keys` forwards a mouse report as it forwards any \
-         other input, so a report that stops here stopped in the client or in `deliver_input`. Its \
-         recorded input was {:?}",
-        cast_text(&node_cast, "i")
-    );
-    // Third, **it arrived intact**. A report re-encoded on the way — X10 rather than SGR, or a
-    // coordinate off by the one-based conversion — reaches the node and tells it about a click
-    // somewhere else, which is the failure `marion_tui::mouse`'s module doc calls "clicks land in
-    // the wrong place when the window is wide".
-    assert!(
-        cast_text(&node_cast, "i").contains(MOUSE_RELEASE),
-        "the press arrived and the release did not, so the node has a button held down for ever. \
-         Its recorded input was {:?}",
-        cast_text(&node_cast, "i")
     );
 
     // ---- a resize takes effect on the one master ----
@@ -1930,10 +1908,10 @@ fn a_real_claude_runs_in_a_pane_a_client_attaches_types_resizes_and_detaches_wit
     assert!(
         until(|| again.screen().contains(SECOND_MARK)),
         "after the first client detached, a second one could not drive the node. What is asserted \
-         is the *echo*, not the write: a `node/pty-write` lands an `i` record in the recording \
-         whether or not anything is alive on the other end of the master, so a marker that comes \
-         back **through the harness's own composer** is the only form of this assertion that a \
-         dead node fails. What the second operator saw:\n{}",
+         is the *echo*, not byte-count admission: pane-v1 can accept a `node/pane-write` and \
+         persist only its length and order in `pty.stream` without proving the composer consumed \
+         it. A marker that comes back **through the harness's own composer** is the only form of \
+         this assertion that a dead node fails. What the second operator saw:\n{}",
         again.screen()
     );
     // And the supervisor agrees, on a connection that never attached.
