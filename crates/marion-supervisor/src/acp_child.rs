@@ -49,10 +49,7 @@ use std::collections::HashSet;
 use std::io::BufRead;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{
-    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +59,9 @@ use marion_harness::{AgentHandshake, ChildExit, Invocation, acp};
 
 use crate::run::{DRAIN_GRACE, Drain, kill_process_tree};
 
+mod cancel;
+use cancel::CancelInbox;
+pub(crate) use cancel::{AcpCancel, AcpCancelAck, AcpCancelError};
 mod writer;
 use writer::StdinWriter;
 #[cfg(test)]
@@ -111,12 +111,6 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// This second ceiling keeps teardown truthful even if the platform fails to wake that writer.
 const WRITE_JOIN_BUDGET: Duration = Duration::from_millis(250);
 
-const CANCEL_IDLE: u8 = 0;
-const CANCEL_PENDING: u8 = 1;
-const CANCEL_EXECUTING: u8 = 2;
-const CANCEL_SENT: u8 = 4;
-const CANCEL_CLOSED: u8 = 5;
-
 /// How long the agent is given to go away on SIGINT before the process group is killed. doctor's
 /// number, for the same reason: §8 calls a binary that hangs on interrupt a distinct finding from a
 /// binary that is absent.
@@ -136,25 +130,6 @@ const DEATH_GRACE: Duration = Duration::from_millis(250);
 /// write megabytes.
 const STDERR_EXCERPT: usize = 2000;
 
-/// The driver flushed marion's semantic cancellation notification to the active ACP session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AcpCancelAck {
-    Sent,
-}
-
-/// Why a semantic cancellation request did not receive a definite acknowledgement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum AcpCancelError {
-    #[error("this ACP turn already has a cancellation request")]
-    Duplicate,
-    #[error("the ACP turn is no longer active")]
-    Stale,
-    #[error("the ACP driver did not begin cancellation before the acknowledgement bound")]
-    AckTimeout,
-    #[error("the ACP driver began cancellation but its acknowledgement was not observed")]
-    Indeterminate,
-}
-
 /// Why the prompt wait ended. This is separate from process shutdown: an ACP server normally
 /// outlives a turn, so its exit status cannot identify the turn's outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,115 +139,6 @@ pub(crate) enum AcpTurnOutcome {
     Cancelled,
     TimedOut,
     AgentExited,
-}
-
-/// One bounded, single-use request handle for an active ACP turn.
-#[derive(Debug)]
-pub(crate) struct AcpCancel {
-    commands: SyncSender<CancelCommand>,
-    state: Arc<AtomicU8>,
-}
-
-impl AcpCancel {
-    const ACK_BUDGET: Duration = Duration::from_secs(1);
-    const ABANDONED: u8 = 3;
-
-    pub(crate) fn request(&self) -> Result<AcpCancelAck, AcpCancelError> {
-        let ack_deadline = Instant::now() + Self::ACK_BUDGET;
-        match self.state.compare_exchange(
-            CANCEL_IDLE,
-            CANCEL_PENDING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {}
-            Err(CANCEL_CLOSED) => return Err(AcpCancelError::Stale),
-            Err(_) => return Err(AcpCancelError::Duplicate),
-        }
-
-        let state = Arc::clone(&self.state);
-        let (ack, received) = sync_channel(1);
-        let command = CancelCommand {
-            state: Arc::clone(&state),
-            ack,
-            ack_deadline,
-        };
-        match self.commands.try_send(command) {
-            Ok(()) => {}
-            Err(TrySendError::Disconnected(_)) => {
-                state.store(CANCEL_CLOSED, Ordering::Release);
-                return Err(AcpCancelError::Stale);
-            }
-            Err(TrySendError::Full(_)) => return Err(AcpCancelError::Duplicate),
-        }
-
-        match received.recv_timeout(ack_deadline.saturating_duration_since(Instant::now())) {
-            Ok(ack) => Ok(ack),
-            Err(RecvTimeoutError::Disconnected)
-                if state.load(Ordering::Acquire) == CANCEL_EXECUTING =>
-            {
-                Err(AcpCancelError::Indeterminate)
-            }
-            Err(RecvTimeoutError::Disconnected)
-                if state.load(Ordering::Acquire) == Self::ABANDONED =>
-            {
-                Err(AcpCancelError::AckTimeout)
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(AcpCancelError::Stale),
-            Err(RecvTimeoutError::Timeout)
-                if state
-                    .compare_exchange(
-                        CANCEL_PENDING,
-                        Self::ABANDONED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok() =>
-            {
-                Err(AcpCancelError::AckTimeout)
-            }
-            Err(RecvTimeoutError::Timeout) if state.load(Ordering::Acquire) == Self::ABANDONED => {
-                Err(AcpCancelError::AckTimeout)
-            }
-            Err(RecvTimeoutError::Timeout) if state.load(Ordering::Acquire) == CANCEL_CLOSED => {
-                Err(AcpCancelError::Stale)
-            }
-            Err(RecvTimeoutError::Timeout) => received
-                .try_recv()
-                .map_err(|_| AcpCancelError::Indeterminate),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn controlled_for_test(
-        control: impl FnOnce() -> Option<AcpCancelAck> + Send + 'static,
-    ) -> Self {
-        let (commands, received) = sync_channel::<CancelCommand>(1);
-        let state = Arc::new(AtomicU8::new(CANCEL_IDLE));
-        std::thread::spawn(move || {
-            let Ok(command) = received.recv() else {
-                return;
-            };
-            if let Some(ack) = control() {
-                command.state.store(CANCEL_SENT, Ordering::Release);
-                let _ = command.ack.send(ack);
-            } else {
-                command.state.store(CANCEL_CLOSED, Ordering::Release);
-            }
-        });
-        Self { commands, state }
-    }
-}
-
-struct CancelCommand {
-    state: Arc<AtomicU8>,
-    ack: SyncSender<AcpCancelAck>,
-    ack_deadline: Instant,
-}
-
-struct CancelControl {
-    commands: Receiver<CancelCommand>,
-    state: Arc<AtomicU8>,
 }
 
 fn start_stdout_reader(
@@ -850,7 +716,7 @@ struct Driver {
     /// grant authorizes one request, not every later request that replays its id and title.
     granted_permission_ids: HashSet<String>,
     denied_permissions: Vec<String>,
-    cancel: Option<CancelControl>,
+    cancel: Option<CancelInbox>,
 }
 
 fn driver_start_error(
@@ -968,24 +834,13 @@ impl Driver {
     }
 
     fn publish_cancel(&mut self, publish: impl FnOnce(AcpCancel)) {
-        let (commands, received) = sync_channel(1);
-        let state = Arc::new(AtomicU8::new(CANCEL_IDLE));
-        self.cancel = Some(CancelControl {
-            commands: received,
-            state: Arc::clone(&state),
-        });
-        publish(AcpCancel { commands, state });
+        let (inbox, cancel) = CancelInbox::pair();
+        self.cancel = Some(inbox);
+        publish(cancel);
     }
 
     fn close_cancel(&mut self) {
-        if let Some(control) = self.cancel.take() {
-            let _ = control
-                .state
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                    matches!(state, CANCEL_IDLE | CANCEL_PENDING | CANCEL_SENT)
-                        .then_some(CANCEL_CLOSED)
-                });
-        }
+        self.cancel.take();
     }
 
     /// One frame, newline-terminated. The transport is newline-delimited, so a frame that contained
@@ -1051,11 +906,10 @@ impl Driver {
             if gone.is_none() && self.poll_cancel(deadline)? {
                 return Ok(SettleEvent::Cancelled);
             }
-            let reply_deadline = if self.cancel.is_some() {
-                clip(deadline, AcpCancel::ACK_BUDGET)
-            } else {
-                deadline
-            };
+            let reply_deadline = self
+                .cancel
+                .as_ref()
+                .map_or(deadline, |inbox| inbox.reply_deadline(deadline));
             if gone.is_none()
                 && let Some(source) = self.answer_pending(reply_deadline)
             {
@@ -1114,44 +968,13 @@ impl Driver {
         }
     }
 
-    /// Execute at most one live cancellation command. Only a successful
-    /// `Pending -> Executing` transition authorizes the wire write; a requester that first changed
-    /// it to `Abandoned` is guaranteed that this command cannot cancel later.
+    /// Execute at most one live cancellation command. The inbox grants a linear permit only when
+    /// the requester still owns the pending transition.
     fn poll_cancel(&mut self, deadline: Instant) -> Result<bool, AcpChildError> {
-        let command = match self.cancel.as_ref() {
-            Some(control) => match control.commands.try_recv() {
-                Ok(command) => command,
-                Err(TryRecvError::Empty) => return Ok(false),
-                Err(TryRecvError::Disconnected) => {
-                    self.close_cancel();
-                    return Ok(false);
-                }
-            },
+        let permit = match self.cancel.as_mut().and_then(CancelInbox::poll) {
+            Some(permit) => permit,
             None => return Ok(false),
         };
-        if Instant::now() >= command.ack_deadline {
-            let _ = command.state.compare_exchange(
-                CANCEL_PENDING,
-                AcpCancel::ABANDONED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            self.cancel.take();
-            return Ok(false);
-        }
-        if command
-            .state
-            .compare_exchange(
-                CANCEL_PENDING,
-                CANCEL_EXECUTING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            self.cancel.take();
-            return Ok(false);
-        }
 
         // Control is published only after this exact opened session is activated and its prompt
         // has been flushed. The live process test pins both prompt and cancel to the same id.
@@ -1162,20 +985,9 @@ impl Driver {
         self.send(
             acp::cancel_notification(&session),
             "session/cancel",
-            deadline.min(command.ack_deadline),
+            permit.wire_deadline(deadline),
         )?;
-        command
-            .state
-            .compare_exchange(
-                CANCEL_EXECUTING,
-                CANCEL_SENT,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .expect("an executing cancel remains owned until its wire flush finishes");
-        // Capacity one and nonblocking: a requester that stopped waiting cannot hold the process
-        // driver hostage merely by dropping its receive end.
-        let _ = command.ack.try_send(AcpCancelAck::Sent);
+        permit.sent();
         Ok(true)
     }
 
@@ -1679,6 +1491,8 @@ mod tests {
     use marion_testsupport::scratch;
     use std::cell::{Cell, RefCell};
     use std::path::Path;
+    use std::sync::atomic::AtomicU8;
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
     mod cancel;
     mod recovery;

@@ -207,38 +207,6 @@ fn injected_post_writer_start_failure(failing_stage: &'static str) {
     }
 }
 
-fn request_without_ack(
-    execute: bool,
-) -> (
-    Result<AcpCancelAck, AcpCancelError>,
-    Result<AcpCancelAck, AcpCancelError>,
-    Arc<AtomicU8>,
-) {
-    let (commands, received) = sync_channel(1);
-    let cancel = AcpCancel {
-        commands,
-        state: Arc::new(AtomicU8::new(CANCEL_IDLE)),
-    };
-    std::thread::scope(|scope| {
-        let requester = scope.spawn(|| cancel.request());
-        let command = received.recv_timeout(Duration::from_secs(1)).unwrap();
-        if execute {
-            command
-                .state
-                .compare_exchange(
-                    CANCEL_PENDING,
-                    CANCEL_EXECUTING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .unwrap();
-        }
-        let duplicate = cancel.request();
-        let state = Arc::clone(&command.state);
-        (requester.join().unwrap(), duplicate, state)
-    })
-}
-
 fn wait_for(reason: &str, mut ready: impl FnMut() -> bool) {
     wait_for_with_budget(reason, Duration::from_secs(3), &mut ready);
 }
@@ -254,25 +222,27 @@ fn wait_for_with_budget(reason: &str, budget: Duration, mut ready: impl FnMut() 
 fn queued_request(
     cancel: AcpCancel,
 ) -> std::thread::JoinHandle<Result<AcpCancelAck, AcpCancelError>> {
-    let state = Arc::clone(&cancel.state);
+    let probe = cancel.probe();
     let requester = std::thread::spawn(move || cancel.request());
-    wait_for("the cancel command to queue", || {
-        state.load(Ordering::Acquire) == CANCEL_PENDING
-    });
+    assert!(
+        probe.wait_until_pending(Instant::now() + Duration::from_secs(3)),
+        "timed out waiting for the cancel command to queue"
+    );
     requester
 }
 
 fn queued_timed_request(
     cancel: AcpCancel,
 ) -> std::thread::JoinHandle<(Result<AcpCancelAck, AcpCancelError>, Duration)> {
-    let state = Arc::clone(&cancel.state);
+    let probe = cancel.probe();
     let requester = std::thread::spawn(move || {
         let started = Instant::now();
         (cancel.request(), started.elapsed())
     });
-    wait_for("the timed cancel command to queue", || {
-        state.load(Ordering::Acquire) == CANCEL_PENDING
-    });
+    assert!(
+        probe.wait_until_pending(Instant::now() + Duration::from_secs(3)),
+        "timed out waiting for the timed cancel command to queue"
+    );
     requester
 }
 
@@ -1765,29 +1735,6 @@ fn a_blocked_deadline_cancel_terminates_without_resetting_grace() {
 }
 
 #[test]
-fn cancel_ack_timeout_linearizes_before_or_after_execution() {
-    let (abandoned, pending_duplicate, state) = request_without_ack(false);
-    assert_eq!(abandoned, Err(AcpCancelError::AckTimeout));
-    assert_eq!(pending_duplicate, Err(AcpCancelError::Duplicate));
-    assert_eq!(state.load(Ordering::Acquire), AcpCancel::ABANDONED);
-    assert_eq!(
-        state.compare_exchange(
-            CANCEL_PENDING,
-            CANCEL_EXECUTING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ),
-        Err(AcpCancel::ABANDONED),
-        "an acknowledgement timeout must make a later wire write impossible"
-    );
-
-    let (executing, executing_duplicate, state) = request_without_ack(true);
-    assert_eq!(executing, Err(AcpCancelError::Indeterminate));
-    assert_eq!(executing_duplicate, Err(AcpCancelError::Duplicate));
-    assert_eq!(state.load(Ordering::Acquire), CANCEL_EXECUTING);
-}
-
-#[test]
 fn an_expired_queued_cancel_is_abandoned_without_a_wire_write() {
     let dir = scratch("acp-expired-queued-cancel");
     let inv = agent(&dir, "sleep 15");
@@ -1807,15 +1754,12 @@ fn an_expired_queued_cancel_is_abandoned_without_a_wire_write() {
     .unwrap();
     driver.activate_session("ses_fake");
     let mut requester = None;
-    let mut state = None;
     driver.publish_cancel(|cancel| {
-        state = Some(Arc::clone(&cancel.state));
         requester = Some(queued_timed_request(cancel));
     });
 
     let (request, _) = requester.unwrap().join().unwrap();
     assert_eq!(request, Err(AcpCancelError::AckTimeout));
-    assert_eq!(state.unwrap().load(Ordering::Acquire), AcpCancel::ABANDONED);
     let event = driver
         .settle(PROMPT_ID, Instant::now() + Duration::from_millis(100))
         .unwrap();

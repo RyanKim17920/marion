@@ -434,7 +434,7 @@ sleep 15"#,
         .to_string(),
     );
     let cancel = cancel.expect("one cancellation handle is published");
-    let cancel_state = Arc::clone(&cancel.state);
+    let cancel_probe = cancel.probe();
     let requester = std::thread::spawn(move || {
         let result = cancel.request();
         std::fs::write(request_returned, b"returned")
@@ -442,10 +442,10 @@ sleep 15"#,
         result
     });
     let queued_by = Instant::now() + Duration::from_secs(1);
-    while cancel_state.load(Ordering::Acquire) != CANCEL_PENDING {
-        assert!(Instant::now() < queued_by, "the same handle did not queue");
-        std::thread::yield_now();
-    }
+    assert!(
+        cancel_probe.wait_until_pending(queued_by),
+        "the same handle did not queue"
+    );
     let no_report = |_: &str| true;
     let outcome = driver
         .settle_prompt_turn(
