@@ -466,7 +466,7 @@ pub const PINNED_HARNESSES: &[PinnedHarness] = &[
         // 2.1.246: admitted on 2026-08-26 on macOS 26.5.1 (darwin 25.5.0, arm64),
         // using the fixed `~/.local/share/claude/versions/2.1.246` binary at SHA-256
         // `7b09f01cb76a38e0e3a7c47c5d698d382162a5ff26538fc778683770caf9218b`. Bare
-        // `cargo test --workspace` passed 68 top-level suites / 1,827 tests (log SHA-256
+        // `cargo test --workspace` passed 68 top-level suites / 1,828 tests (log SHA-256
         // `ebf46fc49d109100721313a48ee56c127b1bdea81668ddca5a7eb81c899569d7`), and
         // `cross_product` passed 17/17. The packaged Claude path used the exact cached
         // `@agentclientprotocol/claude-agent-acp@0.66.0` under npm cache
