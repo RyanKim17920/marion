@@ -1187,7 +1187,15 @@ impl crate::run::SpawnObserver for NodeOwner {
     }
 }
 
-impl crate::run::CancelObserver for NodeOwner {
+impl crate::run::AcpTurnObserver for NodeOwner {
+    fn running(&self, _: &AgentId) {
+        // `journal::record` is deliberately best-effort. Refresh publishes only replay-visible
+        // state: no complete line means no update, while a complete line need not yet be synced
+        // under the non-barrier StateChanged policy.
+        let _ = self.handle.live.refresh();
+        let _ = self.handle.flush();
+    }
+
     fn update(&self, agent_id: &AgentId, update: crate::run::CancelUpdate) {
         if self.owns(agent_id) {
             self.handle.update_cancel(agent_id, update);
@@ -6930,7 +6938,7 @@ mod tests {
 
     #[test]
     fn node_owner_scopes_cancel_phase_to_its_claim_and_finish_revokes_it() {
-        use crate::run::CancelObserver as _;
+        use crate::run::AcpTurnObserver as _;
 
         let fx = fx_with(
             "handler-cancel-owner-phase",

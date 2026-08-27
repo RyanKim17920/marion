@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant};
 
+use marion_core::NodeState;
 use marion_core::agent_type::{AgentType, builtin, check_spawn_gates};
 use marion_core::cap::cap_for_return;
 use marion_core::contract::*;
@@ -28,6 +29,7 @@ use marion_core::encoding::{Duration, SystemTime};
 use marion_core::ids::new_agent_id;
 use marion_core::journal::{
     CapabilitiesRefined, ContractPersisted, Exited, RecordKind, SpawnAborted, SpawnIntent, Spawned,
+    StateChanged,
 };
 use marion_core::paths::{AgentDir, ProjectDir};
 use marion_core::scope::check_spawn_scope;
@@ -970,6 +972,7 @@ fn controlled_acp_child(
     spec: crate::acp_child::AcpChildSpec<'_>,
     recovery: Option<crate::acp_child::AcpRecovery<'_>>,
     publish_cancel: impl FnOnce(crate::acp_child::AcpCancel),
+    on_running: impl FnMut(),
 ) -> Result<
     (crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome),
     crate::acp_child::AcpChildError,
@@ -978,12 +981,7 @@ fn controlled_acp_child(
     if let Some(run) = acp_spawn_test::take_run() {
         return Ok(run);
     }
-    match recovery {
-        Some(recovery) => {
-            crate::acp_child::run_acp_child_controlled_with_recovery(spec, recovery, publish_cancel)
-        }
-        None => crate::acp_child::run_acp_child_controlled(spec, publish_cancel),
-    }
+    crate::acp_child::run_acp_child_controlled_observed(spec, recovery, publish_cancel, on_running)
 }
 
 fn acp_report_recovery_prompt(report_tool: &str) -> String {
@@ -1394,6 +1392,24 @@ impl SpawnObserver for Unwatched {
     fn started(&self, _: &AgentId, _: i32) {}
 }
 
+/// Record a primary turn becoming live, then ask its owner to publish only what replay can see.
+/// `journal::record` owns the best-effort policy: a failure is loud but cannot retry, fail the run,
+/// or revoke control that the ACP driver already published before reaching this void callback.
+fn record_running_then_observe(
+    project: &ProjectDir,
+    agent_id: &AgentId,
+    observer: &dyn AcpTurnObserver,
+) {
+    crate::journal::record(
+        project,
+        RecordKind::StateChanged(StateChanged {
+            agent_id: agent_id.clone(),
+            state: NodeState::Running,
+        }),
+    );
+    observer.running(agent_id);
+}
+
 /// Private control-plane hooks for the supervisor that owns a child thread. Kept separate from
 /// [`SpawnObserver`] so existing public callers neither gain methods nor need to understand an ACP
 /// turn capability.
@@ -1404,18 +1420,21 @@ pub(crate) enum CancelUpdate {
     Closed,
 }
 
-pub(crate) trait CancelObserver: Sync {
+pub(crate) trait AcpTurnObserver: Sync {
     fn update(&self, agent_id: &AgentId, update: CancelUpdate);
+    /// The primary prompt was acknowledged by its writer and a best-effort Running record was
+    /// attempted. Defaulted because callers without a live registry have nothing to publish.
+    fn running(&self, _agent_id: &AgentId) {}
 }
 
 struct IgnoreCancel;
 
-impl CancelObserver for IgnoreCancel {
+impl AcpTurnObserver for IgnoreCancel {
     fn update(&self, _: &AgentId, _: CancelUpdate) {}
 }
 
 struct AcpCancelScope<'a> {
-    observer: &'a dyn CancelObserver,
+    observer: &'a dyn AcpTurnObserver,
     agent_id: &'a AgentId,
 }
 
@@ -1457,7 +1476,7 @@ pub(crate) fn run_spawn_watched_controlled(
     task_id: &TaskId,
     caller: &Caller,
     observer: &dyn SpawnObserver,
-    cancel_observer: &dyn CancelObserver,
+    cancel_observer: &dyn AcpTurnObserver,
 ) -> Result<TaskContract, SpawnError> {
     let agent_type = builtin(&req.agent_type)
         .ok_or_else(|| SpawnError::UnknownAgentType(req.agent_type.clone()))?;
@@ -1939,6 +1958,9 @@ pub(crate) fn run_spawn_watched_controlled(
         )
         .map(|_| observer.refined(&agent_id))
     };
+    let record_running = || {
+        record_running_then_observe(&env.project_dir, &agent_id, cancel_observer);
+    };
     // A contracted child cannot run in a terminal, and this refusal is still prelaunch: leave the
     // cleanup owner armed so a surface mismatch cannot strand the worktree it never used.
     if matches!(path, LaunchPath::Terminal) {
@@ -1993,6 +2015,7 @@ pub(crate) fn run_spawn_watched_controlled(
                 |cancel| {
                     cancel_observer.update(&agent_id, CancelUpdate::Active(cancel));
                 },
+                record_running,
             )
             .map(ChildRun::from)
             .map_err(SpawnError::from)
@@ -2259,6 +2282,43 @@ mod tests {
     use marion_testsupport::{Scratch, scratch};
     use serde_json::json;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicU8;
+
+    #[test]
+    fn a_running_record_failure_is_best_effort_and_leaves_replay_unchanged() {
+        struct Observer {
+            running: AtomicU8,
+        }
+
+        impl AcpTurnObserver for Observer {
+            fn update(&self, _: &AgentId, _: CancelUpdate) {}
+
+            fn running(&self, _: &AgentId) {
+                self.running.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let state = scratch("running-record-failure");
+        let project = ProjectDir::new(&state, Path::new("/repo/.git"));
+        let agent_id = AgentId("x".repeat(marion_core::journal::MAX_RECORD_BYTES));
+        let observer = Observer {
+            running: AtomicU8::new(0),
+        };
+
+        record_running_then_observe(&project, &agent_id, &observer);
+
+        assert_eq!(
+            observer.running.load(Ordering::Acquire),
+            1,
+            "a best-effort journal failure neither retries nor suppresses the observer"
+        );
+        let replay = crate::journal::read(&project).expect("the empty journal remains readable");
+        assert_eq!(
+            replay.records, 0,
+            "the oversized Running record did not land"
+        );
+        assert!(replay.nodes().is_empty(), "replay must not invent Running");
+    }
 
     fn acp_report_transcript(report_tool: &str, status: Option<&str>) -> String {
         let mut frames = vec![json!({
@@ -2551,7 +2611,7 @@ mod tests {
         use marion_core::event::{Lifecycle, Payload};
 
         struct CancelRecorder(Mutex<Vec<(&'static str, AgentId)>>);
-        impl CancelObserver for CancelRecorder {
+        impl AcpTurnObserver for CancelRecorder {
             fn update(&self, agent_id: &AgentId, update: CancelUpdate) {
                 let name = match update {
                     CancelUpdate::Unsupported => "unsupported",

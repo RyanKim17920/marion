@@ -995,31 +995,56 @@ fn pre_publication_pending_replies_retain_the_phase_deadline() {
 
 #[test]
 fn prompt_is_flushed_before_cancel_control_is_published() {
-    let mut step = 0;
-    send_prompt_then_publish(
-        &mut step,
-        |step| {
-            *step = 1;
-            Ok::<_, &'static str>(())
-        },
-        |step| *step = 2,
-    )
-    .unwrap();
-    assert_eq!(step, 2);
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let cancel_published = Arc::clone(&published);
+    let running_published = Arc::clone(&published);
+    let (entered, send_entered) = sync_channel(1);
+    let (release, await_release) = sync_channel(1);
+    let sender = std::thread::spawn(move || {
+        send_prompt_then_publish(
+            &mut (),
+            |_| {
+                entered.try_send(()).expect("the send gate has capacity");
+                await_release
+                    .recv_timeout(BLOCKED_EXPECTED_ACK_BUDGET)
+                    .expect("the blocked send is released");
+                Ok::<_, &'static str>(())
+            },
+            |_| cancel_published.lock().unwrap().push("cancel"),
+            |_| running_published.lock().unwrap().push("running"),
+        )
+    });
+    send_entered
+        .recv_timeout(BLOCKED_EXPECTED_ACK_BUDGET)
+        .expect("the primary send reached its deterministic gate");
+    assert!(
+        published.lock().unwrap().is_empty(),
+        "no lifecycle callback may run while the primary send is blocked"
+    );
+    release.try_send(()).expect("the send gate is waiting");
+    assert_eq!(sender.join().unwrap(), Ok(()));
+    assert_eq!(
+        published.lock().unwrap().as_slice(),
+        ["cancel", "running"],
+        "the writer acknowledgement activates cancellation before publishing Running"
+    );
 
-    step = 0;
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let cancel_published = Arc::clone(&published);
+    let running_published = Arc::clone(&published);
     assert_eq!(
         send_prompt_then_publish(
-            &mut step,
-            |step| {
-                *step = 1;
-                Err("closed stdin")
-            },
-            |step| *step = 2,
+            &mut (),
+            |_| Err("closed stdin"),
+            |_| cancel_published.lock().unwrap().push("cancel"),
+            |_| running_published.lock().unwrap().push("running"),
         ),
         Err("closed stdin")
     );
-    assert_eq!(step, 1, "failed prompt writes do not publish control");
+    assert!(
+        published.lock().unwrap().is_empty(),
+        "failed prompt writes publish neither cancellation nor Running"
+    );
 }
 
 #[test]

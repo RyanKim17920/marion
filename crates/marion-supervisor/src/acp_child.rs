@@ -418,9 +418,11 @@ fn send_prompt_then_publish<T, E>(
     target: &mut T,
     send_prompt: impl FnOnce(&mut T) -> Result<(), E>,
     publish_cancel: impl FnOnce(&mut T),
+    publish_running: impl FnOnce(&mut T),
 ) -> Result<(), E> {
     send_prompt(target)?;
     publish_cancel(target);
+    publish_running(target);
     Ok(())
 }
 
@@ -440,28 +442,46 @@ fn send_prompt_then_publish<T, E>(
 /// 7. on expiry, `session/cancel` and then the kill — with the frames collected so far kept, and an
 ///    exit that says marion ended it.
 pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
-    run_acp_child_with_policy(spec, |_| {}, FinishAttribution::AnyUnanswered, None)
+    run_acp_child_with_policy(spec, |_| {}, || {}, FinishAttribution::AnyUnanswered, None)
         .map(|(run, _)| run)
 }
 
 /// Drive one ACP turn and publish its single-use cancellation handle once the prompt is live.
+#[cfg(test)]
 pub(crate) fn run_acp_child_controlled(
     spec: AcpChildSpec<'_>,
-    publish_cancel: impl FnOnce(AcpCancel),
-) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
-    run_acp_child_with_policy(spec, publish_cancel, FinishAttribution::DeadlineOnly, None)
-}
-
-pub(crate) fn run_acp_child_controlled_with_recovery(
-    spec: AcpChildSpec<'_>,
-    recovery: AcpRecovery<'_>,
     publish_cancel: impl FnOnce(AcpCancel),
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     run_acp_child_with_policy(
         spec,
         publish_cancel,
+        || {},
         FinishAttribution::DeadlineOnly,
-        Some(recovery),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_acp_child_controlled_with_recovery(
+    spec: AcpChildSpec<'_>,
+    recovery: AcpRecovery<'_>,
+    publish_cancel: impl FnOnce(AcpCancel),
+) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
+    run_acp_child_controlled_observed(spec, Some(recovery), publish_cancel, || {})
+}
+
+pub(crate) fn run_acp_child_controlled_observed(
+    spec: AcpChildSpec<'_>,
+    recovery: Option<AcpRecovery<'_>>,
+    publish_cancel: impl FnOnce(AcpCancel),
+    on_running: impl FnMut(),
+) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
+    run_acp_child_with_policy(
+        spec,
+        publish_cancel,
+        on_running,
+        FinishAttribution::DeadlineOnly,
+        recovery,
     )
 }
 
@@ -489,6 +509,7 @@ impl FinishAttribution {
 fn run_acp_child_with_policy(
     spec: AcpChildSpec<'_>,
     publish_cancel: impl FnOnce(AcpCancel),
+    mut on_running: impl FnMut(),
     finish_attribution: FinishAttribution,
     recovery: Option<AcpRecovery<'_>>,
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
@@ -587,6 +608,7 @@ fn run_acp_child_with_policy(
         &mut agent,
         |agent| agent.send(prompt, "session/prompt", deadline),
         |agent| agent.publish_cancel(publish_cancel),
+        |_| on_running(),
     )?;
     let final_recovery_eligible = recovery.as_ref().map(|recovery| recovery.eligible);
     let outcome = agent.settle_prompt_turn(&session, deadline, recovery)?;

@@ -27,6 +27,7 @@ use marion_core::harness::{CapabilityRetractions, Harness};
 use marion_core::journal::{RecordKind, SupervisorExited, WriterId};
 use marion_core::node::{NodeState, ReapState};
 use marion_core::paths::ProjectDir;
+use marion_core::registry::Replay;
 use marion_harness::acp::{AgentHandshake, NO_TOOL_AVAILABILITY_SURFACE};
 use marion_provider::script::{ROOT_CALL_ID, ROOT_TOOL_USE_ID};
 use marion_provider::{
@@ -757,6 +758,32 @@ fn assert_shipped_root_status(ev: &ShippedEvidence, expected: i32) {
     );
 }
 
+#[cfg(unix)]
+fn wait_for_only_running_child(project: &ProjectDir, step: &str) -> Replay {
+    let mut captured = None;
+    assert!(
+        wait_until(TREE_BOUND, || {
+            let Ok(journal) = read_path(&project.journal()) else {
+                return false;
+            };
+            let roots = journal.roots();
+            let running = matches!(
+                roots.as_slice(),
+                [root] if matches!(
+                    journal.children(&root.agent_id).as_slice(),
+                    [child] if child.state == NodeState::Running
+                )
+            );
+            if running {
+                captured = Some(journal);
+            }
+            running
+        }),
+        "the {step} ACP child never became Running in replay"
+    );
+    captured.expect("the exact one-child Running replay was captured")
+}
+
 fn drive_shipped_path_while(inspect: impl FnOnce(&LiveShippedPath<'_>)) -> ShippedEvidence {
     drive_shipped_root_path_while(CODEX_ROOT, inspect)
 }
@@ -911,7 +938,7 @@ fn a_shipped_claude_run_spawns_an_acp_child_and_receives_its_contract() {
 #[cfg(unix)]
 #[test]
 fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
-    use ratatui::style::Modifier;
+    use ratatui::style::{Color, Modifier};
     use std::io::Write;
     let fake = scratch("live-acp-refinement");
     let bin = fake.join("bin");
@@ -970,23 +997,25 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
             );
             let stage_one = render();
             let child_row = buffer_columns(&stage_one, 1, 0, marion_tui::tree::TREE_COLUMN);
-            assert_named_tree_row(
+            let child_token = assert_named_tree_row(
                 &child_row,
                 "  └ ",
                 &child_id.0,
                 CHILD_DISPLAY_NAME,
                 "spawning",
             );
-            let assert_render = |buffer: &ratatui::buffer::Buffer, offered: &[&str]| {
-                assert_eq!(
-                    buffer_columns(buffer, 1, 0, marion_tui::tree::TREE_COLUMN),
-                    child_row
-                );
-                assert!(selected_style(buffer, 1, Modifier::REVERSED));
-                assert_action_strip(buffer, offered);
-            };
+            let assert_render =
+                |buffer: &ratatui::buffer::Buffer, expected_row: &str, offered: &[&str]| {
+                    assert_eq!(
+                        buffer_columns(buffer, 1, 0, marion_tui::tree::TREE_COLUMN),
+                        expected_row
+                    );
+                    assert!(selected_style(buffer, 1, Modifier::REVERSED));
+                    assert_action_strip(buffer, offered);
+                };
             assert_render(
                 &stage_one,
+                &child_row,
                 &[
                     "interrupt",
                     "fork",
@@ -1002,7 +1031,11 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
                 fifo_line(&mut witness, "session/prompt receipt"),
                 "prompt-seen"
             );
-            let refined = read_path(&live.project.journal()).expect("the refined journal replays");
+            let refined = wait_for_only_running_child(live.project, "acknowledged primary prompt");
+            assert_eq!(
+                refined.get(&child_id).expect("the child remains").state,
+                NodeState::Running
+            );
             assert_eq!(
                 refined
                     .get(&child_id)
@@ -1016,15 +1049,35 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
                 })
             );
 
-            assert!(
-                wait_until(TREE_BOUND, || render() != stage_one),
-                "the durable same-ID refinement never reached the selected live row"
-            );
-            let narrowed = render();
             let offered = ["interrupt", "fork", "view", "token_deltas", "usage"];
-            assert_render(&narrowed, &offered);
+            let running_row = format!("  └ {child_token} · {CHILD_DISPLAY_NAME} [running]");
+            let resume_x = ACTIONS
+                .iter()
+                .take_while(|action| **action != "resume")
+                .map(|action| action.len() + 2)
+                .sum::<usize>() as u16
+                + 1;
+            let mut narrowed = None;
+            assert!(
+                wait_until(TREE_BOUND, || {
+                    let buffer = render();
+                    let resume = buffer[(resume_x, TREE_SIZE.rows - 1)].style();
+                    let ready = buffer_columns(&buffer, 1, 0, marion_tui::tree::TREE_COLUMN)
+                        == running_row
+                        && selected_style(&buffer, 1, Modifier::REVERSED)
+                        && resume.fg == Some(Color::DarkGray)
+                        && resume.add_modifier.contains(Modifier::CROSSED_OUT);
+                    if ready {
+                        narrowed = Some(buffer);
+                    }
+                    ready
+                }),
+                "the durable same-ID Running refinement and narrowed actions never appeared together"
+            );
+            let narrowed = narrowed.expect("the combined Running refinement was captured");
+            assert_render(&narrowed, &running_row, &offered);
             let duplicate = render();
-            assert_render(&duplicate, &offered);
+            assert_render(&duplicate, &running_row, &offered);
             assert_eq!(
                 duplicate, narrowed,
                 "an unchanged duplicate render must be stable"
@@ -1193,7 +1246,7 @@ fn drive_shipped_report_recovery_path(reply: ReportRecoveryReply) -> ShippedEvid
             let [child] = children.as_slice() else {
                 panic!("the held recovery journal must contain one child")
             };
-            assert_eq!(child.state, NodeState::Spawning);
+            assert_eq!(child.state, NodeState::Running);
             assert_eq!(child.reap_state, ReapState::Live);
             assert_eq!(child.pid, Some(fake_pid));
             assert!(child.contracts.is_empty());
@@ -1456,10 +1509,10 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
                 fifo_line(&mut witness, "session/prompt receipt"),
                 "prompt-seen"
             );
-            let journal = read_path(&live.project.journal()).expect("the held journal replays");
+            let journal = wait_for_only_running_child(live.project, "prompt-seen");
             let root = journal.roots()[0];
             let child = journal.children(&root.agent_id)[0];
-            assert_eq!(child.state, NodeState::Spawning);
+            assert_eq!(child.state, NodeState::Running);
             assert_eq!(child.reap_state, ReapState::Live);
             let root_pid = root.pid.expect("the root has a recorded pid");
             let child_pid = child.pid.expect("the ACP child has a recorded pid");
@@ -1474,7 +1527,7 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
                     let term = operator.term();
                     term.on_alt_screen()
                         && buffer_columns(&render(), 1, 0, marion_tui::tree::TREE_COLUMN)
-                            .ends_with("[spawning]")
+                            .ends_with("[running]")
                         && buffer_row(&render(), TREE_SIZE.rows - 1).contains(" interrupt ")
                 }),
                 "the shipped tree never painted the interruptible live ACP child"
@@ -1490,13 +1543,8 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
             );
             let selected = render();
             let child_row = buffer_columns(&selected, 1, 0, marion_tui::tree::TREE_COLUMN);
-            let child_token = assert_named_tree_row(
-                &child_row,
-                "  └ ",
-                &child_id,
-                CHILD_DISPLAY_NAME,
-                "spawning",
-            );
+            let child_token =
+                assert_named_tree_row(&child_row, "  └ ", &child_id, CHILD_DISPLAY_NAME, "running");
             assert_action_strip(
                 &selected,
                 &["interrupt", "fork", "view", "token_deltas", "usage"],
@@ -1511,7 +1559,7 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
             let pending_child = pending
                 .get(&AgentId(child_id.clone()))
                 .expect("the selected child remains while cancel is pending");
-            assert_eq!(pending_child.state, NodeState::Spawning);
+            assert_eq!(pending_child.state, NodeState::Running);
             assert!(pending_child.contracts.is_empty());
             let pending_screen = render();
             assert_eq!(
@@ -1755,7 +1803,7 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         let identity_before =
             read_identity(live.paths).expect("the live supervisor has an identity");
 
-        let journal = read_path(&live.project.journal()).expect("the live journal replays");
+        let journal = wait_for_only_running_child(live.project, "provider-parked");
         assert_eq!(journal.nodes().len(), 2, "one live root and one live child");
         assert_eq!(
             journal.unresolved().len(),
@@ -1794,15 +1842,20 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         let root_pid = root.pid.expect("the live root has a recorded pid");
         let child_pid = child.pid.expect("the live child has a recorded pid");
         assert_ne!(root_pid, child_pid);
+        assert_eq!(
+            root.state,
+            NodeState::Spawning,
+            "the launch-only root has no post-prompt Running observer"
+        );
+        assert_eq!(
+            child.state,
+            NodeState::Running,
+            "the ACP child becomes Running only after its primary prompt writer acknowledges"
+        );
         for (name, node, pid) in [("root", root, root_pid), ("child", child, child_pid)] {
             assert!(
                 node.spawn_confirmed,
                 "the live {name} was durably confirmed"
-            );
-            assert_eq!(
-                node.state,
-                NodeState::Spawning,
-                "Spawned confirms the pid but does not itself invent a Running transition"
             );
             assert_eq!(
                 node.reap_state,
@@ -1825,7 +1878,7 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
                 let root_row = buffer_columns(&buffer, 0, 0, marion_tui::tree::TREE_COLUMN);
                 let child_row = buffer_columns(&buffer, 1, 0, marion_tui::tree::TREE_COLUMN);
                 root_row.ends_with("[spawning]")
-                    && child_row.ends_with("[spawning]")
+                    && child_row.ends_with("[running]")
                     && buffer_row(&buffer, TREE_SIZE.rows - 1).contains(" token_deltas ")
             }),
             "the shipped tree never painted the two live rows and complete action strip"
@@ -1842,13 +1895,8 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         let child_row = buffer_columns(&initial, 1, 0, marion_tui::tree::TREE_COLUMN);
         let root_token =
             assert_named_tree_row(&root_row, "", &root_id, ROOT_DISPLAY_NAME, "spawning");
-        let child_token = assert_named_tree_row(
-            &child_row,
-            "  └ ",
-            &child_id,
-            CHILD_DISPLAY_NAME,
-            "spawning",
-        );
+        let child_token =
+            assert_named_tree_row(&child_row, "  └ ", &child_id, CHILD_DISPLAY_NAME, "running");
         assert_ne!(
             root_token, child_token,
             "distinct live AgentIds need distinct visible tokens"
@@ -1966,11 +2014,12 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         );
         let after_q = read_path(&live.project.journal()).expect("the post-q journal replays");
         assert_eq!(after_q.nodes().len(), 2);
-        assert!(after_q.nodes().iter().all(|node| {
-            node.state == NodeState::Spawning && node.reap_state == ReapState::Live
-        }));
         let after_root = after_q.roots()[0];
         let after_child = after_q.children(&after_root.agent_id)[0];
+        assert_eq!(after_root.state, NodeState::Spawning);
+        assert_eq!(after_child.state, NodeState::Running);
+        assert_eq!(after_root.reap_state, ReapState::Live);
+        assert_eq!(after_child.reap_state, ReapState::Live);
         assert_eq!(
             after_root
                 .intent

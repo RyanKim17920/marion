@@ -254,14 +254,21 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId
             .iter()
             .any(|call| call.verb == "report")
     };
-    let (run, outcome) = run_acp_child_controlled_with_recovery(
+    let running = Cell::new(0);
+    let (run, outcome) = run_acp_child_controlled_observed(
         spec(&inv, Duration::from_secs(5), &on_started),
-        AcpRecovery::new("report now", &no_report),
+        Some(AcpRecovery::new("report now", &no_report)),
         |_| {},
+        || running.set(running.get() + 1),
     )
     .expect("the controlled recovery turn completes");
 
     assert_eq!(outcome, AcpTurnOutcome::Answered);
+    assert_eq!(
+        running.get(),
+        1,
+        "same-session recovery must not publish a second Running transition"
+    );
     assert!(!run.capture_truncated, "{}", run.stdout);
     let sentinel_at = run
         .stdout
