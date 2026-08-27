@@ -219,6 +219,14 @@ fn wait_for_with_budget(reason: &str, budget: Duration, mut ready: impl FnMut() 
     }
 }
 
+fn register_primary_response(driver: &mut Driver) {
+    let frame_fence = driver.frames.lock().expect("frame sink").len();
+    assert!(
+        driver.responses.register(PROMPT_ID, frame_fence),
+        "the test fixture registers the primary response exactly once"
+    );
+}
+
 fn queued_request(
     cancel: AcpCancel,
 ) -> std::thread::JoinHandle<Result<AcpCancelAck, AcpCancelError>> {
@@ -398,7 +406,7 @@ fn blocked_cancel_write_scenario() {
     let session = "s".repeat(2 * 1024 * 1024);
     driver.activate_session(&session);
     driver
-        .send(
+        .send_request(
             acp::prompt_request(PROMPT_ID, &session, "stop reading after this"),
             "session/prompt",
             Instant::now() + BLOCKED_PROMPT_BUDGET,
@@ -954,6 +962,7 @@ fn pre_publication_pending_replies_retain_the_phase_deadline() {
     let _stress = real_pipe_stress_guard();
     let dir = scratch("acp-prepublication-reply-deadline");
     let (mut driver, reply_entered, release, writes) = gated_reply_batch(&dir);
+    register_primary_response(&mut driver);
     let frames = Arc::clone(&driver.frames);
     let controller = std::thread::spawn(move || {
         reply_entered
@@ -1062,7 +1071,7 @@ printf '%s\n' "$cancel" > '{wire}'"#,
     let mut driver = Driver::spawn(&inv, &[]).unwrap();
     driver.activate_session("ses_fake");
     driver
-        .send(
+        .send_request(
             acp::prompt_request(PROMPT_ID, "ses_fake", "answer now"),
             "session/prompt",
             Instant::now() + Duration::from_secs(2),
@@ -1147,6 +1156,7 @@ fn a_captured_response_wins_over_a_poisoned_best_effort_reply() {
     let inv = agent(&dir, "sleep 15");
     let mut driver = Driver::spawn(&inv, &[]).unwrap();
     driver.activate_session("ses_fake");
+    register_primary_response(&mut driver);
     let oversized_method = "m".repeat(2 * 1024 * 1024);
     let request = json!({
         "jsonrpc": "2.0",
@@ -1199,6 +1209,7 @@ fn a_poisoned_writer_preserves_an_already_observed_child_exit() {
     );
     let mut driver = Driver::spawn(&inv, &[]).unwrap();
     driver.activate_session("ses_fake");
+    register_primary_response(&mut driver);
     driver.frames.lock().unwrap().push(
         json!({
             "jsonrpc": "2.0",
@@ -1241,6 +1252,7 @@ fn a_captured_response_is_classified_before_later_client_requests() {
     let inv = agent(&dir, "sleep 15");
     let mut driver = Driver::spawn(&inv, &[]).unwrap();
     driver.activate_session("ses_fake");
+    register_primary_response(&mut driver);
     let oversized_method = "m".repeat(2 * 1024 * 1024);
     driver.frames.lock().unwrap().extend([
         r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#.to_string(),
@@ -1438,6 +1450,66 @@ fn unwritable_error_reports_indeterminate_full_frame_delivery() {
     assert!(
         message.contains("may have been partially or fully delivered"),
         "{message}"
+    );
+}
+
+#[test]
+fn a_failed_registered_write_burns_its_id_without_leaving_it_outstanding() {
+    let dir = scratch("acp-failed-registered-request");
+    let closed = dir.join("stdin-closed");
+    let inv = Invocation {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "exec 0<&-; printf closed > '{}'; exec sleep 15",
+                closed.display()
+            ),
+        ],
+        clear_env: false,
+        env: vec![],
+        pin: None,
+        cwd: dir.to_path_buf(),
+        model: None,
+    };
+    let mut driver = Driver::spawn(&inv, &[]).expect("the response-ledger fixture starts");
+    let pid = driver.pid;
+    wait_for("the child to close its stdin read end", || closed.exists());
+
+    let error = driver
+        .send_request(
+            acp::prompt_request(PROMPT_ID, "ses_fake", "cannot arrive"),
+            "session/prompt",
+            Instant::now() + Duration::from_secs(1),
+        )
+        .expect_err("the registered request cannot be confirmed on a closed pipe");
+
+    assert!(
+        matches!(
+            &error,
+            AcpChildError::Unwritable {
+                step: "session/prompt",
+                source,
+            } if source.kind() == std::io::ErrorKind::BrokenPipe
+        ),
+        "the real closed pipe must fail as BrokenPipe: {error:?}"
+    );
+    driver
+        .responses
+        .capture(usize::MAX, PROMPT_ID, "late-response".into());
+    assert_eq!(
+        driver.responses.take(PROMPT_ID),
+        None,
+        "a late response settled the failed registered write"
+    );
+    assert!(
+        !driver.responses.register(PROMPT_ID, 0),
+        "the failed registered write made its id reusable"
+    );
+    assert_eq!(
+        unsafe { kill(pid, 0) },
+        -1,
+        "the failed-write child is reaped"
     );
 }
 

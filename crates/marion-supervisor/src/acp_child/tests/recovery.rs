@@ -4,10 +4,20 @@ use marion_core::harness::Harness;
 use marion_harness::{CallOutcome, HarnessAdapter, adapter_for_type};
 
 const SESSION: &str = "ses_fake";
+const DYNAMIC_SESSION_NEW_ID: u64 = 8;
+const DYNAMIC_PRIMARY_PROMPT_ID: u64 = 9;
+const DYNAMIC_RECOVERY_PROMPT_ID: u64 = 10;
 
 fn opencode_adapter() -> Box<dyn HarnessAdapter + Send + Sync> {
     adapter_for_type(Harness::Acp, Some("opencode"))
         .expect("the shipped ACP OpenCode adapter binds")
+}
+
+fn prompt_ids_after_primary(session_new_id: u64, primary_prompt_id: u64) -> PromptIds {
+    let mut ids =
+        PromptIds::after_setup(session_new_id).expect("the shipped setup ids leave prompt space");
+    assert_eq!(ids.reserve(), Some(primary_prompt_id));
+    ids
 }
 
 fn live_driver(dir: &std::path::Path, script: &str) -> (Driver, Arc<Mutex<Vec<Value>>>) {
@@ -39,6 +49,26 @@ fn agent_message(session: &str, text: &str) -> String {
         }}
     })
     .to_string()
+}
+
+fn wait_for_exact_frame(driver: &Driver, expected: &Value) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if driver
+            .frames
+            .lock()
+            .expect("frame sink")
+            .iter()
+            .any(|frame| serde_json::from_str::<Value>(frame).is_ok_and(|frame| frame == *expected))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for exact response frame {expected}"
+        );
+        std::thread::yield_now();
+    }
 }
 
 fn decline_matches(
@@ -117,7 +147,7 @@ sleep 15"#,
     driver.activate_session(SESSION);
     let deadline = Instant::now() + Duration::from_secs(5);
     driver
-        .send(
+        .send_request(
             acp::prompt_request(PROMPT_ID, SESSION, "do the task"),
             "session/prompt",
             deadline,
@@ -158,8 +188,12 @@ sleep 15"#,
         Instant::now() < deadline,
         "the recovery policy starts before the original deadline"
     );
+    let mut prompt_ids =
+        prompt_ids_after_primary(marion_harness::adapter::SESSION_NEW_ID, PROMPT_ID);
     let recovery = driver.settle_recovery_after_primary(
         &primary,
+        PROMPT_ID,
+        &mut prompt_ids,
         SESSION,
         deadline,
         AcpRecovery::new("report now", &no_report),
@@ -179,6 +213,181 @@ sleep 15"#,
         .filter(|frame| frame.get("method").and_then(Value::as_str) == Some("session/prompt"))
         .map(|frame| frame.get("id").and_then(Value::as_u64))
         .collect::<Vec<_>>()
+}
+
+#[test]
+fn a_registered_request_returns_its_exact_transcript_fence() {
+    let dir = scratch("acp-request-registration-fence");
+    let (mut driver, _) = live_driver(&dir, "IFS= read -r request || exit 0\ncat >/dev/null");
+    let pid = driver.pid;
+    driver
+        .frames
+        .lock()
+        .expect("frame sink")
+        .push(agent_message(SESSION, REPORT_DECLINED_SENTINEL));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let frame_fence = driver
+        .send_request(
+            acp::prompt_request(PROMPT_ID, SESSION, "report now"),
+            "session/prompt",
+            deadline,
+        )
+        .expect("the registered request is flushed");
+    let response = json!({
+        "jsonrpc": "2.0",
+        "id": PROMPT_ID,
+        "result": {"stopReason": "end_turn"}
+    })
+    .to_string();
+    driver.frames.lock().expect("frame sink").extend([
+        agent_message(SESSION, REPORT_DECLINED_SENTINEL),
+        response.clone(),
+    ]);
+
+    assert_eq!(
+        frame_fence, 1,
+        "the fence is sampled before the request flush"
+    );
+    assert!(
+        driver.recovery_message_declined(frame_fence, SESSION, &response),
+        "the returned fence did not exclude the pre-request transcript"
+    );
+
+    let (end, _) = driver.finish(false);
+    assert!(!end.exit.timed_out);
+    assert_eq!(unsafe { kill(pid, 0) }, -1, "the fence fixture is reaped");
+}
+
+#[test]
+fn a_response_before_registration_cannot_satisfy_the_later_recovery_prompt() {
+    let dir = scratch("acp-recovery-response-registration-fence");
+    let (mut driver, wire) = live_driver(
+        &dir,
+        r#"IFS= read -r primary || exit 0
+IFS= read -r recovery || exit 0
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","source":"after-registration"}}'
+sleep 15"#,
+    );
+    let pid = driver.pid;
+    driver.activate_session(SESSION);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    driver
+        .send_request(
+            acp::prompt_request(PROMPT_ID, SESSION, "do the task"),
+            "session/prompt",
+            deadline,
+        )
+        .expect("the primary prompt crosses the real bounded writer");
+    driver.frames.lock().expect("frame sink").extend([
+        json!({
+            "jsonrpc": "2.0",
+            "id": RECOVERY_PROMPT_ID,
+            "result": {"stopReason": "end_turn", "source": "before-registration"}
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": PROMPT_ID,
+            "result": {"stopReason": "end_turn"}
+        })
+        .to_string(),
+    ]);
+
+    let primary = match driver
+        .settle_with_response_cancel(PROMPT_ID, deadline, ResponseCancel::Keep)
+        .expect("the registered primary response settles")
+    {
+        SettleEvent::Response(primary) => primary,
+        _ => panic!("the primary response was misclassified"),
+    };
+    let no_report = |_: &str| true;
+    let mut prompt_ids =
+        prompt_ids_after_primary(marion_harness::adapter::SESSION_NEW_ID, PROMPT_ID);
+    let (settled, recovery_id, report_declined) = driver
+        .settle_recovery_after_primary(
+            &primary,
+            PROMPT_ID,
+            &mut prompt_ids,
+            SESSION,
+            deadline,
+            AcpRecovery::new("report now", &no_report),
+        )
+        .expect("the later registered recovery prompt settles");
+    let response = match settled {
+        SettleEvent::Response(response) => response,
+        _ => panic!("the recovery response was misclassified"),
+    };
+    let response: Value = serde_json::from_str(&response).expect("the response is JSON");
+    let (end, _) = driver.finish(false);
+
+    assert_eq!(recovery_id, RECOVERY_PROMPT_ID);
+    assert!(!report_declined);
+    assert_eq!(
+        response.pointer("/result/source").and_then(Value::as_str),
+        Some("after-registration"),
+        "a response captured before ID3 was registered satisfied the later request"
+    );
+    assert_eq!(
+        wire.lock()
+            .expect("wire log")
+            .iter()
+            .filter_map(|frame| frame.get("id").and_then(Value::as_u64))
+            .collect::<Vec<_>>(),
+        [PROMPT_ID, RECOVERY_PROMPT_ID]
+    );
+    assert!(!end.exit.timed_out);
+    assert_eq!(unsafe { kill(pid, 0) }, -1, "the fake child is reaped");
+}
+
+#[test]
+fn prompt_ids_are_allocated_after_the_declared_setup_id() {
+    let dir = scratch("acp-recovery-dynamic-prompt-ids");
+    let primary_frame = dir.join("primary.json");
+    let recovery_frame = dir.join("recovery.json");
+    let script = format!(
+        r#"IFS= read -r initialize || exit 0
+printf '%s\n' '{HELLO}'
+IFS= read -r session_new || exit 0
+printf '%s\n' '{{"jsonrpc":"2.0","id":8,"result":{{"sessionId":"{SESSION}"}}}}'
+IFS= read -r primary || exit 0
+printf '%s\n' "$primary" > '{primary_frame}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":9,"result":{{"stopReason":"end_turn"}}}}'
+IFS= read -r recovery || exit 0
+printf '%s\n' "$recovery" > '{recovery_frame}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
+sleep 15"#,
+        primary_frame = primary_frame.display(),
+        recovery_frame = recovery_frame.display(),
+    );
+    let inv = agent(&dir, &script);
+    let on_started = |_| {};
+    let mut driven = spec(&inv, Duration::from_secs(5), &on_started);
+    driven.session_declaration = Some(acp::session_new_request(8, &dir, &[]));
+    let no_report = |_: &str| true;
+    let (_, outcome) = run_acp_child_controlled_observed(
+        driven,
+        Some(AcpRecovery::new("report now", &no_report)),
+        None,
+        |_| {},
+        || {},
+    )
+    .expect("the dynamic primary and recovery requests settle");
+
+    let request_id = |path: &std::path::Path| {
+        serde_json::from_slice::<Value>(&std::fs::read(path).expect("captured request"))
+            .expect("captured request JSON")
+            .get("id")
+            .and_then(Value::as_u64)
+            .expect("numeric request id")
+    };
+    assert_eq!(outcome, AcpTurnOutcome::Answered);
+    assert_eq!(
+        [request_id(&primary_frame), request_id(&recovery_frame)],
+        [9, 10],
+        "prompt ids must be reserved monotonically after session/new id 8"
+    );
 }
 
 #[test]
@@ -342,15 +551,15 @@ fn a_recovery_wait_keeps_the_primary_absolute_deadline() {
         r#"IFS= read -r primary || exit 0
 IFS= read -r recovery || exit 0
 IFS= read -r cancel || exit 0
-printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":10,"result":{"stopReason":"cancelled"}}'
 sleep 15"#,
     );
     let pid = driver.pid;
     driver.activate_session(SESSION);
     let deadline = Instant::now() + Duration::from_secs(1);
     driver
-        .send(
-            acp::prompt_request(PROMPT_ID, SESSION, "do the task"),
+        .send_request(
+            acp::prompt_request(DYNAMIC_PRIMARY_PROMPT_ID, SESSION, "do the task"),
             "session/prompt",
             deadline,
         )
@@ -360,7 +569,7 @@ sleep 15"#,
     driver.frames.lock().expect("frame sink").push(
         json!({
             "jsonrpc": "2.0",
-            "id": PROMPT_ID,
+            "id": DYNAMIC_PRIMARY_PROMPT_ID,
             "result": {"stopReason": "end_turn"}
         })
         .to_string(),
@@ -377,12 +586,13 @@ sleep 15"#,
     let outcome = driver
         .settle_prompt_turn(
             SESSION,
+            DYNAMIC_PRIMARY_PROMPT_ID,
+            &mut prompt_ids_after_primary(DYNAMIC_SESSION_NEW_ID, DYNAMIC_PRIMARY_PROMPT_ID),
             deadline,
             Some(AcpRecovery::new("report now", &no_report)),
         )
         .expect("the recovery wait settles at the primary deadline");
     let (requested_at, request) = requester.join().expect("the requester does not panic");
-    let (end, _) = driver.finish(outcome == AcpTurnOutcome::TimedOut);
 
     assert!(
         requested_at >= deadline,
@@ -392,11 +602,26 @@ sleep 15"#,
         (outcome, request),
         (AcpTurnOutcome::TimedOut, Err(AcpCancelError::Stale))
     );
+    wait_for_exact_frame(
+        &driver,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": DYNAMIC_RECOVERY_PROMPT_ID,
+            "result": {"stopReason": "cancelled"}
+        }),
+    );
+    driver.capture();
+    assert_eq!(
+        driver.responses.take(DYNAMIC_RECOVERY_PROMPT_ID),
+        None,
+        "terminal grace did not consume the dynamic recovery response"
+    );
+    let (end, _) = driver.finish(outcome == AcpTurnOutcome::TimedOut);
     assert_eq!(
         wire.lock().expect("wire log").as_slice(),
         [
-            acp::prompt_request(PROMPT_ID, SESSION, "do the task"),
-            acp::prompt_request(RECOVERY_PROMPT_ID, SESSION, "report now"),
+            acp::prompt_request(DYNAMIC_PRIMARY_PROMPT_ID, SESSION, "do the task"),
+            acp::prompt_request(DYNAMIC_RECOVERY_PROMPT_ID, SESSION, "report now"),
             acp::cancel_notification(SESSION),
         ]
     );
@@ -413,15 +638,15 @@ fn one_cancel_handle_remains_live_across_primary_and_recovery_prompts() {
         r#"IFS= read -r primary || exit 0
 IFS= read -r recovery || exit 0
 while [ ! -f cancel-request-returned ]; do sleep 0.01; done
-printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":10,"result":{"stopReason":"cancelled"}}'
 sleep 15"#,
     );
     let pid = driver.pid;
     driver.activate_session(SESSION);
     let deadline = Instant::now() + Duration::from_secs(5);
     driver
-        .send(
-            acp::prompt_request(PROMPT_ID, SESSION, "do the task"),
+        .send_request(
+            acp::prompt_request(DYNAMIC_PRIMARY_PROMPT_ID, SESSION, "do the task"),
             "session/prompt",
             deadline,
         )
@@ -436,7 +661,7 @@ sleep 15"#,
     driver.frames.lock().expect("frame sink").push(
         json!({
             "jsonrpc": "2.0",
-            "id": PROMPT_ID,
+            "id": DYNAMIC_PRIMARY_PROMPT_ID,
             "result": {"stopReason": "end_turn"}
         })
         .to_string(),
@@ -458,21 +683,37 @@ sleep 15"#,
     let outcome = driver
         .settle_prompt_turn(
             SESSION,
+            DYNAMIC_PRIMARY_PROMPT_ID,
+            &mut prompt_ids_after_primary(DYNAMIC_SESSION_NEW_ID, DYNAMIC_PRIMARY_PROMPT_ID),
             deadline,
             Some(AcpRecovery::new("report now", &no_report)),
         )
         .expect("the production turn policy settles through cancellation");
     let request = requester.join().expect("the requester does not panic");
-    let (end, _) = driver.finish(false);
 
     assert_eq!(publishes.get(), 1, "recovery must not publish a new handle");
     assert_eq!(outcome, AcpTurnOutcome::Cancelled);
     assert_eq!(request, Ok(AcpCancelAck::Sent));
+    wait_for_exact_frame(
+        &driver,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": DYNAMIC_RECOVERY_PROMPT_ID,
+            "result": {"stopReason": "cancelled"}
+        }),
+    );
+    driver.capture();
+    assert_eq!(
+        driver.responses.take(DYNAMIC_RECOVERY_PROMPT_ID),
+        None,
+        "cancellation grace did not consume the dynamic recovery response"
+    );
+    let (end, _) = driver.finish(false);
     assert_eq!(
         wire.lock().expect("wire log").as_slice(),
         [
-            acp::prompt_request(PROMPT_ID, SESSION, "do the task"),
-            acp::prompt_request(RECOVERY_PROMPT_ID, SESSION, "report now"),
+            acp::prompt_request(DYNAMIC_PRIMARY_PROMPT_ID, SESSION, "do the task"),
+            acp::prompt_request(DYNAMIC_RECOVERY_PROMPT_ID, SESSION, "report now"),
             acp::cancel_notification(SESSION),
         ]
     );

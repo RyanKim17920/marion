@@ -18,8 +18,8 @@
 //!   [`McpDeclaration::None`] so marion is not on both ends of its own assertion (§8). A node run
 //!   carries the adapter's real declaration — the whole point of the fifth `McpRoute` — so the id
 //!   this driver correlates its answer against is read *out of the declaration the adapter built*
-//!   rather than assumed, and a declaration that is not a `session/new` request is refused before
-//!   anything is spawned.
+//!   rather than assumed, and a declaration the driver cannot correlate or extend is refused
+//!   before anything is spawned.
 //! * **doctor answers nothing the agent asks; a node run must.** doctor's micro-prompt is chosen so
 //!   the turn never needs a permission, and `AcpChild` consequently has no inbound request path at
 //!   all. A real prompt can ask for one — S21's own probe grew `answer_agent_requests` for exactly
@@ -45,7 +45,8 @@
 //! The workspace has no async runtime and `agent-client-protocol` 2.0.0 is not a dependency. One
 //! detached reader thread per pipe and a poll loop, exactly as `doctor` and `run_bounded` do it.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
@@ -83,6 +84,7 @@ const INITIALIZE_ID: u64 = 0;
 /// loudly; they would wait out the whole session budget for an answer that had already arrived
 /// under a different id.
 const PROMPT_ID: u64 = 2;
+#[cfg(test)]
 const RECOVERY_PROMPT_ID: u64 = 3;
 pub(crate) const REPORT_DECLINED_SENTINEL: &str = "MARION_REPORT_DECLINED";
 
@@ -274,6 +276,77 @@ enum ResponseCancel {
     Keep,
 }
 
+#[derive(Clone, Copy)]
+struct PromptIds {
+    next: Option<u64>,
+}
+
+impl PromptIds {
+    fn after_setup(session_id: u64) -> Option<Self> {
+        let after_setup = session_id.checked_add(1)?;
+        Some(Self {
+            next: Some(after_setup.max(PROMPT_ID)),
+        })
+    }
+
+    fn reserve(&mut self) -> Option<u64> {
+        let id = self.next?;
+        self.next = id.checked_add(1);
+        Some(id)
+    }
+}
+
+enum ResponseState {
+    Waiting { frame_fence: usize },
+    Captured(String),
+    Retired,
+}
+
+#[derive(Default)]
+struct ResponseLedger {
+    requests: HashMap<u64, ResponseState>,
+}
+
+impl ResponseLedger {
+    fn register(&mut self, id: u64, frame_fence: usize) -> bool {
+        match self.requests.entry(id) {
+            Entry::Vacant(request) => {
+                request.insert(ResponseState::Waiting { frame_fence });
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
+    fn abandon(&mut self, id: u64) {
+        if let Some(request) = self.requests.get_mut(&id) {
+            *request = ResponseState::Retired;
+        }
+    }
+
+    fn capture(&mut self, frame_index: usize, id: u64, frame: String) {
+        let Some(request) = self.requests.get_mut(&id) else {
+            return;
+        };
+        let ResponseState::Waiting { frame_fence } = request else {
+            return;
+        };
+        if frame_index >= *frame_fence {
+            *request = ResponseState::Captured(frame);
+        }
+    }
+
+    fn take(&mut self, id: u64) -> Option<String> {
+        let request = self.requests.get_mut(&id)?;
+        let ResponseState::Captured(frame) = request else {
+            return None;
+        };
+        let frame = std::mem::take(frame);
+        *request = ResponseState::Retired;
+        Some(frame)
+    }
+}
+
 /// What a driven ACP turn leaves behind, in the three fields every marion child path returns.
 #[derive(Debug)]
 pub struct AcpRun {
@@ -386,13 +459,13 @@ pub enum AcpChildError {
         #[source]
         source: std::io::Error,
     },
-    /// The adapter handed over something that is not a `session/new` request. Checked before the
-    /// agent is spawned, because the alternative is a live agent waiting on a frame it will never
-    /// understand and a driver waiting on an id nobody stamped.
+    /// The adapter handed over a session declaration the driver cannot correlate or extend.
+    /// Checked before the agent is spawned, because the alternative is a live agent waiting on a
+    /// frame it will never understand and a driver waiting on an id nobody stamped.
     #[error(
-        "the session declaration marion compiled is not a `session/new` request: {what}. \
-         `AcpAdapter::session_declaration` builds it with `acp::session_new_request`, and this \
-         driver correlates the agent's answer against the id that request carries"
+        "the session declaration marion compiled cannot be driven: {what}. \
+         `AcpAdapter::session_declaration` must return a `session/new` request with a numeric id \
+         distinct from `initialize` and leave a numeric id for each later request"
     )]
     Declaration { what: String },
     #[error(
@@ -566,7 +639,34 @@ fn run_acp_child_with_policy(
         }
     };
     let session_new_id = declared_id(&session_new)?;
-
+    if session_new_id == INITIALIZE_ID {
+        return Err(AcpChildError::Declaration {
+            what: format!(
+                "its numeric id `{session_new_id}` collides with the id reserved for `initialize`"
+            ),
+        });
+    }
+    let mut prompt_ids =
+        PromptIds::after_setup(session_new_id).ok_or_else(|| AcpChildError::Declaration {
+            what: format!(
+                "its numeric id `{session_new_id}` leaves no numeric id for `session/prompt`"
+            ),
+        })?;
+    let prompt_id = prompt_ids
+        .reserve()
+        .ok_or_else(|| AcpChildError::Declaration {
+            what: "its numeric id leaves no unused numeric id for `session/prompt`".into(),
+        })?;
+    if recovery.is_some() {
+        let mut recovery_capacity = prompt_ids;
+        recovery_capacity
+            .reserve()
+            .ok_or_else(|| AcpChildError::Declaration {
+                what: "its numeric id leaves no unused numeric id for the recovery \
+                       `session/prompt`"
+                    .into(),
+            })?;
+    }
     // `checked_add`, for `run_bounded`'s reason: `Instant + Duration` panics on overflow, and every
     // escape from here on abandons a live process. Saturating to the bound's own ceiling keeps an
     // unrepresentable request finite instead of turning it into "kill it now" or "never".
@@ -578,7 +678,7 @@ fn run_acp_child_with_policy(
     (spec.on_started)(agent.pid);
 
     let handshake_deadline = clip(deadline, HANDSHAKE_BUDGET);
-    agent.send(
+    agent.send_request(
         acp::initialize_request(INITIALIZE_ID),
         "initialize",
         handshake_deadline,
@@ -621,7 +721,11 @@ fn run_acp_child_with_policy(
     let session_sent = record_refinement_then_send_session(
         capability_retractions(&handshake, steer_witness),
         spec.on_capabilities_refined,
-        || agent.send(session_new, "session/new", session_deadline),
+        || {
+            agent
+                .send_request(session_new, "session/new", session_deadline)
+                .map(|_| ())
+        },
     );
     if matches!(&session_sent, Err(AcpChildError::CapabilityRecord(_))) {
         let _ = agent.finish(true);
@@ -647,15 +751,20 @@ fn run_acp_child_with_policy(
     };
     agent.activate_session(&session);
 
-    let prompt = acp::prompt_request(PROMPT_ID, &session, spec.prompt);
+    let prompt = acp::prompt_request(prompt_id, &session, spec.prompt);
     send_prompt_then_publish(
         &mut agent,
-        |agent| agent.send(prompt, "session/prompt", deadline),
+        |agent| {
+            agent
+                .send_request(prompt, "session/prompt", deadline)
+                .map(|_| ())
+        },
         |agent| agent.publish_cancel(publish_cancel),
         |_| on_running(),
     )?;
     let final_recovery_eligible = recovery.as_ref().map(|recovery| recovery.eligible);
-    let outcome = agent.settle_prompt_turn(&session, deadline, recovery)?;
+    let outcome =
+        agent.settle_prompt_turn(&session, prompt_id, &mut prompt_ids, deadline, recovery)?;
 
     let (end, _) = agent.finish(finish_attribution.marion_cut_it_short(outcome));
     let outcome = if outcome == AcpTurnOutcome::ReportDeclined
@@ -765,11 +874,10 @@ struct Driver {
     /// How far into `frames` the classifier has read. Requests are answered once and responses are
     /// indexed once, however many times a wait loop wakes.
     cursor: usize,
-    /// `(id, frame)` for every response the agent has sent. Kept because S21 measured
-    /// `session/update` notifications interleaved with, and arriving *before*, the response they
-    /// belong to — so "the next line" is not the answer to anything, and an answer that arrives
-    /// while marion is waiting on an earlier id must still be there when marion asks for it.
-    responses: Vec<(u64, String)>,
+    /// Registered response identities and the frames captured after each registration fence.
+    /// Unknown, duplicate, and pre-registration responses remain in the transcript but cannot
+    /// satisfy a later request.
+    responses: ResponseLedger,
     /// Client-bound requests captured alongside a response are retained for the next settle step.
     /// That lets the awaited response win immediately without losing independent bidirectional
     /// work that the agent may still be waiting on.
@@ -885,7 +993,7 @@ impl Driver {
             stdout_eof,
             stderr: Some(stderr),
             cursor: 0,
-            responses: Vec::new(),
+            responses: ResponseLedger::default(),
             pending_requests: Vec::new(),
             permission_session: None,
             allowed_tools: allowed_tools.to_vec(),
@@ -927,6 +1035,32 @@ impl Driver {
             Err(source) => {
                 let _ = self.finish(true);
                 Err(AcpChildError::Unwritable { step, source })
+            }
+        }
+    }
+
+    fn send_request(
+        &mut self,
+        frame: Value,
+        step: &'static str,
+        deadline: Instant,
+    ) -> Result<usize, AcpChildError> {
+        let id = frame
+            .get("id")
+            .and_then(Value::as_u64)
+            .expect("a registered ACP request carries a numeric id");
+        let frame_fence = self.frames.lock().expect("frame sink").len();
+        if !self.responses.register(id, frame_fence) {
+            let _ = self.finish(true);
+            return Err(AcpChildError::Declaration {
+                what: format!("request id `{id}` was already registered"),
+            });
+        }
+        match self.send(frame, step, deadline) {
+            Ok(()) => Ok(frame_fence),
+            Err(error) => {
+                self.responses.abandon(id);
+                Err(error)
             }
         }
     }
@@ -1057,11 +1191,8 @@ impl Driver {
         Ok(true)
     }
 
-    fn response(&self, id: u64) -> Option<String> {
-        self.responses
-            .iter()
-            .find(|(key, _)| *key == id)
-            .map(|(_, frame)| frame.clone())
+    fn response(&mut self, id: u64) -> Option<String> {
+        self.responses.take(id)
     }
 
     fn transcript_snapshot(&self) -> String {
@@ -1080,6 +1211,8 @@ impl Driver {
     fn settle_prompt_turn(
         &mut self,
         session: &str,
+        primary_prompt_id: u64,
+        prompt_ids: &mut PromptIds,
         deadline: Instant,
         recovery: Option<AcpRecovery<'_>>,
     ) -> Result<AcpTurnOutcome, AcpChildError> {
@@ -1088,14 +1221,21 @@ impl Driver {
         } else {
             ResponseCancel::Close
         };
-        let mut active_prompt_id = PROMPT_ID;
+        let mut active_prompt_id = primary_prompt_id;
         let mut report_declined = false;
-        let mut settled = self.settle_with_response_cancel(PROMPT_ID, deadline, response_cancel)?;
+        let mut settled =
+            self.settle_with_response_cancel(primary_prompt_id, deadline, response_cancel)?;
         if let SettleEvent::Response(primary) = &settled
             && let Some(recovery) = recovery
         {
-            (settled, active_prompt_id, report_declined) =
-                self.settle_recovery_after_primary(primary, session, deadline, recovery)?;
+            (settled, active_prompt_id, report_declined) = self.settle_recovery_after_primary(
+                primary,
+                primary_prompt_id,
+                prompt_ids,
+                session,
+                deadline,
+                recovery,
+            )?;
         }
         match settled {
             SettleEvent::Response(_) if report_declined => Ok(AcpTurnOutcome::ReportDeclined),
@@ -1126,6 +1266,8 @@ impl Driver {
     fn settle_recovery_after_primary(
         &mut self,
         primary: &str,
+        primary_prompt_id: u64,
+        prompt_ids: &mut PromptIds,
         session: &str,
         deadline: Instant,
         recovery: AcpRecovery<'_>,
@@ -1136,25 +1278,36 @@ impl Driver {
             || !(recovery.eligible)(&transcript)
         {
             self.close_cancel();
-            return Ok((SettleEvent::Response(primary.to_string()), PROMPT_ID, false));
+            return Ok((
+                SettleEvent::Response(primary.to_string()),
+                primary_prompt_id,
+                false,
+            ));
         }
         if let Some(terminal) = self.terminal_before_recovery_prompt(deadline) {
-            return Ok((terminal, PROMPT_ID, false));
+            return Ok((terminal, primary_prompt_id, false));
         }
-        let frame_fence = self.frames.lock().expect("frame sink").len();
-        self.send(
-            acp::prompt_request(RECOVERY_PROMPT_ID, session, recovery.prompt),
+        let recovery_prompt_id =
+            prompt_ids
+                .reserve()
+                .ok_or_else(|| AcpChildError::Declaration {
+                    what: "its numeric id leaves no unused numeric id for the recovery \
+                           `session/prompt`"
+                        .into(),
+                })?;
+        let frame_fence = self.send_request(
+            acp::prompt_request(recovery_prompt_id, session, recovery.prompt),
             "recovery session/prompt",
             deadline,
         )?;
-        let settled = self.settle(RECOVERY_PROMPT_ID, deadline)?;
+        let settled = self.settle(recovery_prompt_id, deadline)?;
         let report_declined = match &settled {
             SettleEvent::Response(response) => {
                 self.recovery_message_declined(frame_fence, session, response)
             }
             _ => false,
         };
-        Ok((settled, RECOVERY_PROMPT_ID, report_declined))
+        Ok((settled, recovery_prompt_id, report_declined))
     }
 
     fn recovery_message_declined(&self, frame_fence: usize, session: &str, response: &str) -> bool {
@@ -1230,16 +1383,16 @@ impl Driver {
     /// client-bound requests, and ignore notifications. No wire I/O happens here, so an awaited
     /// response already in the sink is always observable before a later request can block.
     fn capture(&mut self) {
-        let new: Vec<String> = {
+        let (from, new): (usize, Vec<String>) = {
             let seen = self.frames.lock().expect("frame sink");
             if seen.len() <= self.cursor {
                 return;
             }
             let from = self.cursor;
             self.cursor = seen.len();
-            seen[from..].to_vec()
+            (from, seen[from..].to_vec())
         };
-        for line in new {
+        for (offset, line) in new.into_iter().enumerate() {
             // A line that is not JSON is kept in the transcript verbatim and classified as nothing.
             // Agents write banners and warnings to stdout, and `acp::json_frames` already skips
             // them; inventing a reply to one would be worse than ignoring it.
@@ -1253,7 +1406,7 @@ impl Driver {
                 && (frame.get("result").is_some() || frame.get("error").is_some())
                 && let Some(k) = frame.get("id").and_then(Value::as_u64)
             {
-                self.responses.push((k, line));
+                self.responses.capture(from + offset, k, line);
             }
         }
     }
@@ -1562,6 +1715,7 @@ mod tests {
 
     mod cancel;
     mod recovery;
+    mod response;
     mod writer_tests;
 
     static REAL_PIPE_STRESS: Mutex<()> = Mutex::new(());
@@ -2086,9 +2240,9 @@ sleep 15"#,
         assert!(run.stdout.contains("end_turn"));
     }
 
-    /// A declaration that is not a `session/new` request is refused **before anything is spawned**.
-    /// The id is read out of the adapter's own frame, so a driver and an adapter that disagreed
-    /// about it would hang rather than fail — this is what keeps that from being possible.
+    /// A declaration the driver cannot correlate or extend is refused **before anything is
+    /// spawned**. The id is read out of the adapter's own frame, so a driver and an adapter that
+    /// disagreed about it would hang rather than fail — this is what keeps that from being possible.
     #[test]
     fn a_declaration_marion_cannot_correlate_against_is_refused_before_a_process_exists() {
         let dir = scratch("acp-decl");
@@ -2102,27 +2256,63 @@ sleep 15"#,
             cwd: dir.to_path_buf(),
             model: None,
         };
-        let refuse = |d: Value| {
-            run_acp_child(AcpChildSpec {
-                inv: &inv,
-                session_declaration: Some(d),
-                prompt: "hi",
-                allowed_tools: &[],
-                bound: Duration::from_secs(5),
-                on_started: &|_| panic!("nothing may be spawned"),
-                on_capabilities_refined: &accept_capability_retractions,
-            })
+        let on_started = |_| panic!("nothing may be spawned");
+        let declaration = |d: Value| AcpChildSpec {
+            inv: &inv,
+            session_declaration: Some(d),
+            prompt: "hi",
+            allowed_tools: &[],
+            bound: Duration::from_secs(5),
+            on_started: &on_started,
+            on_capabilities_refined: &accept_capability_retractions,
+        };
+        let refuse = |d: Value| run_acp_child(declaration(d)).expect_err("refused");
+        let no_report = |_: &str| true;
+        let refuse_recovery = |d: Value| {
+            run_acp_child_controlled_with_recovery(
+                declaration(d),
+                AcpRecovery::new("report now", &no_report),
+                |_| {},
+            )
             .expect_err("refused")
         };
-        assert!(matches!(
-            refuse(json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt"})),
-            AcpChildError::Declaration { .. }
-        ));
+        let wrong_method = refuse(json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt"}));
+        assert!(matches!(&wrong_method, AcpChildError::Declaration { .. }));
+        assert!(
+            wrong_method.to_string().contains("cannot be driven"),
+            "the shared declaration diagnostic became shape-specific: {wrong_method}"
+        );
         let anonymous = refuse(json!({"jsonrpc": "2.0", "method": "session/new", "params": {}}));
         assert!(
             matches!(&anonymous, AcpChildError::Declaration { what } if what.contains("`id`")),
             "{anonymous}"
         );
+        let colliding = refuse(acp::session_new_request(INITIALIZE_ID, &dir, &[]));
+        assert!(
+            matches!(&colliding, AcpChildError::Declaration { what }
+                if what.contains("`0`") && what.contains("initialize")),
+            "{colliding}"
+        );
+        let exhausted = refuse(acp::session_new_request(u64::MAX, &dir, &[]));
+        assert!(
+            matches!(&exhausted, AcpChildError::Declaration { what }
+                if what.contains("session/prompt")),
+            "{exhausted}"
+        );
+        let recovery_exhausted = refuse_recovery(acp::session_new_request(u64::MAX - 1, &dir, &[]));
+        assert!(
+            matches!(&recovery_exhausted, AcpChildError::Declaration { what }
+                if what.contains("recovery") && what.contains("session/prompt")),
+            "{recovery_exhausted}"
+        );
+        assert!(matches!(
+            refuse(acp::session_new_request(u64::MAX - 1, &dir, &[])),
+            AcpChildError::Spawn { .. }
+        ));
+        assert!(matches!(
+            refuse_recovery(acp::session_new_request(u64::MAX - 2, &dir, &[])),
+            AcpChildError::Spawn { .. }
+        ));
         // The real one passes this gate and fails at the spawn, which is the next thing that can go
         // wrong and proves the gate is not refusing everything.
         let real = acp::session_new_request(marion_harness::adapter::SESSION_NEW_ID, &dir, &[]);
