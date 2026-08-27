@@ -130,6 +130,39 @@ const DEATH_GRACE: Duration = Duration::from_millis(250);
 /// write megabytes.
 const STDERR_EXCERPT: usize = 2000;
 
+#[derive(Clone, Copy)]
+pub(crate) struct AcpSteerWitness<'a> {
+    agent: &'a acp::Agent,
+    program_version: &'a str,
+}
+
+impl<'a> AcpSteerWitness<'a> {
+    pub(crate) fn new(agent: &'a acp::Agent, program_version: &'a str) -> Self {
+        Self {
+            agent,
+            program_version,
+        }
+    }
+
+    fn admits(&self, handshake: &AgentHandshake) -> bool {
+        *self.agent == acp::OPENCODE
+            && self.program_version == "1.17.3"
+            && handshake.name == "OpenCode"
+            && handshake.version.as_deref() == Some("1.17.3")
+    }
+}
+
+fn capability_retractions(
+    handshake: &AgentHandshake,
+    steer_witness: Option<&AcpSteerWitness<'_>>,
+) -> marion_core::CapabilityRetractions {
+    let mut retractions = handshake.capability_retractions();
+    if steer_witness.is_some_and(|witness| witness.admits(handshake)) {
+        retractions.steer = false;
+    }
+    retractions
+}
+
 /// Why the prompt wait ended. This is separate from process shutdown: an ACP server normally
 /// outlives a turn, so its exit status cannot identify the turn's outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,8 +475,15 @@ fn send_prompt_then_publish<T, E>(
 /// 7. on expiry, `session/cancel` and then the kill — with the frames collected so far kept, and an
 ///    exit that says marion ended it.
 pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
-    run_acp_child_with_policy(spec, |_| {}, || {}, FinishAttribution::AnyUnanswered, None)
-        .map(|(run, _)| run)
+    run_acp_child_with_policy(
+        spec,
+        |_| {},
+        || {},
+        FinishAttribution::AnyUnanswered,
+        None,
+        None,
+    )
+    .map(|(run, _)| run)
 }
 
 /// Drive one ACP turn and publish its single-use cancellation handle once the prompt is live.
@@ -458,6 +498,7 @@ pub(crate) fn run_acp_child_controlled(
         || {},
         FinishAttribution::DeadlineOnly,
         None,
+        None,
     )
 }
 
@@ -467,12 +508,13 @@ pub(crate) fn run_acp_child_controlled_with_recovery(
     recovery: AcpRecovery<'_>,
     publish_cancel: impl FnOnce(AcpCancel),
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
-    run_acp_child_controlled_observed(spec, Some(recovery), publish_cancel, || {})
+    run_acp_child_controlled_observed(spec, Some(recovery), None, publish_cancel, || {})
 }
 
 pub(crate) fn run_acp_child_controlled_observed(
     spec: AcpChildSpec<'_>,
     recovery: Option<AcpRecovery<'_>>,
+    steer_witness: Option<&AcpSteerWitness<'_>>,
     publish_cancel: impl FnOnce(AcpCancel),
     on_running: impl FnMut(),
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
@@ -482,6 +524,7 @@ pub(crate) fn run_acp_child_controlled_observed(
         on_running,
         FinishAttribution::DeadlineOnly,
         recovery,
+        steer_witness,
     )
 }
 
@@ -512,6 +555,7 @@ fn run_acp_child_with_policy(
     mut on_running: impl FnMut(),
     finish_attribution: FinishAttribution,
     recovery: Option<AcpRecovery<'_>>,
+    steer_witness: Option<&AcpSteerWitness<'_>>,
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     // Before the spawn: a declaration marion cannot correlate against is a hang, and a hang after a
     // process exists costs the whole wall clock to discover.
@@ -575,7 +619,7 @@ fn run_acp_child_with_policy(
 
     let session_deadline = clip(deadline, SESSION_BUDGET);
     let session_sent = record_refinement_then_send_session(
-        handshake.capability_retractions(),
+        capability_retractions(&handshake, steer_witness),
         spec.on_capabilities_refined,
         || agent.send(session_new, "session/new", session_deadline),
     );
@@ -1579,6 +1623,73 @@ mod tests {
             on_started,
             on_capabilities_refined: &accept_capability_retractions,
         }
+    }
+
+    #[test]
+    fn only_the_exact_typed_opencode_witness_lifts_the_steer_retraction() {
+        fn handshake(name: &str, version: Option<&str>) -> AgentHandshake {
+            AgentHandshake::parse(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentInfo": {"name": name, "version": version},
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": {"fork": {}}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("the decision-table handshake is valid")
+        }
+
+        let profiles = [(&acp::CLAUDE_ACP, false), (&acp::OPENCODE, true)];
+        let program_versions = [("1.17.4", false), ("1.17.3", true)];
+        let initialize_names = [("OpenCode-dev", false), ("OpenCode", true)];
+        let initialize_versions = [(Some("1.17.4"), false), (Some("1.17.3"), true)];
+
+        for (agent, profile_matches) in profiles {
+            for (program_version, program_matches) in program_versions {
+                for (initialize_name, name_matches) in initialize_names {
+                    for (initialize_version, version_matches) in initialize_versions {
+                        let witness = AcpSteerWitness::new(agent, program_version);
+                        let retractions = capability_retractions(
+                            &handshake(initialize_name, initialize_version),
+                            Some(&witness),
+                        );
+                        assert_eq!(
+                            retractions.steer,
+                            !(profile_matches
+                                && program_matches
+                                && name_matches
+                                && version_matches),
+                            "profile={}, program={program_version}, initialize={initialize_name} \
+                             {initialize_version:?}",
+                            agent.id
+                        );
+                        assert_eq!(
+                            (retractions.fork, retractions.resume, retractions.view),
+                            (false, true, false),
+                            "steer admission must not alter the handshake's other retractions"
+                        );
+                    }
+                }
+            }
+        }
+
+        let exact = handshake("OpenCode", Some("1.17.3"));
+        assert!(
+            capability_retractions(&exact, None).steer,
+            "the public and direct driver path has no typed witness and stays conservative"
+        );
+        let witness = AcpSteerWitness::new(&acp::OPENCODE, "1.17.3");
+        assert!(
+            capability_retractions(&handshake("OpenCode", None), Some(&witness)).steer,
+            "a missing initialize version is not exact evidence"
+        );
     }
 
     #[test]

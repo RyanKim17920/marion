@@ -971,6 +971,7 @@ impl ChildRun {
 fn controlled_acp_child(
     spec: crate::acp_child::AcpChildSpec<'_>,
     recovery: Option<crate::acp_child::AcpRecovery<'_>>,
+    steer_witness: Option<&crate::acp_child::AcpSteerWitness<'_>>,
     publish_cancel: impl FnOnce(crate::acp_child::AcpCancel),
     on_running: impl FnMut(),
 ) -> Result<
@@ -981,7 +982,13 @@ fn controlled_acp_child(
     if let Some(run) = acp_spawn_test::take_run() {
         return Ok(run);
     }
-    crate::acp_child::run_acp_child_controlled_observed(spec, recovery, publish_cancel, on_running)
+    crate::acp_child::run_acp_child_controlled_observed(
+        spec,
+        recovery,
+        steer_witness,
+        publish_cancel,
+        on_running,
+    )
 }
 
 fn acp_report_recovery_prompt(report_tool: &str) -> String {
@@ -1858,6 +1865,17 @@ pub(crate) fn run_spawn_watched_controlled(
     // deadlines to hang on, and two chances for the journal and the contract to disagree about the
     // version of a single node's harness.
     let version = harness_version(&mut inv)?;
+    let acp_agent = if matches!(path, LaunchPath::Acp) {
+        Some(
+            agent_type
+                .acp_agent
+                .as_deref()
+                .and_then(marion_harness::acp::agent)
+                .expect("the compiled ACP launch has a registry-resolved agent"),
+        )
+    } else {
+        None
+    };
     // **§6.1 step 7's confirmation, moved to the instant it becomes true.**
     //
     // It used to be written here-ish in the source but *after* the whole run: `spawn` is
@@ -1995,6 +2013,12 @@ pub(crate) fn run_spawn_watched_controlled(
                 observer: cancel_observer,
                 agent_id: &agent_id,
             };
+            let steer_witness = crate::acp_child::AcpSteerWitness::new(
+                acp_agent
+                    .as_ref()
+                    .expect("the ACP launch retained its registry-resolved agent"),
+                &version,
+            );
             let recovery_prompt = acp_report_recovery_prompt(&report_tool);
             let no_report =
                 |transcript: &str| !acp_has_report_attempt(adapter.as_ref(), transcript);
@@ -2012,6 +2036,7 @@ pub(crate) fn run_spawn_watched_controlled(
                     &recovery_prompt,
                     &no_report,
                 )),
+                Some(&steer_witness),
                 |cancel| {
                     cancel_observer.update(&agent_id, CancelUpdate::Active(cancel));
                 },

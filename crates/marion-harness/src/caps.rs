@@ -280,12 +280,14 @@ pub fn advertised(harness: Harness, version: &str) -> Capabilities {
         //   and it is stated only because the very next stage narrows it per agent.
         // * `interrupt` — **measured, M6.3.** The shipped tree selected a held ACP child and drove
         //   same-session `session/cancel` through the supervisor to an authoritative `Cancelled`.
-        // * `steer`, `permissions`, `elicitation`, `set_model` — **not measured.** ACP defines all
-        //   four (`session/prompt` mid-turn, `session/request_permission`, `session/request_input`,
-        //   the `model` `configOption` S21 saw in a `session/new` result), and marion has driven none
-        //   of them against a live agent. §3.3's *degrade visibly*: a `false` here is "marion has not
-        //   measured it", and the honest cost is an understated tool rather than a greyed-in action
-        //   that then fails.
+        // * `steer` — **measured only for exact OpenCode 1.17.3.** A held live turn accepted a
+        //   same-session prompt and incorporated it after the blocked tool returned. The static
+        //   claim remains withheld until marion has the transport and publication path to use it.
+        // * `permissions`, `elicitation`, `set_model` — **not measured.** ACP defines all three
+        //   (`session/request_permission`, `session/request_input`, and the `model` `configOption`
+        //   S21 saw in a `session/new` result), and marion has driven none against a live agent.
+        //   §3.3's *degrade visibly*: a `false` here is "marion has not measured it", and the honest
+        //   cost is an understated tool rather than a greyed-in action that then fails.
         Harness::Acp => Capabilities {
             interrupt: true,
             fork: true,

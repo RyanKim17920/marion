@@ -258,6 +258,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId
     let (run, outcome) = run_acp_child_controlled_observed(
         spec(&inv, Duration::from_secs(5), &on_started),
         Some(AcpRecovery::new("report now", &no_report)),
+        None,
         |_| {},
         || running.set(running.get() + 1),
     )

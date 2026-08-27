@@ -1045,7 +1045,7 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
                     fork: false,
                     resume: true,
                     view: false,
-                    steer: true,
+                    steer: false,
                 })
             );
 
@@ -2362,8 +2362,11 @@ fn assert_shipped_evidence_for(ev: &ShippedEvidence, root_spec: ShippedRoot) {
         .capability_retractions();
     assert_eq!(
         child.capability_retractions,
-        Some(derived),
-        "replay must retain the refinement derived from that exact correlated initialize"
+        Some(CapabilityRetractions {
+            steer: false,
+            ..derived
+        }),
+        "replay must retain the exact OpenCode steer witness beside its handshake refinement"
     );
 
     let returned: TaskContract = serde_json::from_str(&root_exchange.result)

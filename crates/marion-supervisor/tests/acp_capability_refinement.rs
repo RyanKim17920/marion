@@ -12,20 +12,20 @@ use marion_supervisor::run::{Caller, Env, SpawnRequest, run_spawn};
 use marion_testsupport::{fixture_repo, scratch, sweep};
 use serde_json::Value;
 
-const PINNED_HELLO: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.66.0"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}"#;
+const CLAUDE_HELLO: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.66.0"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}"#;
+const OPENCODE_HELLO: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"1.17.3"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}"#;
 const OPENED: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_refinement"}}"#;
 const FINISHED: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#;
 
 struct Case {
-    root: PathBuf,
     repo: PathBuf,
     env: Env,
     session: PathBuf,
     snapshot: PathBuf,
 }
 
-fn case(root: &Path) -> Case {
-    let root = root.join("valid");
+fn case(root: &Path, name: &str) -> Case {
+    let root = root.join(name);
     std::fs::create_dir_all(&root).unwrap();
     let repo = fixture_repo(&root);
     let state = root.join("state");
@@ -41,7 +41,6 @@ fn case(root: &Path) -> Case {
             base_url: Some("http://127.0.0.1:9/v1".into()),
             auth: marion_harness::Auth::Canned,
         },
-        root,
         repo,
     }
 }
@@ -50,15 +49,15 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
 }
 
-fn fake_agent(bin: &Path, valid: &Case) {
+fn fake_agent(bin: &Path, valid: &Case, program: &str, version: &str, hello: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::create_dir_all(bin).unwrap();
-    let program = bin.join("claude-agent-acp");
+    let program = bin.join(program);
     let script = format!(
         r#"#!/bin/sh
 if [ "${{1-}}" = "--version" ]; then
-  printf '0.66.0\n'
+  printf '%s\n' '{version}'
   exit 0
 fi
 IFS= read -r init || exit 23
@@ -74,7 +73,7 @@ sleep 15
         valid_journal = quoted(&valid.env.project_dir.journal()),
         valid_snapshot = quoted(&valid.snapshot),
         valid_session = quoted(&valid.session),
-        pinned_hello = PINNED_HELLO,
+        pinned_hello = hello,
         opened = OPENED,
         finished = FINISHED,
     );
@@ -109,11 +108,11 @@ impl Drop for PathGuard {
     }
 }
 
-fn spawn(case: &Case) {
+fn spawn(case: &Case, agent_type: &str, task_id: &str) {
     run_spawn(
         &case.env,
         &SpawnRequest {
-            agent_type: "acp-claude".into(),
+            agent_type: agent_type.into(),
             name: None,
             prompt: "finish without calling a tool".into(),
             repo: case.repo.clone(),
@@ -124,7 +123,7 @@ fn spawn(case: &Case) {
             isolation: Isolation::SharedCwd,
             allow_concurrent_writes: false,
         },
-        &TaskId("capabilities-valid".into()),
+        &TaskId(task_id.into()),
         &Caller::root("root", marion_core::agent_type::builtin("claude").unwrap()),
     )
     .expect("the exact pinned fake completes its turn");
@@ -143,23 +142,14 @@ fn records(path: &Path) -> Vec<JournalRecord> {
         .collect()
 }
 
-#[test]
-fn validated_initialize_is_durable_when_session_new_arrives() {
-    let owner = scratch("acp-capability-refinement");
-    let owner_path = owner.to_path_buf();
-    let valid = case(&owner);
-    let bin = owner.join("bin");
-    fake_agent(&bin, &valid);
-    let _path = PathGuard::prepend(&bin);
-
-    spawn(&valid);
-    let sent: Value = serde_json::from_slice(&std::fs::read(&valid.session).unwrap()).unwrap();
+fn assert_refinement_at_session_new(case: &Case, expected_steer: bool) {
+    let sent: Value = serde_json::from_slice(&std::fs::read(&case.session).unwrap()).unwrap();
     assert_eq!(
         sent["method"], "session/new",
         "the fake observed the real request"
     );
 
-    let snapshot = records(&valid.snapshot);
+    let snapshot = records(&case.snapshot);
     let spawned = snapshot
         .iter()
         .enumerate()
@@ -190,15 +180,36 @@ fn validated_initialize_is_durable_when_session_new_arrives() {
             fork: false,
             resume: true,
             view: false,
-            steer: true,
+            steer: expected_steer,
         }
     );
+}
+
+#[test]
+fn validated_initialize_is_durable_when_session_new_arrives() {
+    let owner = scratch("acp-capability-refinement");
+    let owner_path = owner.to_path_buf();
+    let bin = owner.join("bin");
+    let claude = case(&owner, "claude");
+    fake_agent(&bin, &claude, "claude-agent-acp", "0.66.0", CLAUDE_HELLO);
+    let opencode = case(&owner, "opencode");
+    fake_agent(&bin, &opencode, "opencode", "1.17.3", OPENCODE_HELLO);
+    let path = PathGuard::prepend(&bin);
+
+    spawn(&claude, "acp-claude", "capabilities-claude");
+    assert_refinement_at_session_new(&claude, true);
+    spawn(&opencode, "acp-opencode", "capabilities-opencode");
+    assert_refinement_at_session_new(&opencode, false);
+    let drift = case(&owner, "opencode-version-drift");
+    fake_agent(&bin, &drift, "opencode", "1.17.4", OPENCODE_HELLO);
+    spawn(&drift, "acp-opencode", "capabilities-opencode-drift");
+    assert_refinement_at_session_new(&drift, true);
     assert!(
-        sweep(&valid.root.to_string_lossy()).is_empty(),
+        sweep(&owner.to_string_lossy()).is_empty(),
         "the successful ACP process was not reaped"
     );
 
-    drop(_path);
+    drop(path);
     drop(owner);
     assert!(
         !owner_path.exists(),
