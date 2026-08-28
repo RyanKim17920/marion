@@ -42,11 +42,10 @@ pub struct HeadlessSpec {
     /// Tools the node may call **without a prompt** — the permission axis. marion's own tools go
     /// here, or the node's load-bearing call (`spawn` on a root, `report` on a child) is denied.
     ///
-    /// **Every entry of [`Self::tools`] must appear here too**, and the adapter is what unions
-    /// them: §3.1's table compiles the permission axis from *"the same list, plus marion's own
-    /// `mcp__marion__*`"*. Availability without permission is not a route — §11 item 24 measured
-    /// `--tools "Write"` alone sending the call to `--permission-prompt-tool stdio`, where marion
-    /// has no answerer, so the child received item 22's dead-end message rather than writing.
+    /// For a headless node, every entry of [`Self::tools`] must appear here too; the adapter unions
+    /// them because availability without permission routes to the stdio permission tool. A pane
+    /// instead receives only its declared Marion verbs here, leaving native tools available for
+    /// the operator-facing permission dialog.
     pub allowed_tools: Vec<String>,
     /// Path to the MCP server declaration marion wrote.
     pub mcp_config: PathBuf,
@@ -142,8 +141,10 @@ pub fn compile_headless(spec: &HeadlessSpec) -> Invocation {
 /// `--permission-prompt-tool stdio` is wrong for it too, because a pane has an operator in it and
 /// §9's M3 criterion is that *"the permission prompt is correct"* — the harness's own, answered by
 /// the human, not a `can_use_tool` frame sent to a marion that has no answerer. What the two do
-/// share is the isolation and the two §3.1 axes, and those are the fields of [`HeadlessSpec`],
-/// which is why this takes one rather than a struct of its own.
+/// share is the isolation and availability machinery. The permission list is deliberately supplied
+/// without native tools for a pane, leaving those decisions to its operator. These values are
+/// already fields of [`HeadlessSpec`], so a second public argument struct would only duplicate the
+/// wire compiler.
 ///
 /// **The prompt rides argv here, and that is not a contradiction of [`compile_headless`]'s
 /// refusal.** That refusal is measured and specific: a *`--print`* run given an argv prompt takes
@@ -153,8 +154,8 @@ pub fn compile_headless(spec: &HeadlessSpec) -> Invocation {
 /// opened at its prompt.
 pub fn compile_pane(spec: &HeadlessSpec, prompt: &str) -> Invocation {
     let mut args: Vec<String> = vec![
-        // Both §3.1 axes, exactly as the headless shape compiles them. A pane does not widen what
-        // a node may do: the operator watching it is a witness, not an authorization.
+        // Native tools stay available, but only the declared Marion verbs are pre-approved. The
+        // harness's own TUI asks its operator about every other permission.
         "--tools".into(),
         spec.tools.join(","),
         "--allowedTools".into(),

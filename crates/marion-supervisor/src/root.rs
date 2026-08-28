@@ -165,13 +165,11 @@ pub const ROOT_ALLOWED_TOOLS: [&str; 4] = [
 /// compile-time one, and `a_non_empty_availability_axis_is_reachable_only_from_a_recorded_base`
 /// asserts the implication over roots `prepare` really built.
 ///
-/// **The permission axis follows from the same list and is not this function's to add.** §11 item
-/// 24 measured what happens when only availability opens: the call goes to
-/// `--permission-prompt-tool stdio`, marion has no answerer, and the node gets item 22's dead-end
-/// string instead of the file. `ClaudeCodeAdapter::permission_axis` unions this list into
-/// `--allowedTools` from the same declaration, so the two cannot be declared apart — which is why
-/// [`ROOT_ALLOWED_TOOLS`] carries marion's own verbs *only*, and nothing here appends to it.
-/// marion never compiles `--disallowedTools`, on this path or any other (§3.1).
+/// **The permission axis is not this function's to add.** A headless Claude adapter unions these
+/// native tools into `--allowedTools`; its stdio permission route otherwise cannot answer. A pane
+/// deliberately does not: the tools remain available and its operator answers Claude's own prompt.
+/// [`ROOT_ALLOWED_TOOLS`] therefore carries Marion's verbs only, and nothing here appends to it.
+/// Marion never compiles `--disallowedTools`, on this path or any other (§3.1).
 fn availability_axis(
     declared: &[String],
     base: &RootChangeBase,
@@ -2792,12 +2790,13 @@ mod tests {
         (dir, repo)
     }
 
-    /// **A root gets the grant its agent type declares — and only over a recorded repository.**
+    /// **A headless root gets the grant its agent type declares — and only over a recorded
+    /// repository.**
     ///
     /// This replaces the invariant that a root's availability axis is empty by construction. The
     /// operator overruled its containment half; [`availability_axis`] carries the whole argument
     /// and what took its place. What is asserted here is the *positive* half of that trade, which
-    /// nothing asserted before: `marion run claude-impl` in a real repository compiles
+    /// nothing asserted before: headless `marion run claude-impl` in a real repository compiles
     /// `--tools Read,Write` **and** `--allowedTools …,Read,Write`, in claude's own spelling.
     ///
     /// **Both flags, or the grant is item 22's dead end rather than a tool.** §11 item 24 measured
@@ -2861,6 +2860,53 @@ mod tests {
             allowed.starts_with("mcp__marion__spawn") && !allowed.contains("Write"),
             "marion's own verbs are the root's permission axis and no agent type widens them: \
              {allowed}"
+        );
+    }
+
+    /// A recorded paned Claude root keeps native tools available while leaving their approval to
+    /// the operator in the pane. The unattended headless route above deliberately remains wider.
+    ///
+    /// Mutation: reuse the headless native-tool union for pane `--allowedTools`. This fails on the
+    /// exact four Marion verbs below.
+    #[test]
+    fn a_recorded_paned_claude_root_leaves_native_permissions_to_the_operator() {
+        assert_eq!(
+            builtin("claude-impl").unwrap().tools,
+            vec!["read".to_string(), "write".to_string()],
+            "this test is vacuous unless the root has native tools to separate"
+        );
+        let (dir, repo) = temp_repo("paned-root-tools");
+        let node = prepare(&RootSpec {
+            repo,
+            state: dir.join("state"),
+            pane: true,
+            ..root_spec(&dir, "claude-impl")
+        })
+        .expect("the paned root compiles");
+        let value = |flag: &str| {
+            let i = node
+                .invocation
+                .args
+                .iter()
+                .position(|arg| arg == flag)
+                .unwrap_or_else(|| panic!("{flag} is always compiled: {:?}", node.invocation.args));
+            node.invocation.args[i + 1].as_str()
+        };
+
+        assert_eq!(value("--tools"), "Read,Write");
+        assert_eq!(
+            value("--allowedTools"),
+            "mcp__marion__spawn,mcp__marion__status,mcp__marion__wait,mcp__marion__list",
+            "a pane pre-approves only the four root Marion verbs"
+        );
+        assert!(
+            !node
+                .invocation
+                .args
+                .iter()
+                .any(|arg| arg == "--permission-prompt-tool"),
+            "a pane must leave native permission prompts with its operator: {:?}",
+            node.invocation.args
         );
     }
 

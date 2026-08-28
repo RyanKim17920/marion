@@ -192,20 +192,19 @@ pub struct LaunchSpec {
     /// [`HarnessAdapter::tool_name`], and refuses by name what it cannot provide.
     ///
     /// Distinct from [`Self::allowed_tools`] because §3.1 says the two axes are distinct and §11
-    /// item 24 measured what conflating them costs — but **not independent of it**: an adapter
-    /// that reads this must also union it into whatever permission surface its harness has, or the
-    /// tool exists and every call to it is denied. `HarnessAdapter::compile` is where that union
-    /// happens, so the two can never be declared apart.
+    /// item 24 measured what conflating them costs. An unattended adapter must also union this
+    /// into its permission surface or every call is denied. A pane may instead leave native tools
+    /// available but unapproved so its operator can answer the harness's own permission prompt.
     ///
     /// Empty on every node marion spawns today: no built-in agent type declares a tool.
     pub tools: Vec<String>,
     /// The **permission** axis (§3.1): tool calls allowed without a prompt, in marion's names for
     /// its own verbs. Adapters translate; §3.1's two-axis table is why this is not `tools`.
     ///
-    /// Carries marion's **own** verbs only. What the node's agent type declared arrives on
-    /// [`Self::tools`] and is unioned in by the adapter — a caller that appended it here instead
-    /// would have granted permission without availability, which is the mirror of item 24's dead
-    /// end and just as silent.
+    /// Carries Marion's **own** verbs only. What the node's agent type declared arrives on
+    /// [`Self::tools`]. A headless adapter unions those tools into its compiled permission axis;
+    /// a pane leaves them out so the operator can decide. A caller that appended them here would
+    /// pre-approve native tools on both paths.
     pub allowed_tools: Vec<String>,
     pub mcp: McpDeclaration,
     /// The provider base URL in the canonical **`…/v1`** form — the one a Codex
@@ -577,13 +576,14 @@ impl ClaudeCodeAdapter {
         spec.prompt.is_empty()
     }
 
-    /// What `--allowedTools` carries: §3.1's *"the same list, plus marion's own `mcp__marion__*`"*.
+    /// What headless `--allowedTools` carries: §3.1's *"the same list, plus marion's own
+    /// `mcp__marion__*`"*.
     ///
     /// One derivation, called by `compile` and by `compiled_permissions`, so §6.7's audit record
     /// and the flag it describes cannot disagree. Two expressions of this would be two chances for
     /// the contract to name a permission the node was never granted — the class of defect
     /// `32ec905` fixed for `harness` and this method exists to keep out of `allowed_tools`.
-    fn permission_axis(
+    fn headless_permission_axis(
         adapter: &ClaudeCodeAdapter,
         spec: &LaunchSpec,
     ) -> Result<Vec<String>, HarnessError> {
@@ -685,7 +685,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
             cwd: spec.cwd.clone(),
             model: spec.model.clone(),
             tools: self.native_tools(spec)?,
-            allowed_tools: Self::permission_axis(self, spec)?,
+            allowed_tools: Self::headless_permission_axis(self, spec)?,
             mcp_config: Self::mcp_config_path(spec),
             base_url,
             api_key,
@@ -699,7 +699,8 @@ impl HarnessAdapter for ClaudeCodeAdapter {
         Some(ExecutionSurfaces::opaque())
     }
 
-    /// The TUI, with the same isolation and the same two axes the headless shape gets. See
+    /// The TUI, with the same isolation and availability axis as the headless shape. Its permission
+    /// axis stays at the declared Marion verbs so native tools remain operator-mediated. See
     /// [`claude_code::compile_pane`] for why the prompt may ride argv here and may not there.
     fn compile_pane(&self, spec: &LaunchSpec, _ctx: &SpawnCtx) -> Result<Invocation, HarnessError> {
         let (base_url, api_key) = match spec.auth {
@@ -716,7 +717,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
                 cwd: spec.cwd.clone(),
                 model: spec.model.clone(),
                 tools: self.native_tools(spec)?,
-                allowed_tools: Self::permission_axis(self, spec)?,
+                allowed_tools: spec.allowed_tools.clone(),
                 mcp_config: Self::mcp_config_path(spec),
                 base_url,
                 api_key,
@@ -796,7 +797,7 @@ impl HarnessAdapter for ClaudeCodeAdapter {
     /// rather than its "coarsest equivalent" fallback: the record is the literal contents of
     /// `--allowedTools`, which is the flag the CLI checks a call against.
     fn compiled_permissions(&self, spec: &LaunchSpec) -> Result<Vec<String>, HarnessError> {
-        Self::permission_axis(self, spec)
+        Self::headless_permission_axis(self, spec)
     }
 
     /// The prefix is derived from this adapter's own `marion_tool_name`, so the reader and the
@@ -1092,7 +1093,7 @@ impl GeminiAdapter {
     /// The approval mode this launch runs under — the whole of gemini's tool constraint.
     ///
     /// One derivation, shared by `compile` and `compiled_permissions`, for the reason
-    /// `ClaudeCodeAdapter::permission_axis` gives: a second copy could put a mode in the audit
+    /// `ClaudeCodeAdapter::headless_permission_axis` gives: a second copy could put a mode in the audit
     /// record that the argv never carried.
     fn approval_mode(
         adapter: &GeminiAdapter,
@@ -4436,32 +4437,13 @@ mod tests {
         assert!(inv.args.iter().any(|a| a == "--allowedTools"));
     }
 
-    /// **A pane compiles the grant its `LaunchSpec` carries — on *both* axes — and still names no
-    /// `--permission-prompt-tool`.**
+    /// A pane keeps declared native tools available without pre-approving them, while the
+    /// unattended headless shape retains its complete permission route through stdio.
     ///
-    /// The test above uses a spec whose `tools` is empty, so it can only see that the two flags are
-    /// *present*. That left a false premise standing in three places at once: that
-    /// `compile_pane` hardcodes `--tools ""` and a pane therefore has nothing to ask permission
-    /// for. It does not. It passes `spec.tools` through, and the empty axis those readings saw
-    /// belongs to the **`claude` agent type**, which declares no tool. `claude-impl` declares
-    /// `[read, write]`, `marion run <type> --pane` resolves any built-in by name, and
-    /// `root::availability_axis` runs *before* the pane branch — so `marion run claude-impl --pane`
-    /// over a recorded repository compiles a real grant into a TUI.
-    ///
-    /// **The second half is what corrects the C1 story rather than confirming it.**
-    /// [`Self::permission_axis`] is one derivation shared with [`Self::compile`], so the same names
-    /// land in `--allowedTools` — *"Comma or space-separated list of tool names to allow"*, i.e.
-    /// pre-approval. §3.1's two axes come from one declaration and cannot be declared apart, so
-    /// **no `marion run` can reach the state a permission dialog needs**: a tool that is available
-    /// and not already allowed. That is asserted here rather than left as prose, because it is the
-    /// precondition M3 C1's *"permission prompt correct"* clause is really waiting on.
-    ///
-    /// Mutations, each of which this catches and the test above does not: hardcode `--tools ""` in
-    /// [`claude_code::compile_pane`]; drop the native names from `permission_axis`; add
-    /// `--permission-prompt-tool stdio` to the pane (which would convert an operator's answerable
-    /// question into §11 item 22's queue entry awaiting a UI that does not exist).
+    /// Mutation: reuse the headless permission derivation for the pane. This fails because `Read`
+    /// and `Write` reappear in the pane's `--allowedTools` value.
     #[test]
-    fn a_paned_node_compiles_its_grant_on_both_axes_and_names_no_permission_prompt_tool() {
+    fn a_paned_node_keeps_native_tools_available_without_preapproving_them() {
         let spec = LaunchSpec {
             tools: vec![agent_type::TOOL_READ.into(), agent_type::TOOL_WRITE.into()],
             ..claude_spec()
@@ -4486,9 +4468,9 @@ mod tests {
         );
         assert_eq!(
             value(&pane, "--allowedTools"),
-            "mcp__marion__spawn,mcp__marion__status,Read,Write",
-            "permission carries the same names beside marion's verbs, so every tool a paned node \
-             has is one it is already allowed to use — there is nothing left to ask about: {:?}",
+            "mcp__marion__spawn,mcp__marion__status",
+            "a pane pre-approves only marion's declared verbs, leaving native tools for the \
+             operator-facing permission dialog: {:?}",
             pane.args
         );
         assert!(
@@ -4498,15 +4480,18 @@ mod tests {
             pane.args
         );
 
-        // And a pane is not a widening: the two shapes compile the same two axes from the same
-        // declaration. A branch that opened either one further would show up here as a difference.
         let headless = ClaudeCodeAdapter
             .compile(&spec, &ctx())
-            .expect("the headless shape compiles the same spec");
-        assert_eq!(value(&pane, "--tools"), value(&headless, "--tools"));
+            .expect("the headless shape compiles the declared grant");
+        assert_eq!(value(&headless, "--tools"), "Read,Write");
         assert_eq!(
-            value(&pane, "--allowedTools"),
-            value(&headless, "--allowedTools")
+            value(&headless, "--allowedTools"),
+            "mcp__marion__spawn,mcp__marion__status,Read,Write"
+        );
+        assert_eq!(
+            value(&headless, "--permission-prompt-tool"),
+            "stdio",
+            "headless permission requests still route through marion's stdio answerer"
         );
     }
 
