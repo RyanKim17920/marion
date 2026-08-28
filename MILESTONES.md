@@ -1668,11 +1668,24 @@ says a clause failed.
   for the wait. The original deadline, one cancel publication, one Running transition, response-id
   retirement, and cleanup remain bounded.
 
-  This evidence is exact OpenCode 1.17.3 eligibility for one steer of the selected live ACP child,
-  not a broad ACP claim. It does not provide a tree/UI composer, resume or restart, repeated steer,
-  automatic retry, or a durable per-steer journal event. No fresh vendor E2E, screenshot, video, or
-  ten-minute recording was made for this slice. At `ec3a3b8`, one bare workspace parity run covered
-  68 top-level suites / 1,858 tests; its ignored log SHA-256 is
+  **Real OpenCode public-steer continuation (2026-08-28, `d0c0235`; milestone markers unchanged).**
+  A shipped `marion run` drove a real Codex root through the detached supervisor to a real OpenCode
+  1.17.3 ACP child; an independent `node/steer` call crossed the supervisor's public socket. Both
+  model conversations stayed on the canned loopback provider. With the child `Running` and its
+  current provider response held, that call returned exact
+  `DeliveryResult { delivered_as: Steer, state: Running, resumed: false }`. The already-sent request
+  remained the sole unmarked scripted child turn. After release, the earliest later tool-bearing
+  provider step carried the original prompt, the steer marker, and the tool result. The completed
+  evidence contained exactly one ACP response ID 3 with `end_turn`, no ACP
+  response ID 4, and no recovery prompt in the provider log, then passed the full contract,
+  repository, process, socket, and scratch cleanup verdict.
+
+  This is exact OpenCode 1.17.3 evidence for one consuming steer of the selected live ACP child,
+  not a broad ACP claim. It does not provide a tree/UI composer, repeated steer, resume or restart,
+  automatic retry, or a durable per-steer journal event. Both model conversations used canned
+  loopback; no external vendor/model call was made. No screenshot, video, or ten-minute recording
+  was made for this slice. At `ec3a3b8`, one bare workspace parity run covered 68 top-level suites /
+  1,858 tests; its ignored log SHA-256 is
   `4560d39c397ed758f00d46f0902f577e75c116a300848faae988f5305c4e46d6`.
 
   **Authentic operator cancellation demo (2026-08-26, source `22ab8ad`; milestone markers
