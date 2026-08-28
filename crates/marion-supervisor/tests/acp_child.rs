@@ -29,6 +29,8 @@ use marion_core::node::{NodeState, ReapState};
 use marion_core::paths::ProjectDir;
 use marion_core::registry::Replay;
 use marion_harness::acp::{AgentHandshake, NO_TOOL_AVAILABILITY_SURFACE};
+#[cfg(unix)]
+use marion_provider::reqlog::RequestLog;
 use marion_provider::script::{ROOT_CALL_ID, ROOT_TOOL_USE_ID};
 use marion_provider::{
     CannedServer, Config, EditTurn, NodeScript, RootScript, RootTurn, Script, ScriptedCall,
@@ -69,6 +71,8 @@ const ROOT_TIMEOUT_SECS: &str = "120";
 const ROOT_MARKER: &str = "MARION-SHIPPED-ACP-ROOT-8f11";
 const CANCEL_ROOT_CALL_PREFIX: &str = "call_tree_cancel_root";
 const SHIPPED_STEER_TEXT: &str = "Prioritize the operator-visible cancellation proof.";
+#[cfg(unix)]
+const REAL_OPENCODE_STEER_MARKER: &str = "MARION-REAL-OPENCODE-STEER-6e19";
 const ROOT_DISPLAY_NAME: &str = "release";
 const CHILD_DISPLAY_NAME: &str = "OC-ACP";
 const SHIPPED_CHILD_PROMPT: &str =
@@ -933,6 +937,183 @@ fn spawn_acp_child(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> 
 fn a_shipped_codex_run_spawns_an_acp_child_and_receives_its_contract() {
     let ev = drive_shipped_path();
     assert_shipped_evidence(&ev);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_public_node_steer_joins_the_next_real_opencode_provider_step() {
+    fn is_scripted_child_turn(request: &Value) -> bool {
+        request["wire"] == "openai"
+            && carries(&request["body"], SHIPPED_CHILD_PROMPT)
+            && request["body"]["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+    }
+
+    fn has_tool_result(request: &Value) -> bool {
+        request["body"]["messages"]
+            .as_array()
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["tool_call_id"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty())
+                })
+            })
+    }
+
+    let mut initial_seq = None;
+    let ev = drive_shipped_path_while(|live| {
+        assert!(
+            live.gate.parked() > 0,
+            "the initial real OpenCode provider turn must remain parked"
+        );
+        let journal = wait_for_only_running_child(live.project, "primary-provider-parked");
+        let root = journal.roots()[0];
+        let child = journal.children(&root.agent_id)[0];
+        assert_eq!(child.state, NodeState::Running);
+        assert_eq!(child.reap_state, ReapState::Live);
+        let child_id = child.agent_id.clone();
+
+        let request_log = live.dir.join("provider-requests.jsonl");
+        assert!(
+            wait_until(TREE_BOUND, || {
+                RequestLog::read(&request_log).is_ok_and(|requests| {
+                    requests
+                        .iter()
+                        .filter(|request| is_scripted_child_turn(request))
+                        .count()
+                        == 1
+                })
+            }),
+            "the held provider log never exposed exactly one scripted OpenCode child turn"
+        );
+
+        let before =
+            RequestLog::read(&request_log).expect("the held provider requests are readable");
+        let scripted = before
+            .iter()
+            .filter(|request| is_scripted_child_turn(request))
+            .collect::<Vec<_>>();
+        let [initial] = scripted.as_slice() else {
+            panic!("the held log must contain one scripted child turn: {before:#?}")
+        };
+        let seq = initial["seq"]
+            .as_u64()
+            .expect("the initial child turn has an arrival sequence");
+        initial_seq = Some(seq);
+        assert!(
+            !carries(&initial["body"], REAL_OPENCODE_STEER_MARKER),
+            "the already-sent provider request cannot contain the later steer: {initial:#?}"
+        );
+        assert!(
+            before
+                .iter()
+                .all(|request| !carries(&request["body"], REPORT_RECOVERY_PROMPT)),
+            "no report-recovery prompt may appear while the provider turn is pending: {before:#?}"
+        );
+
+        assert_eq!(
+            shipped_node_steer(live.paths.socket(), &child_id, REAL_OPENCODE_STEER_MARKER,),
+            marion_proto::result::DeliveryResult {
+                delivered_as: marion_proto::Delivery::Steer,
+                state: NodeState::Running,
+                resumed: false,
+            }
+        );
+
+        let before_return =
+            RequestLog::read(&request_log).expect("the pre-release provider requests are readable");
+        let scripted = before_return
+            .iter()
+            .filter(|request| is_scripted_child_turn(request))
+            .collect::<Vec<_>>();
+        let [same_initial] = scripted.as_slice() else {
+            panic!(
+                "transport admission must not create a second held provider turn: {before_return:#?}"
+            )
+        };
+        assert_eq!(
+            same_initial["seq"].as_u64(),
+            Some(seq),
+            "the initial scripted provider turn changed before release"
+        );
+        assert!(
+            !carries(&same_initial["body"], REAL_OPENCODE_STEER_MARKER)
+                && before_return
+                    .iter()
+                    .all(|request| !carries(&request["body"], REPORT_RECOVERY_PROMPT)),
+            "the held provider evidence changed before release: {before_return:#?}"
+        );
+
+        let replay = read_path(&live.project.journal()).expect("the pre-release journal replays");
+        let roots = replay.roots();
+        let [root] = roots.as_slice() else {
+            panic!("the pre-release replay must retain one root: {roots:#?}")
+        };
+        let children = replay.children(&root.agent_id);
+        let [child] = children.as_slice() else {
+            panic!("the pre-release replay must retain one child: {children:#?}")
+        };
+        assert_eq!(child.agent_id, child_id);
+        assert_eq!(child.state, NodeState::Running);
+        assert_eq!(child.reap_state, ReapState::Live);
+    });
+
+    assert_shipped_evidence(&ev);
+    let initial_seq = initial_seq.expect("the initial scripted child turn was captured");
+    let mut scripted = ev
+        .requests
+        .iter()
+        .filter(|request| is_scripted_child_turn(request))
+        .collect::<Vec<_>>();
+    scripted.sort_by_key(|request| request["seq"].as_u64().unwrap_or(u64::MAX));
+    let initial = scripted
+        .iter()
+        .find(|request| request["seq"].as_u64() == Some(initial_seq))
+        .expect("the completed log retains the initial scripted child turn");
+    assert!(!carries(&initial["body"], REAL_OPENCODE_STEER_MARKER));
+    let later = scripted
+        .iter()
+        .find(|request| request["seq"].as_u64().is_some_and(|seq| seq > initial_seq))
+        .expect("the real OpenCode child must take a later scripted provider step");
+    assert!(
+        carries(&later["body"], SHIPPED_CHILD_PROMPT)
+            && carries(&later["body"], REAL_OPENCODE_STEER_MARKER)
+            && has_tool_result(later),
+        "the next scripted OpenCode provider step must join the original prompt, steer, and tool result: {later:#?}"
+    );
+    assert!(
+        ev.requests
+            .iter()
+            .all(|request| !carries(&request["body"], REPORT_RECOVERY_PROMPT)),
+        "no report-recovery prompt may appear in the real provider conversation: {:#?}",
+        ev.requests
+    );
+
+    let acp_frames = ev
+        .child_events
+        .as_ref()
+        .expect("the real OpenCode ACP event stream reads")
+        .iter()
+        .filter_map(|event| match &event.payload {
+            Payload::Vendor {
+                harness: Harness::Acp,
+                json,
+                ..
+            } => Some(json.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let steer = one_acp_response(&acp_frames, 3, "real OpenCode steer session/prompt")
+        .expect("the real OpenCode child answers exactly one steer request")
+        .1;
+    assert_eq!(steer["result"]["stopReason"], "end_turn");
+    assert!(
+        acp_frames.iter().all(|frame| frame["id"] != 4),
+        "one public steer must not produce an ACP response ID 4: {acp_frames:#?}"
+    );
 }
 
 #[test]
