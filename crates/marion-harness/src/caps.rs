@@ -281,8 +281,9 @@ pub fn advertised(harness: Harness, version: &str) -> Capabilities {
         // * `interrupt` — **measured, M6.3.** The shipped tree selected a held ACP child and drove
         //   same-session `session/cancel` through the supervisor to an authoritative `Cancelled`.
         // * `steer` — **measured only for exact OpenCode 1.17.3.** A held live turn accepted a
-        //   same-session prompt and incorporated it after the blocked tool returned. The static
-        //   claim remains withheld until marion has the transport and publication path to use it.
+        //   same-session prompt and incorporated it after the blocked tool returned. This row is
+        //   protocol potential; stage two and the supervisor's durable exact-identity gate narrow
+        //   every other ACP agent off before publication.
         // * `permissions`, `elicitation`, `set_model` — **not measured.** ACP defines all three
         //   (`session/request_permission`, `session/request_input`, and the `model` `configOption`
         //   S21 saw in a `session/new` result), and marion has driven none against a live agent.
@@ -290,6 +291,7 @@ pub fn advertised(harness: Harness, version: &str) -> Capabilities {
         //   cost is an understated tool rather than a greyed-in action that then fails.
         Harness::Acp => Capabilities {
             interrupt: true,
+            steer: true,
             fork: true,
             resume: true,
             view: true,
@@ -381,7 +383,7 @@ mod tests {
 
     /// **The ACP row of `advertised`, field by field, with the reason each `true` is a `true`.**
     ///
-    /// Six entries and four different justifications, and they must not be collapsed. Asserting
+    /// Seven entries and four different justifications, and they must not be collapsed. Asserting
     /// the whole struct in one `assert_eq!` would pass equally well for a row that had them right
     /// for the wrong reasons, so each is named — and the four `false`s are named too, because
     /// §3.3's *degrade visibly* makes an unmeasured capability's `false` a claim in its own right.
@@ -399,9 +401,13 @@ mod tests {
             a.interrupt,
             "M6.3 drove shipped same-session ACP `session/cancel` through the supervisor"
         );
+        assert!(
+            a.steer,
+            "exact OpenCode 1.17.3 measured ACP's same-session prompt potential; stage two must \
+             still withhold it everywhere else"
+        );
         // Defined by ACP, driven against no live agent, therefore not claimed.
         for (name, on) in [
-            ("steer", a.steer),
             ("permissions", a.permissions),
             ("elicitation", a.elicitation),
             ("set_model", a.set_model),
@@ -411,6 +417,7 @@ mod tests {
         assert_eq!(
             a.granted(),
             vec![
+                "steer",
                 "interrupt",
                 "fork",
                 "resume",

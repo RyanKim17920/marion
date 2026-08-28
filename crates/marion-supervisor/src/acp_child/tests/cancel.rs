@@ -207,7 +207,7 @@ fn injected_post_writer_start_failure(failing_stage: &'static str) {
     }
 }
 
-fn wait_for(reason: &str, mut ready: impl FnMut() -> bool) {
+pub(super) fn wait_for(reason: &str, mut ready: impl FnMut() -> bool) {
     wait_for_with_budget(reason, Duration::from_secs(3), &mut ready);
 }
 
@@ -217,6 +217,29 @@ fn wait_for_with_budget(reason: &str, budget: Duration, mut ready: impl FnMut() 
         assert!(Instant::now() < deadline, "timed out waiting for {reason}");
         std::thread::yield_now();
     }
+}
+
+pub(super) fn closed_pipe_driver(dir: &Path, hook: impl FnMut(&Value) + Send + 'static) -> Driver {
+    let closed = dir.join("stdin-closed");
+    let mut inv = agent(dir, "");
+    inv.program = "/bin/sh".into();
+    inv.args = vec![
+        "-c".into(),
+        format!(
+            "exec 0<&-; printf closed > '{}'; exec sleep 15",
+            closed.display()
+        ),
+    ];
+    let driver = Driver::spawn_with_io(
+        &inv,
+        &[],
+        move |_, stdin| StdinWriter::start_with_serialization_hook(stdin, hook),
+        start_stdout_reader,
+        Drain::try_start,
+    )
+    .unwrap();
+    wait_for("the child to close stdin", || closed.exists());
+    driver
 }
 
 fn register_primary_response(driver: &mut Driver) {
@@ -527,6 +550,69 @@ fn blocked_reply_cancel_scenario() {
         "poisoned stdin admitted a semantic cancel frame"
     );
     assert!(child_gone, "the blocked-reply child survived teardown");
+}
+
+#[test]
+fn a_failed_client_reply_does_not_execute_steer_after_cancel_begins() {
+    let dir = scratch("acp-reply-failure-cancel-before-steer");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let writer_barrier = Arc::clone(&barrier);
+    let mut driver = closed_pipe_driver(&dir, move |_| {
+        writer_barrier.wait();
+        writer_barrier.wait();
+    });
+    let pid = driver.pid;
+    driver.activate_session("ses_fake");
+    let mut cancel = None;
+    driver.publish_cancel(|handle| cancel = Some(handle));
+    let cancel = cancel.unwrap();
+    let cancel_probe = cancel.probe();
+    let mut steer = None;
+    driver.publish_steer(|handle| steer = Some(handle));
+    let steer = steer.unwrap();
+    let steer_probe = steer.probe();
+    driver
+        .frames
+        .lock()
+        .unwrap()
+        .push(json!({"jsonrpc":"2.0","id":91,"method":"unknown","params":{}}).to_string());
+    let runner = std::thread::spawn(move || {
+        let mut ids = PromptIds::after_setup(marion_harness::adapter::SESSION_NEW_ID).unwrap();
+        assert_eq!(ids.reserve(), Some(PROMPT_ID));
+        let mut turn = SteerTurn {
+            session: "ses_fake",
+            prompt_ids: &mut ids,
+            admitted: None,
+        };
+        let result = driver.settle_live(
+            PROMPT_ID,
+            Instant::now() + Duration::from_secs(3),
+            ResponseCancel::Keep,
+            Some(&mut turn),
+        );
+        assert_eq!(turn.admitted, None);
+        (result, ids)
+    });
+
+    barrier.wait();
+    let cancel = std::thread::spawn(move || cancel.request());
+    let steer = std::thread::spawn(move || steer.request("too late".into()));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert!(cancel_probe.wait_until_pending(deadline));
+    assert!(steer_probe.wait_until_pending(deadline));
+    barrier.wait();
+    let (result, mut ids) = runner.join().unwrap();
+
+    assert!(
+        matches!(result, Err(AcpChildError::Unwritable { step: "client response", source }) if source.kind() == std::io::ErrorKind::BrokenPipe)
+    );
+    assert!(matches!(
+        cancel.join().unwrap(),
+        Err(AcpCancelError::Indeterminate)
+    ));
+    assert_eq!(steer.join().unwrap(), Err(AcpSteerError::Stale));
+    assert_eq!(ids.reserve(), Some(3));
+    assert_eq!(unsafe { kill(pid, 0) }, -1, "the failed driver is reaped");
 }
 
 fn gated_reply_batch(dir: &Path) -> (Driver, Receiver<()>, SyncSender<()>, Arc<AtomicU8>) {
@@ -1003,9 +1089,10 @@ fn pre_publication_pending_replies_retain_the_phase_deadline() {
 }
 
 #[test]
-fn prompt_is_flushed_before_cancel_control_is_published() {
+fn prompt_is_flushed_before_live_turn_controls_are_published() {
     let published = Arc::new(Mutex::new(Vec::new()));
     let cancel_published = Arc::clone(&published);
+    let steer_published = Arc::clone(&published);
     let running_published = Arc::clone(&published);
     let (entered, send_entered) = sync_channel(1);
     let (release, await_release) = sync_channel(1);
@@ -1020,6 +1107,7 @@ fn prompt_is_flushed_before_cancel_control_is_published() {
                 Ok::<_, &'static str>(())
             },
             |_| cancel_published.lock().unwrap().push("cancel"),
+            |_| steer_published.lock().unwrap().push("steer"),
             |_| running_published.lock().unwrap().push("running"),
         )
     });
@@ -1034,25 +1122,27 @@ fn prompt_is_flushed_before_cancel_control_is_published() {
     assert_eq!(sender.join().unwrap(), Ok(()));
     assert_eq!(
         published.lock().unwrap().as_slice(),
-        ["cancel", "running"],
-        "the writer acknowledgement activates cancellation before publishing Running"
+        ["cancel", "steer", "running"],
+        "the writer acknowledgement publishes cancel, steer, then Running"
     );
 
     let published = Arc::new(Mutex::new(Vec::new()));
     let cancel_published = Arc::clone(&published);
+    let steer_published = Arc::clone(&published);
     let running_published = Arc::clone(&published);
     assert_eq!(
         send_prompt_then_publish(
             &mut (),
             |_| Err("closed stdin"),
             |_| cancel_published.lock().unwrap().push("cancel"),
+            |_| steer_published.lock().unwrap().push("steer"),
             |_| running_published.lock().unwrap().push("running"),
         ),
         Err("closed stdin")
     );
     assert!(
         published.lock().unwrap().is_empty(),
-        "failed prompt writes publish neither cancellation nor Running"
+        "failed prompt writes publish neither control nor Running"
     );
 }
 

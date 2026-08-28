@@ -151,13 +151,17 @@ IFS= read -r session_new || exit 23
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_tree_cancel"}}'
 IFS= read -r session_prompt || exit 24
 printf 'prompt-seen\n' > "$MARION_TEST_WITNESS_FIFO" || exit 25
-IFS= read -r cancel_request || exit 26
-printf '%s\n' "$cancel_request" > "$MARION_TEST_CANCEL_WIRE" || exit 27
-printf 'cancel-seen\n' > "$MARION_TEST_WITNESS_FIFO" || exit 28
-IFS= read -r release_cancel < "$MARION_TEST_CONTROL_FIFO" || exit 29
+IFS= read -r steer_request || exit 26
+printf '%s\n' "$steer_request" > "$MARION_TEST_CANCEL_WIRE" || exit 27
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+printf 'steer-response-sent\n' > "$MARION_TEST_WITNESS_FIFO" || exit 28
+IFS= read -r cancel_request || exit 29
+printf '%s\n' "$cancel_request" >> "$MARION_TEST_CANCEL_WIRE" || exit 30
+printf 'cancel-seen\n' > "$MARION_TEST_WITNESS_FIFO" || exit 31
+IFS= read -r release_cancel < "$MARION_TEST_CONTROL_FIFO" || exit 32
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}'
 if IFS= read -r final_frame; then
-  printf '%s\n' "$final_frame" >> "$MARION_TEST_CANCEL_WIRE" || exit 30
+  printf '%s\n' "$final_frame" >> "$MARION_TEST_CANCEL_WIRE" || exit 33
 fi
 "#
     .replace("@VERSION@", version);

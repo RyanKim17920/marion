@@ -76,10 +76,11 @@ use marion_core::node::{NodeState, ReapState};
 use marion_core::registry::{Replay, ReplayedNode};
 use marion_proto::notify::Event;
 use marion_proto::result::{
-    NodeAttachResult, NodeCancelResult, NodeGetResult, SessionQuitResult, TreeSubscribeResult,
+    DeliveryResult, NodeAttachResult, NodeCancelResult, NodeGetResult, SessionQuitResult,
+    TreeSubscribeResult,
 };
 use marion_proto::{
-    AttachMode, Call, ClientGone, DetachGuidance, FailureKind, KilledNode, MethodResult,
+    AttachMode, Call, ClientGone, Delivery, DetachGuidance, FailureKind, KilledNode, MethodResult,
     NativeLaunchContext, NodeSummary, QuitDisposition, QuitOutcome, ReplayPoint, ResidentReason,
     RpcError, SpawnCaller, SupervisorDisposition,
 };
@@ -772,6 +773,10 @@ pub struct NodeHandle {
     outcome: Option<NodeOutcome>,
     /// Prompt-scoped cancellation authority for this exact owned node and turn.
     cancel: CancelOwner,
+    /// One-shot live ACP-turn follow-up authority. State reachability remains centralized in
+    /// `Delivery::for_state`, including permission and elicitation blocks; this non-clone owner
+    /// only decides which RPC may claim the transport.
+    steer: SteerOwner,
 }
 
 enum CancelOwner {
@@ -784,6 +789,15 @@ enum CancelOwner {
     /// The prompt was flushed and the current ACP turn owns this single-use handle.
     Active(Arc<crate::acp_child::AcpCancel>),
     /// The current turn or node finished; no later caller may reuse its handle.
+    Closed,
+}
+
+enum SteerOwner {
+    Unresolved,
+    Unsupported,
+    Awaiting,
+    Active(crate::acp_child::AcpSteer),
+    Claimed,
     Closed,
 }
 
@@ -818,6 +832,31 @@ fn cancel_request_error(id: &AgentId, failure: crate::acp_child::AcpCancelError)
         AcpCancelError::Indeterminate => RpcError::internal(format!(
             "node `{}` may have begun cancellation, but its acknowledgement was lost. The result \
              is indeterminate; do not retry it automatically.",
+            id.0
+        )),
+    }
+}
+
+fn steer_request_error(id: &AgentId, failure: crate::acp_child::AcpSteerError) -> RpcError {
+    use crate::acp_child::AcpSteerError;
+
+    match failure {
+        AcpSteerError::Stale => RpcError::conflict(
+            &id.0,
+            format!(
+                "node `{}` closed this ACP turn before steer could begin",
+                id.0
+            ),
+            "§2 node/steer",
+        ),
+        AcpSteerError::AckTimeout => RpcError::internal(format!(
+            "node `{}` did not begin steer within one second. The single-use request is closed; \
+             do not retry it automatically.",
+            id.0
+        )),
+        AcpSteerError::Indeterminate => RpcError::internal(format!(
+            "node `{}` may have received steer, but its acknowledgement was lost. The result is \
+             indeterminate; do not retry it automatically.",
             id.0
         )),
     }
@@ -1199,6 +1238,12 @@ impl crate::run::AcpTurnObserver for NodeOwner {
     fn update(&self, agent_id: &AgentId, update: crate::run::CancelUpdate) {
         if self.owns(agent_id) {
             self.handle.update_cancel(agent_id, update);
+        }
+    }
+
+    fn steer(&self, agent_id: &AgentId, update: crate::run::SteerUpdate) {
+        if self.owns(agent_id) {
+            self.handle.update_steer(agent_id, update);
         }
     }
 }
@@ -1778,6 +1823,99 @@ impl RegistryHandle {
                 return Ok(result);
             }
             std::thread::sleep(CANCEL_TERMINAL_POLL.min(deadline.saturating_duration_since(now)));
+        }
+    }
+
+    fn node_steer(&self, id: &AgentId, text: &str) -> Result<DeliveryResult, RpcError> {
+        self.live.refresh();
+        let node = self.node_get(id)?.node;
+        if node.reap_state != ReapState::Live {
+            return Err(RpcError::refused(
+                &id.0,
+                format!("node `{}` has no live process to steer", id.0),
+                "§2 node/steer",
+            ));
+        }
+        if Delivery::for_state(node.state) != Some(Delivery::Steer) {
+            return Err(RpcError::refused(
+                &id.0,
+                format!(
+                    "node `{}` is in {:?}, which has no turn in flight to steer",
+                    id.0, node.state
+                ),
+                "§2 node/steer",
+            ));
+        }
+        if !crate::tree::effective_capabilities(&node).steer {
+            return Err(RpcError::unsupported(
+                &id.0,
+                format!("node `{}` has no exact measured ACP steer capability", id.0),
+                "§2 node/steer",
+            ));
+        }
+
+        let steer = {
+            let mut nodes = lock(&self.nodes);
+            let Some(owned) = nodes.get_mut(id) else {
+                return Err(RpcError::refused(
+                    &id.0,
+                    format!(
+                        "node `{}` is known, but this supervisor has no live steer authority for \
+                         it (for example after a restart)",
+                        id.0
+                    ),
+                    "§2 node/steer",
+                ));
+            };
+            if !owned.running() {
+                return Err(RpcError::refused(
+                    &id.0,
+                    format!("node `{}` is no longer running under this supervisor", id.0),
+                    "§2 node/steer",
+                ));
+            }
+            match &owned.steer {
+                SteerOwner::Unsupported => {
+                    return Err(RpcError::unsupported(
+                        &id.0,
+                        format!("node `{}` owns no measured steer route", id.0),
+                        "§2 node/steer",
+                    ));
+                }
+                SteerOwner::Unresolved | SteerOwner::Awaiting => {
+                    return Err(RpcError::refused(
+                        &id.0,
+                        format!("node `{}` has not published steer authority yet", id.0),
+                        "§2 node/steer",
+                    ));
+                }
+                SteerOwner::Claimed | SteerOwner::Closed => {
+                    return Err(RpcError::conflict(
+                        &id.0,
+                        format!(
+                            "node `{}` already claimed or closed its one-shot steer authority",
+                            id.0
+                        ),
+                        "§2 node/steer",
+                    ));
+                }
+                SteerOwner::Active(_) => {}
+            }
+            let SteerOwner::Active(steer) =
+                std::mem::replace(&mut owned.steer, SteerOwner::Claimed)
+            else {
+                unreachable!("the active steer handle was checked under this lock")
+            };
+            steer
+        };
+
+        match steer.request(text.to_string()) {
+            Ok(crate::acp_child::AcpSteerAck::Sent) => Ok(DeliveryResult {
+                delivered_as: Delivery::Steer,
+                state: node.state,
+                resumed: false,
+            }),
+            Err(failure) => Err(steer_request_error(id, failure)),
         }
     }
 
@@ -2663,6 +2801,11 @@ impl RegistryHandle {
         } else {
             CancelOwner::Unsupported
         };
+        let steer = if task_id.is_some() {
+            SteerOwner::Unresolved
+        } else {
+            SteerOwner::Unsupported
+        };
         lock(&self.nodes).insert(
             agent_id.clone(),
             NodeHandle {
@@ -2675,6 +2818,7 @@ impl RegistryHandle {
                 join: None,
                 outcome: None,
                 cancel,
+                steer,
             },
         );
         token
@@ -2711,6 +2855,38 @@ impl RegistryHandle {
         }
     }
 
+    fn update_steer(&self, agent_id: &AgentId, update: crate::run::SteerUpdate) {
+        let mut nodes = lock(&self.nodes);
+        let Some(node) = nodes.get_mut(agent_id) else {
+            return;
+        };
+        match update {
+            crate::run::SteerUpdate::Unsupported
+                if matches!(node.steer, SteerOwner::Unresolved | SteerOwner::Awaiting) =>
+            {
+                node.steer = SteerOwner::Unsupported;
+            }
+            crate::run::SteerUpdate::Awaiting if matches!(node.steer, SteerOwner::Unresolved) => {
+                node.steer = SteerOwner::Awaiting;
+            }
+            crate::run::SteerUpdate::Active(steer)
+                if matches!(node.steer, SteerOwner::Awaiting) =>
+            {
+                node.steer = SteerOwner::Active(steer);
+            }
+            crate::run::SteerUpdate::Closed
+                if matches!(
+                    node.steer,
+                    SteerOwner::Awaiting | SteerOwner::Active(_) | SteerOwner::Claimed
+                ) =>
+            {
+                node.steer = SteerOwner::Closed;
+            }
+            crate::run::SteerUpdate::Closed if matches!(node.steer, SteerOwner::Closed) => {}
+            _ => {}
+        }
+    }
+
     /// A process exists for a node this supervisor owns. Called from
     /// [`crate::run::SpawnObserver::started`], immediately after `Spawned { pid: Some(_) }` is
     /// journaled.
@@ -2731,6 +2907,7 @@ impl RegistryHandle {
     fn mark_finished(&self, agent_id: &AgentId, outcome: NodeOutcome) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
             node.cancel = CancelOwner::Closed;
+            node.steer = SteerOwner::Closed;
             node.outcome = Some(outcome);
         }
     }
@@ -3896,6 +4073,9 @@ impl Handle for RegistryHandle {
                 .node_attach(&p.agent_id, p.pane_stream.is_some(), out)
                 .map(MethodResult::NodeAttach),
             Call::NodeCancel(p) => self.node_cancel(&p.agent_id).map(MethodResult::NodeCancel),
+            Call::NodeSteer(p) => self
+                .node_steer(&p.agent_id, &p.text)
+                .map(MethodResult::NodeSteer),
             // **Not keyed by the connection**, and that is §7.3.1 restated on the way *in*
             // rather than defended on the way out: a node this supervisor owns is not a resource
             // of the client that asked for it, so nothing here records which connection called.
@@ -3914,8 +4094,8 @@ impl Handle for RegistryHandle {
                 other.method().as_str(),
                 format!(
                     "`{}` is specified (§2) and not built. This supervisor answers `node/get`, \
-                     `tree/subscribe`, `node/attach`, `node/cancel`, `agent/spawn` and \
-                     `session/quit`; the remaining nine methods land with the milestone that \
+                     `tree/subscribe`, `node/attach`, `node/cancel`, `node/steer`, `agent/spawn` \
+                     and `session/quit`; the remaining eight methods land with the milestone that \
                      needs them.",
                     other.method().as_str()
                 ),
@@ -6726,6 +6906,229 @@ mod tests {
     }
 
     #[test]
+    fn node_steer_for_an_unknown_id_is_not_found_over_the_socket() {
+        let w = Wired::new("handler-steer-missing");
+        let mut c = w.dial();
+        let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+        call(
+            &mut c,
+            Call::NodeSteer(marion_proto::params::NodeSteerParams {
+                agent_id: id("missing"),
+                text: "follow up".into(),
+            }),
+            1,
+        );
+        let Frame::Response(resp) = next_frame(&mut r) else {
+            panic!("expected a response")
+        };
+        let marion_proto::Outcome::Error(e) = resp.outcome else {
+            panic!("expected a refusal")
+        };
+        assert_eq!(e.kind(), Some(FailureKind::NotFound));
+        assert!(e.message.contains("missing"), "{e}");
+    }
+
+    fn exact_steer_records(state_now: NodeState, steer_retracted: bool) -> Vec<RecordKind> {
+        vec![
+            intent("agent", None, "acp-opencode", 0),
+            RecordKind::Spawned(Spawned {
+                agent_id: id("agent"),
+                harness_version: "1.17.3".into(),
+                model: None,
+                pid: Some(9),
+                start_id: None,
+            }),
+            RecordKind::CapabilitiesRefined(CapabilitiesRefined {
+                agent_id: id("agent"),
+                retracted: CapabilityRetractions {
+                    fork: false,
+                    resume: false,
+                    view: false,
+                    steer: steer_retracted,
+                },
+            }),
+            state("agent", state_now),
+        ]
+    }
+
+    fn exact_steer_fx(tag: &str, state_now: NodeState, steer_retracted: bool) -> Fx {
+        fx_with(tag, exact_steer_records(state_now, steer_retracted))
+    }
+
+    fn exact_running_steer_fx(tag: &str, steer_retracted: bool) -> Fx {
+        exact_steer_fx(tag, NodeState::Running, steer_retracted)
+    }
+
+    fn claim_with_steer(
+        fx: &Fx,
+        control: impl FnOnce(String) -> Option<crate::acp_child::AcpSteerAck> + Send + 'static,
+    ) {
+        let agent_id = id("agent");
+        fx.handle.claim(
+            &agent_id,
+            Some(TaskId("task-agent".into())),
+            PathBuf::from("/r"),
+        );
+        let steer = crate::acp_child::AcpSteer::controlled_for_test(control);
+        lock(&fx.handle.nodes).get_mut(&agent_id).unwrap().steer = SteerOwner::Active(steer);
+    }
+
+    #[test]
+    fn node_steer_claims_one_handle_without_holding_the_nodes_mutex() {
+        let fx = exact_running_steer_fx("handler-steer-claim", false);
+        let agent_id = id("agent");
+        let (pending, request_pending) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        claim_with_steer(&fx, move |prompt| {
+            assert_eq!(prompt, "focus on the failing test");
+            pending.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(1)).unwrap();
+            Some(crate::acp_child::AcpSteerAck::Sent)
+        });
+
+        let handle = Arc::clone(&fx.handle);
+        let steered = agent_id.clone();
+        let first =
+            std::thread::spawn(move || handle.node_steer(&steered, "focus on the failing test"));
+        request_pending
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first request claimed the handle and is awaiting its ACK");
+        let duplicate = fx
+            .handle
+            .node_steer(&agent_id, "duplicate")
+            .expect_err("the one-shot handle was already claimed");
+        assert_eq!(
+            duplicate.kind(),
+            Some(FailureKind::Conflict),
+            "the duplicate reached owner state while the first request waited, so the mutex was \
+             released"
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            first.join().unwrap().unwrap(),
+            DeliveryResult {
+                delivered_as: Delivery::Steer,
+                state: NodeState::Running,
+                resumed: false,
+            }
+        );
+    }
+
+    #[test]
+    fn node_steer_refuses_missing_or_unmeasured_authority_without_requesting() {
+        let agent_id = id("agent");
+        let restarted = exact_running_steer_fx("handler-steer-restarted", false);
+        assert_eq!(
+            restarted
+                .handle
+                .node_steer(&agent_id, "follow up")
+                .unwrap_err()
+                .kind(),
+            Some(FailureKind::Refused)
+        );
+
+        let awaiting = exact_running_steer_fx("handler-steer-awaiting", false);
+        awaiting.handle.claim(
+            &agent_id,
+            Some(TaskId("task-agent".into())),
+            PathBuf::from("/r"),
+        );
+        awaiting
+            .handle
+            .update_steer(&agent_id, crate::run::SteerUpdate::Awaiting);
+        assert_eq!(
+            awaiting
+                .handle
+                .node_steer(&agent_id, "follow up")
+                .unwrap_err()
+                .kind(),
+            Some(FailureKind::Refused)
+        );
+
+        for (case, fx, expected) in [
+            (
+                "durable drift",
+                exact_running_steer_fx("handler-steer-drift", true),
+                FailureKind::Unsupported,
+            ),
+            (
+                "idle turn",
+                exact_steer_fx("handler-steer-idle", NodeState::Idle, false),
+                FailureKind::Refused,
+            ),
+            (
+                "orphaned process",
+                restart_fx_with(
+                    "handler-steer-orphaned",
+                    exact_steer_records(NodeState::Running, false),
+                ),
+                FailureKind::Refused,
+            ),
+        ] {
+            let requested = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&requested);
+            claim_with_steer(&fx, move |_| {
+                observed.store(true, Ordering::Release);
+                Some(crate::acp_child::AcpSteerAck::Sent)
+            });
+            assert_eq!(
+                fx.handle
+                    .node_steer(&agent_id, "follow up")
+                    .unwrap_err()
+                    .kind(),
+                Some(expected),
+                "case={case}"
+            );
+            assert!(
+                !requested.load(Ordering::Acquire),
+                "case={case}: a refused route wrote a steer command"
+            );
+        }
+    }
+
+    #[test]
+    fn node_steer_delivers_while_permission_or_elicitation_is_blocked() {
+        for state_now in [
+            NodeState::Blocked(BlockReason::Permission),
+            NodeState::Blocked(BlockReason::Elicitation),
+        ] {
+            let fx = exact_steer_fx("handler-steer-blocked", state_now, false);
+            claim_with_steer(&fx, |_| Some(crate::acp_child::AcpSteerAck::Sent));
+            assert_eq!(
+                fx.handle.node_steer(&id("agent"), "follow up").unwrap(),
+                DeliveryResult {
+                    delivered_as: Delivery::Steer,
+                    state: state_now,
+                    resumed: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn node_steer_request_failures_have_deterministic_protocol_kinds() {
+        use crate::acp_child::AcpSteerError;
+
+        for (failure, expected, phrase) in [
+            (AcpSteerError::Stale, FailureKind::Conflict, "closed"),
+            (
+                AcpSteerError::AckTimeout,
+                FailureKind::Internal,
+                "do not retry",
+            ),
+            (
+                AcpSteerError::Indeterminate,
+                FailureKind::Internal,
+                "indeterminate",
+            ),
+        ] {
+            let error = steer_request_error(&id("agent"), failure);
+            assert_eq!(error.kind(), Some(expected), "{failure:?}: {error}");
+            assert!(error.message.contains(phrase), "{failure:?}: {error}");
+        }
+    }
+
+    #[test]
     fn node_cancel_reports_an_owned_root_as_unsupported_over_the_socket() {
         let w = Wired::new("handler-cancel-root");
         let restarted =
@@ -6969,14 +7372,24 @@ mod tests {
         };
 
         owner.update(&unrelated, crate::run::CancelUpdate::Awaiting);
+        owner.steer(&unrelated, crate::run::SteerUpdate::Awaiting);
         assert!(matches!(
             lock(&fx.handle.nodes).get(&unrelated).unwrap().cancel,
             CancelOwner::Unresolved
         ));
+        assert!(matches!(
+            lock(&fx.handle.nodes).get(&unrelated).unwrap().steer,
+            SteerOwner::Unresolved
+        ));
         owner.update(&claimed, crate::run::CancelUpdate::Awaiting);
+        owner.steer(&claimed, crate::run::SteerUpdate::Awaiting);
         assert!(matches!(
             lock(&fx.handle.nodes).get(&claimed).unwrap().cancel,
             CancelOwner::Awaiting
+        ));
+        assert!(matches!(
+            lock(&fx.handle.nodes).get(&claimed).unwrap().steer,
+            SteerOwner::Awaiting
         ));
         assert_eq!(
             fx.handle
@@ -6990,6 +7403,10 @@ mod tests {
         assert!(matches!(
             lock(&fx.handle.nodes).get(&claimed).unwrap().cancel,
             CancelOwner::Closed
+        ));
+        assert!(matches!(
+            lock(&fx.handle.nodes).get(&claimed).unwrap().steer,
+            SteerOwner::Closed
         ));
         assert_eq!(
             fx.handle

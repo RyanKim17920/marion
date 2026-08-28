@@ -63,6 +63,9 @@ use crate::run::{DRAIN_GRACE, Drain, kill_process_tree};
 mod cancel;
 use cancel::CancelInbox;
 pub(crate) use cancel::{AcpCancel, AcpCancelAck, AcpCancelError};
+mod steer;
+use steer::SteerInbox;
+pub(crate) use steer::{AcpSteer, AcpSteerAck, AcpSteerError};
 mod writer;
 use writer::StdinWriter;
 #[cfg(test)]
@@ -276,6 +279,12 @@ enum ResponseCancel {
     Keep,
 }
 
+struct SteerTurn<'a> {
+    session: &'a str,
+    prompt_ids: &'a mut PromptIds,
+    admitted: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 struct PromptIds {
     next: Option<u64>,
@@ -344,6 +353,10 @@ impl ResponseLedger {
         let frame = std::mem::take(frame);
         *request = ResponseState::Retired;
         Some(frame)
+    }
+
+    fn is_retired(&self, id: u64) -> bool {
+        matches!(self.requests.get(&id), Some(ResponseState::Retired))
     }
 }
 
@@ -524,10 +537,12 @@ fn send_prompt_then_publish<T, E>(
     target: &mut T,
     send_prompt: impl FnOnce(&mut T) -> Result<(), E>,
     publish_cancel: impl FnOnce(&mut T),
+    publish_steer: impl FnOnce(&mut T),
     publish_running: impl FnOnce(&mut T),
 ) -> Result<(), E> {
     send_prompt(target)?;
     publish_cancel(target);
+    publish_steer(target);
     publish_running(target);
     Ok(())
 }
@@ -555,11 +570,12 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
         FinishAttribution::AnyUnanswered,
         None,
         None,
+        None::<fn(AcpSteer)>,
     )
     .map(|(run, _)| run)
 }
 
-/// Drive one ACP turn and publish its single-use cancellation handle once the prompt is live.
+/// Drive one ACP turn and publish its admitted single-use controls once the prompt is live.
 #[cfg(test)]
 pub(crate) fn run_acp_child_controlled(
     spec: AcpChildSpec<'_>,
@@ -572,6 +588,7 @@ pub(crate) fn run_acp_child_controlled(
         FinishAttribution::DeadlineOnly,
         None,
         None,
+        None::<fn(AcpSteer)>,
     )
 }
 
@@ -581,7 +598,14 @@ pub(crate) fn run_acp_child_controlled_with_recovery(
     recovery: AcpRecovery<'_>,
     publish_cancel: impl FnOnce(AcpCancel),
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
-    run_acp_child_controlled_observed(spec, Some(recovery), None, publish_cancel, || {})
+    run_acp_child_controlled_observed(
+        spec,
+        Some(recovery),
+        None,
+        publish_cancel,
+        None::<fn(AcpSteer)>,
+        || {},
+    )
 }
 
 pub(crate) fn run_acp_child_controlled_observed(
@@ -589,6 +613,7 @@ pub(crate) fn run_acp_child_controlled_observed(
     recovery: Option<AcpRecovery<'_>>,
     steer_witness: Option<&AcpSteerWitness<'_>>,
     publish_cancel: impl FnOnce(AcpCancel),
+    publish_steer: Option<impl FnOnce(AcpSteer)>,
     on_running: impl FnMut(),
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     run_acp_child_with_policy(
@@ -598,6 +623,26 @@ pub(crate) fn run_acp_child_controlled_observed(
         FinishAttribution::DeadlineOnly,
         recovery,
         steer_witness,
+        publish_steer,
+    )
+}
+
+#[cfg(test)]
+fn run_acp_child_controlled_steered(
+    spec: AcpChildSpec<'_>,
+    steer_witness: &AcpSteerWitness<'_>,
+    publish_cancel: impl FnOnce(AcpCancel),
+    publish_steer: impl FnOnce(AcpSteer),
+    on_running: impl FnMut(),
+) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
+    run_acp_child_with_policy(
+        spec,
+        publish_cancel,
+        on_running,
+        FinishAttribution::DeadlineOnly,
+        None,
+        Some(steer_witness),
+        Some(publish_steer),
     )
 }
 
@@ -629,6 +674,7 @@ fn run_acp_child_with_policy(
     finish_attribution: FinishAttribution,
     recovery: Option<AcpRecovery<'_>>,
     steer_witness: Option<&AcpSteerWitness<'_>>,
+    publish_steer: Option<impl FnOnce(AcpSteer)>,
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     // Before the spawn: a declaration marion cannot correlate against is a hang, and a hang after a
     // process exists costs the whole wall clock to discover.
@@ -657,9 +703,18 @@ fn run_acp_child_with_policy(
         .ok_or_else(|| AcpChildError::Declaration {
             what: "its numeric id leaves no unused numeric id for `session/prompt`".into(),
         })?;
+    let mut optional_capacity = prompt_ids;
+    if publish_steer.is_some() {
+        optional_capacity
+            .reserve()
+            .ok_or_else(|| AcpChildError::Declaration {
+                what: "its numeric id leaves no unused numeric id for the in-flight follow-up \
+                       `session/prompt`"
+                    .into(),
+            })?;
+    }
     if recovery.is_some() {
-        let mut recovery_capacity = prompt_ids;
-        recovery_capacity
+        optional_capacity
             .reserve()
             .ok_or_else(|| AcpChildError::Declaration {
                 what: "its numeric id leaves no unused numeric id for the recovery \
@@ -718,15 +773,14 @@ fn run_acp_child_with_policy(
     }
 
     let session_deadline = clip(deadline, SESSION_BUDGET);
-    let session_sent = record_refinement_then_send_session(
-        capability_retractions(&handshake, steer_witness),
-        spec.on_capabilities_refined,
-        || {
+    let retractions = capability_retractions(&handshake, steer_witness);
+    let steer_admitted = !retractions.steer;
+    let session_sent =
+        record_refinement_then_send_session(retractions, spec.on_capabilities_refined, || {
             agent
                 .send_request(session_new, "session/new", session_deadline)
                 .map(|_| ())
-        },
-    );
+        });
     if matches!(&session_sent, Err(AcpChildError::CapabilityRecord(_))) {
         let _ = agent.finish(true);
     }
@@ -760,6 +814,11 @@ fn run_acp_child_with_policy(
                 .map(|_| ())
         },
         |agent| agent.publish_cancel(publish_cancel),
+        |agent| {
+            if steer_admitted && let Some(publish_steer) = publish_steer {
+                agent.publish_steer(publish_steer);
+            }
+        },
         |_| on_running(),
     )?;
     let final_recovery_eligible = recovery.as_ref().map(|recovery| recovery.eligible);
@@ -891,6 +950,7 @@ struct Driver {
     granted_permission_ids: HashSet<String>,
     denied_permissions: Vec<String>,
     cancel: Option<CancelInbox>,
+    steer: Option<SteerInbox>,
 }
 
 fn driver_start_error(
@@ -1000,6 +1060,7 @@ impl Driver {
             granted_permission_ids: HashSet::new(),
             denied_permissions: Vec::new(),
             cancel: None,
+            steer: None,
         })
     }
 
@@ -1015,6 +1076,16 @@ impl Driver {
 
     fn close_cancel(&mut self) {
         self.cancel.take();
+    }
+
+    fn publish_steer(&mut self, publish: impl FnOnce(AcpSteer)) {
+        let (inbox, steer) = SteerInbox::pair();
+        self.steer = Some(inbox);
+        publish(steer);
+    }
+
+    fn close_steer(&mut self) {
+        self.steer.take();
     }
 
     /// One frame, newline-terminated. The transport is newline-delimited, so a frame that contained
@@ -1083,6 +1154,16 @@ impl Driver {
         deadline: Instant,
         response_cancel: ResponseCancel,
     ) -> Result<SettleEvent, AcpChildError> {
+        self.settle_live(id, deadline, response_cancel, None)
+    }
+
+    fn settle_live(
+        &mut self,
+        id: u64,
+        deadline: Instant,
+        response_cancel: ResponseCancel,
+        mut steer: Option<&mut SteerTurn<'_>>,
+    ) -> Result<SettleEvent, AcpChildError> {
         let mut gone: Option<Instant> = None;
         loop {
             self.capture();
@@ -1103,13 +1184,16 @@ impl Driver {
                 self.close_cancel();
                 return Ok(SettleEvent::Deadline);
             }
-            if gone.is_none() && self.poll_cancel(deadline)? {
+            if gone.is_none() && self.poll_controls(deadline, steer.as_deref_mut())? {
                 return Ok(SettleEvent::Cancelled);
             }
-            let reply_deadline = self
+            let mut reply_deadline = self
                 .cancel
                 .as_ref()
                 .map_or(deadline, |inbox| inbox.reply_deadline(deadline));
+            if let Some(inbox) = self.steer.as_ref() {
+                reply_deadline = inbox.reply_deadline(reply_deadline);
+            }
             if gone.is_none()
                 && let Some(source) = self.answer_pending(reply_deadline)
             {
@@ -1137,9 +1221,8 @@ impl Driver {
                     // failure.
                     // A failed cancel send has already run `send`'s teardown. If there was no
                     // command (or it had already been abandoned), this path still owns teardown.
-                    if self.poll_cancel(deadline).is_ok() {
-                        let _ = self.finish(true);
-                    }
+                    let _ = self.poll_controls(deadline, steer.as_deref_mut());
+                    let _ = self.finish(true);
                     return Err(AcpChildError::Unwritable {
                         step: "client response",
                         source,
@@ -1160,7 +1243,7 @@ impl Driver {
                     self.close_cancel();
                     return Ok(SettleEvent::Deadline);
                 }
-                if self.poll_cancel(deadline)? {
+                if self.poll_controls(deadline, steer.as_deref_mut())? {
                     return Ok(SettleEvent::Cancelled);
                 }
             }
@@ -1191,6 +1274,56 @@ impl Driver {
         Ok(true)
     }
 
+    fn poll_controls(
+        &mut self,
+        deadline: Instant,
+        steer: Option<&mut SteerTurn<'_>>,
+    ) -> Result<bool, AcpChildError> {
+        match self.poll_cancel(deadline) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.close_steer();
+                return Ok(true);
+            }
+            Err(error) => {
+                self.close_steer();
+                return Err(error);
+            }
+        }
+        if let Some(turn) = steer
+            && let Some(prompt_id) = self.poll_steer(turn.session, turn.prompt_ids, deadline)?
+        {
+            turn.admitted = Some(prompt_id);
+        }
+        Ok(false)
+    }
+
+    fn poll_steer(
+        &mut self,
+        session: &str,
+        prompt_ids: &mut PromptIds,
+        deadline: Instant,
+    ) -> Result<Option<u64>, AcpChildError> {
+        let permit = match self.steer.as_mut().and_then(SteerInbox::poll) {
+            Some(permit) => permit,
+            None => return Ok(None),
+        };
+        let prompt_id = prompt_ids
+            .reserve()
+            .ok_or_else(|| AcpChildError::Declaration {
+                what: "its numeric id leaves no unused numeric id for the in-flight follow-up \
+                       `session/prompt`"
+                    .into(),
+            })?;
+        self.send_request(
+            acp::prompt_request(prompt_id, session, permit.prompt()),
+            "in-flight follow-up session/prompt",
+            permit.wire_deadline(deadline),
+        )?;
+        permit.sent();
+        Ok(Some(prompt_id))
+    }
+
     fn response(&mut self, id: u64) -> Option<String> {
         self.responses.take(id)
     }
@@ -1216,21 +1349,64 @@ impl Driver {
         deadline: Instant,
         recovery: Option<AcpRecovery<'_>>,
     ) -> Result<AcpTurnOutcome, AcpChildError> {
-        let response_cancel = if recovery.is_some() {
+        let accepts_steer = self.steer.is_some();
+        let response_cancel = if recovery.is_some() || accepts_steer {
             ResponseCancel::Keep
         } else {
             ResponseCancel::Close
         };
-        let mut active_prompt_id = primary_prompt_id;
+        let (mut settled, steer_prompt_id) = if accepts_steer {
+            let mut steer = SteerTurn {
+                session,
+                prompt_ids,
+                admitted: None,
+            };
+            let settled = self.settle_live(
+                primary_prompt_id,
+                deadline,
+                response_cancel,
+                Some(&mut steer),
+            )?;
+            (settled, steer.admitted)
+        } else {
+            (
+                self.settle_with_response_cancel(primary_prompt_id, deadline, response_cancel)?,
+                None,
+            )
+        };
+        self.close_steer();
+
+        let primary = match &settled {
+            SettleEvent::Response(primary) => Some(primary.clone()),
+            _ => None,
+        };
+        let mut steer_response = None;
+        if primary.is_some()
+            && let Some(steer_prompt_id) = steer_prompt_id
+        {
+            let response_cancel = if recovery.is_some() {
+                ResponseCancel::Keep
+            } else {
+                ResponseCancel::Close
+            };
+            settled =
+                self.settle_with_response_cancel(steer_prompt_id, deadline, response_cancel)?;
+            if let SettleEvent::Response(response) = &settled {
+                steer_response = Some(response.clone());
+            }
+        } else if primary.is_some() && recovery.is_none() {
+            self.close_cancel();
+        }
+
+        let mut recovery_prompt_id = None;
         let mut report_declined = false;
-        let mut settled =
-            self.settle_with_response_cancel(primary_prompt_id, deadline, response_cancel)?;
-        if let SettleEvent::Response(primary) = &settled
+        if matches!(settled, SettleEvent::Response(_))
+            && let Some(primary) = primary.as_deref()
             && let Some(recovery) = recovery
         {
-            (settled, active_prompt_id, report_declined) = self.settle_recovery_after_primary(
+            (settled, recovery_prompt_id, report_declined) = self.settle_recovery_after_turn(
                 primary,
-                primary_prompt_id,
+                steer_response.as_deref(),
                 prompt_ids,
                 session,
                 deadline,
@@ -1243,7 +1419,12 @@ impl Driver {
             SettleEvent::Cancelled => {
                 // The request won before the wire write. Its outcome remains marion-enforced even
                 // if the agent subsequently reports its own `cancelled` response during this grace.
-                self.settle(active_prompt_id, Instant::now() + CANCEL_GRACE)?;
+                self.settle_registered(
+                    primary_prompt_id,
+                    steer_prompt_id,
+                    recovery_prompt_id,
+                    Instant::now() + CANCEL_GRACE,
+                )?;
                 Ok(AcpTurnOutcome::Cancelled)
             }
             SettleEvent::Deadline => {
@@ -1255,7 +1436,12 @@ impl Driver {
                     .write(acp::cancel_notification(session), cancel_deadline)
                     .is_ok()
                 {
-                    self.settle(active_prompt_id, cancel_deadline)?;
+                    self.settle_registered(
+                        primary_prompt_id,
+                        steer_prompt_id,
+                        recovery_prompt_id,
+                        cancel_deadline,
+                    )?;
                 }
                 Ok(AcpTurnOutcome::TimedOut)
             }
@@ -1263,29 +1449,44 @@ impl Driver {
         }
     }
 
-    fn settle_recovery_after_primary(
+    fn settle_registered(
+        &mut self,
+        primary_prompt_id: u64,
+        steer_prompt_id: Option<u64>,
+        recovery_prompt_id: Option<u64>,
+        deadline: Instant,
+    ) -> Result<(), AcpChildError> {
+        for prompt_id in std::iter::once(primary_prompt_id)
+            .chain(steer_prompt_id)
+            .chain(recovery_prompt_id)
+        {
+            if !self.responses.is_retired(prompt_id) {
+                let _ = self.settle(prompt_id, deadline)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn settle_recovery_after_turn(
         &mut self,
         primary: &str,
-        primary_prompt_id: u64,
+        steer: Option<&str>,
         prompt_ids: &mut PromptIds,
         session: &str,
         deadline: Instant,
         recovery: AcpRecovery<'_>,
-    ) -> Result<(SettleEvent, u64, bool), AcpChildError> {
+    ) -> Result<(SettleEvent, Option<u64>, bool), AcpChildError> {
         let transcript = self.transcript_snapshot();
         if !response_ended_turn(primary)
+            || steer.is_some_and(|response| !response_ended_turn(response))
             || !self.is_live_before(deadline)
             || !(recovery.eligible)(&transcript)
         {
             self.close_cancel();
-            return Ok((
-                SettleEvent::Response(primary.to_string()),
-                primary_prompt_id,
-                false,
-            ));
+            return Ok((SettleEvent::Response(primary.to_string()), None, false));
         }
         if let Some(terminal) = self.terminal_before_recovery_prompt(deadline) {
-            return Ok((terminal, primary_prompt_id, false));
+            return Ok((terminal, None, false));
         }
         let recovery_prompt_id =
             prompt_ids
@@ -1307,7 +1508,7 @@ impl Driver {
             }
             _ => false,
         };
-        Ok((settled, recovery_prompt_id, report_declined))
+        Ok((settled, Some(recovery_prompt_id), report_declined))
     }
 
     fn recovery_message_declined(&self, frame_fence: usize, session: &str, response: &str) -> bool {
@@ -1474,6 +1675,7 @@ impl Driver {
     /// what §6.7 calls an attributed kill — not something read off a signal number.
     fn finish(&mut self, marion_cut_it_short: bool) -> (Finish, usize) {
         self.close_cancel();
+        self.close_steer();
         // EOF on the agent's stdin first: it is the polite end of a stdio session, and an agent
         // that honours it exits before the signal.
         self.stdin.close();
@@ -1560,6 +1762,7 @@ impl Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         self.close_cancel();
+        self.close_steer();
         self.stdin.close();
         if matches!(self.child.try_wait(), Ok(None)) {
             unsafe { kill(self.pid, SIGKILL) };
@@ -1716,6 +1919,7 @@ mod tests {
     mod cancel;
     mod recovery;
     mod response;
+    mod steer;
     mod writer_tests;
 
     static REAL_PIPE_STRESS: Mutex<()> = Mutex::new(());
@@ -2276,6 +2480,30 @@ sleep 15"#,
             )
             .expect_err("refused")
         };
+        let refuse_steer = |d: Value| {
+            run_acp_child_with_policy(
+                declaration(d),
+                |_| {},
+                || {},
+                FinishAttribution::DeadlineOnly,
+                None,
+                None,
+                Some(|_| {}),
+            )
+            .expect_err("refused")
+        };
+        let refuse_steer_recovery = |d: Value| {
+            run_acp_child_with_policy(
+                declaration(d),
+                |_| {},
+                || {},
+                FinishAttribution::DeadlineOnly,
+                Some(AcpRecovery::new("report now", &no_report)),
+                None,
+                Some(|_| {}),
+            )
+            .expect_err("refused")
+        };
         let wrong_method = refuse(json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt"}));
         assert!(matches!(&wrong_method, AcpChildError::Declaration { .. }));
         assert!(
@@ -2311,6 +2539,21 @@ sleep 15"#,
         ));
         assert!(matches!(
             refuse_recovery(acp::session_new_request(u64::MAX - 2, &dir, &[])),
+            AcpChildError::Spawn { .. }
+        ));
+        let combined_exhausted =
+            refuse_steer_recovery(acp::session_new_request(u64::MAX - 2, &dir, &[]));
+        assert!(
+            matches!(&combined_exhausted, AcpChildError::Declaration { what }
+                if what.contains("recovery") && what.contains("session/prompt")),
+            "{combined_exhausted}"
+        );
+        assert!(matches!(
+            refuse_steer(acp::session_new_request(u64::MAX - 2, &dir, &[])),
+            AcpChildError::Spawn { .. }
+        ));
+        assert!(matches!(
+            refuse_steer_recovery(acp::session_new_request(u64::MAX - 3, &dir, &[])),
             AcpChildError::Spawn { .. }
         ));
         // The real one passes this gate and fails at the spawn, which is the next thing that can go

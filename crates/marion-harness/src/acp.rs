@@ -204,7 +204,7 @@ impl AgentHandshake {
         }
     }
 
-    /// The three durable action withdrawals this handshake requires.
+    /// The four durable action withdrawals this handshake requires.
     #[must_use]
     pub fn capability_retractions(&self) -> CapabilityRetractions {
         CapabilityRetractions {
@@ -223,13 +223,14 @@ impl AgentHandshake {
     /// `sessionCapabilities` at all) loses `fork` and `resume` and keeps whatever else the base
     /// held — rather than losing everything, which would read as "this agent can do nothing".
     ///
-    /// The map is deliberately three fields wide. `close` and `list` are real
+    /// The map is deliberately four fields wide. `close` and `list` are real
     /// `sessionCapabilities` keys with no §3.3 field to land on, and inventing one for them would
     /// be the same mistake as inventing `audio`.
     #[must_use]
     pub fn refine(&self, base: Capabilities) -> Capabilities {
         let retracted = self.capability_retractions();
         base.meet(Capabilities {
+            steer: !retracted.steer,
             fork: !retracted.fork,
             resume: !retracted.resume,
             view: !retracted.view,
@@ -1532,12 +1533,11 @@ mod tests {
         }
     }
 
-    /// The handshake speaks to three of the ten. The other seven must pass through, or `refine`
+    /// The handshake records four of the ten. The other six must pass through, or `refine`
     /// would be a replacement wearing a meet's name — an agent would come back able to do nothing.
     #[test]
-    fn the_seven_fields_the_handshake_is_silent_about_pass_through_untouched() {
+    fn the_six_fields_the_handshake_is_silent_about_pass_through_untouched() {
         let silent = [
-            "steer",
             "interrupt",
             "permissions",
             "elicitation",
@@ -1547,6 +1547,11 @@ mod tests {
         ];
         for h in [opencode(), gemini()] {
             let got = h.refine(Capabilities::ALL);
+            assert!(
+                !got.steer,
+                "{} did not apply its durable steer retraction",
+                h.key()
+            );
             for f in silent {
                 assert!(
                     got.granted().contains(&f),

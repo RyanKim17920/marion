@@ -7,6 +7,8 @@ const SESSION: &str = "ses_fake";
 const DYNAMIC_SESSION_NEW_ID: u64 = 8;
 const DYNAMIC_PRIMARY_PROMPT_ID: u64 = 9;
 const DYNAMIC_RECOVERY_PROMPT_ID: u64 = 10;
+const DYNAMIC_STEER_PROMPT_ID: u64 = 10;
+const DYNAMIC_STEER_RECOVERY_PROMPT_ID: u64 = 11;
 
 fn opencode_adapter() -> Box<dyn HarnessAdapter + Send + Sync> {
     adapter_for_type(Harness::Acp, Some("opencode"))
@@ -134,6 +136,427 @@ fn report_attempt(status: &str) -> Vec<Value> {
     ]
 }
 
+fn prompt_ids(wire: &Mutex<Vec<Value>>) -> Vec<u64> {
+    wire.lock()
+        .expect("wire log")
+        .iter()
+        .filter(|frame| frame.get("method").and_then(Value::as_str) == Some("session/prompt"))
+        .filter_map(|frame| frame.get("id").and_then(Value::as_u64))
+        .collect()
+}
+
+fn no_report(_: &str) -> bool {
+    true
+}
+
+fn no_observed_report(transcript: &str) -> bool {
+    !opencode_adapter()
+        .marion_calls(transcript)
+        .iter()
+        .any(|call| call.verb == "report")
+}
+
+fn pending_follow_up(
+    driver: &mut Driver,
+    deadline: Instant,
+) -> std::thread::JoinHandle<Result<AcpSteerAck, AcpSteerError>> {
+    let mut steer = None;
+    driver.publish_steer(|handle| steer = Some(handle));
+    let steer = steer.expect("one follow-up handle is published");
+    let probe = steer.probe();
+    let requester = std::thread::spawn(move || steer.request("focus the result".into()));
+    assert!(
+        probe.wait_until_pending(deadline),
+        "the follow-up request did not queue"
+    );
+    requester
+}
+
+fn admitted_follow_up_defers_recovery(first_response_id: u64) {
+    let dir = scratch("acp-steer-recovery-join");
+    let (mut driver, wire) = live_driver(&dir, "sleep 15");
+    let pid = driver.pid;
+    driver.activate_session(SESSION);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut prompt_ids_after_primary =
+        prompt_ids_after_primary(DYNAMIC_SESSION_NEW_ID, DYNAMIC_PRIMARY_PROMPT_ID);
+    driver
+        .send_request(
+            acp::prompt_request(DYNAMIC_PRIMARY_PROMPT_ID, SESSION, "do the task"),
+            "session/prompt",
+            deadline,
+        )
+        .expect("the primary prompt crosses the bounded writer");
+
+    let requester = pending_follow_up(&mut driver, deadline);
+
+    let frames = Arc::clone(&driver.frames);
+    let (result, finished) = sync_channel(1);
+    let runner = std::thread::spawn(move || {
+        let outcome = driver.settle_prompt_turn(
+            SESSION,
+            DYNAMIC_PRIMARY_PROMPT_ID,
+            &mut prompt_ids_after_primary,
+            deadline,
+            Some(AcpRecovery::new("report now", &no_report)),
+        );
+        result.send((driver, outcome)).unwrap();
+    });
+
+    let mut early = None;
+    super::cancel::wait_for("the admitted ID10 follow-up write", || {
+        if prompt_ids(&wire).contains(&DYNAMIC_STEER_PROMPT_ID) {
+            return true;
+        }
+        if let Ok(done) = finished.try_recv() {
+            early = Some(done);
+            return true;
+        }
+        false
+    });
+    if let Some((mut driver, outcome)) = early {
+        let _ = driver.finish(false);
+        runner.join().unwrap();
+        panic!("the combined turn ended before ID10 was admitted: {outcome:?}");
+    }
+    assert_eq!(requester.join().unwrap(), Ok(AcpSteerAck::Sent));
+
+    let second_response_id = if first_response_id == DYNAMIC_PRIMARY_PROMPT_ID {
+        DYNAMIC_STEER_PROMPT_ID
+    } else {
+        DYNAMIC_PRIMARY_PROMPT_ID
+    };
+    frames.lock().expect("frame sink").extend([
+        json!({
+            "jsonrpc": "2.0",
+            "id": first_response_id,
+            "result": {"stopReason": "end_turn"}
+        })
+        .to_string(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": SESSION,
+                "toolCall": {"toolCallId": "join-proof", "title": "marion_report"},
+                "options": [{"optionId": "no", "kind": "reject_once"}]
+            }
+        })
+        .to_string(),
+    ]);
+    super::cancel::wait_for("the first response was consumed", || {
+        wire.lock().expect("wire log").iter().any(|frame| {
+            frame.get("id").and_then(Value::as_u64) == Some(91) && frame.get("result").is_some()
+        })
+    });
+    assert_eq!(
+        prompt_ids(&wire),
+        [DYNAMIC_PRIMARY_PROMPT_ID, DYNAMIC_STEER_PROMPT_ID],
+        "recovery ran while one admitted response was still pending"
+    );
+
+    frames.lock().expect("frame sink").push(
+        json!({
+            "jsonrpc": "2.0",
+            "id": second_response_id,
+            "result": {"stopReason": "end_turn"}
+        })
+        .to_string(),
+    );
+    super::cancel::wait_for("the one post-turn recovery prompt", || {
+        prompt_ids(&wire).contains(&DYNAMIC_STEER_RECOVERY_PROMPT_ID)
+    });
+    frames.lock().expect("frame sink").push(
+        json!({
+            "jsonrpc": "2.0",
+            "id": DYNAMIC_STEER_RECOVERY_PROMPT_ID,
+            "result": {"stopReason": "end_turn"}
+        })
+        .to_string(),
+    );
+
+    let (mut driver, outcome) = finished
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the joined turn and recovery settle");
+    runner.join().unwrap();
+    assert_eq!(outcome.unwrap(), AcpTurnOutcome::Answered);
+    assert_eq!(
+        prompt_ids(&wire),
+        [
+            DYNAMIC_PRIMARY_PROMPT_ID,
+            DYNAMIC_STEER_PROMPT_ID,
+            DYNAMIC_STEER_RECOVERY_PROMPT_ID,
+        ],
+        "the joined turn must emit one recovery and never ID12"
+    );
+    let (end, _) = driver.finish(false);
+    assert!(!end.exit.timed_out);
+    assert_eq!(unsafe { kill(pid, 0) }, -1, "the joined fake is reaped");
+}
+
+#[test]
+fn an_admitted_follow_up_defers_one_recovery_until_both_responses_end() {
+    for first_response_id in [DYNAMIC_PRIMARY_PROMPT_ID, DYNAMIC_STEER_PROMPT_ID] {
+        admitted_follow_up_defers_recovery(first_response_id);
+    }
+}
+
+#[test]
+fn a_primary_response_beats_queued_steer_without_burning_the_recovery_id() {
+    let dir = scratch("acp-steer-primary-wins-before-admission");
+    let (mut driver, wire) = live_driver(&dir, "sleep 15");
+    let pid = driver.pid;
+    driver.activate_session(SESSION);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ids = prompt_ids_after_primary(PROMPT_ID - 1, PROMPT_ID);
+    driver
+        .send_request(
+            acp::prompt_request(PROMPT_ID, SESSION, "do the task"),
+            "session/prompt",
+            deadline,
+        )
+        .unwrap();
+    let requester = pending_follow_up(&mut driver, deadline);
+    let frames = Arc::clone(&driver.frames);
+    frames.lock().expect("frame sink").push(
+        json!({"jsonrpc":"2.0","id":PROMPT_ID,"result":{"stopReason":"end_turn"}}).to_string(),
+    );
+    let runner = std::thread::spawn(move || {
+        let outcome = driver.settle_prompt_turn(
+            SESSION,
+            PROMPT_ID,
+            &mut ids,
+            deadline,
+            Some(AcpRecovery::new("report now", &no_report)),
+        );
+        (driver, ids, outcome)
+    });
+
+    super::cancel::wait_for("recovery reuses the unallocated ID3", || {
+        prompt_ids(&wire).contains(&RECOVERY_PROMPT_ID)
+    });
+    frames.lock().expect("frame sink").push(
+        json!({"jsonrpc":"2.0","id":RECOVERY_PROMPT_ID,"result":{"stopReason":"end_turn"}})
+            .to_string(),
+    );
+    let (mut driver, mut ids, outcome) = runner.join().unwrap();
+
+    assert_eq!(requester.join().unwrap(), Err(AcpSteerError::Stale));
+    assert_eq!(outcome.unwrap(), AcpTurnOutcome::Answered);
+    assert_eq!(prompt_ids(&wire), [PROMPT_ID, RECOVERY_PROMPT_ID]);
+    assert_eq!(ids.reserve(), Some(RECOVERY_PROMPT_ID + 1));
+    let (end, _) = driver.finish(false);
+    assert!(!end.exit.timed_out);
+    assert_eq!(
+        unsafe { kill(pid, 0) },
+        -1,
+        "the primary-winner fake is reaped"
+    );
+}
+
+#[test]
+fn a_non_end_turn_or_report_from_the_follow_up_suppresses_recovery() {
+    for (name, stop_reason, report) in [
+        ("non-end-turn", "cancelled", false),
+        ("reported", "end_turn", true),
+    ] {
+        let dir = scratch(&format!("acp-steer-recovery-suppressed-{name}"));
+        let (mut driver, wire) = live_driver(&dir, "sleep 15");
+        let pid = driver.pid;
+        driver.activate_session(SESSION);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ids = prompt_ids_after_primary(DYNAMIC_SESSION_NEW_ID, DYNAMIC_PRIMARY_PROMPT_ID);
+        driver
+            .send_request(
+                acp::prompt_request(DYNAMIC_PRIMARY_PROMPT_ID, SESSION, "do the task"),
+                "session/prompt",
+                deadline,
+            )
+            .unwrap();
+        let requester = pending_follow_up(&mut driver, deadline);
+        let frames = Arc::clone(&driver.frames);
+        let runner = std::thread::spawn(move || {
+            let outcome = driver.settle_prompt_turn(
+                SESSION,
+                DYNAMIC_PRIMARY_PROMPT_ID,
+                &mut ids,
+                deadline,
+                Some(AcpRecovery::new("report now", &no_observed_report)),
+            );
+            (driver, outcome)
+        });
+
+        super::cancel::wait_for("the admitted ID10 follow-up write", || {
+            prompt_ids(&wire).contains(&DYNAMIC_STEER_PROMPT_ID)
+        });
+        assert_eq!(requester.join().unwrap(), Ok(AcpSteerAck::Sent));
+        let mut captured = vec![json!({
+            "jsonrpc": "2.0",
+            "id": DYNAMIC_PRIMARY_PROMPT_ID,
+            "result": {"stopReason": "end_turn"}
+        })];
+        if report {
+            captured.extend(report_attempt("completed"));
+        }
+        captured.push(json!({
+            "jsonrpc": "2.0",
+            "id": DYNAMIC_STEER_PROMPT_ID,
+            "result": {"stopReason": stop_reason}
+        }));
+        frames
+            .lock()
+            .expect("frame sink")
+            .extend(captured.into_iter().map(|frame| frame.to_string()));
+
+        let (mut driver, outcome) = runner.join().unwrap();
+        assert_eq!(outcome.unwrap(), AcpTurnOutcome::Answered, "case={name}");
+        assert_eq!(
+            prompt_ids(&wire),
+            [DYNAMIC_PRIMARY_PROMPT_ID, DYNAMIC_STEER_PROMPT_ID],
+            "case={name}: an ineligible joined turn emitted recovery"
+        );
+        let (end, _) = driver.finish(false);
+        assert!(!end.exit.timed_out);
+        assert_eq!(unsafe { kill(pid, 0) }, -1, "case={name}: child reaped");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CombinedGraceTrigger {
+    Cancel,
+    Deadline,
+}
+
+fn combined_recovery_grace_retires_every_id(trigger: CombinedGraceTrigger) {
+    let dir = scratch("acp-steer-recovery-terminal-grace");
+    let (mut driver, wire) = live_driver(&dir, "sleep 15");
+    let pid = driver.pid;
+    driver.activate_session(SESSION);
+    let deadline = Instant::now()
+        + if matches!(trigger, CombinedGraceTrigger::Cancel) {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(500)
+        };
+    let mut ids = prompt_ids_after_primary(DYNAMIC_SESSION_NEW_ID, DYNAMIC_PRIMARY_PROMPT_ID);
+    driver
+        .send_request(
+            acp::prompt_request(DYNAMIC_PRIMARY_PROMPT_ID, SESSION, "do the task"),
+            "session/prompt",
+            deadline,
+        )
+        .unwrap();
+    let publishes = Cell::new(0);
+    let mut cancel = None;
+    driver.publish_cancel(|handle| {
+        publishes.set(publishes.get() + 1);
+        cancel = Some(handle);
+    });
+    let requester = pending_follow_up(&mut driver, deadline);
+    let frames = Arc::clone(&driver.frames);
+    let runner = std::thread::spawn(move || {
+        let outcome = driver.settle_prompt_turn(
+            SESSION,
+            DYNAMIC_PRIMARY_PROMPT_ID,
+            &mut ids,
+            deadline,
+            Some(AcpRecovery::new("report now", &no_report)),
+        );
+        (driver, outcome)
+    });
+
+    super::cancel::wait_for("the admitted ID10 follow-up write", || {
+        prompt_ids(&wire).contains(&DYNAMIC_STEER_PROMPT_ID)
+    });
+    assert_eq!(requester.join().unwrap(), Ok(AcpSteerAck::Sent));
+    frames.lock().expect("frame sink").extend(
+        [DYNAMIC_PRIMARY_PROMPT_ID, DYNAMIC_STEER_PROMPT_ID].map(|id| {
+            json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}).to_string()
+        }),
+    );
+    super::cancel::wait_for("the joined turn's recovery ID11", || {
+        prompt_ids(&wire).contains(&DYNAMIC_STEER_RECOVERY_PROMPT_ID)
+    });
+    assert!(
+        Instant::now() < deadline,
+        "the joined recovery must start within the primary absolute deadline"
+    );
+
+    let cancel = cancel.expect("the primary published one cancel handle");
+    let cancel_requester = std::thread::spawn(move || {
+        if matches!(trigger, CombinedGraceTrigger::Deadline) {
+            while Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+        }
+        let requested_at = Instant::now();
+        (requested_at, cancel.request())
+    });
+    super::cancel::wait_for("the one terminal session/cancel", || {
+        wire.lock()
+            .expect("wire log")
+            .iter()
+            .any(|frame| frame.get("method").and_then(Value::as_str) == Some("session/cancel"))
+    });
+    frames.lock().expect("frame sink").push(
+        json!({
+            "jsonrpc": "2.0",
+            "id": DYNAMIC_STEER_RECOVERY_PROMPT_ID,
+            "result": {"stopReason": "cancelled"}
+        })
+        .to_string(),
+    );
+
+    let (mut driver, outcome) = runner.join().unwrap();
+    let expected = if matches!(trigger, CombinedGraceTrigger::Cancel) {
+        AcpTurnOutcome::Cancelled
+    } else {
+        AcpTurnOutcome::TimedOut
+    };
+    assert_eq!(outcome.unwrap(), expected);
+    let (requested_at, request) = cancel_requester.join().unwrap();
+    assert_eq!(publishes.get(), 1, "recovery must not publish a new handle");
+    if matches!(trigger, CombinedGraceTrigger::Deadline) {
+        assert!(
+            requested_at >= deadline,
+            "cancel was requested before the primary deadline"
+        );
+        assert_eq!(request, Err(AcpCancelError::Stale));
+    } else {
+        assert_eq!(request, Ok(AcpCancelAck::Sent));
+    }
+    assert!(
+        [
+            DYNAMIC_PRIMARY_PROMPT_ID,
+            DYNAMIC_STEER_PROMPT_ID,
+            DYNAMIC_STEER_RECOVERY_PROMPT_ID,
+        ]
+        .into_iter()
+        .all(|id| driver.responses.is_retired(id)),
+        "one fixed terminal grace must retire every registered prompt id"
+    );
+    let (end, _) = driver.finish(expected == AcpTurnOutcome::TimedOut);
+    assert_eq!(
+        wire.lock().expect("wire log").as_slice(),
+        [
+            acp::prompt_request(DYNAMIC_PRIMARY_PROMPT_ID, SESSION, "do the task"),
+            acp::prompt_request(DYNAMIC_STEER_PROMPT_ID, SESSION, "focus the result"),
+            acp::prompt_request(DYNAMIC_STEER_RECOVERY_PROMPT_ID, SESSION, "report now"),
+            acp::cancel_notification(SESSION),
+        ]
+    );
+    assert_eq!(end.exit.timed_out, expected == AcpTurnOutcome::TimedOut);
+    assert_eq!(unsafe { kill(pid, 0) }, -1, "the terminal fake is reaped");
+}
+
+#[test]
+fn combined_recovery_terminal_grace_retires_every_registered_id() {
+    for trigger in [CombinedGraceTrigger::Cancel, CombinedGraceTrigger::Deadline] {
+        combined_recovery_grace_retires_every_id(trigger);
+    }
+}
+
 fn recovery_prompt_ids(stop_reason: &str, after_primary: Vec<Value>) -> Vec<Option<u64>> {
     let dir = scratch("acp-recovery-policy");
     let (mut driver, wire) = live_driver(
@@ -190,9 +613,9 @@ sleep 15"#,
     );
     let mut prompt_ids =
         prompt_ids_after_primary(marion_harness::adapter::SESSION_NEW_ID, PROMPT_ID);
-    let recovery = driver.settle_recovery_after_primary(
+    let recovery = driver.settle_recovery_after_turn(
         &primary,
-        PROMPT_ID,
+        None,
         &mut prompt_ids,
         SESSION,
         deadline,
@@ -304,9 +727,9 @@ sleep 15"#,
     let mut prompt_ids =
         prompt_ids_after_primary(marion_harness::adapter::SESSION_NEW_ID, PROMPT_ID);
     let (settled, recovery_id, report_declined) = driver
-        .settle_recovery_after_primary(
+        .settle_recovery_after_turn(
             &primary,
-            PROMPT_ID,
+            None,
             &mut prompt_ids,
             SESSION,
             deadline,
@@ -320,7 +743,7 @@ sleep 15"#,
     let response: Value = serde_json::from_str(&response).expect("the response is JSON");
     let (end, _) = driver.finish(false);
 
-    assert_eq!(recovery_id, RECOVERY_PROMPT_ID);
+    assert_eq!(recovery_id, Some(RECOVERY_PROMPT_ID));
     assert!(!report_declined);
     assert_eq!(
         response.pointer("/result/source").and_then(Value::as_str),
@@ -371,6 +794,7 @@ sleep 15"#,
         Some(AcpRecovery::new("report now", &no_report)),
         None,
         |_| {},
+        None::<fn(AcpSteer)>,
         || {},
     )
     .expect("the dynamic primary and recovery requests settle");
@@ -469,6 +893,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId
         Some(AcpRecovery::new("report now", &no_report)),
         None,
         |_| {},
+        None::<fn(AcpSteer)>,
         || running.set(running.get() + 1),
     )
     .expect("the controlled recovery turn completes");

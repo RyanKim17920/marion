@@ -7,10 +7,11 @@
 //! unavailable action in [`marion_tui::tree::greyed`] and an available one plain, and it has no way
 //! to find out which is which — it does not depend on `marion-harness` and cannot name a harness.
 //!
-//! This module is the half that decides, and it decides through
+//! This module is the half that decides. Stage one comes through
 //! [`crate::doctor::capabilities_at`] — **the same function `marion doctor` builds its capability
-//! column from, on the same `(harness, harness_version, surfaces)` key §3.3 specifies**. Not a
-//! table that agrees with doctor's; doctor's.
+//! column from, on the same `(harness, harness_version, surfaces)` key §3.3 specifies** — and ACP
+//! steer then requires the typed OpenCode node plus its exact durable refinement record. Not a
+//! second static table.
 //! `the_trees_greying_is_doctors_own_answer_at_every_key` is what says so in a way that fails if it
 //! stops being true.
 //!
@@ -49,11 +50,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use marion_core::agent_type;
 use marion_core::contract::AgentId;
 use marion_core::harness::Harness;
 use marion_core::node::{NodeState, ReapState};
-use marion_harness::{Capabilities, ExecutionSurfaces};
-use marion_proto::{Call, Event, Frame, Method, MethodResult, NodeSummary, RequestId};
+use marion_harness::{Capabilities, ExecutionSurfaces, acp};
+use marion_proto::{Call, Delivery, Event, Frame, Method, MethodResult, NodeSummary, RequestId};
 use marion_tui::tree::{self, Action, Focus, Nav, Tree};
 use marion_tui::{Screen, ScreenBackend, Sticky};
 use ratatui::Terminal;
@@ -72,14 +74,15 @@ const POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// marion's own commands; it is answered with [`Capabilities::NONE`] rather than by falling back to
 /// the node row, because §3.3's *degrade visibly* makes the understated answer the safe one and the
 /// fallback would be the widening this whole module exists to prevent.
-pub fn actions_for(node: &NodeSummary) -> Vec<Action> {
+pub(crate) fn effective_capabilities(node: &NodeSummary) -> Capabilities {
     let (harness, version, surfaces) = key_of(node);
     let mut caps = match surfaces {
         Some(s) => capabilities_at(harness, version, &s),
         None => Capabilities::NONE,
     };
-    // Stage two can only narrow the static answer, only for ACP, and only in the three typed fields
-    // its validated handshake speaks to. `None` retains the legacy stage-one answer unchanged.
+    // Stage two can only narrow the static answer, and only for ACP. The three legacy fields keep
+    // their old `None` semantics. Steer is stricter: it was measured at one exact typed agent and
+    // version, so an absent durable refinement is not evidence and must remain grey.
     if harness == Harness::Acp
         && let Some(retracted) = node.capability_retractions.as_ref()
     {
@@ -87,6 +90,26 @@ pub fn actions_for(node: &NodeSummary) -> Vec<Action> {
         caps.resume &= !retracted.resume;
         caps.view &= !retracted.view;
     }
+    let typed_opencode = agent_type::builtin(&node.agent_type).is_some_and(|agent_type| {
+        agent_type.harness == Harness::Acp
+            && agent_type
+                .acp_agent
+                .as_deref()
+                .and_then(acp::agent)
+                .is_some_and(|agent| agent == acp::OPENCODE)
+    });
+    caps.steer &= harness == Harness::Acp
+        && typed_opencode
+        && version == Some("1.17.3")
+        && node
+            .capability_retractions
+            .as_ref()
+            .is_some_and(|retracted| !retracted.steer);
+    caps
+}
+
+pub fn actions_for(node: &NodeSummary) -> Vec<Action> {
+    let caps = effective_capabilities(node);
     let granted = caps.granted();
     Capabilities::FIELDS
         .iter()
@@ -102,6 +125,12 @@ fn operator_actions(node: &NodeSummary) -> Vec<Action> {
         && !node.state.is_exited();
     if let Some(interrupt) = actions.iter_mut().find(|action| action.name == "interrupt") {
         interrupt.available &= interrupt_reachable;
+    }
+    let steer_reachable = node.parent_id.is_some()
+        && node.reap_state == ReapState::Live
+        && Delivery::for_state(node.state) == Some(Delivery::Steer);
+    if let Some(steer) = actions.iter_mut().find(|action| action.name == "steer") {
+        steer.available &= steer_reachable;
     }
     actions
 }
@@ -713,6 +742,7 @@ mod tests {
     use super::*;
     use marion_core::contract::AgentId;
     use marion_core::harness::Harness;
+    use marion_core::node::BlockReason;
     use marion_proto::result::NodeCancelResult;
 
     fn summary(id: &str, harness: Harness, pane: bool, version: Option<&str>) -> NodeSummary {
@@ -747,6 +777,17 @@ mod tests {
             .actions
             .iter()
             .find(|action| action.name == "interrupt")
+            .expect("every capability is rendered")
+            .available
+    }
+
+    fn tree_action_available(node: &NodeSummary, name: &str) -> bool {
+        build(std::slice::from_ref(node), None)
+            .selected()
+            .unwrap()
+            .actions
+            .iter()
+            .find(|action| action.name == name)
             .expect("every capability is rendered")
             .available
     }
@@ -1262,7 +1303,11 @@ mod tests {
                 };
                 for version in [None, Some("0.145.0"), Some("0.146.0"), Some("9.9.9")] {
                     let node = summary("x", harness, pane, version);
-                    let doctor = capabilities_at(harness, version, &surfaces);
+                    let doctor = crate::doctor::refine_for_probe(
+                        harness,
+                        capabilities_at(harness, version, &surfaces),
+                        None,
+                    );
                     let want: Vec<String> =
                         doctor.granted().into_iter().map(str::to_string).collect();
                     assert_eq!(
@@ -1390,6 +1435,104 @@ mod tests {
             stage_one,
             "an ACP handshake record is not authority over another harness"
         );
+    }
+
+    #[test]
+    fn only_exact_measured_opencode_acp_evidence_enables_steer() {
+        let acp = Harness::Acp;
+        let opencode = "acp-opencode";
+        let exact = Some("1.17.3");
+        for (case, harness, agent_type, version, retracted, expected) in [
+            ("exact witness", acp, opencode, exact, Some(false), true),
+            (
+                "missing durable refinement",
+                acp,
+                opencode,
+                exact,
+                None,
+                false,
+            ),
+            ("durably retracted", acp, opencode, exact, Some(true), false),
+            (
+                "wrong typed ACP agent",
+                acp,
+                "acp-claude",
+                exact,
+                Some(false),
+                false,
+            ),
+            (
+                "unknown ACP agent",
+                acp,
+                "unknown-acp",
+                exact,
+                Some(false),
+                false,
+            ),
+            (
+                "wrong version",
+                acp,
+                opencode,
+                Some("1.17.2"),
+                Some(false),
+                false,
+            ),
+            ("missing version", acp, opencode, None, Some(false), false),
+            (
+                "non-ACP harness",
+                Harness::OpenCode,
+                opencode,
+                exact,
+                Some(false),
+                false,
+            ),
+        ] {
+            let mut node = summary("child", harness, false, version);
+            node.agent_type = agent_type.into();
+            node.capability_retractions =
+                retracted.map(|steer| marion_core::CapabilityRetractions {
+                    fork: false,
+                    resume: false,
+                    view: false,
+                    steer,
+                });
+            assert_eq!(
+                offered(&node)
+                    .iter()
+                    .any(|capability| capability == "steer"),
+                expected,
+                "case={case}"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_steer_requires_a_live_owned_node_with_a_turn_in_flight() {
+        let mut node = summary("child", Harness::Acp, false, Some("1.17.3"));
+        node.agent_type = "acp-opencode".into();
+        node.capability_retractions = Some(marion_core::CapabilityRetractions {
+            fork: false,
+            resume: false,
+            view: false,
+            steer: false,
+        });
+        node.parent_id = Some(AgentId("root".into()));
+        for (state, expected) in [
+            (NodeState::Running, true),
+            (NodeState::Blocked(BlockReason::Permission), true),
+            (NodeState::Blocked(BlockReason::Elicitation), true),
+            (NodeState::Idle, false),
+            (NodeState::Blocked(BlockReason::Descendants), false),
+        ] {
+            node.state = state;
+            assert_eq!(tree_action_available(&node, "steer"), expected, "{state:?}");
+        }
+        node.state = NodeState::Running;
+        node.parent_id = None;
+        assert!(!tree_action_available(&node, "steer"));
+        node.parent_id = Some(AgentId("root".into()));
+        node.reap_state = ReapState::Orphaned;
+        assert!(!tree_action_available(&node, "steer"));
     }
 
     /// **The version is the middle third of §3.3's key, and this is the only test that can catch

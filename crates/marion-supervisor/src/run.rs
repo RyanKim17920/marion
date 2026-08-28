@@ -973,6 +973,7 @@ fn controlled_acp_child(
     recovery: Option<crate::acp_child::AcpRecovery<'_>>,
     steer_witness: Option<&crate::acp_child::AcpSteerWitness<'_>>,
     publish_cancel: impl FnOnce(crate::acp_child::AcpCancel),
+    publish_steer: Option<impl FnOnce(crate::acp_child::AcpSteer)>,
     on_running: impl FnMut(),
 ) -> Result<
     (crate::acp_child::AcpRun, crate::acp_child::AcpTurnOutcome),
@@ -987,6 +988,7 @@ fn controlled_acp_child(
         recovery,
         steer_witness,
         publish_cancel,
+        publish_steer,
         on_running,
     )
 }
@@ -1427,8 +1429,16 @@ pub(crate) enum CancelUpdate {
     Closed,
 }
 
+pub(crate) enum SteerUpdate {
+    Unsupported,
+    Awaiting,
+    Active(crate::acp_child::AcpSteer),
+    Closed,
+}
+
 pub(crate) trait AcpTurnObserver: Sync {
     fn update(&self, agent_id: &AgentId, update: CancelUpdate);
+    fn steer(&self, _agent_id: &AgentId, _update: SteerUpdate) {}
     /// The primary prompt was acknowledged by its writer and a best-effort Running record was
     /// attempted. Defaulted because callers without a live registry have nothing to publish.
     fn running(&self, _agent_id: &AgentId) {}
@@ -1440,14 +1450,15 @@ impl AcpTurnObserver for IgnoreCancel {
     fn update(&self, _: &AgentId, _: CancelUpdate) {}
 }
 
-struct AcpCancelScope<'a> {
+struct AcpTurnScope<'a> {
     observer: &'a dyn AcpTurnObserver,
     agent_id: &'a AgentId,
 }
 
-impl Drop for AcpCancelScope<'_> {
+impl Drop for AcpTurnScope<'_> {
     fn drop(&mut self) {
         self.observer.update(self.agent_id, CancelUpdate::Closed);
+        self.observer.steer(self.agent_id, SteerUpdate::Closed);
     }
 }
 
@@ -1659,9 +1670,13 @@ pub(crate) fn run_spawn_watched_controlled(
     let path = launch_path(&adapter.surfaces())
         .ok_or(SpawnError::UnsupportedChildSurface(agent_type.harness))?;
     match path {
-        LaunchPath::Acp => cancel_observer.update(&agent_id, CancelUpdate::Awaiting),
+        LaunchPath::Acp => {
+            cancel_observer.update(&agent_id, CancelUpdate::Awaiting);
+            cancel_observer.steer(&agent_id, SteerUpdate::Awaiting);
+        }
         LaunchPath::Duplex | LaunchPath::LaunchOnly | LaunchPath::Terminal => {
             cancel_observer.update(&agent_id, CancelUpdate::Unsupported);
+            cancel_observer.steer(&agent_id, SteerUpdate::Unsupported);
         }
     }
     // Not one of §4.3's normative files: marion's own start-up handshake with a process it did not
@@ -1966,7 +1981,8 @@ pub(crate) fn run_spawn_watched_controlled(
             }
         }
     };
-    let record_capabilities = |retracted| {
+    let record_capabilities = |retracted: marion_core::CapabilityRetractions| {
+        let steer_retracted = retracted.steer;
         crate::journal::append(
             &env.project_dir,
             RecordKind::CapabilitiesRefined(CapabilitiesRefined {
@@ -1974,7 +1990,12 @@ pub(crate) fn run_spawn_watched_controlled(
                 retracted,
             }),
         )
-        .map(|_| observer.refined(&agent_id))
+        .map(|_| {
+            observer.refined(&agent_id);
+            if steer_retracted {
+                cancel_observer.steer(&agent_id, SteerUpdate::Unsupported);
+            }
+        })
     };
     let record_running = || {
         record_running_then_observe(&env.project_dir, &agent_id, cancel_observer);
@@ -2009,7 +2030,7 @@ pub(crate) fn run_spawn_watched_controlled(
         // rebuilt in the driver, so the frame marion sends and the frame `McpRoute::Session`
         // verified are the same object.
         LaunchPath::Acp => {
-            let _cancel_scope = AcpCancelScope {
+            let _turn_scope = AcpTurnScope {
                 observer: cancel_observer,
                 agent_id: &agent_id,
             };
@@ -2040,6 +2061,9 @@ pub(crate) fn run_spawn_watched_controlled(
                 |cancel| {
                     cancel_observer.update(&agent_id, CancelUpdate::Active(cancel));
                 },
+                Some(|steer| {
+                    cancel_observer.steer(&agent_id, SteerUpdate::Active(steer));
+                }),
                 record_running,
             )
             .map(ChildRun::from)

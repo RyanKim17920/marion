@@ -155,17 +155,32 @@ pub fn surfaces_at(harness: Harness, role: SurfaceRole) -> Option<ExecutionSurfa
 /// not run the binary has none, and a node still `Spawning` has none. [`keyed_version`] is the one
 /// decision about what that means, and it lives here rather than at either call site.
 ///
-/// Stage **two** is deliberately not here. Refinement needs an `initialize` answer from a specific
-/// ACP agent, `NodeSummary` names a harness rather than an agent, and a client cannot narrow what
-/// it cannot identify. So the tree publishes the unrefined static set and doctor publishes the
-/// refined one where it has a handshake — which is a *narrower* answer in doctor, never a wider
-/// one, and therefore never a capability offered in the UI that doctor would have greyed.
+/// Stage **two** is deliberately not in this function. Doctor may narrow legacy ACP fields from a
+/// probe handshake, but it lacks the registry-typed durable witness required for steer and
+/// underclaims that field. The tree instead combines this same stage-one row with its persisted
+/// retractions and typed node metadata in `crate::tree::effective_capabilities`. Both paths only
+/// narrow this answer; neither owns a second static table.
 pub fn capabilities_at(
     harness: Harness,
     version: Option<&str>,
     surfaces: &ExecutionSurfaces,
 ) -> Capabilities {
     static_caps(harness, keyed_version(version), surfaces)
+}
+
+pub(crate) fn refine_for_probe(
+    harness: Harness,
+    stage_one: Capabilities,
+    handshake: Option<&AgentHandshake>,
+) -> Capabilities {
+    match handshake {
+        Some(handshake) => handshake.refine(stage_one),
+        None if harness == Harness::Acp => Capabilities {
+            steer: false,
+            ..stage_one
+        },
+        None => stage_one,
+    }
 }
 
 /// One `(harness, version, surfaces)` row.
@@ -362,21 +377,18 @@ fn probe_one(h: Harness, opts: &Options, agent: Option<acp::Agent>) -> Vec<Row> 
             ));
             // §3.3's two stages. For four harnesses stage one is the whole answer; for ACP the
             // static set is *refined* by the handshake, which is the only reason two agents behind
-            // one adapter can publish different rows. A handshake that did not happen refines
-            // nothing and narrows nothing — the row then publishes the protocol's own unnarrowed
-            // set, which the note below says in as many words.
+            // one adapter can publish different rows. A missing handshake leaves legacy protocol
+            // potential intact, but doctor has no registry-typed durable steer witness and must
+            // underclaim it.
             let stage_one = capabilities_at(h, version.as_deref(), &s);
-            let capabilities = match &handshake {
-                Some(hs) => hs.refine(stage_one),
-                None => stage_one,
-            };
+            let capabilities = refine_for_probe(h, stage_one, handshake.as_ref());
             if agent.is_some() {
                 notes.push(match &handshake {
                     Some(hs) => format!(
                         "capabilities: refined by this agent's own `initialize` (§3.3 stage two): loadSession={}, sessionCapabilities={:?}",
                         hs.load_session, hs.session_capabilities
                     ),
-                    None => "capabilities: NOT refined — no `initialize` answer, so this row is the protocol's static set with nothing narrowed off it"
+                    None => "capabilities: NOT refined — no `initialize` answer; legacy protocol potential remains, while registry-owned steer stays withheld"
                         .to_string(),
                 });
             }
@@ -1428,6 +1440,34 @@ pub fn run_cli(argv: &[String], command: &str) -> ExitCode {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn doctor_withholds_steer_without_an_exact_durable_runtime_witness() {
+        let stage_one = Capabilities {
+            steer: true,
+            ..Capabilities::NONE
+        };
+        let non_exact = AgentHandshake::parse(
+            r#"{"result":{"protocolVersion":1,"agentInfo":{"name":"Other","version":"9"},"agentCapabilities":{}}}"#,
+        )
+        .unwrap();
+        for (case, harness, handshake, expected) in [
+            ("missing ACP handshake", Harness::Acp, None, false),
+            (
+                "non-exact ACP handshake",
+                Harness::Acp,
+                Some(&non_exact),
+                false,
+            ),
+            ("non-ACP harness", Harness::OpenCode, None, true),
+        ] {
+            assert_eq!(
+                refine_for_probe(harness, stage_one, handshake).steer,
+                expected,
+                "case={case}"
+            );
+        }
+    }
 
     #[test]
     fn a_mode_is_required_and_both_of_section_8s_modes_parse() {

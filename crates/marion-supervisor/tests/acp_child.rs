@@ -68,6 +68,7 @@ const RUN_BOUND: Duration = Duration::from_secs(180);
 const ROOT_TIMEOUT_SECS: &str = "120";
 const ROOT_MARKER: &str = "MARION-SHIPPED-ACP-ROOT-8f11";
 const CANCEL_ROOT_CALL_PREFIX: &str = "call_tree_cancel_root";
+const SHIPPED_STEER_TEXT: &str = "Prioritize the operator-visible cancellation proof.";
 const ROOT_DISPLAY_NAME: &str = "release";
 const CHILD_DISPLAY_NAME: &str = "OC-ACP";
 const SHIPPED_CHILD_PROMPT: &str =
@@ -178,6 +179,47 @@ fn one_acp_response<'a>(
             "ACP {step} must have exactly one response with id {id}, saw {}",
             found.len()
         )),
+    }
+}
+
+#[cfg(unix)]
+fn shipped_node_steer(
+    socket: &Path,
+    agent_id: &AgentId,
+    text: &str,
+) -> marion_proto::result::DeliveryResult {
+    use marion_proto::{Call, Frame, Method, MethodResult, Outcome, Request, RequestId};
+    use std::io::{BufRead, BufReader, Write};
+
+    let request_id = RequestId::Number(77);
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(TREE_BOUND)).unwrap();
+    let request = Frame::Request(Request::new(
+        request_id.clone(),
+        Call::NodeSteer(marion_proto::params::NodeSteerParams {
+            agent_id: agent_id.clone(),
+            text: text.into(),
+        }),
+    ));
+    stream.write_all(request.to_line().as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "steer RPC closed");
+        let Frame::Response(response) = Frame::from_line(&line).unwrap() else {
+            continue;
+        };
+        assert_eq!(response.id, request_id);
+        let body = match response.outcome {
+            Outcome::Result(body) => body,
+            Outcome::Error(error) => panic!("shipped node/steer was refused: {error}"),
+        };
+        let MethodResult::NodeSteer(result) = Method::NodeSteer.decode_result(&body).unwrap()
+        else {
+            unreachable!()
+        };
+        return result;
     }
 }
 
@@ -1049,7 +1091,14 @@ fn a_live_refinement_greys_only_resume_without_replacing_the_selected_child() {
                 })
             );
 
-            let offered = ["interrupt", "fork", "view", "token_deltas", "usage"];
+            let offered = [
+                "steer",
+                "interrupt",
+                "fork",
+                "view",
+                "token_deltas",
+                "usage",
+            ];
             let running_row = format!("  └ {child_token} · {CHILD_DISPLAY_NAME} [running]");
             let resume_x = ACTIONS
                 .iter()
@@ -1477,6 +1526,7 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
     let command_path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
             .expect("the fake PATH joins");
+    let live_wire_path = cancel_wire_path.clone();
     let mut panic_release = control.try_clone().expect("the control FIFO clones");
     let panic_pid = fake_pid_path.clone();
 
@@ -1547,7 +1597,47 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
                 assert_named_tree_row(&child_row, "  └ ", &child_id, CHILD_DISPLAY_NAME, "running");
             assert_action_strip(
                 &selected,
-                &["interrupt", "fork", "view", "token_deltas", "usage"],
+                &[
+                    "steer",
+                    "interrupt",
+                    "fork",
+                    "view",
+                    "token_deltas",
+                    "usage",
+                ],
+            );
+
+            assert_eq!(
+                shipped_node_steer(live.paths.socket(), &child.agent_id, SHIPPED_STEER_TEXT),
+                marion_proto::result::DeliveryResult {
+                    delivered_as: marion_proto::Delivery::Steer,
+                    state: NodeState::Running,
+                    resumed: false,
+                }
+            );
+            assert_eq!(
+                fifo_line(&mut witness, "the fake's ID3 response"),
+                "steer-response-sent"
+            );
+            let steered = read_path(&live.project.journal()).expect("the steered journal replays");
+            assert_eq!(
+                steered.get(&AgentId(child_id.clone())).unwrap().state,
+                NodeState::Running,
+                "an ID3 response cannot finish the still-pending primary ID2"
+            );
+            let live_frames = std::fs::read_to_string(&live_wire_path)
+                .expect("the fake recorded flushed steer")
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                live_frames,
+                [marion_harness::acp::prompt_request(
+                    3,
+                    "ses_tree_cancel",
+                    SHIPPED_STEER_TEXT,
+                )],
+                "no recovery prompt may run while primary ID2 is pending"
             );
 
             operator.type_in(b"i");
@@ -1680,10 +1770,15 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
     let session_id = opened["result"]["sessionId"]
         .as_str()
         .expect("session/new returns an id");
-    let prompted = one_acp_response(&acp_frames, 2, "session/prompt")
-        .unwrap()
-        .1;
+    let (steer_index, steered) = one_acp_response(&acp_frames, 3, "steer session/prompt").unwrap();
+    let (prompt_index, prompted) =
+        one_acp_response(&acp_frames, 2, "primary session/prompt").unwrap();
+    assert_eq!(steered["result"]["stopReason"], "end_turn");
     assert_eq!(prompted["result"]["stopReason"], "cancelled");
+    assert!(
+        steer_index < prompt_index,
+        "the fake must answer ID3 while primary ID2 remains pending"
+    );
 
     let cancel_frames = std::fs::read_to_string(&cancel_wire_path)
         .expect("the fake recorded its ACP stdin")
@@ -1702,6 +1797,16 @@ fn a_user_can_interrupt_a_live_acp_child_from_the_shipped_tree() {
         "session/cancel is a notification"
     );
     assert_eq!(cancel["params"]["sessionId"], session_id);
+    let steers = cancel_frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect::<Vec<_>>();
+    let [steer] = steers.as_slice() else {
+        panic!("exactly one steer prompt must cross ACP stdin: {cancel_frames:#?}")
+    };
+    assert_eq!(steer["id"], 3);
+    assert_eq!(steer["params"]["sessionId"], session_id);
+    assert_eq!(steer["params"]["prompt"][0]["text"], SHIPPED_STEER_TEXT);
 
     let spawn_call_id = format!("{CANCEL_ROOT_CALL_PREFIX}_00");
     let list_call_id = format!("{CANCEL_ROOT_CALL_PREFIX}_01");
@@ -1956,6 +2061,7 @@ fn a_user_can_open_navigate_and_quit_the_live_root_child_tree() {
         assert_action_strip(
             &child_selected,
             &[
+                "steer",
                 "interrupt",
                 "fork",
                 "resume",
