@@ -28,9 +28,10 @@ If a milestone doesn't make that primitive better, it isn't a milestone.
 3. **The pty is a display device.** Never a control plane.
 4. **ACP is a floor, not a ceiling.** Prefer a harness's native control plane; ACP is the breadth
    tier.
-5. **Capabilities are resolved and rendered, never assumed.** Two-stage: a static table keyed
-   `(harness, version, surfaces)` from `marion doctor`, narrowed by handshake where one exists.
-   Terminal-driven surfaces have no handshake and use the static table only. Degrade visibly.
+5. **Capabilities are resolved and rendered, never assumed.** A static table keyed
+   `(harness, version, surfaces)` from `marion doctor` is the ceiling. Validated runtime evidence
+   may narrow it or be required before an agent-specific capability is published. Terminal-driven
+   surfaces have no handshake and use the static table only. Degrade visibly.
 6. **Vendor payloads are carried, never discarded.**
 7. **The supervisor outlives the UI.** Killing the TUI must never kill running agents.
 8. **Never re-open a session; never stop holding a *running* one.** Every harness's `resume` starts
@@ -1539,21 +1540,23 @@ says a clause failed.
   in `DarkGray` + `CROSSED_OUT`, the rest plain. **The availability bit is not computed by the UI.**
   `marion_tui::tree` has no dependency that could reach a capability table and cannot name a
   harness; it receives an `Action { name, available }` and chooses a style.
-  `marion_supervisor::tree::actions_for` starts from **`doctor::capabilities_at` — the same function
-  `marion doctor` builds its capability column from** — and, only for `Harness::Acp`, meets that
-  stage-one answer with the node's replayed typed retractions. `NodeSummary` now carries
-  `capability_retractions` in addition to `harness_version` (from the journal's `Spawned`) and
-  `pane` (from the supervisor's live pty map, the same source `node/attach` answers `PaneAttach`
-  from). The withdrawals come from that exact process's validated initialize and are durably keyed
-  by `AgentId`, not inferred from `agent_type`.
+  `marion_supervisor::tree::actions_for` and the request handler share `effective_capabilities`.
+  It starts from **`doctor::capabilities_at`, the static ceiling**. For ACP, replayed typed
+  retractions narrow `fork`, `resume`, and `view`.
+  `steer` is stricter: publication requires the typed `acp-opencode` agent, program version 1.17.3,
+  initialize name `OpenCode`, initialize version 1.17.3, and a durable observed retraction with
+  `steer: false`. Missing, legacy, or drifted evidence fails closed. `marion doctor` passes its
+  observed probe handshake into refinement, but generic probe refinement still withholds steer
+  because it lacks the registry-typed durable witness. `NodeSummary` carries those retractions in
+  addition to `harness_version` (from the journal's `Spawned`) and `pane` (from the supervisor's
+  live pty map). They are durably keyed by `AgentId`, not an untyped id.
 
   Measured by:
   - `marion_supervisor::tree::the_trees_greying_is_doctors_own_answer_at_every_key` — every harness
     × both surface roles × four versions, asserting the tree's offered set equals
-    `doctor::capabilities_at`'s at **that exact key**. Keyed, not compared as sets: a set comparison
-    would pass while two rows were swapped, which is a failure this repo has already shipped once.
-    It also asserts the keys do not all produce the same answer, so it cannot pass for a tree that
-    ignored its key.
+    `doctor::refine_for_probe(..., None)` at **that exact key**. The absent runtime witness keeps
+    agent-specific `steer` underclaimed. Keys are compared directly rather than as sets, so swapped
+    rows cannot pass; the test also proves the keys do not all produce the same answer.
   - `…::a_pane_node_is_not_offered_what_only_its_headless_key_can_do` — the named row in both
     directions. claude-code 2.1.223 headless offers `interrupt, permissions`; the same binary on a
     pane offers `interrupt` alone and draws `permissions` **greyed rather than absent**, because
@@ -1573,16 +1576,15 @@ says a clause failed.
     shipped `marion tree` runs on a real 96×12 operator PTY. The decoded terminal grid proves the
     two live PID-backed rows, exact distinct `entropy-bearing AgentId suffix · display name` labels
     (`release` for the CLI root and `OC-ACP` for the MCP child), complete state suffixes, hierarchy,
-    focus/navigation, all ten action labels, LaunchOnly Codex greying, and ACP's six stage-one
-    offered actions. Each visible token is verified against its complete row-key `AgentId`. The
+    focus/navigation, all ten action labels, LaunchOnly Codex greying, and ACP's seven offered
+    actions. Each visible token is verified against its complete row-key `AgentId`. The
     structured Codex call carries the child name, both names replay from their immutable intents
     before and after viewer exit, and the terminal replay retains them. `q` exits the viewer at zero
     and restores the screen while both nodes, the held turn, socket and supervisor identity remain
     live; releasing the gate then reaches the same exact contract, journal and cleanup verdict as
-    the shipped child acceptance. Its terminal evidence remains visibly unchanged because real
-    OpenCode advertises `fork`, `resume`, and `loadSession`; the postflight now parses that exact
-    correlated initialize frame and requires replay to contain the same derived, all-false
-    retraction value.
+    the shipped child acceptance. Real OpenCode advertises `fork`, `resume`, and `loadSession`; the
+    postflight parses that exact correlated initialize frame and requires replay to contain the
+    same derived four-field all-false retraction value, including the exact steer witness.
   - `tests/acp_capability_refinement.rs::validated_initialize_is_durable_when_session_new_arrives`
     — an exact pinned initialize-derived retraction is already present in the durable journal when
     the fake observes production's `session/new`, so publication order is evidence rather than an
@@ -1590,27 +1592,28 @@ says a clause failed.
   - `tests/acp_child.rs::a_live_refinement_greys_only_resume_without_replacing_the_selected_child`
     — a command-local fake OpenCode holds `initialize` and `session/prompt` on caller-owned FIFOs
     while the real shipped Codex root, detached supervisor, socket, and `marion tree` path run. The
-    selected child starts with ACP's six stage-one actions; after the validated handshake advertises
-    `fork` and `loadSession` but omits `resume`, the same identity and selection remain while only
-    `resume` becomes `DarkGray` + `CROSSED_OUT`. The fake is not counted as breadth or real-agent
+    selected child starts with ACP's legacy six actions; after the exact validated handshake,
+    `resume` is withdrawn and `steer` is admitted, preserving the count while changing those two
+    rows. The same identity and selection remain. The fake is not counted as breadth or real-agent
     provenance: it deliberately ends `Unreported`, the root exits 1 truthfully, and the test proves
     the expected live-supervisor pre-cleanup state separately from a clean forced postflight.
 
   **`Enter` is not an inline details pane.** The right pane is a navigation hint until `Enter`
   first restores the operator terminal and invokes the same full-screen attach path as
-  `marion attach`; leaving that attach re-enters the tree. Real OpenCode's action strip still shows
-  all six stage-one ACP actions because its measured initialize retracts none; that same real run
-  now proves exact initialize-to-replay provenance, while the deterministic sibling supplies the
-  otherwise unavailable visible narrowing mutation without being counted as a real second agent.
+  `marion attach`; leaving that attach re-enters the tree. Real OpenCode's action strip shows seven
+  offered actions because its exact durable evidence admits `steer` while retracting none of the
+  legacy six. That run proves initialize-to-replay provenance; the deterministic sibling supplies
+  the visible `resume`-off/`steer`-on mutation without being counted as a real second agent.
 
-  **How stage two reaches the tree.** `CapabilityRetractions` and
-  `RecordKind::CapabilitiesRefined` persist only withdrawals. After a validated (and, where
-  configured, pinned) initialize, the ACP coordinator appends that barrier before sending
-  `session/new`; callback failure prevents the send and reaps the child. Replay OR-merges
-  withdrawals, preserves `None` versus an observed all-false value, and records the effective
-  timestamp and revision. The live owner refreshes and flushes immediately; existing subscribers
-  receive a same-id `tree/node-added` full-summary upsert in journal order. The tree applies those
-  withdrawals only to ACP, so refinement cannot widen a capability or narrow a non-ACP node.
+  **How runtime evidence reaches the tree.** `CapabilityRetractions` and
+  `RecordKind::CapabilitiesRefined` persist withdrawals. After a validated (and, where configured,
+  pinned) initialize, the ACP coordinator appends that barrier before sending `session/new`;
+  callback failure prevents the send and reaps the child. Replay OR-merges withdrawals, preserves
+  `None` versus an observed all-false value, and records the effective timestamp and revision. The
+  live owner refreshes and flushes immediately; existing subscribers receive a same-id
+  `tree/node-added` full-summary upsert in journal order. Legacy capabilities are only narrowed.
+  Exact OpenCode 1.17.3 steer instead requires the durable four-factor witness, so doctor and any
+  node with absent or non-exact evidence deliberately underclaim it.
 
   This closes only M5. M3 remains `[partial]` for its recorded real 10-minute Claude C1 session.
   The selected live ACP-child interrupt path shipped post-M5 through the tree `i` action.
@@ -1645,6 +1648,33 @@ says a clause failed.
   `Unreported`; the positive path reports and completes. These are ACP process/fake-backed positive
   and explicit-decline proofs, not real-vendor recovery breadth.
 
+  **ACP response fencing and one-shot steer (2026-08-28; milestone markers unchanged).** `9d565ec`
+  made prompt IDs monotone from the numeric `session/new` request ID via `PromptIds::after_setup`
+  and fenced each registered response, so future, unknown, duplicate, or already-consumed frames
+  cannot satisfy a later request; failed or indeterminate registered writes burn their ids. The
+  real-agent measurement retained by `5984f51`
+  held OpenCode 1.17.3 request 2, sent same-session request 3, and observed the first post-tool
+  provider request contain the primary prompt, steer text, and tool result before both responses
+  completed. It was a scratch, loopback-canned, zero-vendor-call measurement, not a shipped vendor
+  E2E.
+
+  `ec3a3b8` ships one consuming `node/steer` route through the real CLI/socket, supervisor, owner,
+  writer, and OS-process boundary into a command-local fake OpenCode process. The fake answers
+  steer request 3 while primary request 2 remains pending; the child stays `Running`, and only both
+  admitted responses can settle the turn. Recovery is considered only after every admitted
+  response has returned exact `end_turn` with no report, then sends exactly one same-session prompt.
+  No recovery ping is sent while any registered response remains pending, including a turn whose
+  agent is waiting on monitors or subagents; Marion observes the pending response, not the reason
+  for the wait. The original deadline, one cancel publication, one Running transition, response-id
+  retirement, and cleanup remain bounded.
+
+  This evidence is exact OpenCode 1.17.3 eligibility for one steer of the selected live ACP child,
+  not a broad ACP claim. It does not provide a tree/UI composer, resume or restart, repeated steer,
+  automatic retry, or a durable per-steer journal event. No fresh vendor E2E, screenshot, video, or
+  ten-minute recording was made for this slice. At `ec3a3b8`, one bare workspace parity run covered
+  68 top-level suites / 1,858 tests; its ignored log SHA-256 is
+  `4560d39c397ed758f00d46f0902f577e75c116a300848faae988f5305c4e46d6`.
+
   **Authentic operator cancellation demo (2026-08-26, source `22ab8ad`; milestone markers
   unchanged).** One real Codex root spawned one real OpenCode 1.17.3 ACP child. The operator sent
   `j`, `i`, then `q` through the shipped tree; one sleeping turn was aborted, the child contract was
@@ -1670,9 +1700,9 @@ says a clause failed.
   authorization, so no post-change scan ran: no repository content was submitted, no workaround
   was attempted, and no current score is claimed.
 
-  **Feature-work pause.** Marion now returns to real-task observation. Steer/resume remains
-  deferred, and no final screenshots, comprehensive video, or recorded ten-minute Claude session
-  is claimed.
+  **Feature-work pause.** The earlier pause remains historical context; the current continuation
+  delivered only the bounded one-shot steer slice above. Resume and broader steer remain deferred,
+  and no final screenshots, comprehensive video, or recorded ten-minute Claude session is claimed.
 
   **What the adapter decided, and the argument for each.**
   - **Surfaces: `Typed(Acp)` / `StructuredUi` / `{ProtocolEvents}`** — §3.4's `headless` preset.
@@ -1686,7 +1716,7 @@ says a clause failed.
     per-protocol. `pane_surfaces()` is `None` and a pane request is refused by name.
   - **The ceiling is `Typed` + `ProtocolEvents`, which permits all ten** — so on this row the
     ceiling limits nothing, and §3.3's stage two is doing the whole job. That is stated rather than
-    glossed: `advertised(Acp, _)` claims **six**. `token_deltas` and `usage` are S21 measurements
+    glossed: `advertised(Acp, _)` claims **seven**. `token_deltas` and `usage` are S21 measurements
     (per-token `agent_message_chunk`; a `usage_update` frame and a `usage` object on the prompt
     response). `fork`, `resume` and `view` state *the protocol's* shape precisely so the handshake
     can narrow them per agent — a `false` there would be final, because a meet cannot widen, and
@@ -1694,8 +1724,9 @@ says a clause failed.
     `permissions`, `elicitation` and `set_model` are all defined by ACP. The permission client
     boundary is fail-closed and process-tested, and the real Claude child exercised one allowed
     request; interactive permission UI/capability remains deferred. `interrupt` is measured through
-    the shipped ACP-child operator path; only `steer`, interactive `permissions`, `elicitation`, and
-    `set_model` remain `false` (§3.3's *degrade visibly*).
+    the shipped ACP-child operator path; `steer` is published only through the exact durable gate
+    above. Interactive `permissions`, `elicitation`, and `set_model` remain `false` (§3.3's
+    *degrade visibly*).
   - **`writes_without_a_declaration() == true`**, decided rather than copied from a neighbour.
     ACP has no tool-availability surface anywhere, so marion compiles no constraint; S21's session
     had `write`, `edit` and `bash` in scope with marion asking for nothing. Marion now advertises
