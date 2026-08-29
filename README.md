@@ -13,8 +13,11 @@ handle: observe · steer · interrupt · result
 launches a real `codex exec` against the canned provider, the child edits a file and calls `report`
 through marion's own stdio MCP bridge, and marion returns a task contract derived from git — with
 detective scope enforcement demonstrated on an out-of-scope write. Native command execution is not
-yet activated by the shipped CLI, and M3's recorded 10-minute manual session remains outstanding.
-Start at the milestone ledger for criterion-by-criterion evidence and remaining work.
+yet accepted for Claude panes: `0a12733` makes `Read,Write` available while preapproving only
+Marion verbs, but exact Claude 2.1.246 runs disagreed about whether `Write` waits for an operator
+decision. No manual-mode flag, permission canary, or large permission E2E landed. M3 is paused until
+policy, input, and runtime causality are deterministic; its permission proof and recorded 10-minute
+session remain outstanding. Start at the milestone ledger for the evidence and remaining work.
 
 ---
 
@@ -105,7 +108,8 @@ M1's disposable vertical slice is complete: a real `claude` root calls
 receives the structured task contract through marion's `report` tool over MCP. M2's supervisor
 split, M4's fan-in, and M5's ACP breadth and capability-degradation criteria are also complete.
 M3 remains partial; its exact remaining criterion and evidence live in `MILESTONES.md` and are
-deliberately not duplicated here.
+deliberately not duplicated here. Permission work is paused at the committed pane/headless
+preapproval split, before either a deterministic permission acceptance or the manual recording.
 
 In `marion tree`, `i` requests cancellation of the selected live ACP child. The row changes only
 after journal-backed `Exited(Cancelled)` truth; non-live and non-ACP rows remain unavailable.

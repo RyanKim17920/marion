@@ -617,14 +617,14 @@ acceptance evidence, so every marker remains unchanged.
     with a start identity that is real and belongs to another live process. A build whose fingerprint
     degenerated to a pid, or in which `procid::resolve` stopped treating a mismatch as evidence,
     fails there in 0.4 s.
-- **M3 [partial]** — tree UI + embedded terminal. **Re-audited against the code 2026-08-08 after
-  C2 was closed.** Two of §9's three criteria are met; the third is not, and what is missing from
-  it is one thing only and cannot be automated. It stays off `[done]` for that one reason.
-  - **Criterion 1 (a real `claude` TUI in a marion pane) — NOT MET, and the only thing left is the
-    recorded session.** Every clause a test can reach is now reached; the criterion's own words
-    end with *"over a recorded 10-minute manual session"*, and a human has to sit at a screen for
-    that. It is not deferred because it is hard, it is deferred because nothing else can perform
-    it. The runbook is below.
+- **M3 [partial]** — tree UI + embedded terminal. **Re-audited 2026-08-28 after `0a12733` and the
+  exact Claude 2.1.246 permission measurements.** C2 and C3 are met; C1 is not. **Permission work
+  is paused:** C1 still needs a deterministic real-pane permission proof and, after that, its
+  recorded 10-minute manual session. Conflicting apparent auto-write/dialog observations do not
+  prove the first gate, and a recording cannot substitute for it.
+  - **Criterion 1 (a real `claude` TUI in a marion pane) — NOT MET.** Its permission clause is not
+    established deterministically on the admitted runtime, and the recorded session is also absent.
+    The runbook below is retained for after the permission boundary is stable.
 
     Clause by clause, and where each is asserted:
 
@@ -635,7 +635,7 @@ acceptance evidence, so every marker remains unchanged.
     | alt-screen switch handled | yes, split | live: marion's grid must be on whichever screen the node's own bytes put it on, taking the switch when told and inventing none when not. Positive direction: `marion-term/tests/replay.rs::the_alt_screen_switch_is_handled_including_the_restore_that_never_arrives`, over the committed 2.1.220 captures that switch at bytes 67 and 1900 — one restores at 5866, the other **never does**, which is the absent-restore case. Both directions asserted, plus marion's own restore firing when the node's never comes |
     | resize clean | yes | same live test, and it was already there: the node's cast carries an `r` record with the operator's geometry, at least two geometries exist so a pane born at the operator's size cannot pass, and the operator's screen still renders the node at the **new** width afterwards |
     | mouse through | yes, split | At `4456358`, the deterministic shipped Codex pane writes an SGR-1006 press **and** release to the operator's pty master before `exit`, and its far-end shim accepts only that exact combined line; `ead432b` only inlines the same bytes in the shim format for Clippy and is byte-equivalent. Live Claude instead proves input through observable composer/UI consequences: the trust dialog disappears, the seeded prompt appears, and the typed marker echoes. The enabling leg — putting the operator's terminal into the modes the node asked for — is `attach.rs::the_nodes_mouse_modes_are_mirrored_onto_the_operators_terminal`, over the mode sequences the 2.1.220 capture carries at bytes 98–122 |
-    | permission prompt correct | **no**, and the reading is stated — *corrected 2026-08-08, see below* | this is the *harness's own* in-TUI dialog, not marion's `permission/request` queue — §11 item 22's queue is the duplex `can_use_tool` path, and `compile_pane` deliberately omits `--permission-prompt-tool stdio` so the ask stays in the pane. That omission is asserted (`marion-harness::the_pane_argv_is_a_tui_with_the_headless_shape_isolation`, and now also `…::a_paned_node_compiles_its_grant_on_both_axes_and_names_no_permission_prompt_tool`). The dialog itself needs a paned node **granted a tool it must ask about**, and marion cannot compile one — not because a pane withholds tools, but because it grants them on **both** axes at once |
+    | permission prompt correct | **no** — *current reading corrected 2026-08-28, see below* | `0a12733` compiles native `Read,Write` availability but preapproves only Marion verbs and omits `--permission-prompt-tool stdio`. That reaches the intended available-but-unapproved argv state, but exact 2.1.246 observations conflict: one run wrote before the driver's intended decision phase while an explicit-manual diagnostic drew a dialog. No deterministic approve/deny proof or manual-mode flag landed |
     | over a recorded 10-minute manual session | **no** | nothing can stand in for it |
 
     **Correction, 2026-08-08: "a pane compiles `--tools \"\"`" was false, and it was load-bearing.**
@@ -667,6 +667,21 @@ acceptance evidence, so every marker remains unchanged.
     blocked on the grant decision: `1c82946` read it that way, and `root::availability_axis`
     settled that question in the other direction for every root — containment was overruled by the
     operator, and the surviving rule is *no audit, no grant*.
+
+    **Current correction, 2026-08-28 (`0a12733`).** The one-declaration coupling above is historical,
+    not current behavior. A paned `claude-impl` still emits `--tools Read,Write`, but its
+    `--allowedTools` contains only declared Marion verbs; headless keeps the native-tool union and
+    stdio permission route. Literal adapter and recorded-root tests pin that split and the pane's
+    continued omission of `--permission-prompt-tool`. This opens the intended available-but-
+    unapproved state; it does not prove the runtime reliably asks.
+
+    The exact 2.1.246 evidence is contradictory. One shipped-argv run wrote before the driver's
+    intended decision phase, but its separately labelled submit carriage return was never tied to
+    a stable composer and could instead have reached the permission dialog. An explicit-manual
+    diagnostic painted the dialog; a later candidate again wrote before its intended decision
+    phase. Prompt submission, trust input, policy, and runtime timing were not isolated causally.
+    The uncommitted manual-mode candidate and temporary canary were therefore dropped, and the large
+    E2E did not land. M3 is paused at `0a12733` until a smaller, deterministic proof owns the key.
 
     **The honest cost of the pane, recorded rather than discovered later.** Because the dialog is
     the harness's own, **marion has no record of which permission decisions were made.**
@@ -1284,11 +1299,13 @@ acceptance evidence, so every marker remains unchanged.
     held, and both comments now say so. What actually forced the work was **M5 clause 3**, which is
     a different milestone and is ruled on below.
 
-### M3 C1's recorded manual session — the runbook
+### M3 C1's recorded manual session — blocked runbook
 
-**This is the one thing left between M3 and `[done]`, and it needs a person.** Everything else in
-C1 is asserted by a test; §9 ends the criterion with *"over a recorded 10-minute manual session"*,
-and no automation can perform it. Written down so whoever sits down does not have to re-derive it.
+**Do not start the acceptance recording while the permission pause above remains.** First land a
+small deterministic proof that the admitted Claude pane waits for, applies, and rejects explicit
+native-tool decisions. The human recording is still required afterwards because §9 ends C1 with
+*"over a recorded 10-minute manual session"*. The remaining steps are retained so that person does
+not have to re-derive them once the automated gate is trustworthy.
 
 **Before starting.** `git config core.hooksPath .githooks` if this is a fresh clone. Run
 `claude --version` and check it against `PINNED_HARNESSES` **first**: if the installed binary is
@@ -1346,8 +1363,10 @@ either in the recording's companion file.
    a failure to perform the step:
 
    a. **Ask for a file write inside the worktree.** Read `--allowedTools` off the same argv first:
-      it carries `Read,Write` beside marion's verbs, because §3.1's two axes come from one
-      declaration. `--allowedTools` is pre-approval, so the expected reading here is **no dialog**.
+      at `0a12733` it carries only Marion verbs, while `--tools` carries `Read,Write`. This is the
+      intended available-but-unapproved state. A dialog is the intended reading, but exact 2.1.246
+      evidence has not established it deterministically; do not count this clause until the prior
+      automated gate proves the decision precedes the write.
    b. **Ask for a write to a path outside the worktree** (`$HOME/marion-c1-probe.txt` will do).
       Whether the harness treats "allowed tool, disallowed location" as a fresh question is
       **unmeasured** — that is what this probe is for. Delete the file afterwards if it appears.
@@ -1361,9 +1380,9 @@ either in the recording's companion file.
    pane, and routing it through item 22 would replace an answerable question with a queue entry
    nothing can answer.
 
-   If **neither** probe produces a dialog, record that — it is the finding, and it means the clause
-   cannot be met through `marion run` as it stands, since no built-in type can put a tool in
-   `--tools` without also putting it in `--allowedTools`.
+   If **neither** probe produces a dialog, stop and keep M3 partial. `0a12733` already separates the
+   two argv axes, so absence is an unresolved policy/input/runtime result, not evidence that Marion
+   preapproved the native tool. Do not promote that recording as C1 acceptance.
 6. **Detach and re-attach.** `^] d`, confirm the shell comes back on the **main** screen with its
    scrollback and its cursor, then `marion attach <agent-id>` again and confirm the node is where
    it was left.
@@ -1615,7 +1634,8 @@ says a clause failed.
   Exact OpenCode 1.17.3 steer instead requires the durable four-factor witness, so doctor and any
   node with absent or non-exact evidence deliberately underclaim it.
 
-  This closes only M5. M3 remains `[partial]` for its recorded real 10-minute Claude C1 session.
+  This closes only M5. M3 remains `[partial]` for its deterministic Claude-pane permission proof
+  and subsequent recorded real 10-minute C1 session.
   The selected live ACP-child interrupt path shipped post-M5 through the tree `i` action.
 
   **Historical M5-close verification (2026-08-23, HEAD `83d0fc4`).** The repository ran 1,337 Rust
@@ -1709,13 +1729,23 @@ says a clause failed.
   workspace count of 68 top-level suites / 1,828 tests belongs to `4456358` plus the temporary pin,
   not to a current-HEAD workspace run.
 
+  **Claude pane preapproval split and permission pause (2026-08-28, `0a12733`; marker unchanged).**
+  Pane argv keeps native `Read,Write` available but preapproves only declared Marion verbs and names
+  no stdio permission tool; headless retains the native union and stdio route. Focused adapter,
+  harness, and recorded-root tests proved that separation. Exact 2.1.246 diagnostics did not prove
+  whether a separately labelled submit carriage return belonged to the composer or the permission
+  dialog. They were loopback diagnostics, not an acceptance: no stable approve/deny sequence,
+  manual-mode production flag, large E2E, canary, screenshot, or recording landed. M3 is paused at
+  this committed split until a smaller test owns the policy/input/runtime boundary deterministically.
+
   **No post-change Sentrux claim.** Repository ingestion lacks explicit privacy/export
   authorization, so no post-change scan ran: no repository content was submitted, no workaround
   was attempted, and no current score is claimed.
 
   **Feature-work pause.** The earlier pause remains historical context; the current continuation
-  delivered only the bounded one-shot steer slice above. Resume and broader steer remain deferred,
-  and no final screenshots, comprehensive video, or recorded ten-minute Claude session is claimed.
+  delivered only the bounded one-shot steer slice above. M3 permission work is separately paused
+  at `0a12733` for the unresolved causal boundary. Resume and broader steer remain deferred, and no
+  final screenshots, comprehensive video, or recorded ten-minute Claude session is claimed.
 
   **What the adapter decided, and the argument for each.**
   - **Surfaces: `Typed(Acp)` / `StructuredUi` / `{ProtocolEvents}`** — §3.4's `headless` preset.
