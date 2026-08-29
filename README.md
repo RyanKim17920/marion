@@ -42,9 +42,11 @@ Each was learned the hard way. Full detail in `MILESTONES.md`.
    configuration, never by parsing a pty. The pty is a display device.
 2. **Never re-open a session; never stop holding a *running* one.** Every harness's `resume` starts
    a new process against a single-writer transcript. "Opening" a running subagent is a view switch,
-   never a connection event. (Reaping an *idle* node is the one sanctioned exception.)
-3. **Nothing enforces single-writer but marion.** Neither Codex nor Claude Code locks a session;
-   concurrent opens diverge silently and unrecoverably.
+   never a connection event. (Reaping an *idle, resume-authorized* node is the one sanctioned
+   exception; an idle node without proven resume authority stays live and is detached.)
+3. **marion must enforce single-writer ownership.** Neither Codex nor Claude Code locks a session;
+   concurrent opens diverge silently. Current ACP replay quarantines conflicts only after durable
+   evidence; no shipped resume path prevents a simultaneous second live open yet.
 4. **Agent types are launch specs, not personas** — a record that compiles to argv + env + config.
    The harness is just a field.
 5. **Direct-MCP spawn is the primary delegation path**, not the Claude Code Agent-tool shim.

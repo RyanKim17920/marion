@@ -594,12 +594,17 @@ the ownership invariant no longer knows about.
 `meta.json` is immutable launch metadata; it does not own a dynamic harness session reference.
 After validating an ACP `session/new` response, marion barrier-appends `SessionBound { agent_id,
 binding: Acp { agent, session_id } }` before activating the session or sending its first prompt.
-The record uses the resolved ACP agent-profile identity and treats the session id as opaque. This
-generation-zero binding evidence carries locator data only: replay accepts it but derives no session
-or resume state, and no implemented `node/prompt` resume reader consumes it. Locator data alone is
-non-resumable. Compatibility is one-way: current readers accept journals without this additive
-record, but an older binary stops at the unknown enum variant; binary-downgrade replay is not
-claimed.
+The record uses the resolved ACP agent-profile identity and treats the session id as opaque. Replay
+folds it into private exact-byte ownership claims: an exact same-node duplicate is idempotent, while
+a cross-node collision, a same-node rebind, or evidence that arrives before a compatible ACP spawn
+intent permanently quarantines every implicated node and namespaced key. The private replay index
+exposes only a boolean compatibility verdict; it adds no API returning the stored ACP profile or
+session id, or a reverse owner lookup. `SessionBound` itself remains the durable raw record. This is
+retrospective journal evidence, not a live session handle or resume implementation: no
+`node/prompt` reader loads or re-opens the session, and two simultaneous live opens are not
+prevented before conflicting evidence is observed. Current readers accept journals without this
+additive record, but an older binary stops at the unknown enum variant; binary-downgrade replay is
+not claimed.
 
 ---
 
@@ -614,9 +619,16 @@ state, and Codex rollout records carry `turn_id` but no parent pointer, so the f
 unreconstructable. Claude Code's `uuid`/`parentUuid` DAG degrades more gracefully but still
 branches.
 
-The registry therefore refuses to open a harness session id it already holds live. Branching is
+The registry must therefore refuse to open a harness session id it already holds live. Branching is
 explicit (`codex fork`, `claude --fork-session`). **A reaped-idle node keeps its ownership claim** —
 the id stays held and resume goes through the registry, so reaping never becomes a double-open.
+
+**Current enforcement is narrower (`f602dd7`).** The journal reader detects exact namespaced ACP
+ownership conflicts after their evidence is appended and quarantines them permanently. Attach and
+idle reap share that private verdict: unbound, mismatched, quarantined, stale or gap-bearing ACP
+evidence cannot produce `ReplayResumable`, and an idle node with that evidence is detached rather
+than killed. This does not yet execute resume or interdict a second simultaneous live open before the
+conflict is on the journal.
 
 **Scope, honestly:** this protects marion from marion. It cannot stop a user opening the same
 session in another terminal.
@@ -2614,9 +2626,12 @@ Say so plainly rather than implying a guarantee the process model does not deliv
 
 ### 7.2 Reaping, orphans, and supervisor restart
 
-- **`ReapedIdle`** — process killed to reclaim memory, transcript intact, ownership claim retained,
-  resumable. Journaled **before** the kill, as an *intent* record, and confirmed after the process
-  is observed dead — the same intent-then-confirm shape as `Spawned` (§4.3), and for the same
+- **`ReapedIdle`** — process killed to reclaim memory, transcript intact, ownership evidence
+  retained. It is resumable only where current restart authority can prove it; for ACP that requires
+  a current, gapless replay, measured non-retracted resume support, a nonblank harness version, and
+  an exclusive binding for the current ACP profile. Journaled **before** the kill as an *intent*
+  record, then confirmed after the process is observed dead — the same intent-then-confirm shape as
+  `Spawned` (§4.3), and for the same
   reason. A single record written before the kill would leave a crash window in which restart reads
   `ReapedIdle`, skips the `Orphaned` marking (which considers only `Live` nodes), and a live process
   survives untracked and unkillable. On restart an **unconfirmed** reap intent is resolved by checking for the
@@ -2649,8 +2664,8 @@ disk after a crash, and restart recovery would mark perfectly resumable nodes de
 a 175 s stop, zero swapouts). It buys CPU only, and idle Claude already costs 0.33% of a core. Sole
 exception worth the complexity: `opencode serve` busy-polls at **1.15%/core while idle**.
 
-On restart: replay the journal, mark `Live` → `Orphaned`, offer `view()` replay where supported,
-leave `ReapedIdle` resumable.
+On restart: replay the journal, mark `Live` → `Orphaned`, offer `view()` replay where supported, and
+offer only authority-proven `ReapedIdle` nodes as resumable; the remainder are replay-only.
 
 ### 7.3 The TUI goes away
 
@@ -2695,7 +2710,7 @@ third answer: stop paying for what is not working without losing it.
 |---|---|---|---|
 | **(a) kill the tree** | every non-terminal node → `Cancelled` (§6.7's classification for `node/kill`, applied per node — quitting invents no new terminal state) | a `node/kill` intent and its confirmation per node, exactly as §6.7 already requires; then the supervisor's exit record (§5.7) | an explicit list of what is about to be killed and what each was doing, and a confirmation, **before** anything is signalled |
 | **(b) detach everything** | **unchanged** — every node keeps running, the supervisor keeps holding (§5.7) | nothing per node, because nothing happened to any node; the supervisor does **not** exit (§5.7 forbids it with non-terminal nodes) | how to get back (§7.3.3), and how to stop it — a fleet you cannot find again is a fleet you cannot kill |
-| **(c) reap the idle, detach the busy** | idle nodes → `ReapedIdle` (§7.2: transcript intact, ownership retained, resumable); everything §7.2 refuses to reap — running nodes, any `Blocked(_)` node, and any node a `spawn` is blocked on — is detached as in (b) | the intent-then-confirm reap pair per reaped node (§7.2), unchanged | which nodes were reaped and that they are resumable, plus (b)'s two facts for the remainder |
+| **(c) reap the idle, detach the busy** | only idle nodes for which §7.2's shared restart authority proves post-reap resumability → `ReapedIdle`; every other live node — including an ACP idle node without exclusive compatible evidence, plus running nodes, any `Blocked(_)` node, and any node a `spawn` is blocked on — is detached unchanged as in (b) | the intent-then-confirm reap pair per reaped node (§7.2), unchanged; skipped nodes get neither record nor signal | which nodes were reaped and that they are resumable, plus (b)'s two facts for the remainder |
 
 Two rules govern all three:
 
@@ -2748,8 +2763,10 @@ not by session:
   first live event is the correctness question here, and it is the same ordering question §4.2
   answers by `src_seq` — replay to the journal's own read point, then subscribe from there.
 
-`ReapedIdle` nodes from disposition (c) re-attach as replay plus their resumable status; they have
-no channel to re-subscribe to until resumed (§7.2).
+`ReapedIdle` nodes from disposition (c) re-attach as replay. They receive `ReplayResumable` only
+when the same restart-owned authority used before reaping still proves them compatible; otherwise
+they receive `ReplayOnly`. They have no channel to re-subscribe to until resume is implemented and
+performed (§7.2); `node/attach` itself neither loads nor re-opens a harness session.
 
 **`events.jsonl` exists now, and is written by both call sites (plan item 3.4, 2026-08-06).** The
 replay leg has a substrate: a root's stream is recorded by `root::launch_watched` in `marion run`'s
@@ -2920,8 +2937,9 @@ testable invariant is:
 >
 > Both non-`Live` reap states share the property that forces this: **the process is gone and the
 > node cannot resolve itself.** An `Orphaned` node's outcome is unknowable and will never arrive; a
-> `ReapedIdle` node is resumable but only by a user act that may never come. Holding an ancestor on
-> either pins it open until its whole bound expires — the failure the bounded hold exists to
+> `ReapedIdle` node cannot resolve itself and, when resume-authorized, is resumable only by a user
+> act that may never come. Holding an ancestor on either pins it open until its whole bound expires —
+> the failure the bounded hold exists to
 > prevent, reintroduced through a node that can never resolve on its own. Neither gets a
 > fabricated status: their contracts stay `completion: None` (§6.7), so unknowable and
 > not-yet-finished are recorded as such rather than as success.
@@ -4085,8 +4103,8 @@ VT emulator, no model proxy, no event log beyond the task audit trail.
 
   The structural assertion is M2's *primary* criterion, not a fallback: an `Ordinal` gap check runs
   on no adapter M2 ships, and a `Predecessor` check runs only if M2 includes an `interactive` node.
-- Supervisor SIGKILL → journal replay leaves `ReapedIdle` resumable, `Live` → `Orphaned`, and no
-  untracked live process.
+- Supervisor SIGKILL → journal replay leaves only authority-proven `ReapedIdle` nodes resumable
+  (the remainder replay-only), `Live` → `Orphaned`, and no untracked live process.
 - **A clean quit-and-return, which the three criteria above cannot distinguish from a replay.**
   All three kill something and then assert over the journal, so a supervisor that only ever
   *replays* passes every one of them — and a supervisor that dropped its channels and rebuilt the

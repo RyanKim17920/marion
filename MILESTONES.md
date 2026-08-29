@@ -37,8 +37,9 @@ If a milestone doesn't make that primitive better, it isn't a milestone.
 8. **Never re-open a session; never stop holding a *running* one.** Every harness's `resume` starts
    a new process against a single-writer transcript. marion holds each running child's channel from
    spawn. "Opening" a running subagent is a view switch, never a connection event.
-   *Deliberately reaping an **idle** node is the one sanctioned exception: the process dies, the
-   ownership claim is retained, the node stays resumable.*
+   *Deliberately reaping an **idle, resume-authorized** node is the one sanctioned exception: the
+   process dies, the ownership claim is retained, and the node stays resumable. An idle node whose
+   resume authority cannot be proved stays live and is detached instead.*
 9. **Direct-MCP spawn is the primary delegation path.** The parent calls marion's `spawn` tool (spelled per harness; design §3.1 item 1) and
    receives a structured task contract. The Claude Code Agent-tool shim is optional sugar — it
    launders results through an extra LLM turn and costs a full ~462 MB process per child.
@@ -239,8 +240,8 @@ fresh one. macOS compression absorbs idle fleets well: 8 idle Claude instances g
 their footprint suggests, though an actively-inferring one's working set stays resident.
 
 Rules: rasterize only the visible pane; coalesce high-rate output from unwatched agents; **reap
-idle nodes** (never running ones) keeping transcript and ownership claim; expose a cross-harness
-concurrency cap. **Do not use SIGSTOP as hibernation** — measured, it saves no memory at all. Sole
+resume-authorized idle nodes** (never running ones) keeping transcript and ownership claim; expose a
+cross-harness concurrency cap. **Do not use SIGSTOP as hibernation** — measured, it saves no memory at all. Sole
 exception: `opencode serve` busy-polls at 1.15%/core while idle.
 
 ---
@@ -538,8 +539,9 @@ acceptance evidence, so every marker remains unchanged.
     tell a survivor from a recycled pid. `procid::Claim` is three-valued and **cannot-tell blocks
     the claim**; it is never rounded up. *"Untracked"* is §11 item 30's sense — a process nothing
     will attend to — not *"any live process"*, since §7.2 sanctions a running orphan and a
-    SIGKILLed supervisor leaves its fleet running by design. The `ReapedIdle`-resumable and
-    `Live` → `Orphaned` halves were already covered in `restart.rs`.
+    SIGKILLed supervisor leaves its fleet running by design. Native `ReapedIdle` resumability and
+    `Live` → `Orphaned` were already covered in `restart.rs`; ACP's later authority narrowing is
+    recorded in the 2026-08-29 note below.
     **Linux is not shipped**: `/proc/<pid>/stat` field 22 is designed and unmeasured, so non-macOS
     returns an explicit refusal that resolves to cannot-tell, and the consequence is tested.
     **This bullet was true of the audit and false of the system until 2026-08-07 (`cf1cd01`), and
@@ -1751,6 +1753,29 @@ says a clause failed.
   all-target/all-feature `cargo check` and Clippy with `-D warnings`; core library 136/136;
   supervisor library 804/804; `acp_capability_refinement` 1/1; no scoped survivors; and the normal
   commit hooks 20/20. These are individual gate results, not a parity total.
+
+  **Replayed ACP session-ownership quarantine (2026-08-29, `f602dd7`; milestone markers
+  unchanged).** Replay now folds `SessionBound` into private exact-byte ownership claims keyed by
+  ACP agent profile and opaque session id, with the key's `Debug` output redacted. An exact duplicate
+  for the same node is idempotent; a cross-node collision, a same-node rebind, or binding evidence
+  that precedes a compatible ACP spawn intent permanently quarantines every implicated node and key.
+  The private replay index exposes only a boolean compatibility verdict; it adds no API returning
+  the stored ACP profile or session id, or a reverse owner lookup. `SessionBound` itself remains the
+  durable raw record.
+  One restart-owned predicate now supplies both `node/attach` and idle-reap selection: an ACP
+  `ReapedIdle` is offered as `ReplayResumable` only when replay is current and gapless, resume was
+  measured and not retracted, the harness version is nonblank, and the node has the exclusive
+  binding for its current ACP profile. The voluntary reap path applies the same evidence before its
+  irreversible signal; an idle ACP node it cannot prove resumable stays live and is reported under
+  `detached`, with no reap record or signal.
+
+  This is retrospective journal authority, not resume execution. It does not implement
+  `node/prompt`, load or re-open a harness session, prevent two live opens before their conflicting
+  evidence reaches the journal, or add a raw-locator API. Broad frozen-byte gates were green:
+  workspace all-target/all-feature check and strict Clippy; core library 138/138; supervisor library
+  805/805; `acp_capability_refinement` 1/1; `journal_wiring` 17/17; `node_attach` 2/2; formatting,
+  diff, survivor and process audits; and normal commit hooks 20/20. These are individual gate
+  results, not a new milestone criterion or parity total.
 
   **No post-change Sentrux claim.** Repository ingestion lacks explicit privacy/export
   authorization, so no post-change scan ran: no repository content was submitted, no workaround
