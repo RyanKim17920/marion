@@ -13,6 +13,7 @@
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command as SysCommand, Stdio};
@@ -747,17 +748,88 @@ fn persist_contract_then_publish_terminal(
 }
 
 fn persist_then_cap(agent: &AgentDir, contract: &TaskContract) -> Result<TaskContract, SpawnError> {
+    persist_then_cap_with(agent, contract, |_| Ok(()))
+}
+
+fn persist_then_cap_with(
+    agent: &AgentDir,
+    contract: &TaskContract,
+    before_publish: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<TaskContract, SpawnError> {
     // **The one instant the ordering rule is about.** See [`at_contract_write`]: the test that
     // guards `Exited`-after-the-contract reads the journal from here, because the window is far
     // too narrow to sample from outside.
     #[cfg(test)]
     at_contract_write::fire();
-    std::fs::create_dir_all(agent.contracts_dir())?;
+    let contracts_dir = agent.contracts_dir();
+    std::fs::create_dir_all(&contracts_dir)?;
+    // Publish first-use `contracts/`; retries also close a prior parent-sync error.
+    std::fs::File::open(agent.path())?.sync_all()?;
     let path = agent.contract(&contract.task_id);
-    let mut file = std::fs::File::create(path)?;
+    let parent = contracts_dir.as_path();
+    let (stage, mut file) = ContractStage::create(parent)?;
     serde_json::to_writer_pretty(&mut file, contract)?;
     file.write_all(b"\n")?;
+    file.sync_all()?;
+    before_publish(stage.path())?;
+    drop(file);
+    stage.publish(&path)?;
+    // A successful rename publishes a whole old-or-new file. Syncing the directory makes that
+    // name replacement durable; failure here is post-publish and therefore indeterminate rather
+    // than a rollback signal.
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(cap_for_return(contract.clone()))
+}
+
+/// One private, same-directory candidate under the existing supervisor-owned `AgentDir` trust
+/// boundary. On ordinary error or unwind the guard attempts best-effort removal of only the path
+/// it created; it does not claim dirfd-pinned defense from a same-UID directory swap or `SIGKILL`.
+struct ContractStage(Option<PathBuf>);
+
+impl ContractStage {
+    fn create(parent: &Path) -> std::io::Result<(Self, std::fs::File)> {
+        const ATTEMPTS: usize = 16;
+        for _ in 0..ATTEMPTS {
+            let suffix = new_agent_id(unix_millis(), entropy()?).0;
+            let path = parent.join(format!(".contract-{suffix}.tmp"));
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    let stage = Self(Some(path));
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    return Ok((stage, file));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a unique TaskContract staging file",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("an unpublished stage has a path")
+    }
+
+    fn publish(mut self, target: &Path) -> std::io::Result<()> {
+        std::fs::rename(self.path(), target)?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for ContractStage {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.as_ref() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// **The instant the contract is about to be written**, so the ordering around it can be *observed*
@@ -3207,6 +3279,73 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_contract_replacement_preserves_the_previous_complete_revision() {
+        let root = scratch("supervisor-persist-failure");
+        let project = ProjectDir::from_hash(&root, "0123456789ab");
+        let agent = project.agent(&AgentId("agent".into()));
+        let old = build_contract(
+            TaskId("task".into()),
+            AgentId("root".into()),
+            RepoIdentity {
+                git_common_dir: Some("/r/.git".into()),
+                head_branch: None,
+            },
+            Some(Oid("a".repeat(40))),
+            Workspace::Worktree {
+                path: "/wt".into(),
+                branch: "b".into(),
+            },
+            "old revision",
+            &[],
+            &[Glob("**".into())],
+            &[Glob("**".into())],
+            Duration::from_secs(1),
+            SystemTime(std::time::SystemTime::UNIX_EPOCH),
+            &ChildOutcome {
+                narrative: Some("old complete narrative".into()),
+                ..ChildOutcome::default()
+            },
+            Some(vec![]),
+            None,
+            vec![],
+        );
+        std::fs::create_dir_all(agent.contracts_dir()).unwrap();
+        let path = agent.contract(&old.task_id);
+        let mut old_bytes = serde_json::to_vec_pretty(&old).unwrap();
+        old_bytes.push(b'\n');
+        std::fs::write(&path, &old_bytes).unwrap();
+
+        let mut new = old.clone();
+        new.instructions = Capped::whole("new revision");
+        let mut new_bytes = serde_json::to_vec_pretty(&new).unwrap();
+        new_bytes.push(b'\n');
+        let error = persist_then_cap_with(&agent, &new, |stage| {
+            assert_ne!(stage, path);
+            assert_eq!(stage.parent(), path.parent());
+            assert_eq!(std::fs::read(stage).unwrap(), new_bytes);
+            assert_eq!(
+                std::fs::metadata(stage).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "the unpublished contract is mode 0600"
+            );
+            Err(std::io::Error::other("injected before publish"))
+        })
+        .expect_err("the injected replacement fails");
+        assert!(error.to_string().contains("injected before publish"));
+        assert_eq!(std::fs::read(&path).unwrap(), old_bytes);
+        let entries: Vec<_> = std::fs::read_dir(agent.contracts_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.as_slice(), std::slice::from_ref(&path));
+        let surviving = std::fs::read(&path).unwrap();
+        let parsed = serde_json::from_slice::<TaskContract>(&surviving).unwrap();
+        let mut canonical = serde_json::to_vec_pretty(&parsed).unwrap();
+        canonical.push(b'\n');
+        assert_eq!(canonical, old_bytes);
+    }
+
+    #[test]
     fn persisted_contract_is_complete_while_only_the_return_copy_is_capped() {
         let root = scratch("supervisor-persist");
         let project = ProjectDir::from_hash(&root, "0123456789ab");
@@ -3238,15 +3377,47 @@ mod tests {
             None,
             vec![],
         );
+        let path = agent.contract(&contract.task_id);
+        std::fs::create_dir_all(agent.contracts_dir()).unwrap();
+        let mut previous = contract.clone();
+        previous.instructions = Capped::whole("previous complete revision");
+        let mut previous_bytes = serde_json::to_vec_pretty(&previous).unwrap();
+        previous_bytes.push(b'\n');
+        let victim = agent.contracts_dir().join("victim.json");
+        std::fs::write(&victim, &previous_bytes).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+
+        let mut expected = serde_json::to_vec_pretty(&contract).unwrap();
+        expected.push(b'\n');
         let returned = persist_then_cap(&agent, &contract).unwrap();
-        let persisted: TaskContract =
-            serde_json::from_slice(&std::fs::read(agent.contract(&contract.task_id)).unwrap())
-                .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_ne!(bytes, previous_bytes);
+        assert_eq!(bytes, expected, "the published revision is byte-complete");
+        assert_eq!(std::fs::read(&victim).unwrap(), previous_bytes);
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "rename replaces the final symlink rather than following it"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the published contract retains the private stage mode"
+        );
+        let persisted: TaskContract = serde_json::from_slice(&bytes).unwrap();
         let persisted_narrative = persisted.completion.unwrap().narrative.unwrap();
         let returned_narrative = returned.completion.unwrap().narrative.unwrap();
         assert!(!persisted_narrative.truncated);
         assert!(returned_narrative.truncated);
         assert_eq!(persisted_narrative.original_bytes, 20 * 1024);
+        let mut entries: Vec<_> = std::fs::read_dir(agent.contracts_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [path, victim]);
     }
 
     /// A short capture that reads as a whole one is the invisible failure design §6.7 exists to
