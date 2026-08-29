@@ -791,6 +791,7 @@ sleep 15"#,
     let no_report = |_: &str| true;
     let (_, outcome) = run_acp_child_controlled_observed(
         driven,
+        |_| Ok(()),
         Some(AcpRecovery::new("report now", &no_report)),
         None,
         |_| {},
@@ -890,6 +891,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId
     let running = Cell::new(0);
     let (run, outcome) = run_acp_child_controlled_observed(
         spec(&inv, Duration::from_secs(5), &on_started),
+        |_| Ok(()),
         Some(AcpRecovery::new("report now", &no_report)),
         None,
         |_| {},

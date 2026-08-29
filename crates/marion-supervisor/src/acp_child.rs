@@ -522,6 +522,8 @@ pub enum AcpChildError {
     /// vendor's own sentence.
     #[error("the agent refused to open a session: {0}")]
     SessionRefused(#[source] acp::AcpError),
+    #[error("could not durably record the validated ACP session binding: {0}")]
+    SessionRecord(#[source] std::io::Error),
 }
 
 fn record_refinement_then_send_session(
@@ -531,6 +533,14 @@ fn record_refinement_then_send_session(
 ) -> Result<(), AcpChildError> {
     record(retracted).map_err(AcpChildError::CapabilityRecord)?;
     send()
+}
+
+fn bind_session_then<T, E>(
+    session: &str,
+    bind: impl FnOnce(&str) -> Result<(), E>,
+    continue_turn: impl FnOnce() -> T,
+) -> Result<T, E> {
+    bind(session).map(|()| continue_turn())
 }
 
 fn send_prompt_then_publish<T, E>(
@@ -565,6 +575,7 @@ fn send_prompt_then_publish<T, E>(
 pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
     run_acp_child_with_policy(
         spec,
+        |_| Ok(()),
         |_| {},
         || {},
         FinishAttribution::AnyUnanswered,
@@ -583,6 +594,7 @@ pub(crate) fn run_acp_child_controlled(
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     run_acp_child_with_policy(
         spec,
+        |_| Ok(()),
         publish_cancel,
         || {},
         FinishAttribution::DeadlineOnly,
@@ -600,6 +612,7 @@ pub(crate) fn run_acp_child_controlled_with_recovery(
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     run_acp_child_controlled_observed(
         spec,
+        |_| Ok(()),
         Some(recovery),
         None,
         publish_cancel,
@@ -610,6 +623,7 @@ pub(crate) fn run_acp_child_controlled_with_recovery(
 
 pub(crate) fn run_acp_child_controlled_observed(
     spec: AcpChildSpec<'_>,
+    on_session_bound: impl FnOnce(&str) -> std::io::Result<()>,
     recovery: Option<AcpRecovery<'_>>,
     steer_witness: Option<&AcpSteerWitness<'_>>,
     publish_cancel: impl FnOnce(AcpCancel),
@@ -618,6 +632,7 @@ pub(crate) fn run_acp_child_controlled_observed(
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     run_acp_child_with_policy(
         spec,
+        on_session_bound,
         publish_cancel,
         on_running,
         FinishAttribution::DeadlineOnly,
@@ -637,6 +652,7 @@ fn run_acp_child_controlled_steered(
 ) -> Result<(AcpRun, AcpTurnOutcome), AcpChildError> {
     run_acp_child_with_policy(
         spec,
+        |_| Ok(()),
         publish_cancel,
         on_running,
         FinishAttribution::DeadlineOnly,
@@ -667,8 +683,13 @@ impl FinishAttribution {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "lifecycle callbacks stay explicit"
+)]
 fn run_acp_child_with_policy(
     spec: AcpChildSpec<'_>,
+    on_session_bound: impl FnOnce(&str) -> std::io::Result<()>,
     publish_cancel: impl FnOnce(AcpCancel),
     mut on_running: impl FnMut(),
     finish_attribution: FinishAttribution,
@@ -803,24 +824,32 @@ fn run_acp_child_with_policy(
             return Err(AcpChildError::SessionRefused(e));
         }
     };
-    agent.activate_session(&session);
-
-    let prompt = acp::prompt_request(prompt_id, &session, spec.prompt);
-    send_prompt_then_publish(
-        &mut agent,
-        |agent| {
-            agent
-                .send_request(prompt, "session/prompt", deadline)
-                .map(|_| ())
-        },
-        |agent| agent.publish_cancel(publish_cancel),
-        |agent| {
-            if steer_admitted && let Some(publish_steer) = publish_steer {
-                agent.publish_steer(publish_steer);
-            }
-        },
-        |_| on_running(),
-    )?;
+    let first_prompt = bind_session_then(&session, on_session_bound, || {
+        agent.activate_session(&session);
+        let prompt = acp::prompt_request(prompt_id, &session, spec.prompt);
+        send_prompt_then_publish(
+            &mut agent,
+            |agent| {
+                agent
+                    .send_request(prompt, "session/prompt", deadline)
+                    .map(|_| ())
+            },
+            |agent| agent.publish_cancel(publish_cancel),
+            |agent| {
+                if steer_admitted && let Some(publish_steer) = publish_steer {
+                    agent.publish_steer(publish_steer);
+                }
+            },
+            |_| on_running(),
+        )
+    });
+    match first_prompt {
+        Ok(sent) => sent?,
+        Err(source) => {
+            let _ = agent.finish(true);
+            return Err(AcpChildError::SessionRecord(source));
+        }
+    }
     let final_recovery_eligible = recovery.as_ref().map(|recovery| recovery.eligible);
     let outcome =
         agent.settle_prompt_turn(&session, prompt_id, &mut prompt_ids, deadline, recovery)?;
@@ -1955,6 +1984,15 @@ mod tests {
     const OPENED: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_fake"}}"#;
     const CALLBACK_REFUSAL: &str = "refused by the durable-record seam";
 
+    fn session_agent(cwd: &Path, opened: &str) -> Invocation {
+        agent(
+            cwd,
+            &format!(
+                "read init\nprintf '%s\\n' '{HELLO}'\nread new\nprintf '%s\\n' '{opened}'\nsleep 15"
+            ),
+        )
+    }
+
     fn accept_capability_retractions(
         _: marion_core::CapabilityRetractions,
     ) -> Result<(), crate::journal::JournalError> {
@@ -2115,6 +2153,30 @@ mod tests {
             !sent.get(),
             "session/new was sent after the callback failed"
         );
+    }
+
+    #[test]
+    fn session_binding_precedes_activation_and_prompt_and_failure_suppresses_both() {
+        let order = RefCell::new(Vec::new());
+        bind_session_then(
+            "ses_validated",
+            |_| {
+                order.borrow_mut().push("bind");
+                Ok::<(), std::io::Error>(())
+            },
+            || order.borrow_mut().extend(["activate", "prompt"]),
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), ["bind", "activate", "prompt"]);
+        order.borrow_mut().clear();
+        let error = bind_session_then(
+            "ses_refused",
+            |_| Err(std::io::Error::other(CALLBACK_REFUSAL)),
+            || order.borrow_mut().extend(["activate", "prompt"]),
+        )
+        .expect_err("a failed durable binding must suppress activation and the prompt");
+        assert_eq!(error.to_string(), CALLBACK_REFUSAL);
+        assert!(order.borrow().is_empty());
     }
 
     /// **A whole turn, end to end**, including the two things a probe never does: a client-bound
@@ -2397,6 +2459,51 @@ sleep 15"#,
         );
     }
 
+    #[test]
+    fn a_session_binding_failure_prevents_the_first_prompt_and_reaps_the_agent() {
+        let dir = scratch("acp-session-binding-record");
+        let inv = session_agent(&dir, OPENED);
+        let started = Cell::new(None);
+        let error = run_acp_child_controlled_observed(
+            spec(&inv, Duration::from_secs(5), &|pid| started.set(Some(pid))),
+            |session| {
+                assert_eq!(session, "ses_fake");
+                Err(std::io::Error::other(CALLBACK_REFUSAL))
+            },
+            None,
+            None,
+            |_| {},
+            None::<fn(AcpSteer)>,
+            || {},
+        )
+        .expect_err("a failed durable session binding must refuse the first prompt");
+        assert!(matches!(
+            error,
+            AcpChildError::SessionRecord(ref source) if source.to_string() == CALLBACK_REFUSAL
+        ));
+        assert_eq!(unsafe { kill(started.get().unwrap(), 0) }, -1);
+    }
+
+    #[test]
+    fn a_malformed_session_response_never_reaches_the_binding_callback() {
+        let dir = scratch("acp-malformed-session");
+        let inv = session_agent(&dir, r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+        let error = run_acp_child_controlled_observed(
+            spec(&inv, Duration::from_secs(5), &|_| {}),
+            |_| panic!("the malformed session reached the binding callback"),
+            None,
+            None,
+            |_| {},
+            None::<fn(AcpSteer)>,
+            || {},
+        )
+        .expect_err("a session without an id must be refused before binding");
+        assert!(matches!(
+            error,
+            AcpChildError::SessionRefused(acp::AcpError::NeitherResultNorError)
+        ));
+    }
+
     /// **§6.1 step 7's ordering: the pid is confirmed before one byte reaches the node.** The
     /// callback here does what the real one does — a durable write — and the agent records whether
     /// that write had landed by the time marion's first frame arrived.
@@ -2483,6 +2590,7 @@ sleep 15"#,
         let refuse_steer = |d: Value| {
             run_acp_child_with_policy(
                 declaration(d),
+                |_| Ok(()),
                 |_| {},
                 || {},
                 FinishAttribution::DeadlineOnly,
@@ -2495,6 +2603,7 @@ sleep 15"#,
         let refuse_steer_recovery = |d: Value| {
             run_acp_child_with_policy(
                 declaration(d),
+                |_| Ok(()),
                 |_| {},
                 || {},
                 FinishAttribution::DeadlineOnly,

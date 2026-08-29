@@ -970,6 +970,7 @@ impl ChildRun {
 
 fn controlled_acp_child(
     spec: crate::acp_child::AcpChildSpec<'_>,
+    on_session_bound: impl FnOnce(&str) -> std::io::Result<()>,
     recovery: Option<crate::acp_child::AcpRecovery<'_>>,
     steer_witness: Option<&crate::acp_child::AcpSteerWitness<'_>>,
     publish_cancel: impl FnOnce(crate::acp_child::AcpCancel),
@@ -985,6 +986,7 @@ fn controlled_acp_child(
     }
     crate::acp_child::run_acp_child_controlled_observed(
         spec,
+        on_session_bound,
         recovery,
         steer_witness,
         publish_cancel,
@@ -2053,6 +2055,7 @@ pub(crate) fn run_spawn_watched_controlled(
                     on_started: &announce_started,
                     on_capabilities_refined: &record_capabilities,
                 },
+                |_| Ok(()),
                 Some(crate::acp_child::AcpRecovery::new(
                     &recovery_prompt,
                     &no_report,
