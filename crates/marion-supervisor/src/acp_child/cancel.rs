@@ -37,6 +37,8 @@ pub(crate) enum AcpCancelError {
 pub(crate) struct AcpCancel {
     commands: SyncSender<CancelCommand>,
     state: Arc<AtomicU8>,
+    #[cfg(test)]
+    before_enqueue: Option<Arc<std::sync::Barrier>>,
 }
 
 impl AcpCancel {
@@ -49,6 +51,11 @@ impl AcpCancel {
             Ok(_) => {}
             Err(CLOSED) => return Err(AcpCancelError::Stale),
             Err(_) => return Err(AcpCancelError::Duplicate),
+        }
+        #[cfg(test)]
+        if let Some(gate) = &self.before_enqueue {
+            gate.wait();
+            gate.wait();
         }
 
         let state = Arc::clone(&self.state);
@@ -112,7 +119,11 @@ impl AcpCancel {
                 command.state.store(CLOSED, Ordering::Release);
             }
         });
-        Self { commands, state }
+        Self {
+            commands,
+            state,
+            before_enqueue: None,
+        }
     }
 
     #[cfg(test)]
@@ -120,6 +131,12 @@ impl AcpCancel {
         CancelProbe {
             state: Arc::clone(&self.state),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn gated_before_enqueue(mut self, gate: Arc<std::sync::Barrier>) -> Self {
+        self.before_enqueue = Some(gate);
+        self
     }
 }
 
@@ -143,12 +160,21 @@ impl CancelInbox {
                 commands: Some(received),
                 state: Arc::clone(&state),
             },
-            AcpCancel { commands, state },
+            AcpCancel {
+                commands,
+                state,
+                #[cfg(test)]
+                before_enqueue: None,
+            },
         )
     }
 
     pub(super) fn poll(&mut self) -> Option<CancelPermit> {
         self.poll_at(Instant::now)
+    }
+
+    pub(super) fn has_pending_request(&self) -> bool {
+        self.state.load(Ordering::Acquire) == PENDING
     }
 
     fn poll_at(&mut self, now: impl FnOnce() -> Instant) -> Option<CancelPermit> {

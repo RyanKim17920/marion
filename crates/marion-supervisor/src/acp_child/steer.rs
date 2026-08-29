@@ -36,6 +36,8 @@ pub(crate) enum AcpSteerError {
 pub(crate) struct AcpSteer {
     commands: SyncSender<SteerCommand>,
     state: Arc<AtomicU8>,
+    #[cfg(test)]
+    after_enqueue: Option<Arc<std::sync::Barrier>>,
 }
 
 impl AcpSteer {
@@ -63,6 +65,10 @@ impl AcpSteer {
             }
             Err(TrySendError::Full(_)) => return Err(AcpSteerError::Stale),
         }
+        #[cfg(test)]
+        if let Some(gate) = &self.after_enqueue {
+            gate.wait();
+        }
 
         await_ack(&self.state, &received, ack_deadline)
     }
@@ -84,7 +90,11 @@ impl AcpSteer {
                 command.state.store(CLOSED, Ordering::Release);
             }
         });
-        Self { commands, state }
+        Self {
+            commands,
+            state,
+            after_enqueue: None,
+        }
     }
 
     #[cfg(test)]
@@ -92,6 +102,12 @@ impl AcpSteer {
         SteerProbe {
             state: Arc::clone(&self.state),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn gated_after_enqueue(mut self, gate: Arc<std::sync::Barrier>) -> Self {
+        self.after_enqueue = Some(gate);
+        self
     }
 }
 
@@ -140,7 +156,12 @@ impl SteerInbox {
                 commands: Some(received),
                 state: Arc::clone(&state),
             },
-            AcpSteer { commands, state },
+            AcpSteer {
+                commands,
+                state,
+                #[cfg(test)]
+                after_enqueue: None,
+            },
         )
     }
 
@@ -211,6 +232,13 @@ impl SteerPermit {
 
     pub(super) fn sent(self) {
         self.sent_after(|| {});
+    }
+
+    pub(super) fn close_stale(self) {
+        self.command
+            .state
+            .compare_exchange(EXECUTING, CLOSED, Ordering::AcqRel, Ordering::Acquire)
+            .expect("an executing follow-up remains owned until it is sent or closed");
     }
 
     fn sent_after<R>(self, after_transition: impl FnOnce() -> R) -> R {

@@ -1337,6 +1337,17 @@ impl Driver {
             Some(permit) => permit,
             None => return Ok(None),
         };
+        // The cancel requester publishes PENDING before its command reaches the inbox. Recheck
+        // after claiming steer so cancellation cannot begin between a preflight check and this
+        // lower-priority permit; only an actual cancel wire write acknowledges cancellation.
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancelInbox::has_pending_request)
+        {
+            permit.close_stale();
+            return Ok(None);
+        }
         let prompt_id = prompt_ids
             .reserve()
             .ok_or_else(|| AcpChildError::Declaration {

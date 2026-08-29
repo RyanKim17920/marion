@@ -251,6 +251,76 @@ fn unexecuted_follow_ups_never_allocate_or_write() {
 }
 
 #[test]
+fn a_published_cancel_preempts_steer_before_its_command_is_enqueued() {
+    let dir = scratch("acp-cancel-published-before-enqueue");
+    let (mut driver, writes, mut ids, primary) = live_prompt(&dir, 1, |_| {});
+    let pid = driver.pid;
+
+    let mut steer = None;
+    driver.publish_steer(|handle| steer = Some(handle));
+    let steer_enqueued = Arc::new(std::sync::Barrier::new(2));
+    let steer_handle = steer
+        .unwrap()
+        .gated_after_enqueue(Arc::clone(&steer_enqueued));
+    let steer_request = std::thread::spawn(move || steer_handle.request("must not arrive".into()));
+    steer_enqueued.wait();
+
+    let mut cancel = None;
+    driver.publish_cancel(|handle| cancel = Some(handle));
+    let cancel_held = Arc::new(std::sync::Barrier::new(2));
+    let cancel_handle = cancel
+        .unwrap()
+        .gated_before_enqueue(Arc::clone(&cancel_held));
+    let (cancel_result_sent, cancel_result_received) = sync_channel(1);
+    let cancel_request = std::thread::spawn(move || {
+        let result = cancel_handle.request();
+        cancel_result_sent.try_send(result).unwrap();
+        result
+    });
+    cancel_held.wait();
+
+    let runner = std::thread::spawn(move || {
+        let mut turn = SteerTurn {
+            session: SESSION,
+            prompt_ids: &mut ids,
+            admitted: None,
+        };
+        let event = driver
+            .settle_live(primary, bound(), ResponseCancel::Keep, Some(&mut turn))
+            .unwrap();
+        let admitted = turn.admitted;
+        (driver, ids, event, admitted)
+    });
+
+    let steer_result = steer_request.join().unwrap();
+    let cancel_before_release = cancel_result_received.try_recv();
+    let writes_before_release = writes.lock().unwrap().clone();
+    cancel_held.wait();
+
+    let cancel_result = cancel_request.join().unwrap();
+    let (mut driver, mut ids, event, admitted) = runner.join().unwrap();
+    let (end, _) = driver.finish(false);
+
+    assert_eq!(steer_result, Err(AcpSteerError::Stale));
+    assert_eq!(
+        cancel_before_release,
+        Err(std::sync::mpsc::TryRecvError::Empty),
+        "publishing PENDING is not a cancellation acknowledgement"
+    );
+    assert!(writes_before_release.is_empty());
+    assert_eq!(cancel_result, Ok(AcpCancelAck::Sent));
+    assert!(matches!(event, SettleEvent::Cancelled));
+    assert_eq!(admitted, None);
+    assert_eq!(ids.reserve(), Some(STEER_PROMPT_ID));
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        [acp::cancel_notification(SESSION)]
+    );
+    assert!(!end.exit.timed_out);
+    assert_eq!(unsafe { kill(pid, 0) }, -1);
+}
+
+#[test]
 fn a_failed_registered_steer_write_burns_its_id() {
     let dir = scratch("acp-failed-steer-write");
     let mut driver = super::cancel::closed_pipe_driver(&dir, |_| {});
