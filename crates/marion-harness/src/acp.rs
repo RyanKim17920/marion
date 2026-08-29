@@ -711,7 +711,7 @@ pub fn session_id(frame: &str) -> Result<String, AcpError> {
     v.get("result")
         .and_then(|r| r.get("sessionId"))
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .ok_or(AcpError::NeitherResultNorError)
 }
@@ -1351,6 +1351,10 @@ mod tests {
             session_id(r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_01"}}"#),
             Ok("ses_01".into())
         );
+        assert_eq!(
+            session_id(r#"{"result":{"sessionId":" ses_01 "}}"#),
+            Ok(" ses_01 ".into())
+        );
         let refused = session_id(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"This client is no longer supported for Gemini Code Assist for individuals."}}"#,
         )
@@ -1359,8 +1363,9 @@ mod tests {
             matches!(&refused, AcpError::Refused { code: -32000, message } if message.contains("Gemini Code Assist")),
             "got {refused:?}"
         );
-        // An empty id is not an id, and neither is an absent one.
+        // An empty or blank id is not an id, and neither is an absent one.
         assert!(session_id(r#"{"result":{"sessionId":""}}"#).is_err());
+        assert!(session_id(r#"{"result":{"sessionId":" \t "}}"#).is_err());
         assert!(session_id(r#"{"result":{}}"#).is_err());
     }
 
