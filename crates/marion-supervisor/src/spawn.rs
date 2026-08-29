@@ -1039,6 +1039,66 @@ impl ChildOutcome {
     }
 }
 
+/// A complete contract whose terminal observation has not happened yet.
+pub(crate) struct ContractDraft(TaskContract);
+
+impl ContractDraft {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        task_id: TaskId,
+        requester: AgentId,
+        repo: RepoIdentity,
+        base: Option<Oid>,
+        workspace: Workspace,
+        instructions: &str,
+        criteria: &[String],
+        ceiling: &[Glob],
+        requested: &[Glob],
+        timeout: Duration,
+        spawned: SystemTime,
+    ) -> Self {
+        Self(TaskContract {
+            task_id,
+            requester,
+            child: ChildRef {
+                harness: marion_core::Harness::Codex,
+                version: "unknown".into(),
+                model: None,
+            },
+            repo,
+            base_commit: base,
+            workspace,
+            instructions: Capped::whole(instructions),
+            acceptance_criteria: criteria.iter().map(Capped::whole).collect(),
+            allowed_tools: vec![],
+            scope_ceiling: ceiling.to_vec(),
+            scope_requested: requested.to_vec(),
+            timeout,
+            verification: vec![],
+            timestamps: TaskTimestamps {
+                spawned,
+                first_output: None,
+                reported: None,
+                exited: None,
+            },
+            completion: None,
+        })
+    }
+
+    pub(crate) fn finalize(mut self, completion: Completion) -> TaskContract {
+        self.0.timestamps.reported = completion.narrative.as_ref().map(|_| now());
+        self.0.timestamps.exited = Some(now());
+        self.0.completion = Some(completion);
+        self.0
+    }
+}
+
+impl AsRef<TaskContract> for ContractDraft {
+    fn as_ref(&self) -> &TaskContract {
+        &self.0
+    }
+}
+
 /// Assemble the contract at the child's terminal transition.
 #[allow(clippy::too_many_arguments)]
 pub fn build_contract(
@@ -1208,44 +1268,20 @@ pub(crate) fn build_contract_with_attribution(
             description,
         },
     };
-    TaskContract {
+    ContractDraft::new(
         task_id,
         requester,
-        // Provisional, all three fields: `run_spawn` overwrites them from the **adapter** and from
-        // the **compiled invocation**, which are the only things that know what actually ran.
-        child: ChildRef {
-            harness: marion_core::Harness::Codex,
-            version: "unknown".into(),
-            model: None,
-        },
         repo,
-        base_commit: base,
+        base,
         workspace,
-        instructions: Capped::whole(instructions),
-        acceptance_criteria: criteria.iter().map(Capped::whole).collect(),
-        // Provisional, like `child` above and for the same reason: `run_spawn` overwrites it from
-        // the **adapter**, which is the only thing that knows what constraint was compiled.
-        //
-        // This used to be the final value — `["apply_patch", "shell"]`, hardcoded, on every child
-        // of every harness. It was wrong on all four. On three it named tools those harnesses have
-        // never had; on codex, where it looks plausible, it is the per-tool echo §3.1 forbids in as
-        // many words (*"echoing marion's own vocabulary there would make the field claim a
-        // constraint that never existed"*), since codex has no allowlist to check a call against
-        // and its real constraint is `sandbox:workspace-write`. §6.7 makes this the audit record,
-        // so a constant here understated some children and invented permissions for others.
-        allowed_tools: vec![],
-        scope_ceiling: ceiling.to_vec(),
-        scope_requested: requested.to_vec(),
+        instructions,
+        criteria,
+        ceiling,
+        requested,
         timeout,
-        verification: vec![],
-        timestamps: TaskTimestamps {
-            spawned,
-            first_output: None,
-            reported: outcome.narrative.as_ref().map(|_| now()),
-            exited: Some(now()),
-        },
-        completion: Some(completion),
-    }
+        spawned,
+    )
+    .finalize(completion)
 }
 
 #[cfg(test)]
@@ -1253,6 +1289,94 @@ mod tests {
     use super::*;
     use marion_core::harness::Harness;
     use marion_harness::adapter_for;
+
+    fn contract_draft_fixture() -> ContractDraft {
+        ContractDraft::new(
+            TaskId("task-draft".into()),
+            AgentId("requester".into()),
+            RepoIdentity {
+                git_common_dir: Some("/repo/.git".into()),
+                head_branch: Some("refs/heads/main".into()),
+            },
+            Some(Oid("a".repeat(40))),
+            Workspace::Worktree {
+                path: "/worktree".into(),
+                branch: "marion/task-draft".into(),
+            },
+            "preserve every field",
+            &["first criterion".into(), "second criterion".into()],
+            &[Glob("src/**".into())],
+            &[Glob("src/lib.rs".into())],
+            Duration::from_secs(37),
+            SystemTime::from_unix_millis(123_000),
+        )
+    }
+
+    #[test]
+    fn a_contract_draft_contains_every_frozen_field_without_terminal_claim() {
+        let draft = contract_draft_fixture();
+        let expected: serde_json::Value = serde_json::from_str(
+            r#"{
+                "task_id":"task-draft", "requester":"requester",
+                "child":{"harness":"codex","version":"unknown","model":null},
+                "repo":{"git_common_dir":"/repo/.git","head_branch":"refs/heads/main"},
+                "base_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "workspace":{"Worktree":{"path":"/worktree","branch":"marion/task-draft"}},
+                "instructions":{"value":"preserve every field","truncated":false,"original_bytes":20},
+                "acceptance_criteria":[
+                    {"value":"first criterion","truncated":false,"original_bytes":15},
+                    {"value":"second criterion","truncated":false,"original_bytes":16}
+                ],
+                "allowed_tools":[], "scope_ceiling":["src/**"],
+                "scope_requested":["src/lib.rs"], "timeout":37, "verification":[],
+                "timestamps":{"spawned":"1970-01-01T00:02:03.000Z","first_output":null,
+                    "reported":null,"exited":null},
+                "completion":null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(draft.as_ref()).unwrap(), expected);
+    }
+
+    #[test]
+    fn finalizing_a_contract_draft_changes_only_its_terminal_fields() {
+        let draft = contract_draft_fixture();
+        let frozen = draft.as_ref().clone();
+        let completion = Completion {
+            status: ExitStatus::Ok,
+            died_before_gate: false,
+            reported_early: false,
+            held_to_timeout: false,
+            live_descendants_at_report: vec![],
+            narrative: Some(Capped::whole("done")),
+            narrative_synthesized: false,
+            result_commits: vec![Oid("b".repeat(40))],
+            changed_paths: vec![PathBuf::from("src/lib.rs")],
+            acceptance_criteria_omitted: 0,
+            changed_paths_omitted: 0,
+            result_commits_omitted: 0,
+            scope_violations_omitted: 0,
+            scope_enforced: true,
+            scope_violations: vec![],
+            diff: Some(Capped::whole("diff")),
+            evidence: vec![],
+            evidence_omitted: 0,
+            exit: ProcessExit {
+                code: Some(0),
+                signal: None,
+                description: "child exited with code 0".into(),
+            },
+        };
+
+        let mut finalized = draft.finalize(completion.clone());
+        assert_eq!(finalized.completion.as_ref(), Some(&completion));
+        assert!(finalized.timestamps.reported.is_some());
+        assert!(finalized.timestamps.exited.is_some());
+        finalized.timestamps.reported = None;
+        finalized.timestamps.exited = None;
+        finalized.completion = None;
+        assert_eq!(finalized, frozen);
+    }
 
     /// **The pre-move implementation, preserved verbatim.**
     ///
