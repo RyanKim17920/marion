@@ -28,8 +28,8 @@ use marion_core::contract::*;
 use marion_core::encoding::{Duration, SystemTime};
 use marion_core::ids::new_agent_id;
 use marion_core::journal::{
-    CapabilitiesRefined, ContractPersisted, Exited, RecordKind, SpawnAborted, SpawnIntent, Spawned,
-    StateChanged,
+    CapabilitiesRefined, ContractPersisted, Exited, HarnessSessionBinding, RecordKind,
+    SessionBound, SpawnAborted, SpawnIntent, Spawned, StateChanged,
 };
 use marion_core::paths::{AgentDir, ProjectDir};
 use marion_core::scope::check_spawn_scope;
@@ -966,6 +966,26 @@ impl ChildRun {
             self.stderr.clone(),
         )
     }
+}
+
+fn record_acp_session_binding(
+    project: &ProjectDir,
+    agent_id: &AgentId,
+    agent: &str,
+    session_id: &str,
+) -> std::io::Result<()> {
+    crate::journal::append(
+        project,
+        RecordKind::SessionBound(SessionBound {
+            agent_id: agent_id.clone(),
+            binding: HarnessSessionBinding::Acp {
+                agent: agent.into(),
+                session_id: session_id.into(),
+            },
+        }),
+    )
+    .map(|_| ())
+    .map_err(std::io::Error::other)
 }
 
 fn controlled_acp_child(
@@ -2036,12 +2056,10 @@ pub(crate) fn run_spawn_watched_controlled(
                 observer: cancel_observer,
                 agent_id: &agent_id,
             };
-            let steer_witness = crate::acp_child::AcpSteerWitness::new(
-                acp_agent
-                    .as_ref()
-                    .expect("the ACP launch retained its registry-resolved agent"),
-                &version,
-            );
+            let acp_agent = acp_agent
+                .as_ref()
+                .expect("the ACP launch retained its registry-resolved agent");
+            let steer_witness = crate::acp_child::AcpSteerWitness::new(acp_agent, &version);
             let recovery_prompt = acp_report_recovery_prompt(&report_tool);
             let no_report =
                 |transcript: &str| !acp_has_report_attempt(adapter.as_ref(), transcript);
@@ -2055,7 +2073,14 @@ pub(crate) fn run_spawn_watched_controlled(
                     on_started: &announce_started,
                     on_capabilities_refined: &record_capabilities,
                 },
-                |_| Ok(()),
+                |session_id| {
+                    record_acp_session_binding(
+                        &env.project_dir,
+                        &agent_id,
+                        acp_agent.id,
+                        session_id,
+                    )
+                },
                 Some(crate::acp_child::AcpRecovery::new(
                     &recovery_prompt,
                     &no_report,

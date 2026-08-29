@@ -5,10 +5,15 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use marion_core::contract::{Isolation, TaskId};
-use marion_core::journal::{JournalRecord, RecordKind, decode};
+use marion_core::contract::{Isolation, TaskContract, TaskId};
+use marion_core::journal::{
+    HarnessSessionBinding, JournalRecord, MAX_RECORD_BYTES, RecordKind, decode,
+};
 use marion_core::paths::ProjectDir;
+use marion_supervisor::acp_child::AcpChildError;
+use marion_supervisor::journal::JournalError;
 use marion_supervisor::run::{Caller, Env, SpawnRequest, run_spawn};
+use marion_supervisor::spawn::SpawnError;
 use marion_testsupport::{fixture_repo, scratch, sweep};
 use serde_json::Value;
 
@@ -16,6 +21,8 @@ const CLAUDE_HELLO: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion
 const OPENCODE_HELLO: &str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"1.17.3"},"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}}}}"#;
 const OPENED: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_refinement"}}"#;
 const FINISHED: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#;
+const OVERSIZED_SESSION_BYTES: usize = MAX_RECORD_BYTES + 4096;
+const OVERSIZED_PROMPT_BYTES: usize = 256 * 1024;
 
 struct Case {
     repo: PathBuf,
@@ -49,11 +56,28 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
 }
 
-fn fake_agent(bin: &Path, valid: &Case, program: &str, version: &str, hello: &str) {
+fn fake_agent(
+    bin: &Path,
+    valid: &Case,
+    program: &str,
+    version: &str,
+    hello: &str,
+    opened: &str,
+    prompt_marker: Option<&Path>,
+) {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::create_dir_all(bin).unwrap();
     let program = bin.join(program);
+    let read_prompt = prompt_marker.map_or_else(
+        || "IFS= read -r prompt || exit 26".into(),
+        |marker| {
+            format!(
+                "first=$(dd bs=1 count=1 2>/dev/null)\n[ -n \"$first\" ] && printf seen > {}\nIFS= read -r prompt || exit 26",
+                quoted(marker)
+            )
+        },
+    );
     let script = format!(
         r#"#!/bin/sh
 if [ "${{1-}}" = "--version" ]; then
@@ -66,7 +90,7 @@ IFS= read -r new || exit 24
 cp {valid_journal} {valid_snapshot} || exit 25
 printf '%s\n' "$new" > {valid_session}
 printf '%s\n' '{opened}'
-IFS= read -r prompt || exit 26
+{read_prompt}
 printf '%s\n' '{finished}'
 sleep 15
 "#,
@@ -74,7 +98,6 @@ sleep 15
         valid_snapshot = quoted(&valid.snapshot),
         valid_session = quoted(&valid.session),
         pinned_hello = hello,
-        opened = OPENED,
         finished = FINISHED,
     );
     std::fs::write(&program, script).unwrap();
@@ -108,13 +131,18 @@ impl Drop for PathGuard {
     }
 }
 
-fn spawn(case: &Case, agent_type: &str, task_id: &str) {
+fn run(
+    case: &Case,
+    agent_type: &str,
+    task_id: &str,
+    prompt: &str,
+) -> Result<TaskContract, SpawnError> {
     run_spawn(
         &case.env,
         &SpawnRequest {
             agent_type: agent_type.into(),
             name: None,
-            prompt: "finish without calling a tool".into(),
+            prompt: prompt.into(),
             repo: case.repo.clone(),
             acceptance_criteria: Vec::new(),
             writable_scope: Vec::new(),
@@ -126,7 +154,11 @@ fn spawn(case: &Case, agent_type: &str, task_id: &str) {
         &TaskId(task_id.into()),
         &Caller::root("root", marion_core::agent_type::builtin("claude").unwrap()),
     )
-    .expect("the exact pinned fake completes its turn");
+}
+
+fn spawn(case: &Case, agent_type: &str, task_id: &str) {
+    run(case, agent_type, task_id, "finish without calling a tool")
+        .expect("the exact pinned fake completes its turn");
 }
 
 fn records(path: &Path) -> Vec<JournalRecord> {
@@ -142,7 +174,7 @@ fn records(path: &Path) -> Vec<JournalRecord> {
         .collect()
 }
 
-fn assert_refinement_at_session_new(case: &Case, expected_steer: bool) {
+fn assert_refinement_at_session_new(case: &Case, expected_steer: bool, expected_agent: &str) {
     let sent: Value = serde_json::from_slice(&std::fs::read(&case.session).unwrap()).unwrap();
     assert_eq!(
         sent["method"], "session/new",
@@ -183,27 +215,122 @@ fn assert_refinement_at_session_new(case: &Case, expected_steer: bool) {
             steer: expected_steer,
         }
     );
+
+    assert!(
+        !snapshot
+            .iter()
+            .any(|record| matches!(record.kind, RecordKind::SessionBound(_))),
+        "a session binding cannot precede the validated session/new response"
+    );
+    let final_records = records(&case.env.project_dir.journal());
+    let bound = final_records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| match &record.kind {
+            RecordKind::SessionBound(bound) => Some((index, bound)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(bound_index, bound)] = bound.as_slice() else {
+        panic!("one successful ACP session must have one durable binding: {bound:?}");
+    };
+    assert!(*refined_index < *bound_index);
+    assert_eq!(bound.agent_id, spawned[0].1.agent_id);
+    assert_eq!(
+        bound.binding,
+        HarnessSessionBinding::Acp {
+            agent: expected_agent.into(),
+            session_id: "ses_refinement".into(),
+        }
+    );
 }
 
 #[test]
-fn validated_initialize_is_durable_when_session_new_arrives() {
+fn validated_acp_opening_is_durable_before_prompt() {
     let owner = scratch("acp-capability-refinement");
     let owner_path = owner.to_path_buf();
     let bin = owner.join("bin");
     let claude = case(&owner, "claude");
-    fake_agent(&bin, &claude, "claude-agent-acp", "0.66.0", CLAUDE_HELLO);
+    fake_agent(
+        &bin,
+        &claude,
+        "claude-agent-acp",
+        "0.66.0",
+        CLAUDE_HELLO,
+        OPENED,
+        None,
+    );
     let opencode = case(&owner, "opencode");
-    fake_agent(&bin, &opencode, "opencode", "1.17.3", OPENCODE_HELLO);
+    fake_agent(
+        &bin,
+        &opencode,
+        "opencode",
+        "1.17.3",
+        OPENCODE_HELLO,
+        OPENED,
+        None,
+    );
     let path = PathGuard::prepend(&bin);
 
     spawn(&claude, "acp-claude", "capabilities-claude");
-    assert_refinement_at_session_new(&claude, true);
+    assert_refinement_at_session_new(&claude, true, "claude-acp");
     spawn(&opencode, "acp-opencode", "capabilities-opencode");
-    assert_refinement_at_session_new(&opencode, false);
+    assert_refinement_at_session_new(&opencode, false, "opencode");
     let drift = case(&owner, "opencode-version-drift");
-    fake_agent(&bin, &drift, "opencode", "1.17.4", OPENCODE_HELLO);
+    fake_agent(
+        &bin,
+        &drift,
+        "opencode",
+        "1.17.4",
+        OPENCODE_HELLO,
+        OPENED,
+        None,
+    );
     spawn(&drift, "acp-opencode", "capabilities-opencode-drift");
-    assert_refinement_at_session_new(&drift, true);
+    assert_refinement_at_session_new(&drift, true, "opencode");
+
+    let failure_root = owner.join("session-binding-failure");
+    let failure = case(&owner, "session-binding-failure");
+    let prompt_marker = failure_root.join("first-prompt-byte");
+    let oversized_session = "s".repeat(OVERSIZED_SESSION_BYTES);
+    let opened = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"sessionId": oversized_session},
+    })
+    .to_string();
+    fake_agent(
+        &bin,
+        &failure,
+        "opencode",
+        "1.17.3",
+        OPENCODE_HELLO,
+        &opened,
+        Some(&prompt_marker),
+    );
+    let error = run(
+        &failure,
+        "acp-opencode",
+        "session-binding-failure",
+        &"p".repeat(OVERSIZED_PROMPT_BYTES),
+    )
+    .expect_err("an unrecordable session binding must abort the run");
+    let SpawnError::Acp(AcpChildError::SessionRecord(error)) = error else {
+        panic!("the failure must retain the session-record classification: {error:?}");
+    };
+    let source = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<JournalError>())
+        .expect("the io error must retain the typed journal error");
+    assert!(matches!(source, JournalError::Encode(_)));
+    assert!(
+        !prompt_marker.exists(),
+        "no prompt byte may precede the durable session binding"
+    );
+    assert!(
+        sweep(&failure_root.to_string_lossy()).is_empty(),
+        "the failed barrier must reap the ACP process tree"
+    );
     assert!(
         sweep(&owner.to_string_lossy()).is_empty(),
         "the successful ACP process was not reaped"

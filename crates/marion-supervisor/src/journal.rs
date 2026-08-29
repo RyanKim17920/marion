@@ -296,10 +296,11 @@ pub fn append_at(path: &Path, kind: RecordKind) -> Result<JournalRecord, Journal
 /// caller is told when the record did not land.**
 ///
 /// The door for a record a caller has to *act* on the loss of: `Spawned`, whose loss makes a
-/// process unaccountable, and `CapabilitiesRefined`, whose loss would let replay widen an already
-/// opened session. See [`record`] for why those records are not like the others. It exists as its
-/// own name rather than as `append_at(&project.journal(), …)` at each call site so the records
-/// marion refuses to lose are greppable.
+/// process unaccountable; `CapabilitiesRefined`, whose loss would let replay widen an already
+/// opened session; and `SessionBound`, whose loss would discard the validated identity of that
+/// session. See [`record`] for why those records are not like the others. It exists as its own name
+/// rather than as `append_at(&project.journal(), …)` at each call site so the records marion
+/// refuses to lose are greppable.
 pub fn append(project: &ProjectDir, kind: RecordKind) -> Result<JournalRecord, JournalError> {
     append_at(&project.journal(), kind)
 }
@@ -327,7 +328,8 @@ pub fn append(project: &ProjectDir, kind: RecordKind) -> Result<JournalRecord, J
 /// mid-edit over a full disk buys nothing against that, so those keep this policy and stay loud on
 /// stderr.
 ///
-/// **`Spawned` and `CapabilitiesRefined` are not like the others, and do not come through here.**
+/// **`Spawned`, `CapabilitiesRefined` and `SessionBound` are not like the others, and do not come
+/// through here.**
 /// `Spawned` is the only record that carries a pid, so losing it does not make the tree stale — it makes
 /// the process *unnameable*. `procid::audit`'s scope is `node.pid.is_some()`, so a live child whose
 /// `Spawned` never landed is invisible to the audit, which is §11 item 30's untracked live process
@@ -337,7 +339,9 @@ pub fn append(project: &ProjectDir, kind: RecordKind) -> Result<JournalRecord, J
 /// `CapabilitiesRefined` similarly orders an irreversible side effect: if its withdrawals are not
 /// durable before `session/new`, a crash can replay the stage-one ceiling and re-enable an action
 /// the validated handshake had already withdrawn. Its caller also uses [`append`] and refuses the
-/// session when the append fails.
+/// session when the append fails. `SessionBound` must similarly be durable after `session/new`
+/// validates the identity but before activation or the first prompt; its caller uses [`append`]
+/// and reaps the unrecordable session on failure.
 pub fn record(project: &ProjectDir, kind: RecordKind) {
     let path = project.journal();
     let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());

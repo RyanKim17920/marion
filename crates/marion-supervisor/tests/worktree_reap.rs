@@ -205,6 +205,7 @@ fn kinds_of(bytes: &[u8]) -> Vec<&'static str> {
             RecordKind::SpawnIntent(_) => "SpawnIntent",
             RecordKind::Spawned(_) => "Spawned",
             RecordKind::CapabilitiesRefined(_) => "CapabilitiesRefined",
+            RecordKind::SessionBound(_) => "SessionBound",
             RecordKind::SpawnAborted(_) => "SpawnAborted",
             RecordKind::StateChanged(_) => "StateChanged",
             RecordKind::Exited(_) => "Exited",

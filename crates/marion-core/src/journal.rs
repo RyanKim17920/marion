@@ -143,6 +143,8 @@ pub enum RecordKind {
     PermissionDenied(PermissionDenied),
     /// Actions the pinned harness handshake proved unavailable for this node.
     CapabilitiesRefined(CapabilitiesRefined),
+    /// The harness-native session identity validated while opening this node's session.
+    SessionBound(SessionBound),
     /// §9: what a **root** did to the operator's own repository, and whether marion looked at all.
     ///
     /// The same shape as [`Self::ContractPersisted`], for the same reason: this record is O(1) in
@@ -172,7 +174,8 @@ impl RecordKind {
     /// do the act, then append and fsync the confirmation"), and an intent that is not durable
     /// before the act buys nothing at all. `CapabilitiesRefined` is the authority counterpart: it
     /// must survive before a session opens, because losing it on replay would restore actions the
-    /// pinned harness handshake had retracted.
+    /// pinned harness handshake had retracted. `SessionBound` is likewise durable before the
+    /// harness session is activated or prompted; losing it would orphan an already-open session.
     ///
     /// Everything else rides the ~50 ms group-commit timer. The cost of losing one of those is a
     /// slightly stale replay; the cost of losing a barrier record is an untracked live process,
@@ -189,6 +192,7 @@ impl RecordKind {
                 | RecordKind::KillIntent(_)
                 | RecordKind::KillConfirmed(_)
                 | RecordKind::CapabilitiesRefined(_)
+                | RecordKind::SessionBound(_)
                 | RecordKind::SupervisorExited(_)
                 // A record whose *whole purpose* is to survive a crash, and which is therefore
                 // worth nothing on the ~50 ms group-commit timer: the window it exists to cover
@@ -213,6 +217,7 @@ impl RecordKind {
             RecordKind::ContractPersisted(r) => Some(&r.agent_id),
             RecordKind::PermissionDenied(r) => Some(&r.agent_id),
             RecordKind::CapabilitiesRefined(r) => Some(&r.agent_id),
+            RecordKind::SessionBound(r) => Some(&r.agent_id),
             RecordKind::RootChanged(r) => Some(&r.agent_id),
             RecordKind::RootGrantDecided(r) => Some(&r.agent_id),
             RecordKind::SupervisorExited(_) => None,
@@ -355,6 +360,17 @@ pub struct PermissionDenied {
 pub struct CapabilitiesRefined {
     pub agent_id: AgentId,
     pub retracted: CapabilityRetractions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBound {
+    pub agent_id: AgentId,
+    pub binding: HarnessSessionBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HarnessSessionBinding {
+    Acp { agent: String, session_id: String },
 }
 
 /// Encoding refused a record. Both variants are refusals rather than repairs, for the same reason:
@@ -516,6 +532,24 @@ mod tests {
     }
 
     #[test]
+    fn a_session_bound_record_pins_its_namespaced_wire_and_barrier() {
+        let kind = RecordKind::SessionBound(SessionBound {
+            agent_id: AgentId("a-1".into()),
+            binding: HarnessSessionBinding::Acp {
+                agent: "opencode".into(),
+                session_id: "ses-bound".into(),
+            },
+        });
+
+        assert_eq!(
+            serde_json::to_string(&kind).unwrap(),
+            r#"{"SessionBound":{"agent_id":"a-1","binding":{"Acp":{"agent":"opencode","session_id":"ses-bound"}}}}"#
+        );
+        assert_eq!(kind.agent_id(), Some(&AgentId("a-1".into())));
+        assert!(kind.is_barrier());
+    }
+
+    #[test]
     fn every_kind_round_trips_through_a_line() {
         let exit = ProcessExit {
             code: Some(0),
@@ -581,6 +615,13 @@ mod tests {
                     resume: false,
                     view: true,
                     steer: true,
+                },
+            }),
+            RecordKind::SessionBound(SessionBound {
+                agent_id: AgentId("a-1".into()),
+                binding: HarnessSessionBinding::Acp {
+                    agent: "opencode".into(),
+                    session_id: "ses-bound".into(),
                 },
             }),
             RecordKind::SupervisorExited(SupervisorExited {}),

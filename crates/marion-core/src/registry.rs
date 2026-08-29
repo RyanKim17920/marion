@@ -486,6 +486,9 @@ impl Replay {
                 }
             }
             RecordKind::PermissionDenied(d) => node.denied_permissions.push(d),
+            // Deliberately no session/resume state: this generation-zero record only makes the
+            // binding evidence durable; a later reader must define recovery semantics.
+            RecordKind::SessionBound(_) => {}
             // Last record wins. A root is snapshotted twice in one run and journalled once, so a
             // second record for one node means a *re*-run of the same agent id, which cannot
             // happen, or a rewrite marion made deliberately — either way the later reading is the
