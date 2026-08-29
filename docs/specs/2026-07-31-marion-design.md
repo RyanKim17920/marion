@@ -275,8 +275,10 @@ struct Node {
     harness: Harness,
     harness_version: String,      // resolved at spawn
     binary_path: PathBuf,         // resolved through symlinks (§7.7)
-    harness_session: Option<HarnessSessionRef>,  // None for launch-only surfaces; named to
-                                  //   avoid reading as the `Session` type of §5.2
+    harness_session: Option<HarnessSessionRef>,  // None for launch-only surfaces; dynamic state
+                                  //   is not meta.json. Validated binding evidence lives in
+                                  //   SessionBound records (§4.3); named to avoid reading as the
+                                  //   Session of §5.2
     surfaces: ExecutionSurfaces,  // §3.4
     isolation: Isolation,         // Worktree | SharedCwd | Remote
     caps: Capabilities,
@@ -556,7 +558,7 @@ the spec forbids custom root fields.
   snapshot.json                       # opportunistic journal compaction
   agents/<agent_id>/                  # = <agent-dir>, MUST be 0700 (§6.4: config/ may hold a
                                       #   seeded copy of the user's real OAuth credential)
-    meta.json                         # compiled spec, caps, harness ref, binary path + version
+    meta.json                         # compiled spec, caps, binary path + version
     contracts/<task_id>.json          # task contracts (§6.7) — child nodes only; a root has
                                       #   none (§9). One per run: a node with no resume has
                                       #   exactly one, and a user resume opens another rather
@@ -588,6 +590,16 @@ rewriting the whole tree per state change is O(tree) per event against an intent
 tree. **Spawn is journaled as intent-then-confirm** — a crash between "process started" and
 "registry updated" would otherwise leave a live child with no registry entry, holding a session id
 the ownership invariant no longer knows about.
+
+`meta.json` is immutable launch metadata; it does not own a dynamic harness session reference.
+After validating an ACP `session/new` response, marion barrier-appends `SessionBound { agent_id,
+binding: Acp { agent, session_id } }` before activating the session or sending its first prompt.
+The record uses the resolved ACP agent-profile identity and treats the session id as opaque. This
+generation-zero binding evidence carries locator data only: replay accepts it but derives no session
+or resume state, and no implemented `node/prompt` resume reader consumes it. Locator data alone is
+non-resumable. Compatibility is one-way: current readers accept journals without this additive
+record, but an older binary stops at the unknown enum variant; binary-downgrade replay is not
+claimed.
 
 ---
 

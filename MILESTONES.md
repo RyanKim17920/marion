@@ -1604,10 +1604,10 @@ says a clause failed.
     the shipped child acceptance. Real OpenCode advertises `fork`, `resume`, and `loadSession`; the
     postflight parses that exact correlated initialize frame and requires replay to contain the
     same derived four-field all-false retraction value, including the exact steer witness.
-  - `tests/acp_capability_refinement.rs::validated_initialize_is_durable_when_session_new_arrives`
-    — an exact pinned initialize-derived retraction is already present in the durable journal when
-    the fake observes production's `session/new`, so publication order is evidence rather than an
-    in-memory callback assumption.
+  - `tests/acp_capability_refinement.rs::validated_acp_opening_is_durable_before_prompt` — the
+    initialize-derived retraction precedes the validated `SessionBound`, which is durable before
+    the first prompt; an unrecordable binding retains its typed journal cause, sends no prompt byte,
+    and reaps the ACP process tree.
   - `tests/acp_child.rs::a_live_refinement_greys_only_resume_without_replacing_the_selected_child`
     — a command-local fake OpenCode holds `initialize` and `session/prompt` on caller-owned FIFOs
     while the real shipped Codex root, detached supervisor, socket, and `marion tree` path run. The
@@ -1737,6 +1737,20 @@ says a clause failed.
   dialog. They were loopback diagnostics, not an acceptance: no stable approve/deny sequence,
   manual-mode production flag, large E2E, canary, screenshot, or recording landed. M3 is paused at
   this committed split until a smaller test owns the policy/input/runtime boundary deterministically.
+
+  **Durable ACP session-binding evidence (2026-08-28, `a633ae7`, `8177c47`, `771a481`; milestone
+  markers unchanged).** `a633ae7` gates activation and the first prompt on the validated binding
+  callback and reaps on callback failure. Adjacent arbitration hardening in `8177c47` preserves
+  cancellation precedence, so a pending cancel cannot publish a competing steer. `771a481`
+  barrier-records the resolved ACP agent-profile identity and opaque session id in a namespaced
+  `SessionBound` before the prompt. Generation-zero binding evidence is replay-inert for
+  session/resume state, and no implemented `node/prompt` resume reader exists; locator data alone is
+  not a resume claim, and older-binary downgrade replay across the new variant is not claimed.
+  Post-feature gates were green: `cargo fmt --all -- --check`; `git diff --check`; exact journal
+  test `a_session_bound_record_pins_its_namespaced_wire_and_barrier` (1/1); workspace
+  all-target/all-feature `cargo check` and Clippy with `-D warnings`; core library 136/136;
+  supervisor library 804/804; `acp_capability_refinement` 1/1; no scoped survivors; and the normal
+  commit hooks 20/20. These are individual gate results, not a parity total.
 
   **No post-change Sentrux claim.** Repository ingestion lacks explicit privacy/export
   authorization, so no post-change scan ran: no repository content was submitted, no workaround
