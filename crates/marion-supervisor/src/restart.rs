@@ -80,9 +80,10 @@
 //!   truthful `Exited` afterwards. A derived marking is superseded the moment that record lands. A
 //!   journaled one would contradict it forever.
 
-use marion_core::contract::AgentId;
+use crate::registry::Status;
 use marion_core::node::ReapState;
 use marion_core::registry::{Replay, ReplayedNode};
+use marion_core::{agent_type, contract::AgentId, harness::Harness};
 
 /// What restart concluded about one node's fate, from the record alone.
 ///
@@ -218,19 +219,41 @@ pub fn apply(tree: &mut Replay) -> Vec<Marked> {
     marks
 }
 
-/// The nodes §7.2 leaves **resumable** across a restart: reaped idle, and never exited.
-///
-/// The `!is_exited()` half is not redundant. `session/quit`'s confirmed `KillTree` writes a
-/// `KillConfirmed` over an already-`ReapedIdle` node — `handler.rs` says so in as many words,
-/// *"confirmed session/quit retired an already ReapedIdle node; no process existed to signal"* —
-/// which replays as `Exited(Cancelled)` with `reap_state` still `ReapedIdle`. A node retired that
-/// way has been deliberately ended and is not resumable, and keying on `reap_state` alone would
-/// offer the operator a resume of a node marion has already retired.
 pub fn resumable(tree: &Replay) -> Vec<&ReplayedNode> {
     tree.nodes()
         .iter()
-        .filter(|n| n.reap_state == ReapState::ReapedIdle && !n.state.is_exited())
+        .filter(|n| is_resumable(n, tree, &Status::Following))
         .collect()
+}
+
+pub(crate) fn is_resumable(node: &ReplayedNode, replay: &Replay, status: &Status) -> bool {
+    node.reap_state == ReapState::ReapedIdle && can_resume_after_reap(node, replay, status)
+}
+
+pub(crate) fn can_resume_after_reap(node: &ReplayedNode, replay: &Replay, status: &Status) -> bool {
+    let (false, Some(intent)) = (node.state.is_exited(), node.intent.as_ref()) else {
+        return false;
+    };
+    if intent.harness != Harness::Acp {
+        return true;
+    }
+    let Some(acp_agent) = agent_type::builtin(&intent.agent_type)
+        .filter(|t| t.harness == Harness::Acp)
+        .and_then(|t| t.acp_agent)
+    else {
+        return false;
+    };
+    matches!(status, Status::Following)
+        && replay.gaps.is_empty()
+        && node
+            .capability_retractions
+            .as_ref()
+            .is_some_and(|r| !r.resume)
+        && node
+            .harness_version
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        && replay.has_exclusive_acp_binding(&node.agent_id, &acp_agent)
 }
 
 #[cfg(test)]
@@ -400,7 +423,7 @@ mod tests {
         );
     }
 
-    /// §7.2's second negative control: a `ReapedIdle` node is provably resumable and provably not
+    /// §7.2's second negative control: a native `ReapedIdle` node is resumable and provably not
     /// orphaned — and the pass does not touch it.
     #[test]
     fn a_reaped_idle_node_is_resumable_and_is_never_marked_orphaned() {

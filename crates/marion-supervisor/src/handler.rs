@@ -1954,7 +1954,7 @@ impl RegistryHandle {
         pane_stream_v1: bool,
         out: &Outbound,
     ) -> Result<NodeAttachResult, RpcError> {
-        let (mut summary, state, reap_state, project) = self.live.read(|r| {
+        let (mut summary, state, reap_state, resumable, project) = self.live.read(|r| {
             let Some(node) = r.tree().get(id) else {
                 return Err(RpcError::not_found(
                     &id.0,
@@ -1970,7 +1970,8 @@ impl RegistryHandle {
                 ));
             };
             let summary = summarize(node, false).map_err(|e| e.as_error(id))?;
-            Ok((summary, node.state, node.reap_state, r.project()))
+            let resumable = crate::restart::is_resumable(node, r.tree(), r.status());
+            Ok((summary, node.state, node.reap_state, resumable, r.project()))
         })?;
 
         let Some(project) = project else {
@@ -2010,7 +2011,11 @@ impl RegistryHandle {
         }
 
         let point = reader.read_point();
-        let mode = attach_mode(state, reap_state, point);
+        let mode = if resumable {
+            AttachMode::ReplayResumable(point)
+        } else {
+            attach_mode(state, reap_state, point)
+        };
         // A versioned pane reservation is the first side effect. If its bounded cursor, entropy,
         // or retained generation is unavailable, no NodeEvent, cursor, listener, or lease has
         // moved. It must never silently downgrade to the lossy legacy stream.
@@ -3905,11 +3910,12 @@ impl RegistryHandle {
     }
 
     fn reap_idle_detach_busy(&self) -> Result<SessionQuitResult, RpcError> {
-        let nodes = self.nodes();
-        let reaping: Vec<_> = nodes
-            .iter()
-            .filter(|n| {
-                n.state == NodeState::Idle
+        let (nodes, reaping) = self.live.read(|r| {
+            let nodes = r.tree().nodes().to_vec();
+            let reaping: Vec<_> = nodes
+                .iter()
+                .filter(|n| {
+                    n.state == NodeState::Idle
                     && n.reap_state == ReapState::Live
                     && n.reap_intent.is_none()
                     // A non-terminal child is the node its parent's blocking `spawn` is waiting
@@ -3917,8 +3923,12 @@ impl RegistryHandle {
                     // between turns and reports `Idle`; reaping it would strand the caller because
                     // ReapedIdle writes no Completion. Roots have no waiting spawn by construction.
                     && n.parent_id().is_none()
-            })
-            .collect();
+                    && crate::restart::can_resume_after_reap(n, r.tree(), r.status())
+                })
+                .cloned()
+                .collect();
+            (nodes, reaping)
+        });
         if let Some(node) = reaping.iter().find(|n| n.pid.is_none()) {
             return Err(RpcError::conflict(
                 &node.agent_id.0,
@@ -3982,16 +3992,8 @@ impl RegistryHandle {
     }
 }
 
-/// §7.3.3's three answers, chosen from the two fields that decide them and nothing else.
-///
-/// `ReapedIdle` is tested **before** the exit, because §7.3.2's disposition (c) reaps a node that
-/// is idle rather than one that is finished, and a reaped node whose journal also shows an exit is
-/// still the one the operator can bring back. Collapsing it into `ReplayOnly` would tell a client
-/// its only option is to read, when the node is resumable.
-fn attach_mode(state: NodeState, reap_state: ReapState, point: ReplayPoint) -> AttachMode {
-    if reap_state == ReapState::ReapedIdle {
-        AttachMode::ReplayResumable(point)
-    } else if state.is_exited() {
+fn attach_mode(state: NodeState, reap: ReapState, point: ReplayPoint) -> AttachMode {
+    if reap == ReapState::ReapedIdle || state.is_exited() {
         AttachMode::ReplayOnly(point)
     } else {
         AttachMode::ResubscribeFrom(point)
@@ -5059,7 +5061,11 @@ mod tests {
 
     impl Wired {
         fn new(tag: &str) -> Wired {
-            let fx = fx(tag);
+            Self::with_records(tag, vec![intent("root", None, "claude", 0)])
+        }
+
+        fn with_records(tag: &str, records: Vec<RecordKind>) -> Wired {
+            let fx = fx_with(tag, records);
             let dir = std::path::PathBuf::from(format!("/tmp/mh-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -5745,7 +5751,7 @@ mod tests {
 
     /// **NC — disposition (c) applies §7.2's predicate, not a convenient approximation.**
     ///
-    /// Idle processes die and get exactly one reap pair. Running, every `Blocked(_)`, and a
+    /// Resume-authorized idle processes die; running, every `Blocked(_)`, and a
     /// spawning node survive untouched and are returned with detach guidance; an already-terminal
     /// node appears in neither list. The exact runtime trace is the mutation control against an
     /// implementation that simply sweeps every PID it can see.
@@ -5754,7 +5760,7 @@ mod tests {
         let (fx, runtime) = recording_fx_with(
             "handler-quit-reap",
             vec![
-                intent("idle", None, "claude", 0),
+                intent("idle", None, "unknown-native", 0),
                 spawned("idle", 11),
                 state("idle", NodeState::Idle),
                 intent("running", Some("idle"), "codex-impl", 1),
@@ -5789,7 +5795,10 @@ mod tests {
                         description: "already done".into(),
                     },
                 }),
-            ],
+            ]
+            .into_iter()
+            .chain(exact_steer_records(NodeState::Idle, false))
+            .collect(),
         );
 
         let result = quit(&fx, marion_proto::QuitDisposition::ReapIdleDetachBusy)
@@ -5815,6 +5824,7 @@ mod tests {
                 id("waiting-parent"),
                 id("idle-spawn-target"),
                 id("spawning"),
+                id("agent"),
             ]
         );
         assert_eq!(gate_exposed, detached);
@@ -5831,7 +5841,7 @@ mod tests {
         assert!(!fx.handle.idle_exit_eligible());
         assert_eq!(runtime.killed(), [11], "§7.2 refusal classes were detached");
         let tags = journal_tags(&fx.path);
-        assert_eq!(&tags[24..], ["ReapIntent", "ReapConfirmed"]);
+        assert_eq!(&tags[28..], ["ReapIntent", "ReapConfirmed"]);
         let replay = crate::journal::read_path(&fx.path).unwrap();
         assert_eq!(
             replay.get(&id("idle")).unwrap().reap_state,
@@ -5845,6 +5855,7 @@ mod tests {
             "waiting-parent",
             "idle-spawn-target",
             "spawning",
+            "agent",
         ] {
             let node = replay.get(&id(agent)).unwrap();
             assert_eq!(node.reap_state, ReapState::Live, "{agent}");
@@ -10672,9 +10683,9 @@ mod tests {
         assert_eq!(w.fx.handle.attachments(), 0);
     }
 
-    /// §7.3.3's three answers, at the one place that chooses between them.
+    /// §7.3.3's fallback after durable resume authority has already refused the node.
     #[test]
-    fn the_attach_mode_is_derived_from_the_nodes_two_state_fields_and_nothing_else() {
+    fn attach_fallback_mode_uses_terminal_and_reap_state() {
         let p = || ReplayPoint {
             records: 4,
             src_seq: None,
@@ -10687,11 +10698,9 @@ mod tests {
             attach_mode(NodeState::Exited(ExitStatus::Ok), ReapState::Live, p()),
             AttachMode::ReplayOnly(_)
         ));
-        // Reaped wins over exited: §7.3.2's disposition (c) reaps an *idle* node, and the operator's
-        // option — bring it back — is what `ReplayResumable` exists to say.
         assert!(matches!(
             attach_mode(NodeState::Idle, ReapState::ReapedIdle, p()),
-            AttachMode::ReplayResumable(_)
+            AttachMode::ReplayOnly(_)
         ));
         assert!(matches!(
             attach_mode(
@@ -10699,13 +10708,44 @@ mod tests {
                 ReapState::ReapedIdle,
                 p()
             ),
-            AttachMode::ReplayResumable(_)
+            AttachMode::ReplayOnly(_)
         ));
         assert_eq!(
             attach_mode(NodeState::Running, ReapState::Live, p()).replay_point(),
             &p(),
             "the point is carried, never recomputed"
         );
+    }
+
+    #[test]
+    fn attach_reports_bound_and_unbound_acp_resume_polarities() {
+        for (tag, binding, expected) in [
+            ("handler-attach-unbound-acp", None, false),
+            ("handler-attach-bound-acp", Some("opencode"), true),
+            ("handler-attach-wrong-acp", Some("claude-acp"), false),
+        ] {
+            let mut records = exact_steer_records(NodeState::Idle, false);
+            if let Some(agent) = binding {
+                records.insert(
+                    3,
+                    RecordKind::SessionBound(marion_core::journal::SessionBound {
+                        agent_id: id("agent"),
+                        binding: marion_core::journal::HarnessSessionBinding::Acp {
+                            agent: agent.into(),
+                            session_id: "session".into(),
+                        },
+                    }),
+                );
+            }
+            records.push(RecordKind::ReapConfirmed(ReapConfirmed {
+                agent_id: id("agent"),
+            }));
+            let w = Wired::with_records(tag, records);
+            let mut c = w.dial();
+            let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+            let mode = attached_ok(attach(&mut c, &mut r, "agent", 1).1).mode;
+            assert_eq!(matches!(mode, AttachMode::ReplayResumable(_)), expected);
+        }
     }
 
     /// **§7.3.1, on the attach path.** A client that leaves takes its cursor with it and nothing

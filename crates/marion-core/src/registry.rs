@@ -34,7 +34,8 @@ use crate::contract::{AgentId, ExitStatus, ProcessExit, ResultStatus, TaskId};
 use crate::harness::{CapabilityRetractions, Harness};
 use crate::ir::SrcSeq;
 use crate::journal::{
-    ContractPersisted, JournalRecord, PermissionDenied, RecordKind, SpawnIntent, WriterId, decode,
+    ContractPersisted, HarnessSessionBinding, JournalRecord, PermissionDenied, RecordKind,
+    SpawnIntent, WriterId, decode,
 };
 use crate::node::{NodeState, ReapState};
 use crate::root_change::{RootChanged, RootGrant, RootObservation};
@@ -273,6 +274,21 @@ pub enum Truncation {
     Unparsable { byte_offset: usize, line: usize },
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AcpKey(String, String);
+
+impl std::fmt::Debug for AcpKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcpKey(<redacted>)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Claim<T> {
+    Exclusive(T),
+    Quarantined,
+}
+
 /// The tree, plus everything replay noticed about the reading itself.
 ///
 /// **A reading, not a snapshot of a call.** [`replay`] is one [`Replay::extend`] over a whole file;
@@ -286,6 +302,8 @@ pub enum Truncation {
 pub struct Replay {
     nodes: Vec<ReplayedNode>,
     index: HashMap<String, usize>,
+    acp_by_node: HashMap<String, Claim<AcpKey>>,
+    acp_by_key: HashMap<AcpKey, Claim<String>>,
     /// Records accepted. Not lines in the file — the two differ exactly by [`Replay::truncation`].
     pub records: usize,
     /// Where **this** `extend` stopped, or `None` if it consumed everything offered. Recomputed per
@@ -317,6 +335,17 @@ impl Replay {
 
     pub fn get(&self, id: &AgentId) -> Option<&ReplayedNode> {
         self.index.get(&id.0).map(|i| &self.nodes[*i])
+    }
+
+    pub fn has_exclusive_acp_binding(&self, id: &AgentId, expected_agent: &str) -> bool {
+        let Some(Claim::Exclusive(key)) = self.acp_by_node.get(&id.0) else {
+            return false;
+        };
+        key.0 == expected_agent
+            && matches!(
+                self.acp_by_key.get(key),
+                Some(Claim::Exclusive(owner)) if owner == &id.0
+            )
     }
 
     /// Nodes with no parent edge — the roots of the forest. A forest, not a tree: one project's
@@ -384,6 +413,45 @@ impl Replay {
         &mut self.nodes[i]
     }
 
+    fn quarantine_acp(&mut self, node: &str, key: AcpKey) {
+        if let Some(Claim::Exclusive(old)) = self.acp_by_node.get(node).cloned() {
+            self.acp_by_key.insert(old, Claim::Quarantined);
+        }
+        if let Some(Claim::Exclusive(owner)) = self.acp_by_key.get(&key).cloned() {
+            self.acp_by_node.insert(owner, Claim::Quarantined);
+        }
+        self.acp_by_node.insert(node.to_owned(), Claim::Quarantined);
+        self.acp_by_key.insert(key, Claim::Quarantined);
+    }
+
+    fn apply_acp_binding(&mut self, id: &AgentId, profile: String, session: String) {
+        let key = AcpKey(profile, session);
+        let compatible = !id.0.trim().is_empty()
+            && !key.0.trim().is_empty()
+            && !key.1.trim().is_empty()
+            && self
+                .get(id)
+                .and_then(|node| node.intent.as_ref())
+                .is_some_and(|intent| intent.harness == Harness::Acp);
+        if !compatible {
+            self.quarantine_acp(&id.0, key);
+            return;
+        }
+        match (
+            self.acp_by_node.get(&id.0).cloned(),
+            self.acp_by_key.get(&key).cloned(),
+        ) {
+            (None, None) => {
+                self.acp_by_node
+                    .insert(id.0.clone(), Claim::Exclusive(key.clone()));
+                self.acp_by_key.insert(key, Claim::Exclusive(id.0.clone()));
+            }
+            (Some(Claim::Exclusive(old)), Some(Claim::Exclusive(owner)))
+                if old == key && owner == id.0 => {}
+            _ => self.quarantine_acp(&id.0, key),
+        }
+    }
+
     fn apply(&mut self, r: JournalRecord) {
         let Some(agent_id) = r.agent_id().cloned() else {
             debug_assert!(matches!(r.kind, RecordKind::SupervisorExited(_)));
@@ -402,6 +470,7 @@ impl Replay {
         // (see the arm below), and a clock that moved for it would report a transition that did not
         // happen.
         let before = (node.state, node.reap_state);
+        let mut acp_binding = None;
         match r.kind {
             RecordKind::SpawnIntent(i) => {
                 // First writer wins: §7.5 makes `parent_id` immutable, and a duplicate intent for
@@ -486,9 +555,7 @@ impl Replay {
                 }
             }
             RecordKind::PermissionDenied(d) => node.denied_permissions.push(d),
-            // Deliberately no session/resume state: this generation-zero record only makes the
-            // binding evidence durable; a later reader must define recovery semantics.
-            RecordKind::SessionBound(_) => {}
+            RecordKind::SessionBound(bound) => acp_binding = Some(bound.binding),
             // Last record wins. A root is snapshotted twice in one run and journalled once, so a
             // second record for one node means a *re*-run of the same agent id, which cannot
             // happen, or a rewrite marion made deliberately — either way the later reading is the
@@ -525,6 +592,9 @@ impl Replay {
         if (node.state, node.reap_state) != before {
             node.state_ts = Some(ts);
             node.state_revision = Some(revision);
+        }
+        if let Some(HarnessSessionBinding::Acp { agent, session_id }) = acp_binding {
+            self.apply_acp_binding(&agent_id, agent, session_id);
         }
     }
 
@@ -624,8 +694,9 @@ mod tests {
     use crate::harness::CapabilityRetractions;
     use crate::ir::Provenance;
     use crate::journal::{
-        CapabilitiesRefined, Exited, KillConfirmed, KillIntent, ReapConfirmed, ReapIntent,
-        SpawnAborted, Spawned, StateChanged, SupervisorExited, encode,
+        CapabilitiesRefined, Exited, HarnessSessionBinding, KillConfirmed, KillIntent,
+        ReapConfirmed, ReapIntent, SessionBound, SpawnAborted, Spawned, StateChanged,
+        SupervisorExited, encode,
     };
 
     fn record(seq: u64, kind: RecordKind) -> JournalRecord {
@@ -646,6 +717,129 @@ mod tests {
 
     fn bytes(records: &[JournalRecord]) -> Vec<u8> {
         records.iter().flat_map(|r| encode(r).unwrap()).collect()
+    }
+
+    type AcpStep<'a> = (&'a str, Option<Harness>, Option<(&'a str, &'a str)>);
+
+    fn acp_bytes(start: u64, steps: &[AcpStep<'_>]) -> Vec<u8> {
+        let mut log = Vec::new();
+        for &(node, harness, binding) in steps {
+            if let Some(harness) = harness {
+                log.push(record(
+                    start + log.len() as u64,
+                    RecordKind::SpawnIntent(SpawnIntent {
+                        agent_id: id(node),
+                        parent_id: None,
+                        name: None,
+                        agent_type: "opaque-type".into(),
+                        harness,
+                        depth: 0,
+                        task_id: None,
+                    }),
+                ));
+            }
+            if let Some((profile, session)) = binding {
+                log.push(record(
+                    start + log.len() as u64,
+                    RecordKind::SessionBound(SessionBound {
+                        agent_id: id(node),
+                        binding: HarnessSessionBinding::Acp {
+                            agent: profile.into(),
+                            session_id: session.into(),
+                        },
+                    }),
+                ));
+            }
+        }
+        bytes(&log)
+    }
+
+    #[test]
+    fn acp_ownership_is_exact_sticky_fail_closed_and_does_not_stop_replay() {
+        let acp = Some(Harness::Acp);
+        let profile = " vendor/β:v1 ";
+        let mut journal = acp_bytes(
+            0,
+            &[
+                ("a", acp, Some((profile, "sid-secret"))),
+                ("a", None, Some((profile, "sid-secret"))),
+                ("b", acp, Some((profile, " sid-secret"))),
+                ("c", acp, Some(("vendor/β:v1", "sid-secret"))),
+                ("cross-a", acp, Some(("cross", "same"))),
+                ("cross-b", acp, Some(("cross", "same"))),
+                ("cross-a", None, Some(("cross", "same"))),
+                ("heal", acp, Some(("heal", "old"))),
+                ("heal", None, Some(("heal", "new"))),
+                ("heal", None, Some(("heal", "free-third"))),
+                ("reserve", acp, Some(("reserve", "old"))),
+                ("reserve", None, Some(("reserve", "new"))),
+                ("reserve", None, Some(("reserve", "third"))),
+                ("reserve-old", acp, Some(("reserve", "old"))),
+                ("reserve-new", acp, Some(("reserve", "new"))),
+                ("reserve-third", acp, Some(("reserve", "third"))),
+                ("orphan-heal", None, Some(("orphan-heal", "s"))),
+                ("orphan-heal", acp, Some(("orphan-heal", "s"))),
+                ("orphan-reserve", None, Some(("orphan-reserve", "s"))),
+                ("orphan-claimant", acp, Some(("orphan-reserve", "s"))),
+                ("wrong", Some(Harness::Codex), Some(("wrong", "s"))),
+                (" \t", acp, Some(("blank-id", "s"))),
+                ("blank-profile", acp, Some(("\t ", "s"))),
+                ("blank-session", acp, Some(("blank-session", "\n "))),
+            ],
+        );
+        let seq = journal.iter().filter(|byte| **byte == b'\n').count() as u64;
+        journal.extend(bytes(&[record(
+            seq,
+            RecordKind::ReapConfirmed(ReapConfirmed {
+                agent_id: id("later"),
+            }),
+        )]));
+        let r = replay(&journal);
+
+        for (node, expected) in [("a", profile), ("b", profile), ("c", "vendor/β:v1")] {
+            assert!(r.has_exclusive_acp_binding(&id(node), expected), "{node}");
+        }
+        assert!(!r.has_exclusive_acp_binding(&id("a"), "vendor/β:v1"));
+        for node in ["cross-a", "cross-b"] {
+            assert!(!r.has_exclusive_acp_binding(&id(node), "cross"), "{node}");
+        }
+        assert!(!r.has_exclusive_acp_binding(&id("heal"), "heal"));
+        for node in ["reserve", "reserve-old", "reserve-new", "reserve-third"] {
+            assert!(!r.has_exclusive_acp_binding(&id(node), "reserve"), "{node}");
+        }
+        assert!(!r.has_exclusive_acp_binding(&id("orphan-heal"), "orphan-heal"));
+        assert!(!r.has_exclusive_acp_binding(&id("orphan-claimant"), "orphan-reserve"));
+        for (node, expected) in [
+            ("wrong", "wrong"),
+            (" \t", "blank-id"),
+            ("blank-profile", "\t "),
+            ("blank-session", "blank-session"),
+        ] {
+            assert!(!r.has_exclusive_acp_binding(&id(node), expected));
+        }
+        assert_eq!(
+            r.get(&id("later")).unwrap().reap_state,
+            ReapState::ReapedIdle
+        );
+        let debug = format!("{r:?}");
+        assert!(!debug.contains("sid-secret") && !debug.contains("vendor/β:v1"));
+    }
+
+    #[test]
+    fn a_torn_binding_is_unapplied_until_reoffered_and_survives_extend() {
+        let whole = acp_bytes(0, &[("a", Some(Harness::Acp), Some(("p", "session")))]);
+        let mut r = Replay::default();
+        let consumed = r.extend(&whole[..whole.len() - 3]);
+        assert_eq!(r.records, 1);
+        assert!(!r.has_exclusive_acp_binding(&id("a"), "p"));
+        assert_eq!(consumed + r.extend(&whole[consumed..]), whole.len());
+        assert!(r.has_exclusive_acp_binding(&id("a"), "p"));
+        r.extend(&acp_bytes(
+            2,
+            &[("b", Some(Harness::Acp), Some(("p", "session")))],
+        ));
+        assert!(!r.has_exclusive_acp_binding(&id("a"), "p"));
+        assert!(!r.has_exclusive_acp_binding(&id("b"), "p"));
     }
 
     /// A root, a child under it, the child's contract, and both terminals — the M1 shape.
