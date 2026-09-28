@@ -475,6 +475,70 @@ fn read_contract(
 mod tests {
     use super::*;
 
+    fn finished_contract(task_id: &str) -> TaskContract {
+        use marion_core::contract::{Glob, RepoIdentity, Workspace};
+
+        crate::spawn::build_contract(
+            TaskId(task_id.into()),
+            AgentId("requester".into()),
+            RepoIdentity {
+                git_common_dir: None,
+                head_branch: None,
+            },
+            None,
+            Workspace::SharedCwd {
+                path: "/worktree".into(),
+            },
+            "finish the task",
+            &[],
+            &[Glob("**".into())],
+            &[Glob("**".into())],
+            marion_core::encoding::Duration::from_secs(30),
+            marion_core::encoding::SystemTime::from_unix_millis(1),
+            &crate::spawn::ChildOutcome {
+                narrative: Some("done".into()),
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            None,
+            None,
+            vec![],
+        )
+    }
+
+    fn persist_contract(
+        project: &ProjectDir,
+        agent_id: &AgentId,
+        task_id: &TaskId,
+        contract: &TaskContract,
+    ) {
+        let agent = project.agent(agent_id);
+        std::fs::create_dir_all(agent.contracts_dir()).expect("the contracts directory");
+        std::fs::write(
+            agent.contract(task_id),
+            serde_json::to_vec(contract).expect("a task contract serializes"),
+        )
+        .expect("the task contract is persisted");
+    }
+
+    #[test]
+    fn a_contract_named_by_another_task_is_not_delivered() {
+        let dir = marion_testsupport::scratch("courier-contract-task");
+        let project = ProjectDir::new(&dir, std::path::Path::new("/canonical/project"));
+        let agent_id = AgentId("agent".into());
+        let requested = TaskId("requested-task".into());
+        persist_contract(
+            &project,
+            &agent_id,
+            &requested,
+            &finished_contract("another-task"),
+        );
+
+        let error = read_contract(&project, &agent_id, &requested)
+            .expect_err("a file name is not authority for the contract inside it");
+        assert!(matches!(error, SpawnError::NoContract { .. }));
+    }
+
     /// **A dial that finds nothing is a refusal naming the socket, and it starts nothing.**
     ///
     /// The in-process backstop for `background_spawn.rs`'s end-to-end

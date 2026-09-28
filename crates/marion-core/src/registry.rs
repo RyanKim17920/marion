@@ -304,6 +304,10 @@ pub struct Replay {
     index: HashMap<String, usize>,
     acp_by_node: HashMap<String, Claim<AcpKey>>,
     acp_by_key: HashMap<AcpKey, Claim<String>>,
+    /// `Exited` status evidence, kept separately because `NodeState` alone can also be changed by
+    /// a state assertion or a kill confirmation. An entry proves the matching `Exited` record,
+    /// which always carries its `ProcessExit`, was folded earlier in this replay.
+    exited_status_by_node: HashMap<String, ExitStatus>,
     /// Records accepted. Not lines in the file — the two differ exactly by [`Replay::truncation`].
     pub records: usize,
     /// Where **this** `extend` stopped, or `None` if it consumed everything offered. Recomputed per
@@ -457,6 +461,11 @@ impl Replay {
             debug_assert!(matches!(r.kind, RecordKind::SupervisorExited(_)));
             return;
         };
+        let prior_exited_status = self.exited_status_by_node.get(&agent_id.0).copied();
+        let exited_status = match &r.kind {
+            RecordKind::Exited(exited) => Some(exited.status),
+            _ => None,
+        };
         let ts = r.ts;
         let revision = self.records;
         let node = self.node_mut(&agent_id);
@@ -486,7 +495,12 @@ impl Replay {
                 node.pid = s.pid;
                 node.start_id = s.start_id;
             }
-            RecordKind::SpawnAborted(a) => node.spawn_aborted = Some(a.reason),
+            RecordKind::SpawnAborted(a) => {
+                node.spawn_aborted = Some(a.reason);
+                for contract in &mut node.contracts {
+                    contract.status = None;
+                }
+            }
             RecordKind::StateChanged(s) => {
                 // `Exited` is written by the `Exited` record, which carries the `ProcessExit` too.
                 // A `StateChanged` naming an exit is accepted all the same — it is what the
@@ -539,6 +553,12 @@ impl Replay {
                     status,
                     ..
                 } = c;
+                let status = status.filter(|status| {
+                    prior_exited_status == Some(*status)
+                        && node.exit.is_some()
+                        && node.task_id() == Some(&task_id)
+                        && node.spawn_aborted.is_none()
+                });
                 // A contract is written once per run and may be *updated* — §6.7 finalizes it at
                 // the terminal transition — so a second record for the same task id replaces the
                 // first rather than appearing twice.
@@ -592,6 +612,10 @@ impl Replay {
         if (node.state, node.reap_state) != before {
             node.state_ts = Some(ts);
             node.state_revision = Some(revision);
+        }
+        if let Some(status) = exited_status {
+            self.exited_status_by_node
+                .insert(agent_id.0.clone(), status);
         }
         if let Some(HarnessSessionBinding::Acp { agent, session_id }) = acp_binding {
             self.apply_acp_binding(&agent_id, agent, session_id);
@@ -1570,7 +1594,94 @@ mod tests {
         let r = replay(&bytes(&j));
         let c = r.get(&id("child")).unwrap();
         assert_eq!(c.contracts.len(), 1);
-        assert_eq!(c.contracts[0].status, Some(ExitStatus::Failed));
+        assert_eq!(c.contracts[0].status, None);
+    }
+
+    #[test]
+    fn terminal_contract_revisions_require_prior_matching_exit_and_abort_retracts_them() {
+        let valid = replay(&bytes(&m1_journal()));
+        assert_eq!(
+            valid.get(&id("child")).unwrap().contracts[0].status,
+            Some(ExitStatus::Ok),
+            "a prior matching exit with its process witness promotes the completion"
+        );
+
+        let mut premature = m1_journal();
+        premature.swap(5, 6);
+        assert_eq!(
+            replay(&bytes(&premature))
+                .get(&id("child"))
+                .unwrap()
+                .contracts[0]
+                .status,
+            None,
+            "a completion cannot be promoted from a later exit"
+        );
+
+        let mut mismatched_status = m1_journal();
+        let RecordKind::ContractPersisted(contract) = &mut mismatched_status[6].kind else {
+            panic!("m1 journal keeps the child contract at index 6");
+        };
+        contract.status = Some(ExitStatus::Failed);
+        assert_eq!(
+            replay(&bytes(&mismatched_status))
+                .get(&id("child"))
+                .unwrap()
+                .contracts[0]
+                .status,
+            None,
+            "a completion status must match the prior exit"
+        );
+
+        let mut mismatched_task = m1_journal();
+        let RecordKind::ContractPersisted(contract) = &mut mismatched_task[6].kind else {
+            panic!("m1 journal keeps the child contract at index 6");
+        };
+        contract.task_id = TaskId("other-task".into());
+        assert_eq!(
+            replay(&bytes(&mismatched_task))
+                .get(&id("child"))
+                .unwrap()
+                .contracts[0]
+                .status,
+            None,
+            "a completion belongs only to the node's own task"
+        );
+
+        let mut state_only = m1_journal();
+        state_only.remove(5);
+        state_only.insert(
+            5,
+            record(
+                5,
+                RecordKind::StateChanged(StateChanged {
+                    agent_id: id("child"),
+                    state: NodeState::Exited(ExitStatus::Ok),
+                }),
+            ),
+        );
+        assert_eq!(
+            replay(&bytes(&state_only))
+                .get(&id("child"))
+                .unwrap()
+                .contracts[0]
+                .status,
+            None,
+            "a state assertion without ProcessExit is not completion evidence"
+        );
+
+        let mut aborted = m1_journal();
+        aborted.push(record(
+            aborted.len() as u64,
+            RecordKind::SpawnAborted(SpawnAborted {
+                agent_id: id("child"),
+                reason: "bridge rejected the spawn".into(),
+            }),
+        ));
+        let child = replay(&bytes(&aborted)).get(&id("child")).unwrap().clone();
+        assert_eq!(child.contracts[0].status, None);
+        assert_eq!(child.state, NodeState::Exited(ExitStatus::Ok));
+        assert_eq!(child.exit.as_ref().and_then(|exit| exit.code), Some(0));
     }
 
     #[test]

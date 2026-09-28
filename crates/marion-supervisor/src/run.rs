@@ -42,8 +42,8 @@ use crate::duplex::{self, DuplexSpec, LaunchPath, launch_path};
 #[cfg(test)]
 use crate::spawn::build_contract;
 use crate::spawn::{
-    ChildOutcome, ChildTerminalAttribution, SpawnError, build_contract_with_attribution,
-    changed_paths, diff_text, make_worktree,
+    ChildOutcome, ChildTerminalAttribution, ContractDraft, SpawnError,
+    changed_paths, diff_text, finalize_contract_draft, make_worktree,
 };
 
 pub use crate::id_source::{entropy, unix_millis};
@@ -686,6 +686,28 @@ fn note_truncated_capture(description: &str) -> String {
          was reaped, so stdout/stderr are a prefix",
         DRAIN_GRACE.as_secs()
     )
+}
+
+fn persist_provisional_contract(
+    project_dir: &ProjectDir,
+    agent_dir: &AgentDir,
+    agent_id: &AgentId,
+    draft: &ContractDraft,
+) -> Result<(), SpawnError> {
+    let contract = draft.as_ref();
+    persist_then_cap(agent_dir, contract)?;
+    crate::journal::append(
+        project_dir,
+        RecordKind::ContractPersisted(ContractPersisted {
+            agent_id: agent_id.clone(),
+            task_id: contract.task_id.clone(),
+            requester: contract.requester.clone(),
+            status: None,
+        }),
+    )
+    .map(|_| ())
+    .map_err(std::io::Error::other)?;
+    Ok(())
 }
 
 /// **The node is over: its contract to disk, then the journal's terminal record.**
@@ -1936,28 +1958,6 @@ pub(crate) fn run_spawn_watched_controlled(
     // the node ran under and the bound its audit record claims are the same by construction. See
     // [`MAX_TIMEOUT_SECS`] for why an unclamped `u64` was a live process left behind.
     let bound = effective_timeout(req.timeout_secs);
-    // **§7.3.3's replay leg, for the node it needs most.** A child spawned, run and terminated
-    // entirely inside a detached window is the case re-attach cannot answer from anything else: it
-    // has no live channel to re-subscribe to, and the journal records that it existed and how it
-    // ended but not one word of what it *said*. This is where those words get written, and the
-    // bridge's process is the only process that ever has them (`registry.rs` makes the same point
-    // about a child's lifecycle records).
-    //
-    // `Option`, because a viewer may never fail a run: a node that cannot open its event file still
-    // runs, and `EventReader::ever_written` is what later tells "nobody recorded this" from "it said
-    // nothing" rather than presenting the first as the second.
-    let mut events = crate::events::EventSink::open(
-        &agent_dir,
-        &agent_id,
-        adapter.harness(),
-        init_request_id(&agent_id),
-    );
-    // The opening bookend, before the process exists — the stream begins where marion started
-    // watching, not where the node first spoke, so a node that says nothing at all is still
-    // distinguishable from one that was never recorded.
-    if let Some(es) = &events {
-        es.lifecycle(marion_core::event::Lifecycle::Opened);
-    }
     // **§6.1 step 3's position, and it is a move rather than a new call.** The version used to be
     // asked for after the child had been run and reaped, which was the only place it *could* be
     // asked while `Spawned` was written there too. Step 7's confirmation now goes out at the
@@ -1985,6 +1985,54 @@ pub(crate) fn run_spawn_watched_controlled(
     } else {
         None
     };
+    let allowed_tools = adapter.compiled_permissions(&launch)?;
+    let contract_draft = ContractDraft::new(
+        task_id.clone(),
+        AgentId(caller.agent_id.clone()),
+        RepoIdentity {
+            git_common_dir: crate::socket::git_common_dir(&req.repo),
+            head_branch: None,
+        },
+        base.clone(),
+        workspace.clone(),
+        &req.prompt,
+        &req.acceptance_criteria,
+        &agent_type.scope_ceiling,
+        &requested,
+        Duration::from_secs(bound.as_secs()),
+        spawned_at,
+    )
+    .with_compiled_launch(
+        ChildRef {
+            harness: adapter.harness(),
+            version: version.clone(),
+            model: inv.model.clone(),
+        },
+        allowed_tools,
+    );
+    // The file is the recoverable content; the barrier record is its authority. Both must precede
+    // the EventLog and every launch arm, so an index failure can leave the honest draft while the
+    // prelaunch worktree owner still unwinds everything a child could otherwise modify.
+    persist_provisional_contract(&env.project_dir, &agent_dir, &agent_id, &contract_draft)?;
+
+    // **§7.3.3's replay leg, for the node it needs most.** A child spawned, run and terminated
+    // entirely inside a detached window is the case re-attach cannot answer from anything else: it
+    // has no live channel to re-subscribe to, and the journal records that it existed and how it
+    // ended but not one word of what it *said*. This opens only after the provisional contract is
+    // durable and indexed, so even the stream's opening bookend cannot precede task authority.
+    //
+    // `Option`, because a viewer may never fail a run: a node that cannot open its event file still
+    // runs, and `EventReader::ever_written` is what later tells "nobody recorded this" from "it said
+    // nothing" rather than presenting the first as the second.
+    let mut events = crate::events::EventSink::open(
+        &agent_dir,
+        &agent_id,
+        adapter.harness(),
+        init_request_id(&agent_id),
+    );
+    if let Some(es) = &events {
+        es.lifecycle(marion_core::event::Lifecycle::Opened);
+    }
     // **§6.1 step 7's confirmation, moved to the instant it becomes true.**
     //
     // It used to be written here-ish in the source but *after* the whole run: `spawn` is
@@ -2255,25 +2303,8 @@ pub(crate) fn run_spawn_watched_controlled(
         .as_ref()
         .and_then(|b| diff_text(&wt, b).ok())
         .filter(|d| !d.is_empty());
-    let mut contract = build_contract_with_attribution(
-        task_id.clone(),
-        AgentId(caller.agent_id.clone()),
-        RepoIdentity {
-            git_common_dir: crate::socket::git_common_dir(&req.repo),
-            head_branch: None,
-        },
-        base,
-        workspace,
-        &req.prompt,
-        &req.acceptance_criteria,
-        &agent_type.scope_ceiling,
-        &requested,
-        // **`bound`, not `req.timeout_secs`** — §6.7's compiled-value rule applied to the wall
-        // clock. The contract is the audit record of what marion did, so it must name the clock the
-        // node actually ran under; recording the asked-for number would let a clamped request
-        // (see [`MAX_TIMEOUT_SECS`]) produce a contract asserting a bound that was never enforced.
-        Duration::from_secs(bound.as_secs()),
-        spawned_at,
+    let mut contract = finalize_contract_draft(
+        contract_draft,
         &outcome,
         run.terminal_attribution,
         changed,
@@ -2288,36 +2319,6 @@ pub(crate) fn run_spawn_watched_controlled(
     {
         completion.exit.description = note_truncated_capture(&completion.exit.description);
     }
-    // Read off the **adapter**, not off `agent_type`: the contract is §6.7's audit record, so the
-    // harness it names must be the one that actually produced the work, never the one that was
-    // asked for. The two agree today precisely because the dispatch above reads the same field —
-    // sourcing it here makes that an invariant the code enforces rather than one a reader has to
-    // check, and it is the reason a divergence between the two could never again be silent.
-    contract.child.harness = adapter.harness();
-    contract.child.version = version;
-    // Read off the **compiled invocation** for the same reason, one step further: §3.1 makes the
-    // marion-name → harness-name mapping the adapter's, and §6.7's `allowed_tools` records "the
-    // compiled, harness-native constraint". So this records what went on the wire — which is
-    // `None` for codex, whose `exec` surface carries no model argument, even when the request or
-    // the agent type named one.
-    contract.child.model = inv.model.clone();
-    // **The third field sourced from what ran rather than from what was asked for**, joining
-    // `harness` and `model` above (`32ec905`). §6.7's `allowed_tools` records *"the compiled,
-    // harness-native constraint — or the harness's coarsest equivalent where it has no per-tool
-    // allowlist at all"*, and only the adapter that just compiled `launch` knows which of those
-    // this node got, or what it says.
-    //
-    // Derived from the same `launch` the invocation was compiled from, so the record cannot
-    // describe a launch that did not happen. It varies per node now that an agent type can declare
-    // tools: before this axis every child was `[report]` and a constant lost nothing, which is
-    // exactly why the constant survived so long — the contract is the only durable record of what a
-    // given child was actually permitted, and §11 item 24 is what happens when that record and the
-    // run disagree.
-    //
-    // The `?` cannot fire in practice — `compile` above maps the same declaration and would have
-    // refused first — and it is propagated rather than swallowed because an audit record that
-    // silently guesses is worse than a spawn that stops.
-    contract.allowed_tools = adapter.compiled_permissions(&launch)?;
     // **The contract reaches disk before the stream says the node is over**, and since §11 item 28
     // step 5 that ordering is load-bearing rather than incidental.
     //
@@ -2432,6 +2433,23 @@ mod tests {
     use serde_json::json;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU8;
+
+    #[derive(Default)]
+    struct SpawnRecorder {
+        identified: Mutex<Option<AgentId>>,
+        started: Mutex<Vec<i32>>,
+    }
+
+    impl SpawnObserver for SpawnRecorder {
+        fn identified(&self, agent_id: &AgentId) -> Option<String> {
+            *self.identified.lock().unwrap() = Some(agent_id.clone());
+            None
+        }
+
+        fn started(&self, _: &AgentId, pid: i32) {
+            self.started.lock().unwrap().push(pid);
+        }
+    }
 
     #[test]
     fn a_running_record_failure_is_best_effort_and_leaves_replay_unchanged() {
@@ -2649,6 +2667,172 @@ mod tests {
         assert_eq!(outcome.signal, Some(15));
         assert!(outcome.timed_out);
         assert_eq!(outcome.stderr, "cancel diagnostic");
+    }
+
+    #[test]
+    fn a_failed_provisional_index_never_opens_events_or_dispatches_the_child() {
+        let root = scratch("run-provisional-index-failure");
+        let repo = fixture_repo(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let project = ProjectDir::new(&state, &repo);
+        let task_id = TaskId("provisional-index-failure".into());
+        let _injected = acp_spawn_test::install(
+            "1.17.3",
+            crate::acp_child::AcpRun {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit: ChildExit {
+                    code: Some(0),
+                    signal: None,
+                    timed_out: false,
+                },
+                capture_truncated: false,
+                denied_permissions: vec![],
+            },
+            crate::acp_child::AcpTurnOutcome::Answered,
+        );
+        let observer = SpawnRecorder::default();
+        let error = match run_spawn_watched(
+            &Env {
+                project_dir: project.clone(),
+                state,
+                bridge: PathBuf::from("/bin/marion-supervisor"),
+                base_url: None,
+                auth: Auth::Inherited,
+            },
+            &SpawnRequest {
+                agent_type: "acp-opencode".into(),
+                name: None,
+                prompt: "do not execute before the contract index".into(),
+                repo,
+                acceptance_criteria: vec!["the child never starts".into()],
+                writable_scope: vec!["src/**".into()],
+                timeout_secs: 900,
+                model: Some("openai/gpt-5.2".into()),
+                isolation: Isolation::Worktree,
+                allow_concurrent_writes: false,
+            },
+            &task_id,
+            &Caller::root("r".repeat(16 * 1024), builtin("opencode").unwrap()),
+            &observer,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("an oversized provisional index record must fail before dispatch"),
+        };
+
+        let source = match &error {
+            SpawnError::Io(error) => error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<crate::journal::JournalError>()),
+            other => panic!("expected a journal-backed io error, got {other:?}"),
+        };
+        assert!(matches!(source, Some(crate::journal::JournalError::Encode(_))));
+        assert!(
+            acp_spawn_test::take_run().is_some(),
+            "the injected child outcome remains unconsumed when indexing fails"
+        );
+        assert!(observer.started.lock().unwrap().is_empty());
+
+        let agent_id = observer
+            .identified
+            .into_inner()
+            .unwrap()
+            .expect("the pre-side-effect identity hook ran");
+        let agent_dir = project.agent(&agent_id);
+        let provisional: TaskContract = serde_json::from_slice(
+            &std::fs::read(agent_dir.contract(&task_id)).expect("the honest draft remains on disk"),
+        )
+        .unwrap();
+        assert!(provisional.completion.is_none());
+        assert_eq!(provisional.child.harness, Harness::Acp);
+        assert_eq!(provisional.child.version, "1.17.3");
+        assert_eq!(
+            provisional.child.model, None,
+            "the contract records the compiled ACP invocation, not the requested model"
+        );
+        assert_eq!(
+            provisional.allowed_tools,
+            [marion_harness::acp::NO_TOOL_AVAILABILITY_SURFACE]
+        );
+        assert!(!agent_dir.events().exists(), "the EventLog opens after indexing");
+        assert!(
+            !agent_dir.worktree().exists(),
+            "the prelaunch worktree owner still cleans an unadmitted task"
+        );
+
+        let journal = std::fs::read(project.journal()).unwrap();
+        let kinds: Vec<_> = journal
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(marion_core::journal::decode)
+            .map(|record| record.kind)
+            .collect();
+        assert!(kinds.iter().any(|kind| matches!(kind, RecordKind::SpawnAborted(_))));
+        assert!(!kinds.iter().any(|kind| matches!(kind, RecordKind::Spawned(_))));
+        assert!(
+            !kinds
+                .iter()
+                .any(|kind| matches!(kind, RecordKind::ContractPersisted(_)))
+        );
+    }
+
+    #[test]
+    fn a_failed_final_revision_barrier_suppresses_lifecycle_success() {
+        use std::cell::RefCell;
+
+        let agent_id = AgentId("terminal-agent".into());
+        let contract = build_contract(
+            TaskId("terminal-task".into()),
+            AgentId("requester".into()),
+            RepoIdentity {
+                git_common_dir: Some("/repo/.git".into()),
+                head_branch: None,
+            },
+            Some(Oid("a".repeat(40))),
+            Workspace::Worktree {
+                path: "/worktree".into(),
+                branch: "marion/terminal-task".into(),
+            },
+            "finish",
+            &[],
+            &[Glob("**".into())],
+            &[Glob("src/**".into())],
+            Duration::from_secs(30),
+            SystemTime::from_unix_millis(1_785_625_628_619),
+            &ChildOutcome {
+                narrative: Some("done".into()),
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            Some(vec![]),
+            None,
+            vec![],
+        );
+        let order = RefCell::new(Vec::new());
+        let error = publish_terminal_revision_with(
+            &agent_id,
+            &contract,
+            || {
+                order.borrow_mut().push("contract+exit");
+                Ok(contract.clone())
+            },
+            |persisted| {
+                order.borrow_mut().push("final barrier");
+                assert_eq!(persisted.agent_id, agent_id);
+                assert_eq!(persisted.task_id, contract.task_id);
+                assert_eq!(persisted.requester, contract.requester);
+                assert_eq!(persisted.status, Some(ExitStatus::Ok));
+                Err(crate::journal::JournalError::Io(std::io::Error::other(
+                    "injected final revision barrier failure",
+                )))
+            },
+            || order.borrow_mut().push("lifecycle success"),
+        )
+        .expect_err("a failed final barrier fails the publication");
+
+        assert!(error.to_string().contains("injected final revision barrier failure"));
+        assert_eq!(order.into_inner(), ["contract+exit", "final barrier"]);
     }
 
     /// **The journal's terminal record is never durable before the contract it is about.**

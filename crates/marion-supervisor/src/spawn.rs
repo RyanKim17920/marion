@@ -1091,6 +1091,16 @@ impl ContractDraft {
         self.0.completion = Some(completion);
         self.0
     }
+
+    pub(crate) fn with_compiled_launch(
+        mut self,
+        child: ChildRef,
+        allowed_tools: Vec<String>,
+    ) -> Self {
+        self.0.child = child;
+        self.0.allowed_tools = allowed_tools;
+        self
+    }
 }
 
 impl AsRef<TaskContract> for ContractDraft {
@@ -1168,11 +1178,45 @@ pub(crate) fn build_contract_with_attribution(
     diff: Option<String>,
     evidence: Vec<CommandOutcome>,
 ) -> TaskContract {
+    finalize_contract_draft(
+        ContractDraft::new(
+            task_id,
+            requester,
+            repo,
+            base,
+            workspace,
+            instructions,
+            criteria,
+            ceiling,
+            requested,
+            timeout,
+            spawned,
+        ),
+        outcome,
+        terminal_attribution,
+        changed,
+        diff,
+        evidence,
+    )
+}
+
+pub(crate) fn finalize_contract_draft(
+    draft: ContractDraft,
+    outcome: &ChildOutcome,
+    terminal_attribution: ChildTerminalAttribution,
+    changed: Option<Vec<PathBuf>>,
+    diff: Option<String>,
+    evidence: Vec<CommandOutcome>,
+) -> TaskContract {
     // **Both conditions, and neither is redundant.** §6.7's flag records whether the check *ran*,
     // and a check needs two things: a workspace that can answer "what changed" (`changed`), and a
     // pair of scope lists to judge the answer against (`scope`). Either missing means no check
     // happened, and `false` is what says so.
-    let scope = Scope::new(ceiling, requested).ok();
+    let scope = Scope::new(
+        &draft.as_ref().scope_ceiling,
+        &draft.as_ref().scope_requested,
+    )
+    .ok();
     let scope_enforced = scope.is_some() && changed.is_some();
     let changed = changed.unwrap_or_default();
     let violations = scope
@@ -1268,20 +1312,7 @@ pub(crate) fn build_contract_with_attribution(
             description,
         },
     };
-    ContractDraft::new(
-        task_id,
-        requester,
-        repo,
-        base,
-        workspace,
-        instructions,
-        criteria,
-        ceiling,
-        requested,
-        timeout,
-        spawned,
-    )
-    .finalize(completion)
+    draft.finalize(completion)
 }
 
 #[cfg(test)]
@@ -1336,6 +1367,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(serde_json::to_value(draft.as_ref()).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_compiled_contract_draft_freezes_the_child_and_permissions_before_completion() {
+        let draft = contract_draft_fixture().with_compiled_launch(
+            ChildRef {
+                harness: Harness::Acp,
+                version: "1.17.3".into(),
+                model: Some("openai/gpt-5.2".into()),
+            },
+            vec!["ACP exposes no tool availability surface".into()],
+        );
+
+        assert_eq!(draft.as_ref().child.harness, Harness::Acp);
+        assert_eq!(draft.as_ref().child.version, "1.17.3");
+        assert_eq!(draft.as_ref().child.model.as_deref(), Some("openai/gpt-5.2"));
+        assert_eq!(
+            draft.as_ref().allowed_tools,
+            ["ACP exposes no tool availability surface"]
+        );
+        assert!(draft.as_ref().completion.is_none());
     }
 
     #[test]

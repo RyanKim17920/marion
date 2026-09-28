@@ -191,6 +191,7 @@ impl RecordKind {
                 | RecordKind::ReapConfirmed(_)
                 | RecordKind::KillIntent(_)
                 | RecordKind::KillConfirmed(_)
+                | RecordKind::ContractPersisted(_)
                 | RecordKind::CapabilitiesRefined(_)
                 | RecordKind::SessionBound(_)
                 | RecordKind::SupervisorExited(_)
@@ -701,15 +702,18 @@ mod tests {
             })
             .is_barrier()
         );
-        assert!(
-            !RecordKind::ContractPersisted(ContractPersisted {
-                agent_id: a.clone(),
-                task_id: TaskId("t".into()),
-                requester: a,
-                status: None,
-            })
-            .is_barrier()
-        );
+        for status in [None, Some(ExitStatus::Ok)] {
+            assert!(
+                RecordKind::ContractPersisted(ContractPersisted {
+                    agent_id: a.clone(),
+                    task_id: TaskId("t".into()),
+                    requester: a.clone(),
+                    status,
+                })
+                .is_barrier(),
+                "contract persistence is durable whether it is live or terminal"
+            );
+        }
     }
 
     #[test]
