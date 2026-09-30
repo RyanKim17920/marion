@@ -1147,6 +1147,7 @@ pub struct BootDialogDto {
 #[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
 pub enum DialogAnswerDto {
     Keys(String),
+    Setup(String),
     Hold,
 }
 
@@ -1494,6 +1495,9 @@ impl RowDto {
                             action: leak(d.action),
                             answer: match d.answer {
                                 DialogAnswerDto::Keys(k) => DialogAnswer::Keys(leak(k).as_bytes()),
+                                DialogAnswerDto::Setup(k) => {
+                                    DialogAnswer::Setup(leak(k).as_bytes())
+                                }
                                 DialogAnswerDto::Hold => DialogAnswer::Hold,
                             },
                             note: leak(d.note),

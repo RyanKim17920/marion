@@ -2915,12 +2915,16 @@ fn launch_terminal(
     // worktree claude and codex key trust on the main repository, so answering there would trust
     // the operator's repository for good. Before `opened`, so the paste driver that publication
     // starts reads it.
+    // First-run setup is harness UI state in its config, so where marion owns that config it is
+    // marion's to answer in any directory.
     let remembers = marion_harness::adapter::harness_spec(node.harness)
         .boot_dialogs
         .remembers;
-    if inv.cwd.starts_with(node.agent_dir.worktree()) && remembers.marion_may_answer(node.auth) {
-        host.license_boot_dialog_answers();
-    }
+    let config = remembers.marion_may_answer(node.auth);
+    host.license_boot_dialog_answers(crate::paste::Answers {
+        workspace: config && inv.cwd.starts_with(node.agent_dir.worktree()),
+        config,
+    });
     // **After the process exists, never before.** See this function's doc, point 3.
     if let Some(owner) = pane {
         owner.opened(&node.agent_id, std::sync::Arc::clone(&host));
