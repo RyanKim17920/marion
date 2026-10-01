@@ -164,7 +164,7 @@ pub const VERBS: &[Verb] = &[
         aliases: &[],
         summary: Some("check each harness is installed and ready"),
         help: doctor_help,
-        main: super::doctor_main,
+        main: super::doctor::doctor_main,
     },
 ];
 

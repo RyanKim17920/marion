@@ -32,6 +32,8 @@ use cli::{Backend, Exit, Place, Word, Words};
 
 #[path = "marion/cli.rs"]
 mod cli;
+#[path = "marion/doctor.rs"]
+mod doctor;
 #[path = "marion/harness.rs"]
 mod harness;
 #[path = "marion/race.rs"]
@@ -2692,29 +2694,6 @@ fn tell_running_supervisor(place: &Place, enabled: bool) {
         ),
         Err(e) => eprintln!("marion: this project's running supervisor was not told: {e}"),
     }
-}
-
-/// `marion doctor …` is `marion-supervisor doctor …`: the supervisor owns the probes, and this
-/// replaces the process with it so its output, exit code and signals are the doctor's own.
-fn doctor_main(argv: &[String]) -> Result<ExitCode, Exit> {
-    use std::os::unix::process::CommandExt;
-    if cli::asks_for_help(&argv[1..]) {
-        return Err(Exit::Help);
-    }
-    let supervisor = supervisor_binary();
-    let mut doctor = std::process::Command::new(&supervisor);
-    doctor.arg("doctor").args(&argv[1..]);
-    // So the doctor reports this marion, not whichever one it would find on its own.
-    if let Ok(me) = std::env::current_exe() {
-        doctor.env(marion_supervisor::preflight::CLIENT_EXE_ENV, me);
-    }
-    let e = doctor.exec();
-    eprintln!(
-        "marion: cannot run {} doctor: {e}. marion-supervisor is installed with marion and must \
-         sit in the same directory",
-        supervisor.display()
-    );
-    Ok(ExitCode::FAILURE)
 }
 
 /// `marion run <agent-type> --prompt <text> …`: start a root over the socket and render it until it
