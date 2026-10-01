@@ -47,11 +47,11 @@ pub const VERBS: &[Verb] = &[
     },
     Verb {
         name: "ls",
-        // `list` is `ls --plain`: it prints lines even on a terminal (see `super::ls_main`).
+        // `list` is `ls --plain`: it prints lines even on a terminal (see `super::home::ls_main`).
         aliases: &["tree", "list"],
         summary: Some("show the agent tree, or one agent's detail"),
         help: ls_help,
-        main: super::ls_main,
+        main: super::home::ls_main,
     },
     Verb {
         name: "race",
