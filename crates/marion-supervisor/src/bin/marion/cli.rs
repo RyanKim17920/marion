@@ -114,7 +114,7 @@ pub const VERBS: &[Verb] = &[
         aliases: &[],
         summary: Some("add, list or remove API keys for model providers"),
         help: login_help,
-        main: super::login_main,
+        main: super::login::login_main,
     },
     // The old spellings of `key add` and `key rm`, listed nowhere; scripts and docs still use them.
     Verb {
@@ -122,21 +122,21 @@ pub const VERBS: &[Verb] = &[
         aliases: &[],
         summary: None,
         help: login_help,
-        main: super::login_main,
+        main: super::login::login_main,
     },
     Verb {
         name: "logout",
         aliases: &[],
         summary: None,
         help: login_help,
-        main: super::login_main,
+        main: super::login::login_main,
     },
     Verb {
         name: "profile",
         aliases: &[],
         summary: Some("add, list or choose your logins for a harness"),
         help: profile_help,
-        main: super::profile_main,
+        main: super::login::profile_main,
     },
     Verb {
         name: "export",

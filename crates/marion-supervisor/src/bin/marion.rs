@@ -36,6 +36,8 @@ mod cli;
 mod doctor;
 #[path = "marion/harness.rs"]
 mod harness;
+#[path = "marion/login.rs"]
+mod login;
 #[path = "marion/race.rs"]
 mod race;
 #[path = "marion/workflow.rs"]
@@ -2610,22 +2612,6 @@ fn unknown_command(word: &str) -> ExitCode {
          agent, and `marion --help` lists every command"
     );
     ExitCode::from(2)
-}
-
-/// `marion login` and `marion logout`, parsed by their own module.
-fn login_main(argv: &[String]) -> Result<ExitCode, Exit> {
-    if cli::asks_for_help(&argv[1..]) {
-        return Err(Exit::Help);
-    }
-    Ok(marion_supervisor::login::main(argv))
-}
-
-/// `marion profile`, parsed by its own module.
-fn profile_main(argv: &[String]) -> Result<ExitCode, Exit> {
-    if cli::asks_for_help(&argv[1..]) {
-        return Err(Exit::Help);
-    }
-    Ok(marion_supervisor::profile_cli::main(&argv[1..]))
 }
 
 /// `marion export`, parsed by its own module over the same project resolution as every verb.
