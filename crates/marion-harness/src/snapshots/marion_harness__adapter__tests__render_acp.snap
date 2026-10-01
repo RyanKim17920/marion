@@ -9,6 +9,9 @@ model: Some("marion/canned-1")
 session_mode: None
 args:
   acp
+  --print-logs
+  --log-level
+  ERROR
 env:
   OPENCODE_DISABLE_CLAUDE_CODE=1
   OPENCODE_DISABLE_EXTERNAL_SKILLS=1
@@ -27,6 +30,9 @@ model: Some("marion/canned-1")
 session_mode: None
 args:
   acp
+  --print-logs
+  --log-level
+  ERROR
 env:
   OPENCODE_DISABLE_CLAUDE_CODE=1
   OPENCODE_DISABLE_EXTERNAL_SKILLS=1
@@ -60,6 +66,9 @@ model: Some("marion/canned-1")
 session_mode: None
 args:
   acp
+  --print-logs
+  --log-level
+  ERROR
 env:
   OPENCODE_DISABLE_CLAUDE_CODE=1
   OPENCODE_DISABLE_EXTERNAL_SKILLS=1
