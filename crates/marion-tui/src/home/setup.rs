@@ -1,11 +1,12 @@
 //! Setup: what `marion doctor` found for each harness, with the fix for anything not ready; where
 //! this project keeps its state and agent types; the agent types themselves; the provider keys
-//! `marion login` has stored; and profiles. `n` opens the agent-type form in place of all that.
+//! `marion login` has stored; profiles; notifications; and whether this repository's own harness
+//! configuration is trusted. `n` opens the agent-type form in place of all that.
 
 use super::GUTTER;
 use super::start::{HarnessRow, harness_line, name_col, readiness};
 use super::text::{clip, fit, pad, width};
-use super::theme::{CARET, Ready, Theme, bad, bold, dim, good};
+use super::theme::{CARET, Ready, Theme, bad, bold, dim, good, warn};
 use super::widgets::{code_spans, expansion, section, span};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -48,6 +49,17 @@ pub struct ProfileRow {
     /// never run: a login is the operator's.
     pub login: Option<String>,
     pub limit: Option<String>,
+}
+
+/// This repository's own harness configuration and the operator's answer about it: Setup's last
+/// row, after the notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRow {
+    /// `Some(true)` trusted, `Some(false)` declined, `None` never answered — which needs them.
+    pub answer: Option<bool>,
+    /// The files it holds, as the operator would type them (`.mcp.json, .claude/settings.json`);
+    /// empty where it holds none now.
+    pub files: String,
 }
 
 /// One field of the agent-type form.
@@ -104,6 +116,9 @@ pub struct SetupView {
     /// Desktop notifications: on or off, and how a notice is shown here. One row, after the
     /// profiles (or the row that adds the first); `None` until read.
     pub notify: Option<(bool, String)>,
+    /// This repository's own harness configuration: one row, after the notifications; `None`
+    /// where it holds none and has no answer.
+    pub repo: Option<RepoRow>,
     /// The agent-type form, drawn in place of everything else while it is open.
     pub form: Option<FormView>,
 }
@@ -399,6 +414,33 @@ fn body_lines<'a>(
                 format!("when an agent ends or needs you · shown by {shown_by}"),
                 dim(),
             ),
+        ];
+        out.push((0, Line::from(fit(l, w + g as usize))));
+    }
+
+    if let Some(r) = &v.repo {
+        blank(&mut out);
+        out.push((g, section("Repository", "")));
+        let sel = first + v.profiles.len().max(1) + usize::from(v.notify.is_some()) == v.cursor;
+        if sel {
+            selected = (out.len(), out.len() + 1);
+        }
+        let (glyph, style, word) = match r.answer {
+            Some(true) => ("● ", good(), "trusted"),
+            Some(false) => ("○ ", dim(), "declined"),
+            None => ("◐ ", warn(), "not asked"),
+        };
+        let note = match (r.answer, r.files.is_empty()) {
+            (_, true) => "no harness config of its own now".to_string(),
+            (Some(true), false) => format!("nodes on your login load {}", r.files),
+            (_, false) => format!("held back from nodes on your login: {}", r.files),
+        };
+        let l = vec![
+            span(if sel { CARET } else { " " }, theme.key()),
+            Span::raw(" "),
+            span(glyph, style),
+            span(pad(word, 11), if sel { bold() } else { Style::default() }),
+            span(note, dim()),
         ];
         out.push((0, Line::from(fit(l, w + g as usize))));
     }

@@ -30,7 +30,7 @@ pub mod watch;
 pub mod widgets;
 
 pub use help::{HelpView, KeyRow};
-pub use setup::{AgentTypeRow, FormField, FormView, LoginRow, ProfileRow, SetupView};
+pub use setup::{AgentTypeRow, FormField, FormView, LoginRow, ProfileRow, RepoRow, SetupView};
 pub use start::{HarnessRow, RecentRow, StartView};
 pub use theme::{Ready, Theme};
 pub use watch::{
@@ -126,6 +126,9 @@ pub struct Screen<'a> {
     pub project: &'a str,
     /// Nodes that need the operator, forest-wide: the top bar's `◐N` beside Watch.
     pub attention: usize,
+    /// This repository's own harness configuration waits for the operator's answer: a `◐`
+    /// beside Setup.
+    pub setup_attention: bool,
     pub body: Body<'a>,
     pub input: Input,
     pub hints: Vec<Hint>,
@@ -183,6 +186,7 @@ impl Widget for &Screen<'_> {
             project: self.project,
             tab: self.body.tab(),
             attention: self.attention,
+            setup_attention: self.setup_attention,
             theme: self.theme,
         }
         .render(layout.top, buf);
