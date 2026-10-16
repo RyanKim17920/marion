@@ -569,6 +569,7 @@ fn help_screen(h: &Home, w: u16, rows: u16) -> String {
         theme: marion_tui::home::theme::Theme::from_colorterm(None),
         project: "~/code/acme-api",
         attention: 0,
+        setup_attention: false,
         body: f.body(Tab::Help),
         input: f.input.clone(),
         hints: f.hints.clone(),
@@ -1820,6 +1821,77 @@ fn setup_notifications_row_flips_them_with_enter() {
     assert_eq!(h.key(Key::Enter), Effect::Notify(true));
     h.setup.notify = None;
     assert!(!h.on_notify(), "no row until the setting has been read");
+}
+
+/// **Setup's repository row answers `marion trust … --repo`**: last, after the notifications;
+/// Enter on an unanswered repository asks for a `y` before `allow --repo`, the box echoing that
+/// command, and `n` keeps it untrusted; Enter on a trusted one runs `deny --repo` at once.
+#[test]
+fn setup_repository_row_trusts_after_a_y_and_stops_trusting_at_once() {
+    let mut h = home();
+    h.tab = Tab::Setup;
+    h.setup.notify = Some(true);
+    h.setup.repo = Some(crate::home::RepoTrust {
+        answer: None,
+        files: vec![".mcp.json".into()],
+    });
+    for _ in 0..12 {
+        h.key(Key::Char('j'));
+    }
+    assert!(h.on_repo(), "the cursor stops on the last row");
+    assert!(!h.on_notify() && !h.on_profiles());
+    let f = view::frame(&h, &view::Places::default());
+    assert!(
+        f.hints
+            .iter()
+            .any(|x| x.key == "enter" && x.verb == "trust"),
+        "{:?}",
+        f.hints
+    );
+    let marion_tui::home::Input::Command { line, .. } = &f.input else {
+        panic!("the box echoes a command");
+    };
+    assert_eq!(line, "marion trust allow --repo");
+    let e = h.key(Key::Enter);
+    assert!(!e.destructive(), "Enter alone trusts nothing: {e:?}");
+    assert_eq!(h.mode, Mode::Confirm(Effect::RepoTrust(true)));
+    assert_eq!(h.key(Key::Char('n')), Effect::None);
+    assert_eq!(h.notice.as_deref(), Some("not trusted"));
+    h.key(Key::Enter);
+    assert_eq!(h.key(Key::Char('y')), Effect::RepoTrust(true));
+    h.setup.repo.as_mut().unwrap().answer = Some(true);
+    assert_eq!(h.key(Key::Enter), Effect::RepoTrust(false));
+    assert_eq!(
+        Effect::RepoTrust(false).argv().unwrap(),
+        ["marion", "trust", "deny", "--repo"]
+    );
+}
+
+/// **An unanswered repository is a needs-you item**: marked beside Setup, and `!` with no node
+/// waiting goes to its row. A declined one was answered and marks nothing.
+#[test]
+fn an_unanswered_repository_needs_you_and_bang_goes_to_its_row() {
+    let mut h = home();
+    h.tab = Tab::Watch;
+    h.setup.notify = Some(false);
+    h.setup.repo = Some(crate::home::RepoTrust {
+        answer: None,
+        files: vec![".mcp.json".into(), ".claude/settings.json".into()],
+    });
+    assert!(view::frame(&h, &view::Places::default()).setup_attention);
+    h.key(Key::Char('!'));
+    assert_eq!(h.tab, Tab::Setup);
+    assert!(h.on_repo(), "on the repository row");
+    let mut declined = home();
+    declined.tab = Tab::Watch;
+    declined.setup.repo = Some(crate::home::RepoTrust {
+        answer: Some(false),
+        files: vec![".mcp.json".into()],
+    });
+    assert!(!view::frame(&declined, &view::Places::default()).setup_attention);
+    declined.key(Key::Char('!'));
+    assert_eq!(declined.tab, Tab::Watch);
+    assert_eq!(declined.notice.as_deref(), Some("nothing needs you"));
 }
 
 const WF: &str = "019f0000-1a2b-7000-8000-00000000000b";
