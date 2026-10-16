@@ -1597,7 +1597,7 @@ pub fn p_tui(c: &mut Ctx<'_>) -> Outcome {
     let mut then = None;
     let answered = match dialog.map(|d| d.answer) {
         None => true,
-        Some(DialogAnswer::Keys(keys)) => {
+        Some(DialogAnswer::Keys(keys) | DialogAnswer::Decline(keys)) => {
             let mut before = 0;
             tty.wait(Duration::ZERO, |b, _| {
                 before = b.len();
@@ -1661,7 +1661,7 @@ pub fn p_tui(c: &mut Ctx<'_>) -> Outcome {
                 "{:?} ({}) {}",
                 d.needle,
                 match d.answer {
-                    DialogAnswer::Keys(k) =>
+                    DialogAnswer::Keys(k) | DialogAnswer::Decline(k) =>
                         format!("answered with {:?}", String::from_utf8_lossy(k)),
                     DialogAnswer::Hold => "held by the row".into(),
                 },

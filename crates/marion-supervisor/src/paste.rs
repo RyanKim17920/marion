@@ -32,8 +32,11 @@
 //! paste. Where the row marks the dialog answerable **and** the host was licensed — the child runs
 //! in a worktree marion created ([`crate::pty::PtyHost::license_boot_dialog_answers`]) — the
 //! injector types the row's keys alone ([`Gate::Answer`]), once, and waits for the TUI to redraw
-//! and settle before pasting. Anywhere else, and for a dialog the row holds, it waits
-//! ([`Hold::BootDialog`]) for someone to dismiss it, and past the grace drops the message by name.
+//! and settle before pasting. A dialog whose answer only declines and records nothing
+//! ([`marion_harness::spec::DialogAnswer::Decline`]: codex's `Open restricted` for a checkout
+//! marion pinned untrusted) is answered the same way without the license. Anywhere else, and for a
+//! dialog the row holds, it waits ([`Hold::BootDialog`]) for someone to dismiss it, and past the
+//! grace drops the message by name.
 //!
 //! # Asks (2026-10-16, `tests/fixtures/pane-asks/`)
 //!
@@ -198,7 +201,10 @@ impl PasteParams {
 pub struct Boot {
     pub settle: Duration,
     pub mark: BootSignal,
+    /// A [`DialogAnswer::Keys`] dialog may be answered: licensed, and none answered yet.
     pub answer_dialogs: bool,
+    /// A [`DialogAnswer::Decline`] dialog may be answered: none answered yet.
+    pub decline_dialogs: bool,
 }
 
 /// Marion's side of when a paste may be typed — not measured per row, because it is about the
@@ -305,6 +311,10 @@ pub fn gate(
         // before the TUI turns bracketed paste on.
         (Some(d), _, Some(b)) => match d.answer {
             DialogAnswer::Keys(_) if b.answer_dialogs => {
+                *unready_since = None;
+                return Gate::Answer(d);
+            }
+            DialogAnswer::Decline(_) if b.decline_dialogs => {
                 *unready_since = None;
                 return Gate::Answer(d);
             }
@@ -518,6 +528,7 @@ impl Worker {
                 settle: self.params.settle,
                 mark: self.params.boot_mark,
                 answer_dialogs: !answered && host.answers_boot_dialogs(),
+                decline_dialogs: !answered,
             });
             let decision = gate(
                 &host.input_state(),
@@ -601,7 +612,7 @@ impl Worker {
         dialog: &'static BootDialog,
         boot: Option<Boot>,
     ) -> bool {
-        let DialogAnswer::Keys(keys) = dialog.answer else {
+        let Some(keys) = dialog.answer.keys() else {
             return false;
         };
         let label = format!("marion: boot dialog answered: {}", dialog.needle);

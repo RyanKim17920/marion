@@ -138,7 +138,7 @@ pub fn validate(row: &HarnessSpec) -> Vec<RowFault> {
                 format!("{:?} states no note or no action", d.needle),
             );
         }
-        if matches!(d.answer, DialogAnswer::Keys(k) if k.is_empty()) {
+        if d.answer.keys().is_some_and(<[u8]>::is_empty) {
             fault(
                 "boot_dialogs",
                 format!("{:?} answers with nothing", d.needle),
@@ -154,10 +154,7 @@ pub fn validate(row: &HarnessSpec) -> Vec<RowFault> {
             );
         }
     }
-    if dialogs
-        .dialogs
-        .iter()
-        .any(|d| matches!(d.answer, DialogAnswer::Keys(_)))
+    if dialogs.dialogs.iter().any(|d| d.answer.keys().is_some())
         && dialogs
             .dialogs
             .last()
@@ -433,6 +430,38 @@ mod tests {
                 },
                 "spelling",
                 "spelling: a spelling per agent needs a row whose program arrives per launch",
+            ),
+            (
+                HarnessSpec {
+                    boot_dialogs: spec::BootDialogs {
+                        dialogs: &[spec::BootDialog {
+                            needle: "› 1. Open restricted 2. Quit",
+                            action: "open {repo} restricted",
+                            answer: spec::DialogAnswer::Decline(b""),
+                            note: "test: a declining answer of no keys",
+                        }],
+                        ..qwen.boot_dialogs
+                    },
+                    ..qwen
+                },
+                "boot_dialogs",
+                "boot_dialogs: \"› 1. Open restricted 2. Quit\" answers with nothing",
+            ),
+            (
+                HarnessSpec {
+                    boot_dialogs: spec::BootDialogs {
+                        dialogs: &[spec::BootDialog {
+                            needle: "› 1. Open restricted 2. Quit",
+                            action: "open {repo} restricted",
+                            answer: spec::DialogAnswer::Decline(b"\r"),
+                            note: "test: a declining answer with no held needle after it",
+                        }],
+                        ..qwen.boot_dialogs
+                    },
+                    ..qwen
+                },
+                "boot_dialogs",
+                "boot_dialogs: an answered dialog needs a held, marker-free needle after it",
             ),
         ];
         for (row, key, golden) in cases {

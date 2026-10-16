@@ -644,7 +644,8 @@ pub struct BootDialogs {
     /// every paste waits while one is up, for as long as it is up, and marion never answers one:
     /// each is [`DialogAnswer::Hold`], and the node needs its operator meanwhile.
     pub asks: &'static [BootDialog],
-    /// Where the TUI keeps an answer marion gives with a dialog's [`DialogAnswer::Keys`].
+    /// Where the TUI keeps an answer marion gives with a dialog's [`DialogAnswer::Keys`] (a
+    /// [`DialogAnswer::Decline`] keeps none).
     pub remembers: Remembers,
     pub note: &'static str,
 }
@@ -718,10 +719,28 @@ pub enum DialogAnswer {
     /// operator's own directory) the dialog is the operator's, and the paste waits as for
     /// [`DialogAnswer::Hold`].
     Keys(&'static [u8]),
+    /// **Keys that take the dialog's restrictive choice and record nothing**: answered anywhere,
+    /// under any auth, in a repository the operator trusted or not, once. For a screen that only
+    /// exists because marion stated less trust than the TUI would assume — codex 0.163.0's
+    /// `Open restricted` for a checkout marion pinned `untrusted` — so the answer is the choice
+    /// marion already made, and the screen says it writes nothing down. A choice that trusts,
+    /// or that the TUI saves, is [`DialogAnswer::Keys`].
+    Decline(&'static [u8]),
     /// Never answered by marion: a login or a consent screen, or a dialog whose answer was not
     /// measured. The paste waits for someone else to dismiss it, and is dropped by name past the
     /// grace.
     Hold,
+}
+
+impl DialogAnswer {
+    /// The keys marion would type, if it ever answers: for [`DialogAnswer::Keys`] and
+    /// [`DialogAnswer::Decline`] alike.
+    pub const fn keys(self) -> Option<&'static [u8]> {
+        match self {
+            DialogAnswer::Keys(keys) | DialogAnswer::Decline(keys) => Some(keys),
+            DialogAnswer::Hold => None,
+        }
+    }
 }
 
 /// **What marks a TUI whose composer submits**, before marion's first paste into it: the boot
