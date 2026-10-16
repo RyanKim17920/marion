@@ -33,6 +33,8 @@ pub struct Frame {
     pub input: Input,
     pub hints: Vec<Hint>,
     pub attention: usize,
+    /// This repository's own harness config waits for the operator's answer.
+    pub setup_attention: bool,
 }
 
 impl Frame {
@@ -61,6 +63,7 @@ pub fn frame_at(home: &Home, places: &Places, now: std::time::SystemTime) -> Fra
         input: input(home),
         hints: hints(home),
         attention: crate::tree::attention_count(&home.watch.nodes),
+        setup_attention: home.repo_needs_you(),
     }
 }
 
@@ -727,6 +730,10 @@ fn setup(home: &Home, places: &Places) -> SetupView {
             .setup
             .notify
             .map(|on| (on, home.setup.notify_shown_by.clone())),
+        repo: home.setup.repo.as_ref().map(|r| marion_tui::home::RepoRow {
+            answer: r.answer,
+            files: r.files.join(", "),
+        }),
         form: form_view(home),
     }
 }
@@ -1035,6 +1042,17 @@ fn hints(home: &Home) -> Vec<Hint> {
                 },
             ),
         ]),
+        (_, Tab::Setup) if home.on_repo() => h(&[
+            ("j/k", "move"),
+            (
+                "enter",
+                if home.repo_effect() == Effect::RepoTrust(true) {
+                    "trust"
+                } else {
+                    "stop trusting"
+                },
+            ),
+        ]),
         (_, Tab::Setup) if home.on_profiles() => h(&[
             ("j/k", "move"),
             ("a", "add login"),
@@ -1095,6 +1113,11 @@ fn input(home: &Home) -> Input {
             question: format!("Merge {branch} into your checkout?"),
             command: line(effect),
         },
+        Mode::Confirm(effect @ Effect::RepoTrust(_)) => Input::Confirm {
+            question: "Trust this repository, so nodes on your own login load its harness config?"
+                .into(),
+            command: line(effect),
+        },
         Mode::Confirm(effect @ Effect::ProfileRemove { name, .. }) => Input::Confirm {
             question: format!("Remove the profile {name}?"),
             command: line(effect),
@@ -1151,6 +1174,10 @@ fn input(home: &Home) -> Input {
                 },
                 _ if home.on_notify() => Input::Command {
                     line: line(&Effect::Notify(home.setup.notify != Some(true))),
+                    note: "enter".into(),
+                },
+                _ if home.on_repo() => Input::Command {
+                    line: line(&home.repo_effect()),
                     note: "enter".into(),
                 },
                 _ if home.on_profiles() => Input::Command {
