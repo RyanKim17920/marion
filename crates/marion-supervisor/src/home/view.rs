@@ -1114,8 +1114,13 @@ fn input(home: &Home) -> Input {
             command: line(effect),
         },
         Mode::Confirm(effect @ Effect::RepoTrust(_)) => Input::Confirm {
-            question: "Trust this repository, so nodes on your own login load its harness config?"
-                .into(),
+            question: match home.setup.repo.as_ref().map(|r| r.files.join(", ")) {
+                Some(files) if !files.is_empty() => {
+                    format!("Trust this repository, so nodes on your own login load its {files}?")
+                }
+                _ => "Trust this repository, so nodes on your own login load its harness config?"
+                    .into(),
+            },
             command: line(effect),
         },
         Mode::Confirm(effect @ Effect::ProfileRemove { name, .. }) => Input::Confirm {
