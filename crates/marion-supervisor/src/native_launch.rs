@@ -1429,7 +1429,7 @@ mod tests {
             NativeCommandSpec {
                 agent_id: agent_id.clone(),
                 invocation: invocation(&work),
-                tmp: crate::node_tmp::NodeTmp::at(work.join("tmp")).unwrap(),
+                tmp: crate::node_tmp::NodeTmp::fresh_at(work.join("tmp")).unwrap(),
                 cast_path: work.join("pty.cast"),
                 terminal_profile: OsString::from("xterm-256color"),
             },

@@ -517,7 +517,7 @@ mod tests {
         NativeCommandSpec {
             agent_id: AgentId("019f81eb-36a4-7000-8000-000000000001".into()),
             invocation,
-            tmp: crate::node_tmp::NodeTmp::at(work.join("tmp")).unwrap(),
+            tmp: crate::node_tmp::NodeTmp::fresh_at(work.join("tmp")).unwrap(),
             cast_path: work.join("pty.cast"),
             terminal_profile: OsString::from("xterm-256color"),
         }
@@ -547,7 +547,7 @@ mod tests {
             NativeCommandSpec {
                 agent_id: agent_id.clone(),
                 invocation,
-                tmp: crate::node_tmp::NodeTmp::at(work.join("tmp")).unwrap(),
+                tmp: crate::node_tmp::NodeTmp::fresh_at(work.join("tmp")).unwrap(),
                 cast_path: work.join("pty.cast"),
                 terminal_profile: OsString::from("xterm-256color"),
             },
