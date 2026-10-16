@@ -107,8 +107,10 @@ args:
   default
   --mcp-config
   /state/x/config/mcp.json
+  --setting-sources
+  user
   --settings
-  {"disableAllHooks":true}
+  {"enableAllProjectMcpServers":false}
   --model
   haiku
 env:
@@ -149,8 +151,10 @@ args:
   mcp__marion__spawn,mcp__marion__status
   --mcp-config
   /state/x/config/mcp.json
+  --setting-sources
+  user
   --settings
-  {"disableAllHooks":true}
+  {"enableAllProjectMcpServers":false}
   --model
   haiku
   --
@@ -684,8 +688,10 @@ args:
   default
   --mcp-config
   /state/x/config/mcp.json
+  --setting-sources
+  user
   --settings
-  {"disableAllHooks":true}
+  {"enableAllProjectMcpServers":false}
   --model
   haiku
   --resume
@@ -728,8 +734,10 @@ args:
   mcp__marion__spawn,mcp__marion__status
   --mcp-config
   /state/x/config/mcp.json
+  --setting-sources
+  user
   --settings
-  {"disableAllHooks":true}
+  {"enableAllProjectMcpServers":false}
   --model
   haiku
   --resume
