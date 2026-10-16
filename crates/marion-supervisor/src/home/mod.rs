@@ -106,6 +106,10 @@ pub enum Effect {
     /// `marion notify on|off`: the operator's notify.toml, and this project's running supervisor at
     /// once. The row's Enter, turning it to the other state.
     Notify(bool),
+    /// `marion trust allow --repo` (`true`) or `deny --repo`: whether nodes on the operator's own
+    /// login load this repository's own harness config. The repository row's Enter; trusting
+    /// widens what loads, so it waits for a `y`.
+    RepoTrust(bool),
     /// Work out what the form's draft does to the agents file: the session reads the file, applies
     /// the draft, holds the result to the spawn path's loader, and shows the diff for a `y`.
     PreviewType(types_form::Draft),
@@ -172,6 +176,12 @@ impl Effect {
             Effect::Merge(branch) => v(&["git", "merge", "--no-ff", "--", branch]),
             Effect::Recheck => v(&["marion", "doctor"]),
             Effect::Notify(on) => v(&["marion", "notify", if *on { "on" } else { "off" }]),
+            Effect::RepoTrust(on) => v(&[
+                "marion",
+                "trust",
+                if *on { "allow" } else { "deny" },
+                "--repo",
+            ]),
             Effect::EditTypes => {
                 let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
                 v(&[&editor, crate::run::AGENT_TYPES_FILE])
@@ -179,7 +189,8 @@ impl Effect {
         })
     }
 
-    /// Whether this effect ends or discards something, and so waits for a `y`.
+    /// Whether this effect ends or discards something, or widens what loads on the operator's
+    /// login, and so waits for a `y`.
     pub fn destructive(&self) -> bool {
         matches!(
             self,
@@ -189,6 +200,7 @@ impl Effect {
                 | Effect::Logout(_)
                 | Effect::ProfileRemove { .. }
                 | Effect::WriteTypes { .. }
+                | Effect::RepoTrust(true)
         )
     }
 }
@@ -414,6 +426,27 @@ pub struct Setup {
     pub notify: Option<bool>,
     /// How a notice is shown here (`marion notify status`'s "shown by"), once read.
     pub notify_shown_by: String,
+    /// This repository's own harness config and the operator's answer about it, once read;
+    /// `None` where it holds none and has no answer.
+    pub repo: Option<RepoTrust>,
+}
+
+/// This repository's own harness configuration, as Setup's repository row shows it
+/// ([`crate::trust::repo_standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoTrust {
+    /// `Some(true)` trusted, `Some(false)` declined, `None` never answered.
+    pub answer: Option<bool>,
+    /// The harness config it holds of its own (`.mcp.json`, …).
+    pub files: Vec<String>,
+}
+
+impl RepoTrust {
+    /// It holds harness config the operator has never answered about: a needs-you item. A
+    /// declined repository was answered, and is not asked about again.
+    pub fn needs_you(&self) -> bool {
+        self.answer.is_none() && !self.files.is_empty()
+    }
 }
 
 /// The whole home screen's state.
@@ -700,6 +733,7 @@ impl Home {
                     Effect::Logout(_) => self.notice = Some("key kept".into()),
                     Effect::Merge(_) => self.notice = Some("not merged".into()),
                     Effect::ProfileRemove { .. } => self.notice = Some("profile kept".into()),
+                    Effect::RepoTrust(_) => self.notice = Some("not trusted".into()),
                     _ => self.notice = Some("not cancelled".into()),
                 }
                 Effect::None
@@ -927,6 +961,14 @@ impl Home {
                         .iter()
                         .any(|n| n.agent_id.0 == id && crate::tree::attention_of(n).is_some())
                 });
+                if !hit && self.repo_needs_you() {
+                    self.tab = Tab::Setup;
+                    self.setup.cursor = self.repo_row();
+                    self.notice = Some(
+                        "this repository's own harness config is held back until you answer".into(),
+                    );
+                    return Effect::None;
+                }
                 self.notice = (!hit).then(|| "nothing needs you".to_string());
                 self.selection_moved();
             }
@@ -1026,8 +1068,12 @@ impl Home {
             Key::Char('?') => self.toggle_help(),
             Key::Char('j') | Key::Down => {
                 // The profiles (or the one row that adds the first), then the notifications row
-                // once it has been read.
-                let last = self.notify_row() - usize::from(self.setup.notify.is_none());
+                // once it has been read, then the repository row where there is one.
+                let last = if self.setup.repo.is_some() {
+                    self.repo_row()
+                } else {
+                    self.notify_row() - usize::from(self.setup.notify.is_none())
+                };
                 self.setup.cursor = (self.setup.cursor + 1).min(last);
             }
             Key::Char('k') | Key::Up => self.setup.cursor = self.setup.cursor.saturating_sub(1),
@@ -1038,6 +1084,10 @@ impl Home {
             Key::Enter if self.on_notify() => {
                 return Effect::Notify(self.setup.notify != Some(true));
             }
+            Key::Enter if self.on_repo() => match self.repo_effect() {
+                deny @ Effect::RepoTrust(false) => return deny,
+                allow => self.mode = Mode::Confirm(allow),
+            },
             Key::Enter => {
                 self.notice = Some(if self.on_profiles() {
                     "a adds a login · u uses the selected one · x removes it".into()
@@ -1110,7 +1160,7 @@ impl Home {
 
     /// Setup's cursor is on the profiles: one of them, or the row that adds the first.
     pub fn on_profiles(&self) -> bool {
-        self.setup.cursor >= self.profiles_start() && !self.on_notify()
+        self.setup.cursor >= self.profiles_start() && !self.on_notify() && !self.on_repo()
     }
 
     /// Setup's last row: desktop notifications, after the profiles (or the row that adds the
@@ -1122,6 +1172,27 @@ impl Home {
     /// Setup's cursor is on the notifications row, which is there once it has been read.
     pub fn on_notify(&self) -> bool {
         self.setup.notify.is_some() && self.setup.cursor == self.notify_row()
+    }
+
+    /// Setup's repository row: after the notifications row, where that has been read.
+    fn repo_row(&self) -> usize {
+        self.notify_row() + usize::from(self.setup.notify.is_some())
+    }
+
+    /// Setup's cursor is on the repository row, which is there once read and where there is
+    /// something to show.
+    pub fn on_repo(&self) -> bool {
+        self.setup.repo.is_some() && self.setup.cursor == self.repo_row()
+    }
+
+    /// The repository row's Enter: stop trusting a trusted repository, trust any other.
+    pub fn repo_effect(&self) -> Effect {
+        Effect::RepoTrust(self.setup.repo.as_ref().and_then(|r| r.answer) != Some(true))
+    }
+
+    /// This repository's own harness config waits for the operator's answer.
+    pub fn repo_needs_you(&self) -> bool {
+        self.setup.repo.as_ref().is_some_and(RepoTrust::needs_you)
     }
 
     /// The profile under Setup's cursor.
