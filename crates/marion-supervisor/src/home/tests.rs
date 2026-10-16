@@ -1833,7 +1833,7 @@ fn setup_repository_row_trusts_after_a_y_and_stops_trusting_at_once() {
     h.setup.notify = Some(true);
     h.setup.repo = Some(crate::home::RepoTrust {
         answer: None,
-        files: vec![".mcp.json".into()],
+        files: vec![".mcp.json".into(), ".codex/config.toml".into()],
     });
     for _ in 0..12 {
         h.key(Key::Char('j'));
@@ -1855,6 +1855,14 @@ fn setup_repository_row_trusts_after_a_y_and_stops_trusting_at_once() {
     let e = h.key(Key::Enter);
     assert!(!e.destructive(), "Enter alone trusts nothing: {e:?}");
     assert_eq!(h.mode, Mode::Confirm(Effect::RepoTrust(true)));
+    let f = view::frame(&h, &view::Places::default());
+    let marion_tui::home::Input::Confirm { question, .. } = &f.input else {
+        panic!("a trust waits for a y");
+    };
+    assert!(
+        question.contains(".mcp.json, .codex/config.toml"),
+        "the question names what would load: {question}"
+    );
     assert_eq!(h.key(Key::Char('n')), Effect::None);
     assert_eq!(h.notice.as_deref(), Some("not trusted"));
     h.key(Key::Enter);
