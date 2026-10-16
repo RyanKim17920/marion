@@ -2920,10 +2920,10 @@ fn launch_terminal(
     let remembers = marion_harness::adapter::harness_spec(node.harness)
         .boot_dialogs
         .remembers;
-    let config = remembers.marion_may_answer(node.auth);
     host.license_boot_dialog_answers(crate::paste::Answers {
-        workspace: config && inv.cwd.starts_with(node.agent_dir.worktree()),
-        config,
+        workspace: remembers.marion_may_answer(node.auth)
+            && inv.cwd.starts_with(node.agent_dir.worktree()),
+        config: remembers.marion_owns_config(node.auth),
     });
     // **After the process exists, never before.** See this function's doc, point 3.
     if let Some(owner) = pane {
