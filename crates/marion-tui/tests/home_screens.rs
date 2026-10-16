@@ -464,6 +464,7 @@ fn setup_view(checking: bool) -> SetupView {
              directory · marion never logs in for you",
         ),
         notify: Some((true, "osascript".into())),
+        repo: None,
         form: None,
     }
 }
@@ -784,6 +785,7 @@ fn screen<'a>(body: Body<'a>, input: Input, tab: &str) -> Screen<'a> {
         theme: Theme::TRUECOLOR,
         project: PROJECT,
         attention: 2,
+        setup_attention: false,
         body,
         input,
         hints: hints(tab),
@@ -1279,6 +1281,24 @@ fn setup_notifications_row_turns_them_off_on_enter() {
     v.cursor = v.harnesses.len() + v.logins.len() + v.profiles.len();
     let input = command("marion notify off", "enter");
     insta::assert_snapshot!(report(&screen(Body::Setup(&v), input, "notify"), 100, 40));
+}
+
+/// **The repository row, after the notifications**: a repository with harness config of its own
+/// that the operator has not answered about is marked `◐` there and beside the Setup tab, and the
+/// box echoes the `marion trust allow --repo` that Enter (then `y`) runs.
+#[test]
+fn setup_repository_row_waits_for_the_operators_answer() {
+    let mut v = setup_view(false);
+    v.expanded = false;
+    v.repo = Some(marion_tui::home::RepoRow {
+        answer: None,
+        files: s(".mcp.json, .claude/settings.json"),
+    });
+    v.cursor = v.harnesses.len() + v.logins.len() + v.profiles.len() + 1;
+    let input = command("marion trust allow --repo", "enter");
+    let mut sc = screen(Body::Setup(&v), input, "repo");
+    sc.setup_attention = true;
+    insta::assert_snapshot!(report(&sc, 100, 44));
 }
 
 #[test]

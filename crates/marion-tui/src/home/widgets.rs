@@ -57,11 +57,13 @@ pub fn code_spans<'a>(text: &str, base: Style, theme: Theme) -> Vec<Span<'a>> {
 /// The top bar: `◆ marion  <project>` on the left, the tabs on the right, a rule beneath.
 ///
 /// `attention` is the forest's "N need you" count, drawn after the Watch tab as `◐N` whenever it is
-/// non-zero, so an operator on Start or Setup still sees that a node is waiting.
+/// non-zero, so an operator on Start or Setup still sees that a node is waiting; and
+/// `setup_attention` as a `◐` after Setup, while something there waits for their answer.
 pub struct TopBar<'a> {
     pub project: &'a str,
     pub tab: Tab,
     pub attention: usize,
+    pub setup_attention: bool,
     pub theme: Theme,
 }
 
@@ -86,6 +88,9 @@ impl Widget for TopBar<'_> {
             tabs.push(span(t.title(), style));
             if *t == Tab::Watch && self.attention > 0 {
                 tabs.push(span(format!(" ◐{}", self.attention), super::theme::warn()));
+            }
+            if *t == Tab::Setup && self.setup_attention {
+                tabs.push(span(" ◐", super::theme::warn()));
             }
             tabs.push(Span::raw(if i + 1 < Tab::ALL.len() { "   " } else { "  " }));
         }
