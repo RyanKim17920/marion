@@ -1103,6 +1103,27 @@ pub(crate) fn preconditions(
 /// **The row's [`spec::Requirement`]s against this launch**: the first one unmet, refused by name in
 /// the row's words — before the row's hook runs, so a launch missing an input is never compiled.
 pub(crate) fn requirements(row: &spec::HarnessSpec, spec: &LaunchSpec) -> Result<(), HarnessError> {
+    unmet(row, spec, |_| true)
+}
+
+/// [`requirements`], only those that read the machine ([`spec::Need::PathAbsent`],
+/// [`spec::Need::EnvUnset`]): what another launch of the row's binary must also refuse, where it
+/// carries the row's variables naming a scope that would shadow one on the machine.
+pub(crate) fn machine_requirements(
+    row: &spec::HarnessSpec,
+    spec: &LaunchSpec,
+) -> Result<(), HarnessError> {
+    unmet(row, spec, |need| {
+        matches!(need, spec::Need::PathAbsent(_) | spec::Need::EnvUnset(_))
+    })
+}
+
+/// The first of the row's requirements `which` selects that this launch does not meet.
+fn unmet(
+    row: &spec::HarnessSpec,
+    spec: &LaunchSpec,
+    which: impl Fn(spec::Need) -> bool,
+) -> Result<(), HarnessError> {
     let met = |need: spec::Need| match need {
         spec::Need::BaseUrl => spec.base_url.is_some(),
         spec::Need::Model => spec.model.is_some(),
@@ -1116,7 +1137,7 @@ pub(crate) fn requirements(row: &spec::HarnessSpec, spec: &LaunchSpec) -> Result
     match row
         .requires
         .iter()
-        .find(|r| r.modes.covers(spec.auth) && !met(r.need))
+        .find(|r| r.modes.covers(spec.auth) && which(r.need) && !met(r.need))
     {
         Some(r) => Err(HarnessError::MissingInput {
             harness: row.harness,
@@ -8929,6 +8950,7 @@ mod tests {
         }
         let document_dir = PathBuf::from("/state/agents/019f-root");
         let mut guarded = Vec::new();
+        let mut guarded_agents = Vec::new();
         for h in Harness::ALL {
             let row = harness_spec(h);
             for file in row.files.iter().filter(|f| !f.borrowed_login.is_empty()) {
@@ -9002,12 +9024,67 @@ mod tests {
                         assert!(native.env_overlay.contains(&var), "{h} native: {k}");
                     }
                 }
+                // The same binary over ACP: every agent that runs it carries the switch, by id and
+                // as a command, with the document declaring nothing (the bridge rides
+                // `session/new`).
+                for agent in acp::AGENTS {
+                    if agent.updates == acp::AgentUpdates::Twin(h) {
+                        assert_eq!(
+                            agent.login_guard,
+                            Some(h),
+                            "acp:{} runs {h} and must carry its guard",
+                            agent.id
+                        );
+                    }
+                    if agent.login_guard != Some(h) {
+                        continue;
+                    }
+                    let (program, args) = agent.argv.split_first().unwrap();
+                    for selector in [
+                        agent.id.to_string(),
+                        agent.argv.join(" "),
+                        format!("/opt/agents/bin/{program} {} --verbose", args.join(" ")),
+                    ] {
+                        let a = AcpAdapter::resolve(&selector).unwrap();
+                        for mcp in [McpDeclaration::Marion, McpDeclaration::None] {
+                            let launch = LaunchSpec {
+                                auth: Auth::Inherited,
+                                mcp,
+                                config_dir: document_dir.clone(),
+                                extra: Extras {
+                                    acp_agent: Some(selector.clone()),
+                                    ..Extras::default()
+                                },
+                                ..acp_spec()
+                            };
+                            let who = format!("acp:{selector} {mcp:?}");
+                            let files = a.config_files(&launch, &ctx()).unwrap();
+                            let body = files
+                                .iter()
+                                .find(|(p, _)| *p == path)
+                                .map(|(_, b)| b.as_str())
+                                .unwrap_or_else(|| panic!("{who}: {} is not written", file.path));
+                            assert!(carries(body), "{who}: {body}");
+                            let doc: serde_json::Value = serde_json::from_str(body).unwrap();
+                            assert!(doc.get(file.servers_key).is_none(), "{who}: {body}");
+                            let inv = a
+                                .compile(&launch, &ctx())
+                                .unwrap_or_else(|e| panic!("{who}: {e}"));
+                            for var in &named {
+                                assert!(inv.env.contains(var), "{who}: {:?}", inv.env);
+                            }
+                            guarded_agents.push(agent.id);
+                        }
+                    }
+                }
             }
         }
+        guarded_agents.dedup();
         assert_eq!(
-            guarded,
-            ["hermes"],
-            "each row that guards a borrowed login, named so the sweep is never vacuous"
+            (guarded, guarded_agents),
+            (vec!["hermes"], vec!["hermes"]),
+            "each row that guards a borrowed login, and each ACP agent carrying it, named so the \
+             sweep is never vacuous"
         );
     }
 
