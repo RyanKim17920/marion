@@ -3044,7 +3044,7 @@ fn a_background_job_a_verification_line_started_is_gone_when_it_ends() {
         pid_file.display()
     );
     let cmd = one_command(&line, &scratch, StdDuration::from_secs(30));
-    let out = run_verification(std::slice::from_ref(&cmd));
+    let out = run_verification(std::slice::from_ref(&cmd), None);
     assert_eq!(out[0].exit_code, Some(0), "{out:?}");
     assert!(!out[0].timed_out);
     let pid: i32 = std::fs::read_to_string(&pid_file)
