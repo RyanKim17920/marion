@@ -106,34 +106,113 @@ pub(crate) fn write_atomic_shared(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace(path, bytes, 0o666)
 }
 
+/// [`write_atomic`] for a document **in a directory a node can write** (its agent dir's
+/// `config/`), where whatever sits at `path` or above it may be a link the node planted, and
+/// marion's unsandboxed process must not write, truncate or chmod through it.
+///
+/// `path` must lie below `anchor`, a directory only marion writes (the node's agent dir, whose
+/// parent the node cannot write). From `anchor` down, each directory is opened `O_DIRECTORY |
+/// O_NOFOLLOW` relative to the one above it (made `0700` first where missing), so a link or a
+/// file in place of any of them refuses the write by name rather than leading elsewhere, and
+/// nothing can be swapped in between the check and the write. The document itself is replaced
+/// as [`write_atomic`] replaces one: a link at `path` is renamed over, never written through.
+pub(crate) fn write_atomic_within(anchor: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::path::Component;
+    let outside = || {
+        io::Error::other(format!(
+            "{} is not a file below {}",
+            path.display(),
+            anchor.display()
+        ))
+    };
+    let parts = path
+        .strip_prefix(anchor)
+        .map_err(|_| outside())?
+        .components()
+        .map(|c| match c {
+            Component::Normal(part) => Ok(part),
+            _ => Err(outside()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let Some((name, dirs)) = parts.split_last() else {
+        return Err(outside());
+    };
+    create_dir_all(anchor)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut walked = anchor.to_path_buf();
+    let not_a_dir = |walked: &Path, e: rustix::io::Errno| {
+        if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::NOTDIR {
+            io::Error::other(format!(
+                "{} is a link or a file where marion keeps a directory; refusing to write {}",
+                walked.display(),
+                path.display()
+            ))
+        } else {
+            e.into()
+        }
+    };
+    let mut dir =
+        rustix::fs::open(anchor, flags, Mode::empty()).map_err(|e| not_a_dir(anchor, e))?;
+    for part in dirs {
+        walked.push(part);
+        match rustix::fs::mkdirat(&dir, *part, Mode::from_raw_mode(0o700)) {
+            Err(e) if e != rustix::io::Errno::EXIST => return Err(e.into()),
+            _ => {}
+        }
+        dir = rustix::fs::openat(&dir, *part, flags, Mode::empty())
+            .map_err(|e| not_a_dir(&walked, e))?;
+    }
+    replace_in(&dir, name, bytes, 0o600)
+}
+
 fn replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other(format!("{} names no file", path.display())))?;
+    replace_in(&File::open(dir)?.into(), name, bytes, mode)
+}
+
+/// Replace `name` in the open directory `dir`: a sibling staged `O_CREAT | O_EXCL | O_NOFOLLOW`
+/// under an unguessable name with `mode` (narrowed by the umask), written, `fsync`ed and renamed
+/// over `name`, then `dir` `fsync`ed so the rename itself survives a crash. rename(2) replaces a
+/// link at `name` rather than following it. The staging file is removed on any failure.
+fn replace_in(
+    dir: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+    mode: u32,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags};
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce).map_err(io::Error::other)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let staged = dir.join(format!(
-        ".{name}.{}.{}",
+    let staged = format!(
+        ".{}.{}.{}",
+        name.to_str().unwrap_or("file"),
         std::process::id(),
         nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    ));
+    );
+    let fd = rustix::fs::openat(
+        dir,
+        staged.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(mode as rustix::fs::RawMode),
+    )?;
     let written = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&staged)?;
+        let mut f = File::from(fd);
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&staged, path)
+        Ok(rustix::fs::renameat(dir, staged.as_str(), dir, name)?)
     })();
     if written.is_err() {
-        let _ = std::fs::remove_file(&staged);
+        let _ = rustix::fs::unlinkat(dir, staged.as_str(), AtFlags::empty());
         return written;
     }
-    File::open(dir)?.sync_all()
+    Ok(rustix::fs::fsync(dir)?)
 }
 
 #[cfg(test)]
@@ -246,6 +325,34 @@ mod tests {
         for p in [dir.join("a"), dir.join("a/b"), deep] {
             assert_eq!(mode(&p), 0o700, "{}", p.display());
         }
+    }
+
+    /// **A write within an anchor makes each missing level `0700` and the document `0600`**,
+    /// and takes no path that leaves the anchor, by `..` or by being elsewhere.
+    #[test]
+    fn a_write_within_makes_owner_only_levels_and_stays_below_its_anchor() {
+        let scratch = scratch("private-fs-within");
+        let anchor = scratch.to_path_buf();
+        let doc = anchor.join("config/a/doc.json");
+        write_atomic_within(&anchor, &doc, b"{}").unwrap();
+        assert_eq!(std::fs::read(&doc).unwrap(), b"{}");
+        assert_eq!(mode(&doc), 0o600);
+        for p in [anchor.join("config"), anchor.join("config/a")] {
+            assert_eq!(mode(&p), 0o700, "{}", p.display());
+        }
+        for outside in [
+            anchor.join("config/../../escaped"),
+            anchor.parent().unwrap().join("beside"),
+            anchor.clone(),
+        ] {
+            assert!(
+                write_atomic_within(&anchor, &outside, b"x").is_err(),
+                "{}",
+                outside.display()
+            );
+        }
+        assert!(!anchor.parent().unwrap().join("escaped").exists());
+        assert!(!anchor.parent().unwrap().join("beside").exists());
     }
 
     /// A log opened where others may have written a name first: created and narrowed `0600`,

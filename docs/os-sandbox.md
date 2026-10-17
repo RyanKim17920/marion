@@ -27,6 +27,10 @@
 - **What it cannot change.** What the node may do and hand down (its tree's agent-types table, the
   scope its caller granted, the operator's opt-ins) is kept at `<state>/<project>/authority/<id>.json`,
   outside its agent dir, so rewriting its own agent dir widens nothing.
+- **marion's writes into its agent dir.** marion writes the node's config documents again at
+  each generation, rotation and resume, outside any sandbox. A link the node left at a document is
+  replaced by the document, never written through, and a link or a file in place of `config/` or
+  a directory under it refuses the launch by name.
 - **Its verification lines.** A spawn's `verification` lines run over the node's work under the
   node's own plan, with its `TMPDIR`, so a test script the child wrote is kept to what the child
   could write; the contract records them as `sandboxed`.
