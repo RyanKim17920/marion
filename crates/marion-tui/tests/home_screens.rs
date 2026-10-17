@@ -290,6 +290,7 @@ fn landed() -> Expanded {
         stream_scroll: 0,
         stream_unread: None,
         needs: None,
+        config_held: None,
         subtree: None,
         tokens: Some(TokenView {
             input: 184_210,

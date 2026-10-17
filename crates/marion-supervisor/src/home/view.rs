@@ -668,6 +668,7 @@ fn expanded(home: &Home, n: &NodeSummary) -> Expanded {
             }
         }),
         caps,
+        config_held: marion_core::proto::result::repo_config_held_line(&d.repo_config_held),
         // Its branch, not the long state path its worktree sits at: `o` opens a shell there.
         workspace: d.workspace.as_ref().map(|w| match w {
             Workspace::Worktree { branch, .. } => format!("worktree {branch}"),
