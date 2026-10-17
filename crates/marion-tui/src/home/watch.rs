@@ -713,6 +713,36 @@ mod tests {
         assert_eq!(connectors("  ├ "), ("   ├─ ".into(), "   │  ".into()));
     }
 
+    /// A node whose tree held config back has a `Config` section saying so; one that held
+    /// nothing back has none.
+    #[test]
+    fn a_held_back_config_renders_as_its_own_section() {
+        let text = |e: &Expanded| {
+            expanded_rows(e, 100, Theme::TRUECOLOR, 0, false)
+                .into_iter()
+                .map(|(label, spans)| {
+                    let value: String = spans.iter().map(|s| s.content.to_string()).collect();
+                    format!("{label}|{value}")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !text(&Expanded::default())
+                .iter()
+                .any(|r| r.starts_with("Config|"))
+        );
+        let line = "repository config held back: .mcp.json differs from yours";
+        let e = Expanded {
+            config_held: Some(line.into()),
+            ..Expanded::default()
+        };
+        assert!(
+            text(&e).contains(&format!("Config|{line}")),
+            "{:?}",
+            text(&e)
+        );
+    }
+
     /// An endpoint node's expansion carries a `Model` section with `provider:model · route`; a node
     /// without one has no such section.
     #[test]
