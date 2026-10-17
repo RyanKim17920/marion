@@ -230,7 +230,7 @@ fn find_in(
     if !project.wanted_by(matcher.query()) {
         return Ok((scan::Scanned::default(), rebuilt));
     }
-    let scanned = scan::scan(&place.digest(), matcher, opts.limit)
+    let scanned = scan::scan(&place.digest(), Some(&place.pending()), matcher, opts.limit)
         .map_err(|e| format!("reading {}: {e}", place.digest().display()))?;
     Ok((scanned, rebuilt))
 }

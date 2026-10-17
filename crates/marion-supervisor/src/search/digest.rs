@@ -13,8 +13,10 @@
 //!
 //! **An appender never blocks the run that ended.** It takes the digest's lock shared and without
 //! waiting, three tries over about 50 ms. A rebuild holds it exclusive; an appender that still
-//! cannot get it drops its line and leaves `runs.stale`, which makes the next search rebuild. A
-//! dropped line is deferred, never lost, and the run's own end never waits on search.
+//! cannot get it appends its line to `runs.pending` instead, which needs no lock (`O_APPEND`
+//! alone keeps lines whole). A search reads `runs.pending` before the digest, and the next
+//! rebuild folds it in, so the line keeps the masking the run's own keys gave it and the run's
+//! end never waits on search.
 //!
 //! [`Scrubber::clean`]: crate::export::scrub::Scrubber::clean
 
@@ -91,7 +93,13 @@ impl Place {
         self.dir.join("runs.lock")
     }
 
-    /// Left by an appender that could not take the lock: the next search rebuilds.
+    /// Lines appended while a rebuild held the lock: read before the digest, folded in by the
+    /// next rebuild.
+    pub fn pending(&self) -> PathBuf {
+        self.dir.join("runs.pending")
+    }
+
+    /// Left by an appender whose line could not be written at all: the next search rebuilds.
     pub fn stale(&self) -> PathBuf {
         self.dir.join("runs.stale")
     }
@@ -409,11 +417,12 @@ pub fn append(project: &ProjectDir, run: Run, scrub: &Scrubber) {
 pub(crate) fn append_line(place: &Place, line: &[u8]) -> io::Result<()> {
     place.ensure()?;
     let lock = crate::private_fs::open_append_no_follow(&place.lock())?;
-    if !lock_shared_briefly(&lock)? {
-        crate::private_fs::open_append_no_follow(&place.stale())?;
-        return Ok(());
-    }
-    let mut digest = crate::private_fs::open_append_no_follow(&place.digest())?;
+    let target = if lock_shared_briefly(&lock)? {
+        place.digest()
+    } else {
+        place.pending()
+    };
+    let mut digest = crate::private_fs::open_append_no_follow(&target)?;
     let written = digest.write(line)?;
     if written < line.len() {
         // Close the torn line so the next writer's line starts on its own.
@@ -598,18 +607,20 @@ pub(crate) mod tests {
         assert_eq!(mode(place.dir().parent().unwrap()), 0o700);
     }
 
-    /// While a rebuild holds the lock, an append returns at once, writes nothing and leaves the
-    /// stale marker. Mutation: wait on the lock and this test hangs.
+    /// While a rebuild holds the lock, an append returns at once and its line goes to
+    /// `runs.pending`, whole. Mutation: wait on the lock and this test hangs.
     #[test]
-    fn an_append_during_a_rebuild_drops_its_line_and_marks_the_digest_stale() {
-        let state = scratch("digest-stale");
+    fn an_append_during_a_rebuild_goes_to_pending() {
+        let state = scratch("digest-pending");
         let place = Place::at(&state, HASH);
         place.ensure().unwrap();
         let held = crate::private_fs::open_append_no_follow(&place.lock()).unwrap();
         held.lock().unwrap();
-        append_line(&place, &run("a").encode(&nobody())).unwrap();
-        assert!(place.stale().exists());
+        let line = run("a").encode(&nobody());
+        append_line(&place, &line).unwrap();
+        assert_eq!(std::fs::read(place.pending()).unwrap(), line);
         assert!(!place.digest().exists());
+        assert!(!place.stale().exists(), "nothing was lost");
     }
 
     /// **A FIFO at the digest or its lock never holds up a run's end**: the append fails at once,

@@ -283,10 +283,28 @@ fn is_header(line: &[u8]) -> bool {
     line.starts_with(br#"{"v":"#) && memchr::memmem::find(line, br#""built":"#).is_some()
 }
 
-/// **Scan `path` for `matcher`'s query**, newest line first, stopping once `limit` runs match.
-pub fn scan(path: &Path, matcher: &Matcher, limit: usize) -> io::Result<Scanned> {
-    let mut file = super::open::open_regular(path)?;
-    let mut lines = Reverse::new(&mut file)?;
+/// **Scan the digest at `path` for `matcher`'s query**, newest line first, stopping once `limit`
+/// runs match. `pending` (`runs.pending`, the lines appended while a rebuild held the lock) is
+/// read first when it exists: its lines are at least as new as any in the digest, and the
+/// supersede rule decides between the two.
+pub fn scan(
+    path: &Path,
+    pending: Option<&Path>,
+    matcher: &Matcher,
+    limit: usize,
+) -> io::Result<Scanned> {
+    let mut files = Vec::new();
+    if let Some(p) = pending {
+        match super::open::open_regular(p) {
+            Ok(f) => files.push(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    files.push(super::open::open_regular(path)?);
+    let mut files = files.into_iter();
+    let mut lines = Reverse::new(files.next().expect("the digest is always read"))?;
+    let mut rest = files.next();
     let id_key = memchr::memmem::Finder::new(br#""agent_id":""#);
     let ended_key = memchr::memmem::Finder::new(br#""ended":""#);
     let at_key = memchr::memmem::Finder::new(br#""at":""#);
@@ -295,8 +313,15 @@ pub fn scan(path: &Path, matcher: &Matcher, limit: usize) -> io::Result<Scanned>
     let mut hits: Vec<Option<Hit>> = Vec::new();
     let mut matched = 0;
     while matched < limit {
-        let Some(line) = lines.next_line()? else {
-            break;
+        let line = match lines.next_line()? {
+            Some(line) => line,
+            None => match rest.take() {
+                Some(next) => {
+                    lines = Reverse::new(next)?;
+                    continue;
+                }
+                None => break,
+            },
         };
         if line.is_empty() || is_header(&line) {
             continue;
@@ -349,8 +374,8 @@ pub fn scan(path: &Path, matcher: &Matcher, limit: usize) -> io::Result<Scanned>
 }
 
 /// A file's lines from its end, one block at a time.
-struct Reverse<'f> {
-    file: &'f mut File,
+struct Reverse {
+    file: File,
     /// Bytes of the file not yet read: `[0, pos)`.
     pos: u64,
     /// Whole lines read, in file order; taken from the back.
@@ -359,8 +384,8 @@ struct Reverse<'f> {
     carry: Vec<u8>,
 }
 
-impl<'f> Reverse<'f> {
-    fn new(file: &'f mut File) -> io::Result<Self> {
+impl Reverse {
+    fn new(mut file: File) -> io::Result<Self> {
         let pos = file.seek(SeekFrom::End(0))?;
         Ok(Reverse {
             file,
@@ -438,10 +463,10 @@ mod tests {
         let path = dir.join("runs.jsonl");
         let runs: Vec<Run> = (0..5).map(|i| run(&format!("r{i}"))).collect();
         write(&path, &runs);
-        let all = scan(&path, &q("limiter"), 20).unwrap();
+        let all = scan(&path, None, &q("limiter"), 20).unwrap();
         assert_eq!(ids(&all), ["r4", "r3", "r2", "r1", "r0"]);
         assert_eq!(all.searched, 5);
-        let two = scan(&path, &q("limiter"), 2).unwrap();
+        let two = scan(&path, None, &q("limiter"), 2).unwrap();
         assert_eq!(ids(&two), ["r4", "r3"]);
         assert_eq!(two.searched, 2, "an early stop reads no further");
     }
@@ -459,7 +484,7 @@ mod tests {
             })
             .collect();
         write(&path, &runs);
-        let found = scan(&path, &q("needle-7"), 500).unwrap();
+        let found = scan(&path, None, &q("needle-7"), 500).unwrap();
         let want: Vec<String> = (0..300)
             .rev()
             .filter(|i| i.to_string().starts_with('7'))
@@ -480,16 +505,24 @@ mod tests {
         b.prompt = "add a leaky bucket".into();
         b.report = "no limiter here".into();
         write(&path, &[a, b]);
-        assert_eq!(ids(&scan(&path, &q("token-bucket"), 9).unwrap()), ["a"]);
         assert_eq!(
-            ids(&scan(&path, &q("bucket limiter"), 9).unwrap()),
+            ids(&scan(&path, None, &q("token-bucket"), 9).unwrap()),
+            ["a"]
+        );
+        assert_eq!(
+            ids(&scan(&path, None, &q("bucket limiter"), 9).unwrap()),
             ["b", "a"]
         );
         assert_eq!(
-            ids(&scan(&path, &q(r#""leaky bucket""#), 9).unwrap()),
+            ids(&scan(&path, None, &q(r#""leaky bucket""#), 9).unwrap()),
             ["b"]
         );
-        assert!(scan(&path, &q("bucket absent"), 9).unwrap().hits.is_empty());
+        assert!(
+            scan(&path, None, &q("bucket absent"), 9)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
     }
 
     /// A word that is only a key name in the line's JSON does not match.
@@ -499,12 +532,17 @@ mod tests {
         let path = dir.join("runs.jsonl");
         write(&path, &[run("a")]);
         assert!(
-            scan(&path, &q("findings_omitted"), 9)
+            scan(&path, None, &q("findings_omitted"), 9)
                 .unwrap()
                 .hits
                 .is_empty()
         );
-        assert!(scan(&path, &q("agent_type"), 9).unwrap().hits.is_empty());
+        assert!(
+            scan(&path, None, &q("agent_type"), 9)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
     }
 
     #[test]
@@ -518,23 +556,29 @@ mod tests {
             ok: false,
         }];
         write(&path, &[a]);
-        let hit = &scan(&path, &q("webhook"), 9).unwrap().hits[0];
+        let hit = &scan(&path, None, &q("webhook"), 9).unwrap().hits[0];
         assert_eq!(
             (hit.field, hit.snippet.as_str()),
             ("paths", "src/limits/webhook.rs")
         );
         assert!(
-            scan(&path, &q("webhook in:prompt"), 9)
+            scan(&path, None, &q("webhook in:prompt"), 9)
                 .unwrap()
                 .hits
                 .is_empty()
         );
-        let check = &scan(&path, &q("limits in:report"), 9).unwrap().hits[0];
+        let check = &scan(&path, None, &q("limits in:report"), 9).unwrap().hits[0];
         assert_eq!(check.field, "checks");
         assert_eq!(check.snippet, "cargo test -q limits failed");
-        assert_eq!(scan(&path, &q("codex in:meta"), 9).unwrap().hits.len(), 1);
+        assert_eq!(
+            scan(&path, None, &q("codex in:meta"), 9)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
         assert!(
-            scan(&path, &q("codex in:prompt"), 9)
+            scan(&path, None, &q("codex in:prompt"), 9)
                 .unwrap()
                 .hits
                 .is_empty()
@@ -552,7 +596,7 @@ mod tests {
         let mut b = ended_at(run("b"), NOW - 3 * 86_400_000);
         b.status = Some(ExitStatus::Failed);
         write(&path, &[a, b]);
-        let one = |text: &str| ids(&scan(&path, &q(text), 9).unwrap());
+        let one = |text: &str| ids(&scan(&path, None, &q(text), 9).unwrap());
         assert_eq!(
             one("harness:claude"),
             ["019fbf94-3c33-7000-8000-000000000001"]
@@ -579,16 +623,24 @@ mod tests {
         resumed.status = Some(ExitStatus::Failed);
         let first = ended_at(run("a"), NOW - 60_000);
         write(&path, &[resumed.clone(), first.clone()]);
-        let ok = scan(&path, &q("state:ok"), 9).unwrap();
+        let ok = scan(&path, None, &q("state:ok"), 9).unwrap();
         assert!(
             ok.hits.is_empty(),
             "the older end is not the run: {:?}",
             ok.hits
         );
-        assert_eq!(ids(&scan(&path, &q("state:failed"), 9).unwrap()), ["a"]);
+        assert_eq!(
+            ids(&scan(&path, None, &q("state:failed"), 9).unwrap()),
+            ["a"]
+        );
         write(&path, &[first, resumed]);
-        assert!(scan(&path, &q("state:ok"), 9).unwrap().hits.is_empty());
-        let failed = scan(&path, &q("state:failed"), 9).unwrap();
+        assert!(
+            scan(&path, None, &q("state:ok"), 9)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        let failed = scan(&path, None, &q("state:failed"), 9).unwrap();
         assert_eq!(ids(&failed), ["a"]);
         assert_eq!(failed.searched, 1, "one run, two lines");
     }
@@ -606,7 +658,7 @@ mod tests {
         bytes.push(b'\n');
         bytes.extend_from_slice(b"garbage\n");
         std::fs::write(&path, bytes).unwrap();
-        let found = scan(&path, &q("limiter"), 9).unwrap();
+        let found = scan(&path, None, &q("limiter"), 9).unwrap();
         assert_eq!(ids(&found), ["a"]);
         assert_eq!(found.skipped.total(), 2, "{:?}", found.skipped);
     }
@@ -631,7 +683,7 @@ mod tests {
         bytes.extend_from_slice(&whole[..cut_at]);
         bytes.push(b'\n');
         std::fs::write(&path, bytes).unwrap();
-        let found = scan(&path, &q("limiter"), 9).unwrap();
+        let found = scan(&path, None, &q("limiter"), 9).unwrap();
         assert_eq!(ids(&found), ["a"]);
         assert_eq!(
             found.hits[0].run.ended, older.ended,
@@ -647,7 +699,7 @@ mod tests {
         let mut a = run("a");
         a.prompt = "ÉCOLE limiter".into();
         write(&path, &[a]);
-        assert_eq!(ids(&scan(&path, &q("école"), 9).unwrap()), ["a"]);
+        assert_eq!(ids(&scan(&path, None, &q("école"), 9).unwrap()), ["a"]);
     }
 
     #[test]
@@ -657,7 +709,10 @@ mod tests {
         let mut a = run("a");
         a.report = r#"said "done" at C:\work"#.into();
         write(&path, &[a]);
-        assert_eq!(ids(&scan(&path, &q(r#""C:\work""#), 9).unwrap()), ["a"]);
+        assert_eq!(
+            ids(&scan(&path, None, &q(r#""C:\work""#), 9).unwrap()),
+            ["a"]
+        );
     }
 
     #[test]
@@ -681,7 +736,7 @@ mod tests {
         let dir = scratch("scan-fifo");
         let path = dir.join("runs.jsonl");
         crate::search::open::tests::mkfifo(&path);
-        assert!(scan(&path, &q("limiter"), 9).is_err());
+        assert!(scan(&path, None, &q("limiter"), 9).is_err());
     }
 
     #[test]
@@ -691,6 +746,6 @@ mod tests {
         write(&real, &[run("a")]);
         let link = dir.join("runs.jsonl");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(scan(&link, &q("limiter"), 9).is_err());
+        assert!(scan(&link, None, &q("limiter"), 9).is_err());
     }
 }

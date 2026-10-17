@@ -13,10 +13,16 @@
 //! in the same private dir, and renames it into place.
 //!
 //! **What a rebuild masks.** The run path masks a line with the keys its stream was scrubbed of,
-//! which nothing records; a rebuild has only the persisted files, which the run path redacted of
-//! those keys before writing them, so it masks by credential shape and by secret-named
-//! environment values. A key that is neither and that a persisted file still holds is in the
-//! rebuilt line exactly as it is on disk (§6: the digest widens no one's access).
+//! and nothing records those keys. So a rebuild **keeps every whole line already written** (in the
+//! digest or `runs.pending`) for a run, re-deriving one from the files only when the files say the
+//! run ended again since, or no line was ever written. A line derived from the files is masked by
+//! credential shape and by secret-named environment values; that is only a run whose end wrote no
+//! line at all (one that ended before the digest existed, or whose append failed outright), and a
+//! key that is neither shaped nor named is then in its line exactly as it is on disk (§6: the
+//! digest widens no one's access).
+//!
+//! `runs.pending` is folded in and never removed: an appender may be writing to it at any moment
+//! a rebuild holds the lock, and only lock contention puts lines there.
 //!
 //! [`open`]: crate::search::open
 
@@ -94,18 +100,28 @@ pub fn rebuild(project: &ProjectDir, root: Option<&Path>) -> Result<Rebuilt, Str
         )
     })?;
     let scrub = Scrubber::from_process([]);
+    let mut kept = written_lines(&place);
     let mut skipped = Skipped::default();
     let mut root = root.map(Path::to_path_buf);
-    let mut runs: Vec<Run> = Vec::new();
+    // Each line with its order: (ended, at), newest-ended sorted last.
+    let mut lines: Vec<(Order, Vec<u8>)> = Vec::new();
     for node in replay.nodes() {
-        match run_of(project, node, &mut root) {
-            Ok(Some(run)) => runs.push(run),
-            Ok(None) => {}
-            Err(why) => skipped.note(why.words()),
+        let built = run_of(project, node, &mut root);
+        let written = kept.remove(&node.agent_id.0);
+        match (built, written) {
+            // The line the run's end wrote was masked with its stream's keys, which nothing
+            // records: it is kept unless the files say the run ended again since.
+            // `at` is now for a line built here, so only `ended` says the run ended again.
+            (Ok(Some(run)), Some(w)) if run.ended.map(|t| t.0) > (w.0).0 => {
+                lines.push((order_of(&run), run.encode(&scrub)))
+            }
+            (_, Some(w)) => lines.push(w),
+            (Ok(Some(run)), None) => lines.push((order_of(&run), run.encode(&scrub))),
+            (Ok(None), None) => {}
+            (Err(why), None) => skipped.note(why.words()),
         }
     }
-    // Newest-ended last, which is where a reader starts.
-    runs.sort_by_key(|r| (r.ended.map(|t| t.0), r.at.0));
+    lines.sort_by(|a, b| a.0.cmp(&b.0));
     let header = Header {
         v: VERSION,
         built: super::digest::now(),
@@ -113,15 +129,60 @@ pub fn rebuild(project: &ProjectDir, root: Option<&Path>) -> Result<Rebuilt, Str
     };
     let mut bytes = serde_json::to_vec(&header).expect("a header always serializes");
     bytes.push(b'\n');
-    let count = runs.len();
-    for run in runs {
-        bytes.extend(run.encode(&scrub));
+    let count = lines.len();
+    for (_, line) in lines {
+        bytes.extend(line);
     }
     crate::private_fs::write_atomic(&place.digest(), &bytes).map_err(fail)?;
     Ok(Rebuilt {
         runs: count,
         skipped,
     })
+}
+
+/// A line's place in time: its `ended`, then its `at`.
+type Order = (Option<std::time::SystemTime>, std::time::SystemTime);
+
+fn order_of(run: &Run) -> Order {
+    (run.ended.map(|t| t.0), run.at.0)
+}
+
+/// **Every whole line already written for a run**, from the digest and `runs.pending`, the newest
+/// per agent, with its bytes as written. A torn or unreadable line is left out: the journal
+/// rebuilds that run.
+fn written_lines(place: &Place) -> std::collections::HashMap<String, (Order, Vec<u8>)> {
+    let mut out: std::collections::HashMap<String, (Order, Vec<u8>)> = Default::default();
+    for path in [place.digest(), place.pending()] {
+        let Ok(file) = super::open::open_regular(&path) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(256 * 1024 * 1024)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        for line in bytes.split(|b| *b == b'\n') {
+            if !line.ends_with(super::digest::SEALED) {
+                continue;
+            }
+            let Ok(run) = serde_json::from_slice::<Run>(line) else {
+                continue;
+            };
+            let order = order_of(&run);
+            let mut whole = line.to_vec();
+            whole.push(b'\n');
+            match out.get(&run.agent_id.0) {
+                Some((o, _)) if *o >= order => {}
+                _ => {
+                    out.insert(run.agent_id.0.clone(), (order, whole));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// [`super::digest`]'s line for `node`, read off its files: a child's from its last contract, an
@@ -360,6 +421,48 @@ mod tests {
         );
     }
 
+    /// **A key only the run's stream knew stays masked through `--reindex`**: the line the run's
+    /// end wrote, masked with it, is kept, both from the digest and from `runs.pending`.
+    /// Mutation: re-derive every line from the contract and the key is back.
+    #[test]
+    fn a_rebuild_keeps_the_masking_of_the_line_the_run_wrote() {
+        let key = "plainkey-SENTINEL-7f3a";
+        for contended in [false, true] {
+            let tag = format!("rebuild-keeps-masking-{contended}");
+            let (_state, project, mut contract) = child_project(&tag);
+            contract.completion.as_mut().unwrap().narrative = Some(Capped {
+                value: format!("called it with {key}"),
+                truncated: false,
+                original_bytes: 37,
+            });
+            let path = project
+                .agent(&AgentId(CHILD.into()))
+                .contract(&contract.task_id);
+            std::fs::write(&path, serde_json::to_vec(&contract).unwrap()).unwrap();
+            let place = Place::of(&project).unwrap();
+            rebuild(&project, None).unwrap();
+            let scrub = Scrubber::new([marion_core::secret::Secret::new(key)], [], None);
+            let run = Run::of_child(
+                &contract,
+                &AgentId(CHILD.into()),
+                Some(AgentId(ROOT.into())),
+                "codex",
+            );
+            let held = crate::private_fs::open_append_no_follow(&place.lock()).unwrap();
+            if contended {
+                held.lock().unwrap();
+            }
+            super::super::digest::append(&project, run, &scrub);
+            drop(held);
+            assert_eq!(place.pending().exists(), contended);
+            rebuild(&project, None).unwrap();
+            let text = std::fs::read_to_string(place.digest()).unwrap();
+            assert!(!text.contains("SENTINEL"), "{contended}: {text}");
+            assert!(text.contains("called it with ***"), "{contended}: {text}");
+            assert_eq!(text.lines().count(), 2, "{contended}: one run, one line");
+        }
+    }
+
     /// A credential-shaped key a persisted contract still holds is masked by the rebuild too.
     #[test]
     fn a_rebuilt_line_masks_a_shaped_key_the_contract_holds() {
@@ -400,8 +503,8 @@ mod tests {
         assert!(!needs_rebuild(&place));
     }
 
-    /// **An append racing a rebuild is deferred, never lost**: while the lock is held the line
-    /// is dropped and the marker left; the rebuild that follows finds the run in the journal.
+    /// **An append racing a rebuild is never lost**: while the lock is held the line goes to
+    /// `runs.pending`, and the rebuild that follows folds it into the digest.
     #[test]
     fn an_append_racing_a_rebuild_survives_through_the_next_rebuild() {
         let (_state, project, contract) = child_project("rebuild-race");
@@ -413,7 +516,7 @@ mod tests {
         super::super::digest::append(&project, run, &Scrubber::from_process([]));
         assert_eq!(lines(&place).len(), 2, "the line was dropped, not written");
         drop(held);
-        assert!(needs_rebuild(&place));
+        assert!(place.pending().exists());
         rebuild(&project, None).unwrap();
         assert!(lines(&place)[1].contains(CHILD));
     }
