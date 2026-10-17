@@ -47,6 +47,12 @@ pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
 ///
 /// A file an older marion created `0644` is narrowed on open, through the handle, so a journal or
 /// event stream that predates this rule stops being readable the next time marion writes to it.
+///
+/// **Only a regular file is opened**: a link at `path` is refused (`O_NOFOLLOW`) and so is a FIFO
+/// or a device (opened `O_NONBLOCK`, so a FIFO cannot hold the open). Some of these files sit in a
+/// directory a node can write (its `events.jsonl` on Linux, its `pty.cast`), and marion appending
+/// to or truncating whatever a planted link named would be writing an operator file outside
+/// every sandbox.
 pub(crate) fn open_append(path: &Path) -> io::Result<File> {
     open(path, OpenOptions::new().append(true))
 }
@@ -67,7 +73,8 @@ pub(crate) fn open_append_no_follow(path: &Path) -> io::Result<File> {
 }
 
 /// Create or truncate `path` for writing, `0600`, with its missing parents `0700`, narrowing a file
-/// that already existed with a wider mode the same way [`open_append`] does.
+/// that already existed with a wider mode the same way [`open_append`] does, and opening only a
+/// regular file as it does.
 pub(crate) fn create(path: &Path) -> io::Result<File> {
     open(path, OpenOptions::new().write(true).truncate(true))
 }
@@ -76,7 +83,17 @@ fn open(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     if let Some(dir) = path.parent() {
         create_dir_all(dir)?;
     }
-    let file = options.create(true).mode(0o600).open(path)?;
+    let file = options
+        .create(true)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     // `mode` applies only to a file this call creates.
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok(file)
@@ -252,6 +269,35 @@ mod tests {
             b"old\n",
             "append, never truncate"
         );
+    }
+
+    /// **A link, a FIFO or a directory at the path is refused, and the link's target is
+    /// untouched**: neither truncated, appended to, nor chmodded. The FIFO has no reader, so a
+    /// blocking open would hang this test rather than fail it.
+    #[test]
+    fn create_and_append_open_only_a_regular_file_and_never_through_a_link() {
+        let dir = scratch("private-fs-no-link");
+        let theirs = dir.join("theirs");
+        std::fs::write(&theirs, b"operator's\n").unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("events.jsonl");
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+        let fifo = dir.join("pty.cast");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let started = std::time::Instant::now();
+        for refused in [&link, &fifo, dir.as_ref()] {
+            assert!(create(refused).is_err(), "{}", refused.display());
+            assert!(open_append(refused).is_err(), "{}", refused.display());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"operator's\n");
+        assert_eq!(mode(&theirs), 0o644);
     }
 
     #[test]
