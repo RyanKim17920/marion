@@ -51,21 +51,6 @@ pub(crate) fn open_append(path: &Path) -> io::Result<File> {
     open(path, OpenOptions::new().append(true))
 }
 
-/// Open `path` for appending, creating it `0600`, **refusing a symlink at `path`** (`O_NOFOLLOW`)
-/// and creating no parent: for a file in a directory others could have written a name into before
-/// marion audited it (the `/tmp` socket fallback), where following a planted link would append
-/// marion's output to a file of someone else's choosing. Narrowed to `0600` like [`open_append`].
-pub(crate) fn open_append_no_follow(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(file)
-}
-
 /// Create or truncate `path` for writing, `0600`, with its missing parents `0700`, narrowing a file
 /// that already existed with a wider mode the same way [`open_append`] does.
 pub(crate) fn create(path: &Path) -> io::Result<File> {
