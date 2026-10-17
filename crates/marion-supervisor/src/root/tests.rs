@@ -2598,7 +2598,7 @@ fn a_resumed_root_keeps_its_first_launchs_trust_record() {
     );
 
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = marion_harness::env_filter::git_command()
             .current_dir(&repo)
             .args(args)
             .output()
