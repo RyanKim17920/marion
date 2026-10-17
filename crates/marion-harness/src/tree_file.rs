@@ -100,6 +100,11 @@ mod tests {
             CAP,
             "exactly the cap is read"
         );
+        let short = dir.join("short");
+        std::fs::write(&short, [b'x'; 64]).unwrap();
+        assert_eq!(read_capped(&short, 64).unwrap().len(), 64, "a stated cap");
+        std::fs::write(&short, [b'x'; 65]).unwrap();
+        assert!(read_capped(&short, 64).is_err(), "one byte past a stated cap");
 
         assert_eq!(
             read(&dir.join("absent.json")).unwrap_err().kind(),
