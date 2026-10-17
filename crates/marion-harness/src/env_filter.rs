@@ -323,6 +323,33 @@ mod tests {
         "STRIPE_SECRET_KEY",
     ];
 
+    /// **The commit hook unsets every git redirect before its tests run**: the hook exports
+    /// `GIT_INDEX_FILE` (and in some flows `GIT_DIR`) to the gate's cargo, so its `unset` line
+    /// names each of [`GIT_REDIRECTING`], read from the hook itself so a new entry cannot be
+    /// left out of it.
+    #[test]
+    fn the_commit_hook_unsets_every_git_redirect() {
+        let hook = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.githooks/pre-commit"
+        ))
+        .expect("the commit hook");
+        let joined = hook.replace("\\\n", " ");
+        let unset: Vec<&str> = joined
+            .lines()
+            .find(|l| l.trim_start().starts_with("unset GIT_"))
+            .expect("the hook's unset line")
+            .split_whitespace()
+            .skip(1)
+            .collect();
+        for name in GIT_REDIRECTING {
+            assert!(
+                unset.contains(&name),
+                "the hook does not unset {name}: {unset:?}"
+            );
+        }
+    }
+
     /// **No git redirect reaches a launched node or a git marion starts**: each of
     /// [`GIT_REDIRECTING`] and an injected `GIT_CONFIG_KEY_0`/`VALUE_0` pair is withheld under
     /// every auth, passthrough included, while the operator's own global config file passes.
