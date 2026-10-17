@@ -60,6 +60,8 @@ COMMON = {
     "keybindings-help", "skill-creator", "frontend-design", "code-review", "general-purpose",
     "statusline-setup", "claude-code-guide", "deep-research", "design-sync", "codex-cli",
     "browser", "context-management",
+    # qwen 0.23.0's bundled skill (bundled/computer-use/), which its captures list as a built-in.
+    "computer-use",
 }
 
 
