@@ -1709,7 +1709,7 @@ mod tests {
     fn a_repository_is_trusted_by_its_git_dir_for_every_worktree_until_denied() {
         let (repo, _file, store) = repo("repo-trust", CUSTOM);
         let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git")
+            let ok = marion_harness::env_filter::git_command()
                 .args(args)
                 .current_dir(&repo)
                 .output()
