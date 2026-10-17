@@ -1341,7 +1341,7 @@ mod tests {
         let dir = marion_testsupport::scratch("tui-merge-signing");
         let git = |args: &[&str]| {
             assert!(
-                std::process::Command::new("git")
+                marion_harness::env_filter::git_command()
                     .current_dir(&dir)
                     .args(args)
                     .status()
