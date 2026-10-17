@@ -968,7 +968,12 @@ fn persist_then_cap(agent: &AgentDir, contract: &TaskContract) -> Result<TaskCon
     at_contract_write::fire();
     let mut body = serde_json::to_vec_pretty(contract)?;
     body.push(b'\n');
-    crate::private_fs::write_atomic(&agent.contract(&contract.task_id), &body)?;
+    // `contracts/` is the node's to write on Linux, where Landlock grants the whole agent dir.
+    crate::private_fs::write_atomic_within(
+        agent.path(),
+        &agent.contract(&contract.task_id),
+        &body,
+    )?;
     Ok(cap_for_return(contract.clone()))
 }
 
