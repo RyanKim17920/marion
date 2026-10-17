@@ -1787,7 +1787,7 @@ mod tests {
     fn a_repositorys_standing_is_its_answer_and_its_own_config() {
         let (repo, _file, store) = repo("repo-standing", CUSTOM);
         assert!(
-            std::process::Command::new("git")
+            marion_harness::env_filter::git_command()
                 .args(["init", "-q"])
                 .current_dir(&repo)
                 .status()
