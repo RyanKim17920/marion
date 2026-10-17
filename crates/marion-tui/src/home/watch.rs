@@ -62,6 +62,9 @@ pub struct Expanded {
     pub result: Option<ResultView>,
     /// Where it works: its worktree, or the operator's checkout for a root.
     pub workspace: Option<String>,
+    /// Why a trusted repository's config did not load in it, already worded, where any was held
+    /// back.
+    pub config_held: Option<String>,
     /// An endpoint node's `provider:model · route`, already worded.
     pub endpoint: Option<String>,
     /// What its harness can be asked to do on its surfaces, each with whether marion has measured
@@ -598,6 +601,9 @@ fn expanded_rows<'a>(
                 span(" opens a shell", dim()),
             ]],
         );
+    }
+    if let Some(held) = &e.config_held {
+        push_block(&mut rows, "Config", vec![vec![span(held.clone(), dim())]]);
     }
     rows
 }
