@@ -27,6 +27,13 @@
 - **What it cannot change.** What the node may do and hand down (its tree's agent-types table, the
   scope its caller granted, the operator's opt-ins) is kept at `<state>/<project>/authority/<id>.json`,
   outside its agent dir, so rewriting its own agent dir widens nothing.
+- **What a link it leaves grants.** Nothing. A node may move any directory it may write and leave
+  a link in its place, its agent dir included (Seatbelt lets a process replace the root of a
+  directory it may write). So a later generation, rotation or resume refuses to launch where its
+  agent dir, a working directory inside it, its worktree's admin dir or one of its row's paths is
+  a link, and a `TMPDIR` inside the agent dir is writable only as part of the agent dir. The check
+  comes just before the paths are resolved, so a process of the node that outlived its group's
+  kill could still swap a link in between.
 - **marion's writes into its agent dir.** marion writes the node's config documents again at
   each generation, rotation and resume, outside any sandbox. A link the node left at a document is
   replaced by the document, never written through, and a link or a file in place of `config/` or

@@ -189,6 +189,10 @@ pub struct SandboxPlan {
     /// What the node may not write inside its own writable agent dir, resolved:
     /// [`marion_core::paths::MARION_WRITTEN`] there. Empty for a plan that is no node's launch.
     held: Vec<std::path::PathBuf>,
+    /// The node's agent dir as marion names it, unresolved: a `TMPDIR` below it is the node's
+    /// through the agent dir's own grant, never through what it resolves to. `None` for a plan
+    /// that is no node's launch.
+    agent_dir: Option<std::path::PathBuf>,
 }
 
 impl SandboxPlan {
@@ -234,8 +238,13 @@ impl SandboxPlan {
             .iter()
             .map(|leaf| own.join(leaf))
             .collect();
+        let mut made = vec![agent_dir.to_path_buf()];
+        if inv.cwd.starts_with(agent_dir) {
+            made.push(inv.cwd.clone());
+        }
         let mut dirs = vec![own, cwd.clone()];
         if let Some(admin) = &spec.extra.git_admin_dir {
+            made.push(admin.clone());
             dirs.push(canonical(admin)?);
         }
         for w in writes {
@@ -248,14 +257,17 @@ impl SandboxPlan {
             };
             std::fs::create_dir_all(&path)
                 .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+            made.push(path.clone());
             dirs.push(canonical(&path)?);
         }
+        no_planted_link(&made)?;
         dirs.dedup();
         Ok(SandboxPlan {
             dirs,
             siblings,
             parent_tree,
             held,
+            agent_dir: Some(agent_dir.to_path_buf()),
         })
     }
 
@@ -273,6 +285,7 @@ impl SandboxPlan {
             siblings: None,
             parent_tree: None,
             held: Vec::new(),
+            agent_dir: None,
         })
     }
 
@@ -331,8 +344,14 @@ impl SandboxPlan {
         tmpdir: &std::path::Path,
     ) -> std::process::Command {
         let mut dirs = self.dirs.clone();
-        // A TMPDIR outside the agent dir (a test's) is still the node's own.
-        if let Ok(t) = canonical(tmpdir)
+        // A TMPDIR outside the agent dir (a test's) is still the node's own. One inside it is
+        // granted only as part of the agent dir: a link the node left there grants nothing.
+        let in_agent_dir = self
+            .agent_dir
+            .as_ref()
+            .is_some_and(|a| tmpdir.starts_with(a));
+        if !in_agent_dir
+            && let Ok(t) = canonical(tmpdir)
             && !dirs.iter().any(|d| t.starts_with(d))
         {
             dirs.push(t);
@@ -414,6 +433,36 @@ fn own_uid() -> u32 {
     }
     // SAFETY: `getuid` reads the calling process's real uid and cannot fail.
     unsafe { getuid() }
+}
+
+/// **No directory marion grants is reached through a link a node could have left.** A node may
+/// rename and replace anything inside a directory it may write, that directory itself included
+/// (Seatbelt's `subpath` matches its root, and the node can move it into another of its
+/// directories), so before a later generation, rotation or resume it can put a link where one of
+/// them was, and resolving the link would grant whatever it names. So each directory marion made
+/// for the node (`made`: its agent dir, a working directory inside it, its worktree's admin dir,
+/// its row's paths), and each ancestor of one that lies inside another, must not be a link.
+///
+/// A working directory outside the agent dir is the operator's own checkout, named as they named
+/// it, links included, and is not checked here. The check precedes the resolution, so a process
+/// of the node still alive at that instant (a descendant that outlived its group's kill) could
+/// swap a link in between; docs/os-sandbox.md states it.
+fn no_planted_link(made: &[std::path::PathBuf]) -> Result<(), String> {
+    for path in made {
+        for at in path.ancestors() {
+            if !made.iter().any(|m| at.starts_with(m)) {
+                continue;
+            }
+            if std::fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!(
+                    "{} is a link where marion keeps a directory the node may write; refusing to \
+                     grant what it names",
+                    at.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `path` resolved, or why not.
@@ -685,6 +734,78 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// **A link a node left where marion keeps one of its directories grants nothing**: its agent
+    /// dir moved aside for a link, a worktree inside the agent dir swapped for one, or a row's
+    /// path under its home swapped for one, each refuses the plan rather than granting the link's
+    /// target. An operator's own checkout reached through a link of theirs is still planned.
+    #[test]
+    fn a_link_in_place_of_a_granted_dir_refuses_the_plan() {
+        use std::os::unix::fs::symlink;
+        let rule = OsSandboxRule::Wrap {
+            writes: &[WritePath::HomeProject(".claude/projects")],
+        };
+        let refused = |spec: &LaunchSpec, inv: &Invocation, what: &std::path::Path| {
+            let err = SandboxPlan::for_launch(rule, spec, inv).unwrap_err();
+            assert!(err.contains(&what.display().to_string()), "{err}");
+        };
+
+        let dir = marion_testsupport::scratch("osb-link-agent");
+        let (spec, inv) = node_in(&dir, Auth::Canned);
+        let victim = dir.join("home-of-the-operator");
+        std::fs::create_dir_all(&victim).unwrap();
+        let agent = dir.join("agent");
+        std::fs::rename(&agent, dir.join("wt/moved")).unwrap();
+        symlink(&victim, &agent).unwrap();
+        refused(&spec, &inv, &agent);
+
+        let dir = marion_testsupport::scratch("osb-link-worktree");
+        let (spec, mut inv) = node_in(&dir, Auth::Canned);
+        let victim = dir.join("home-of-the-operator");
+        std::fs::create_dir_all(&victim).unwrap();
+        let wt = dir.join("agent/worktree");
+        symlink(&victim, &wt).unwrap();
+        inv.cwd = wt.clone();
+        refused(&spec, &inv, &wt);
+
+        let dir = marion_testsupport::scratch("osb-link-row");
+        let (spec, inv) = node_in(&dir, Auth::Canned);
+        let plan = SandboxPlan::for_launch(rule, &spec, &inv).expect("a plan");
+        let row = plan.dirs()[2].clone();
+        let victim = dir.join("home-of-the-operator");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::remove_dir(&row).unwrap();
+        symlink(&victim, &row).unwrap();
+        let err = SandboxPlan::for_launch(rule, &spec, &inv).unwrap_err();
+        assert!(err.contains("is a link"), "{err}");
+
+        let dir = marion_testsupport::scratch("osb-link-operator-cwd");
+        let (spec, mut inv) = node_in(&dir, Auth::Canned);
+        let theirs = dir.join("their-link-to-wt");
+        symlink(dir.join("wt"), &theirs).unwrap();
+        inv.cwd = theirs;
+        assert!(SandboxPlan::for_launch(rule, &spec, &inv).is_ok());
+    }
+
+    /// **A `TMPDIR` inside the agent dir is writable only as part of it**: swapped for a link to
+    /// a directory outside, a process under the plan writes nothing there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tmpdir_link_in_the_agent_dir_grants_no_write_where_it_points() {
+        assert!(support().available(), "{}", support().describe());
+        let dir = marion_testsupport::scratch("osb-link-tmp");
+        let (spec, mut inv) = node_in(&dir, Auth::Canned);
+        let victim = dir.join("home-of-the-operator");
+        std::fs::create_dir_all(&victim).unwrap();
+        let tmp = dir.join("agent/tmp");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        inv.args = vec!["-c".into(), "echo tmp > \"$TMPDIR/t.txt\"".into()];
+        inv.sandbox = Some(
+            SandboxPlan::for_launch(OsSandboxRule::Wrap { writes: &[] }, &spec, &inv).unwrap(),
+        );
+        let out = inv.command(&tmp).output().expect("the process runs");
+        assert!(!victim.join("t.txt").exists(), "{out:?}");
     }
 
     /// **The worktree admin dir a plan writes is the one marion verified, never what the tree's
