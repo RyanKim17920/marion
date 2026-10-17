@@ -544,7 +544,7 @@ pub struct EventWriter {
 impl EventWriter {
     /// Open (creating) a node's event stream inside its agent dir.
     pub fn open(agent: &AgentDir, agent_id: &AgentId) -> Result<Self, EventError> {
-        crate::private_fs::create_dir_all(agent.path())?;
+        crate::private_fs::real_dir(agent.path())?;
         Self::open_path(&agent.events(), agent_id)
     }
 

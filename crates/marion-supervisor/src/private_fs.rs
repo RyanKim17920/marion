@@ -43,6 +43,22 @@ pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
         .create(path)
 }
 
+/// [`create_dir_all`] for a directory a node can replace (its agent dir, its `tmp/`): made where
+/// missing, then refused unless `path` itself is a directory and not a link to one. A node may
+/// move such a directory aside and leave a link in its place, and marion's writes below it would
+/// then land wherever the link pointed, outside every sandbox.
+pub(crate) fn real_dir(path: &Path) -> io::Result<()> {
+    create_dir_all(path)?;
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{} is a link or a file where marion keeps a directory; refusing to write below it",
+        path.display()
+    )))
+}
+
 /// Open `path` for appending, creating it `0600` and its missing parents `0700`.
 ///
 /// A file an older marion created `0644` is narrowed on open, through the handle, so a journal or

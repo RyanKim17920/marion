@@ -823,6 +823,10 @@ impl CastWriter {
     /// nothing on either file to say by how much. `mono_ns_and_the_cast_share_one_epoch` is the
     /// guard.
     pub fn create(path: &Path, size: WinSize, term: &str, origin: Instant) -> io::Result<Self> {
+        // The node can write its agent dir, and so replace it with a link.
+        if let Some(dir) = path.parent() {
+            crate::private_fs::real_dir(dir)?;
+        }
         let mut file = crate::private_fs::create(path)?;
         let header = serde_json::json!({
             "version": 3,
