@@ -3243,6 +3243,7 @@ mod tests {
             ["root"],
             "a marking is a move"
         );
+    }
 
     /// **A generation's `Spawned` replaces the held-back config the one before recorded**: a
     /// continuation that holds nothing back clears what generation 0 held.
