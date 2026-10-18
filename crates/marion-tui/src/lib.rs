@@ -69,7 +69,7 @@ pub use mouse::{Button, Kind as MouseKind, Mods, MouseEvent};
 pub use redraw::Redraw;
 pub use replay::{Plan, Policy, Step};
 pub use sticky::Sticky;
-pub use tree::{Focus, Nav, Tree};
+pub use tree::Tree;
 pub use view::Pane;
 
 /// The widest terminal this client budgets memory for.
