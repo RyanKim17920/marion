@@ -28,19 +28,14 @@
 //! `parent_id` (§7.5) should make impossible and which this module refuses to trust anyway — is
 //! broken by the visited set and its members are appended, again rather than dropped.
 //!
-//! # Two styles, and no third
+//! # One grey
 //!
-//! Available is [`Modifier::BOLD`]; unavailable is [`greyed`]'s one explicit mid grey — greyed and
-//! not struck, because a strikethrough says *cannot* and §3.3's answer is *unmeasured*. The
-//! label text is **identical** either way, which is deliberate: if the greyed form also changed the
-//! characters, a snapshot would still catch a mis-greyed action while the *style* path — the part
-//! an operator actually reads at a glance — went untested. The only signal is the style, so a test
-//! that asserts styles is asserting the whole mechanism.
+//! An unavailable action is [`greyed`]'s one explicit mid grey — greyed and not struck, because a
+//! strikethrough says *cannot* and §3.3's answer is *unmeasured*. [`Tone::Unknown`] wears the same
+//! grey, for the same reason.
 
-use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::Widget;
+use ratatui::style::{Color, Style};
 
 /// One thing an operator could ask a node to do, and whether this node's harness can.
 ///
@@ -291,17 +286,6 @@ impl Tree {
     /// The row the cursor is on.
     pub fn cursor(&self) -> usize {
         self.cursor
-    }
-
-    /// One row as its three spans — connectors, `glyph state`, ` label` — for a renderer that
-    /// styles them differently. [`Self::lines`] is their concatenation, by construction.
-    fn spans(&self, row: usize) -> Option<(&str, String, String)> {
-        let n = &self.nodes[*self.order.get(row)?];
-        Some((
-            self.prefix[row].as_str(),
-            format!("{} {}", n.tone.glyph(), n.state),
-            format!(" {}", n.label),
-        ))
     }
 }
 
@@ -608,56 +592,6 @@ pub fn split(area: Rect) -> Panes {
     }
 }
 
-/// The key hints, pinned to the bottom left of the screen.
-///
-/// The words are the caller's, for the same reason [`Action::name`]'s are: this crate cannot say
-/// what `Enter` will do to a node, because it cannot tell one node from another. All it owns is the
-/// row and the margin.
-pub struct Hints<'a> {
-    pub keys: &'a str,
-}
-
-impl Widget for Hints<'_> {
-    /// `keys` is `key verb` pairs separated by two spaces, with an optional ` · note` after them.
-    /// The key of each pair is bold and the rest dim, so an operator can find the four keys in
-    /// a row of words without reading it; the note is dim throughout, since none of it is a key.
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        if area.height == 0 {
-            return;
-        }
-        let dim = Style::default().add_modifier(Modifier::DIM);
-        let key = Style::default().add_modifier(Modifier::BOLD);
-        let end = area.x.saturating_add(area.width);
-        let mut x = area.x;
-        let mut put = |x: &mut u16, text: &str, style: Style| {
-            let (next, _) =
-                buf.set_stringn(*x, area.y, text, end.saturating_sub(*x) as usize, style);
-            *x = next;
-        };
-        let (pairs, note) = match self.keys.split_once("  ·  ") {
-            Some((pairs, note)) => (pairs, Some(note)),
-            None => (self.keys, None),
-        };
-        for (i, pair) in pairs.split("  ").enumerate() {
-            if i > 0 {
-                put(&mut x, "  ", dim);
-            }
-            match pair.split_once(' ') {
-                Some((k, verb)) => {
-                    put(&mut x, k, key);
-                    put(&mut x, " ", dim);
-                    put(&mut x, verb, dim);
-                }
-                None => put(&mut x, pair, key),
-            }
-        }
-        if let Some(note) = note {
-            put(&mut x, "  ·  ", dim);
-            put(&mut x, note, dim);
-        }
-    }
-}
-
 /// `text` if it fits in `width` columns, else its first `width - 1` characters and `…`.
 ///
 /// A row that runs off the pane's edge used to end mid-word — `(reap: liv`, an id cut at its
@@ -692,105 +626,6 @@ pub fn short_path(path: &str) -> String {
     }
 }
 
-/// The status row: which project this tree is, and how big it is.
-///
-/// The counts are the caller's — `marion-tui` cannot say what "running" means any more than it can
-/// say what a harness is — and the row only lays them out.
-///
-/// **Order is the whole design.** The counts come before the path because `set_stringn` clips from
-/// the right, and the one thing this row must never lose is how many nodes there are: a path is
-/// unbounded and a count is two words.
-pub struct Status<'a> {
-    /// The project key the supervisor was dialled on, as the operator would recognise it.
-    pub repo: &'a str,
-    pub nodes: usize,
-    pub running: usize,
-    /// How many nodes need the operator. The caller's rule, like `running`; shown only when
-    /// non-zero.
-    pub attention: usize,
-}
-
-impl Widget for Status<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        if area.height == 0 {
-            return;
-        }
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-        let (x, _) = buf.set_stringn(area.x, area.y, " marion", area.width as usize, bold);
-        let attention = match self.attention {
-            0 => String::new(),
-            1 => ", 1 needs attention".to_string(),
-            n => format!(", {n} need attention"),
-        };
-        let rest = format!(
-            " · {} nodes, {} running{attention} · {}",
-            self.nodes,
-            self.running,
-            short_path(self.repo)
-        );
-        let remaining = area.x.saturating_add(area.width).saturating_sub(x) as usize;
-        buf.set_stringn(x, area.y, &rest, remaining, Style::default());
-    }
-}
-
-/// The tree column.
-pub struct TreeView<'a> {
-    pub tree: &'a Tree,
-    /// Drawn only when the tree has the keyboard, so an operator can tell which pane `j` goes to.
-    pub focused: bool,
-}
-
-impl Widget for TreeView<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        for row in 0..self.tree.rows() {
-            let Ok(y) = u16::try_from(row) else { break };
-            if y >= area.height {
-                break;
-            }
-            let Some((prefix, state, label)) = self.tree.spans(row) else {
-                break;
-            };
-            let on_cursor = row == self.tree.cursor;
-            let style = match (on_cursor, self.focused) {
-                (true, true) => Style::default().add_modifier(Modifier::REVERSED),
-                (true, false) => Style::default().add_modifier(Modifier::BOLD),
-                (false, _) => Style::default(),
-            };
-            // The cursor row is painted across the **whole** column, not just its text, so a
-            // reversed selection reads as a bar rather than as a ragged highlight.
-            if on_cursor {
-                for x in 0..area.width {
-                    buf[(area.x + x, area.y + y)].set_style(style);
-                }
-            }
-            // The state in its tone, the connectors and label plain — except on a focused
-            // cursor row, where a tone's foreground would reverse into a block of its own colour
-            // and the bar would read as two bars. The glyph still says which state it is.
-            let tone = if on_cursor && self.focused {
-                Style::default()
-            } else {
-                self.tree.nodes[self.tree.order[row]].tone.style()
-            };
-            let mut x = area.x;
-            let end = area.x.saturating_add(area.width);
-            for (text, s) in [
-                (prefix, Style::default()),
-                (state.as_str(), tone),
-                (label.as_str(), Style::default()),
-            ] {
-                let (next, _) = buf.set_stringn(
-                    x,
-                    area.y + y,
-                    text,
-                    end.saturating_sub(x) as usize,
-                    s.patch(style),
-                );
-                x = next;
-            }
-        }
-    }
-}
-
 /// The style an unavailable action is drawn in. **This is the greying**, and it is one value so
 /// that a test can name it rather than re-describe it.
 ///
@@ -808,80 +643,10 @@ pub fn greyed() -> Style {
     Style::default().fg(Color::Rgb(0x8a, 0x8a, 0x8a))
 }
 
-/// The style an available action is drawn in: bold, so the offered set is the figure and the
-/// greyed set the ground rather than the other way round.
-pub fn offered() -> Style {
-    Style::default().add_modifier(Modifier::BOLD)
-}
-
-/// The capability strip for one node.
-pub struct ActionBar<'a> {
-    /// `None` on an empty tree, which is a real state — a supervisor answering `tree/subscribe`
-    /// with no nodes is one that has none, not one that failed.
-    pub node: Option<&'a Node>,
-}
-
-impl ActionBar<'_> {
-    /// What the strip is a strip of. Unlabelled, ten short words along the bottom read as a menu.
-    const LABEL: &'static str = "caps:";
-
-    /// The label for one action, with a space either side so adjacent styles do not touch.
-    fn cell(a: &Action) -> String {
-        format!(" {} ", a.name)
-    }
-}
-
-impl Widget for ActionBar<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let Some(node) = self.node else {
-            // Labelled like every other strip, so the bottom row does not change shape between
-            // an empty forest and a full one.
-            buf.set_stringn(
-                area.x,
-                area.y,
-                "caps: none (no nodes)",
-                area.width as usize,
-                Style::default(),
-            );
-            return;
-        };
-        let cells = std::iter::once((Self::LABEL.to_string(), Style::default()))
-            .chain(node.actions.iter().map(|a| {
-                let style = if a.available { offered() } else { greyed() };
-                (Self::cell(a), style)
-            }))
-            .chain(
-                node.note
-                    .iter()
-                    .map(|n| (format!(" · {n}"), Style::default())),
-            );
-        let mut x = area.x;
-        for (text, style) in cells {
-            let remaining = area.x.saturating_add(area.width).saturating_sub(x) as usize;
-            // A cell that does not fit whole is not drawn in part: `set_mod` on a narrow
-            // terminal read as a capability called `set_mod`. The row ends in `…` instead,
-            // which says there is more and that nothing shown is a fragment — over the last
-            // column when the previous cell ended exactly at the edge.
-            if text.chars().count() > remaining {
-                let at = if remaining == 0 {
-                    x.saturating_sub(1)
-                } else {
-                    x
-                };
-                if at >= area.x && area.width > 0 {
-                    buf.set_stringn(at, area.y, "…", 1, Style::default());
-                }
-                break;
-            }
-            let (next, _) = buf.set_stringn(x, area.y, &text, remaining, style);
-            x = next;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Modifier;
 
     fn node(id: &str, parent: Option<&str>) -> Node {
         Node {
@@ -1191,257 +956,6 @@ mod tests {
         assert_eq!(p.actions, Rect::new(0, 1, 80, 1));
     }
 
-    /// **The hints are the screen's, not the content pane's.**
-    ///
-    /// They used to be drawn as the content pane's own last row, which starts at `TREE_COLUMN + 2`:
-    /// on a wide terminal that put the one row telling an operator which keys exist forty-six
-    /// columns in from the left, floating under a pane whose text it had nothing to do with, and it
-    /// read as part of the node's detail. They get their own full-width row pinned to the bottom
-    /// left, immediately above the caps strip, which stays the last line.
-    #[test]
-    fn the_hints_own_a_full_width_row_at_the_bottom_left_above_the_caps_strip() {
-        let p = split(Rect::new(0, 0, 100, 40));
-        assert_eq!(
-            p.hints,
-            Rect::new(0, 38, 100, 1),
-            "full width, at the left margin"
-        );
-        assert_eq!(
-            p.actions,
-            Rect::new(0, 39, 100, 1),
-            "the caps strip is still the last line"
-        );
-        assert_eq!(
-            p.hints.y,
-            p.content.y + p.content.height,
-            "no gap, and no overlap"
-        );
-        assert_eq!(p.tree.height, 37);
-
-        // Degenerate heights give the rows away from the bottom up and never underflow.
-        assert_eq!(split(Rect::new(0, 0, 80, 1)).hints.height, 0);
-        assert_eq!(split(Rect::new(0, 0, 80, 2)).hints.height, 0);
-        let p = split(Rect::new(0, 0, 80, 3));
-        assert_eq!(p.hints, Rect::new(0, 1, 80, 1));
-        assert_eq!(p.actions, Rect::new(0, 2, 80, 1));
-        assert_eq!(p.content.height, 0);
-
-        // And the widget writes from the pane's own left edge, not indented into the content pane.
-        let area = Rect::new(0, 0, 30, 1);
-        let mut buf = Buffer::empty(area);
-        Hints {
-            keys: "enter attach  q quit",
-        }
-        .render(area, &mut buf);
-        let row: String = (0..30).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(row.starts_with("enter attach"), "{row:?}");
-    }
-
-    /// **A first-time operator has to be able to find the keys in the hint row.** Drawn as one
-    /// dim string, `enter attach  j/k move  tab focus  q quit` was eight words with nothing to
-    /// say which four were keys; the key of each pair is now bold and its verb dim, and a note
-    /// after ` · ` — why the last key did nothing — is dim throughout, since none of it is a key.
-    #[test]
-    fn a_hint_is_a_bold_key_and_a_dim_verb() {
-        let area = Rect::new(0, 0, 50, 1);
-        let mut buf = Buffer::empty(area);
-        Hints {
-            keys: "enter attach  q quit  ·  no pane to focus",
-        }
-        .render(area, &mut buf);
-        let row: String = (0..50).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(row.trim_end(), "enter attach  q quit  ·  no pane to focus");
-        let bold = |x: u16| buf[(x, 0)].style().add_modifier.contains(Modifier::BOLD);
-        let dim = |x: u16| buf[(x, 0)].style().add_modifier.contains(Modifier::DIM);
-        assert!(bold(0) && !dim(0), "`enter` is a key");
-        assert!(dim(6) && !bold(6), "`attach` is what it does");
-        assert!(bold(14) && !dim(14), "`q` is a key");
-        assert!(dim(22) && !bold(22), "the separator is neither");
-        assert!(
-            dim(25) && !bold(25),
-            "`no pane to focus` is a note, not a key"
-        );
-    }
-
-    /// **A clipped row says it was clipped.** `set_stringn` cuts mid-word, and a detail line or
-    /// a capability cut mid-word reads as a rendering fault — or, worse, as a shorter word.
-    #[test]
-    fn a_row_that_does_not_fit_ends_in_an_ellipsis_rather_than_mid_word() {
-        assert_eq!(
-            clip("state    exited:ok  (reap: live)", 40),
-            "state    exited:ok  (reap: live)"
-        );
-        assert_eq!(
-            clip("state    exited:ok  (reap: live)", 20),
-            "state    exited:ok …"
-        );
-        assert_eq!(clip("abc", 3), "abc");
-        assert_eq!(clip("abcd", 3), "ab…");
-        assert_eq!(clip("abcd", 1), "…");
-        assert_eq!(clip("abcd", 0), "");
-
-        let n = Node {
-            actions: vec![
-                Action::new("steer", true),
-                Action::new("interrupt", true),
-                Action::new("set_model", false),
-            ],
-            ..node("a", None)
-        };
-        let area = Rect::new(0, 0, 24, 1);
-        let mut buf = Buffer::empty(area);
-        ActionBar { node: Some(&n) }.render(area, &mut buf);
-        let row: String = (0..24).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(
-            row.trim_end(),
-            "caps: steer  interrupt …",
-            "the cell that does not fit is an ellipsis, not `set_m`"
-        );
-
-        // The previous cell ended exactly at the edge: the ellipsis takes the last column
-        // rather than being dropped for want of one.
-        let area = Rect::new(0, 0, 23, 1);
-        let mut buf = Buffer::empty(area);
-        ActionBar { node: Some(&n) }.render(area, &mut buf);
-        let row: String = (0..23).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(row, "caps: steer  interrupt…");
-    }
-
-    /// The status row says which project this is and how big the forest is — the two facts that
-    /// tell an operator with three terminals open which one they are looking at.
-    #[test]
-    fn the_status_row_names_the_project_and_counts_the_forest() {
-        let area = Rect::new(0, 0, 60, 1);
-        let mut buf = Buffer::empty(area);
-        Status {
-            repo: "/work/marion",
-            nodes: 4,
-            running: 3,
-            attention: 0,
-        }
-        .render(area, &mut buf);
-        let row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(
-            row.trim_end(),
-            " marion · 4 nodes, 3 running · /work/marion"
-        );
-        assert!(
-            buf[(1, 0)].style().add_modifier.contains(Modifier::BOLD),
-            "the program name is the anchor of the row"
-        );
-    }
-
-    /// **The attention count is on the row only when there is something to attend to**, in the
-    /// count's own clause, before the path so a clip can only ever eat the path. A standing
-    /// ", 0 need attention" would be one more word an operator learns to stop reading.
-    #[test]
-    fn the_status_row_counts_what_needs_attention_only_when_something_does() {
-        let row = |attention: usize| {
-            let area = Rect::new(0, 0, 80, 1);
-            let mut buf = Buffer::empty(area);
-            Status {
-                repo: "/work/marion",
-                nodes: 4,
-                running: 3,
-                attention,
-            }
-            .render(area, &mut buf);
-            let row: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect();
-            row.trim_end().to_string()
-        };
-        assert_eq!(
-            row(1),
-            " marion · 4 nodes, 3 running, 1 needs attention · /work/marion"
-        );
-        assert_eq!(
-            row(2),
-            " marion · 4 nodes, 3 running, 2 need attention · /work/marion"
-        );
-        assert_eq!(row(0), " marion · 4 nodes, 3 running · /work/marion");
-    }
-
-    /// **The count outlives the path.** A deep scratch path is wider than any terminal, and the row
-    /// that put it before the counts lost *"4 nodes, 3 running"* off the right edge — the two facts
-    /// the row exists to carry. The path is shown from its informative end instead, and the count
-    /// is laid out first so a clip can only ever eat the path.
-    #[test]
-    fn the_counts_survive_a_path_too_long_for_the_row() {
-        assert_eq!(short_path("/work/marion"), "/work/marion");
-        assert_eq!(short_path("marion"), "marion");
-        assert_eq!(
-            short_path("/private/tmp/claude-501/d0851ffa/scratchpad/walkthrough/work/repo"),
-            "…/work/repo",
-            "a long path is shown from the end that tells one checkout from another"
-        );
-        assert_eq!(
-            short_path("/a/b/c/"),
-            "…/b/c",
-            "a trailing slash is not a component"
-        );
-
-        let area = Rect::new(0, 0, 40, 1);
-        let mut buf = Buffer::empty(area);
-        Status {
-            repo: "/private/tmp/claude-501/d0851ffa/scratchpad/walkthrough/work/repo",
-            nodes: 4,
-            running: 3,
-            attention: 0,
-        }
-        .render(area, &mut buf);
-        let row: String = (0..40).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(
-            row.contains("4 nodes, 3 running"),
-            "the count was clipped off a narrow row: {row:?}"
-        );
-        assert!(
-            !row.contains("claude-501"),
-            "the head of the path is not the informative end: {row:?}"
-        );
-    }
-
-    /// **The greying, as styles.** The label text is identical in both cases by design, so this is
-    /// the only assertion in the tree that can tell an offered action from a greyed one. Absent is
-    /// dim, not struck: a strikethrough over ten short words at low contrast read as a rendering
-    /// fault, and it said "cannot" where §3.3's answer is "unmeasured". Present is bold, so the
-    /// strip has a figure as well as a ground. The strip is labelled, so it is not a bare word list.
-    #[test]
-    fn a_greyed_action_differs_from_an_offered_one_only_in_style() {
-        let n = Node {
-            actions: vec![Action::new("interrupt", true), Action::new("fork", false)],
-            ..node("a", None)
-        };
-        let area = Rect::new(0, 0, 40, 1);
-        let mut buf = Buffer::empty(area);
-        ActionBar { node: Some(&n) }.render(area, &mut buf);
-
-        let row: String = (0..40).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(row.starts_with("caps: interrupt  fork "), "{row:?}");
-
-        // "caps:" occupies 0..5, " interrupt " 5..16, " fork " 16..22. The comparison is against
-        // the *marks* rather than against a whole `Style`, because `Buffer::empty` seeds every cell
-        // with an explicit `Color::Reset` that `Style::default()` does not carry — asserting
-        // equality with `offered()` would then fail for a reason that has nothing to do with
-        // greying.
-        let grey = |x: u16| {
-            let s = buf[(x, 0)].style();
-            s.fg == greyed().fg && !s.add_modifier.contains(Modifier::CROSSED_OUT)
-        };
-        let bold = |x: u16| buf[(x, 0)].style().add_modifier.contains(Modifier::BOLD);
-        assert!(
-            !grey(6) && bold(6),
-            "`interrupt` is available and was greyed out"
-        );
-        assert!(
-            grey(17) && !bold(17),
-            "`fork` is unavailable and was offered"
-        );
-        assert!(
-            !grey(0) && !bold(0),
-            "the label is neither offered nor greyed"
-        );
-        assert_ne!(offered(), greyed(), "the two styles must be tellable apart");
-    }
-
     /// **A greyed capability must still be legible.** `DarkGray` plus `DIM` is two reductions
     /// compounded: xterm's colour 8 is `#808080`, and `DIM` is a *further* halving the terminal
     /// applies on top — a first-time viewer read the absent half of the strip as a rendering fault
@@ -1486,37 +1000,6 @@ mod tests {
             !greyed().add_modifier.contains(Modifier::DIM),
             "DIM halves the colour again in the terminal, undoing the contrast measured above"
         );
-        assert!(
-            offered().add_modifier.contains(Modifier::BOLD),
-            "the present caps are the figure"
-        );
-    }
-
-    /// The strip on an empty forest keeps its label, so the bottom row has one shape.
-    #[test]
-    fn the_strip_on_an_empty_forest_is_still_a_labelled_strip() {
-        let area = Rect::new(0, 0, 30, 1);
-        let mut buf = Buffer::empty(area);
-        ActionBar { node: None }.render(area, &mut buf);
-        let row: String = (0..30).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(row.trim_end(), "caps: none (no nodes)");
-    }
-
-    /// A caveat about the key the actions were decided at — the version marion never read — is
-    /// said on the strip, after the actions, rather than left to be inferred from all of them
-    /// being greyed.
-    #[test]
-    fn the_strips_note_follows_the_actions() {
-        let n = Node {
-            actions: vec![Action::new("steer", false)],
-            note: Some("harness version unknown".into()),
-            ..node("a", None)
-        };
-        let area = Rect::new(0, 0, 60, 1);
-        let mut buf = Buffer::empty(area);
-        ActionBar { node: Some(&n) }.render(area, &mut buf);
-        let row: String = (0..60).map(|x| buf[(x, 0)].symbol()).collect();
-        assert_eq!(row.trim_end(), "caps: steer  · harness version unknown");
     }
 
     /// **A failed node must not look like a finished one.** Every state was one bracketed word in
@@ -1556,84 +1039,5 @@ mod tests {
         failed.tone = Tone::Failed;
         let t = Tree::new(vec![failed, node("live", None)]);
         assert_eq!(t.lines(), ["✗ exited:failed f", "● Idle live"]);
-
-        let area = Rect::new(0, 0, 30, 2);
-        let mut buf = Buffer::empty(area);
-        TreeView {
-            tree: &t,
-            focused: false,
-        }
-        .render(area, &mut buf);
-        let fg = |x: u16, y: u16| buf[(x, y)].style().fg;
-        assert_eq!(fg(0, 0), Some(Color::Red), "the glyph carries the tone");
-        assert_eq!(fg(2, 0), Some(Color::Red), "so does the state word");
-        assert_eq!(
-            fg(16, 0),
-            Some(Color::Reset),
-            "the label is plain: the colour is the state's, not the row's"
-        );
-        assert_eq!(fg(0, 1), Some(Color::Green));
-
-        // On the focused cursor row the tone's colour is dropped: reversed, a red foreground
-        // becomes a red block beside a white one, and the bar reads as two bars.
-        let mut buf = Buffer::empty(area);
-        TreeView {
-            tree: &t,
-            focused: true,
-        }
-        .render(area, &mut buf);
-        assert_eq!(
-            buf[(2, 0)].style().fg,
-            Some(Color::Reset),
-            "the selected row is one bar"
-        );
-        assert!(
-            buf[(2, 0)]
-                .style()
-                .add_modifier
-                .contains(Modifier::REVERSED)
-        );
-        assert_eq!(
-            buf[(0, 1)].style().fg,
-            Some(Color::Green),
-            "the others keep theirs"
-        );
-    }
-
-    /// The cursor bar spans the column, and only when the tree has the keyboard is it reversed —
-    /// which is the whole of the focus model made visible.
-    #[test]
-    fn focus_changes_how_the_selection_is_drawn() {
-        let t = Tree::new(vec![node("a", None), node("b", None)]);
-        let area = Rect::new(0, 0, 20, 2);
-        let draw = |focused: bool| {
-            let mut buf = Buffer::empty(area);
-            TreeView { tree: &t, focused }.render(area, &mut buf);
-            buf
-        };
-        let focused = draw(true);
-        let blurred = draw(false);
-        assert!(
-            focused[(19, 0)]
-                .style()
-                .add_modifier
-                .contains(Modifier::REVERSED),
-            "the bar must reach the end of the column"
-        );
-        assert!(
-            !blurred[(19, 0)]
-                .style()
-                .add_modifier
-                .contains(Modifier::REVERSED)
-        );
-        assert!(
-            blurred[(0, 0)]
-                .style()
-                .add_modifier
-                .contains(Modifier::BOLD),
-            "an unfocused tree still shows where the cursor is"
-        );
-        // The unselected row is untouched either way.
-        assert_eq!(focused[(19, 1)].style().add_modifier, Modifier::empty());
     }
 }
