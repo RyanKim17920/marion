@@ -204,7 +204,7 @@ pub struct HarnessSpec {
     pub note: &'static str,
     /// **The launch inputs this row cannot run without**, per auth mode, in the order they are
     /// checked — each refused by name with its own measured reason before the row's hook runs
-    /// ([`crate::adapter::requirements`]). Empty where the row needs nothing a launch could omit.
+    /// (`crate::adapter::requirements`). Empty where the row needs nothing a launch could omit.
     pub requires: &'static [Requirement],
     /// How §3.1's two axes are compiled from a launch ([`crate::HarnessAdapter::axes`]).
     pub axes: AxesRule,
