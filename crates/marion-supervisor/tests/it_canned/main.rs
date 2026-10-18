@@ -8,8 +8,8 @@
 //! Suites that drive a real harness (`on_path`, `harness_available`, `require_claude_and_codex`)
 //! live in `tests/it_live/`. A suite that sets or removes a process environment variable stays a
 //! binary of its own: `set_var` races every other thread reading the environment, and each such
-//! suite assumes the environment is its alone. `l45_tree` stays its own target because the commit
-//! hook names it, and `conformance` because it is opt-in with its own module tree.
+//! suite assumes the environment is its alone. `conformance` stays its own target because it is
+//! opt-in with its own module tree.
 
 #[path = "../common/mod.rs"]
 mod common;
