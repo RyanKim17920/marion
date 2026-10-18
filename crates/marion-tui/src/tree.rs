@@ -34,7 +34,6 @@
 //! strikethrough says *cannot* and §3.3's answer is *unmeasured*. [`Tone::Unknown`] wears the same
 //! grey, for the same reason.
 
-use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
 /// One thing an operator could ask a node to do, and whether this node's harness can.
@@ -323,68 +322,6 @@ fn prefixes(depth: &[u16]) -> Vec<String> {
     out
 }
 
-/// How wide the tree column is, in columns.
-///
-/// Fixed rather than proportional. A tree pane that grew with the window would resize the *content*
-/// pane on every drag, and the content pane is a node's pty — §5.3 gives it one `TIOCSWINSZ` per
-/// change and a harness repaints its whole screen for each.
-/// 44, which is what `│ └ ◐ blocked:permission claude-impl 5b04` needs at depth 2 — marion's
-/// longest state word, a typical agent type and the short id, at the deepest row §6.1's default
-/// `max_depth` of 3 can produce. An `AgentId` is a UUID and does not fit at any width worth
-/// spending on a sidebar; the tree is navigated with the cursor, not by reading ids back, and
-/// `Enter` never asks the operator to type one. The detail pane shows the whole id.
-pub const TREE_COLUMN: u16 = 44;
-
-/// The tree screen's five regions.
-///
-/// This is [`crate::view::pty_size`]'s counterpart and the place its comment points at: an attach
-/// subtracts no chrome because the node has the terminal, and a tree screen subtracts exactly this
-/// much because it does not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Panes {
-    /// One row along the top: which project, how many nodes.
-    pub status: Rect,
-    pub tree: Rect,
-    pub content: Rect,
-    /// One full-width row at the bottom left: the keys this screen answers to. **Not the content
-    /// pane's last row** — hints belong to the screen, and drawn inside the pane they started at
-    /// `TREE_COLUMN + 2` and read as one more fact about the selected node.
-    pub hints: Rect,
-    /// The last row: the selected node's capabilities, greyed where absent.
-    pub actions: Rect,
-}
-
-/// Split `area` into [`Panes`].
-///
-/// Degenerate areas are handled by arithmetic rather than by a guard: a terminal one row tall gives
-/// the status row that row and everything else zero height, two rows gives the strip the second,
-/// and `ratatui` draws nothing into a zero-height `Rect`. Inventing a minimum size here would make
-/// marion refuse to start in a window the operator can see.
-///
-/// The bottom rows are claimed **before** the body, so shrinking a window costs the operator tree
-/// rows rather than the two rows that say what the screen is and what it does.
-pub fn split(area: Rect) -> Panes {
-    let status = area.height.min(1);
-    let strip = (area.height - status).min(1);
-    let hints = (area.height - status - strip).min(1);
-    let body = area.height - status - strip - hints;
-    let body_y = area.y.saturating_add(status);
-    let hints_y = body_y.saturating_add(body);
-    let tree_w = TREE_COLUMN.min(area.width);
-    Panes {
-        status: Rect::new(area.x, area.y, area.width, status),
-        tree: Rect::new(area.x, body_y, tree_w, body),
-        content: Rect::new(
-            area.x.saturating_add(tree_w),
-            body_y,
-            area.width - tree_w,
-            body,
-        ),
-        hints: Rect::new(area.x, hints_y, area.width, hints),
-        actions: Rect::new(area.x, hints_y.saturating_add(hints), area.width, strip),
-    }
-}
-
 /// `text` if it fits in `width` columns, else its first `width - 1` characters and `…`.
 ///
 /// A row that runs off the pane's edge used to end mid-word — `(reap: liv`, an id cut at its
@@ -622,31 +559,6 @@ mod tests {
             "an empty tree has nothing to cycle to"
         );
         assert_eq!(empty.selected(), None);
-    }
-
-    #[test]
-    fn the_split_leaves_the_content_pane_the_rest_and_nothing_overlaps() {
-        let p = split(Rect::new(0, 0, 100, 40));
-        assert_eq!(p.status, Rect::new(0, 0, 100, 1));
-        assert_eq!(p.tree, Rect::new(0, 1, TREE_COLUMN, 37));
-        assert_eq!(p.content, Rect::new(TREE_COLUMN, 1, 100 - TREE_COLUMN, 37));
-        assert_eq!(p.actions, Rect::new(0, 39, 100, 1));
-
-        // A window narrower than the tree column gives the tree what there is and the content none,
-        // rather than underflowing.
-        let p = split(Rect::new(0, 0, 10, 3));
-        assert_eq!(p.tree.width, 10);
-        assert_eq!(p.content.width, 0);
-        // A one-row terminal is all status row: what marion is looking at, before what it found.
-        let p = split(Rect::new(0, 0, 80, 1));
-        assert_eq!(p.status, Rect::new(0, 0, 80, 1));
-        assert_eq!(p.tree.height, 0);
-        assert_eq!(p.actions.height, 0);
-        // Two rows: status and strip, no body.
-        let p = split(Rect::new(0, 0, 80, 2));
-        assert_eq!(p.status, Rect::new(0, 0, 80, 1));
-        assert_eq!(p.tree.height, 0);
-        assert_eq!(p.actions, Rect::new(0, 1, 80, 1));
     }
 
     /// **A greyed capability must still be legible.** `DarkGray` plus `DIM` is two reductions

@@ -55,11 +55,9 @@ impl Widget for Pane<'_> {
 ///
 /// The identity function, written down because it is a **decision** and not an absence of one: the
 /// whole terminal is one node, so there is no chrome to subtract, no border, no status line and no
-/// tree column. **It stays an identity now that [`crate::tree`] exists**, because the tree is a
-/// separate screen rather than a column subtracted from an attach: `marion tree` and `marion
-/// attach` are two verbs, and the second still hands the node everything. [`crate::tree::split`] is
-/// where the tree screen's own arithmetic lives, and it is the one place a caller should reach for
-/// it — a caller doing it inline would be the thing that had to be found.
+/// tree column. **It stays an identity beside the home screen**, because the home screen is a
+/// separate screen rather than a column subtracted from an attach: an attach still hands the node
+/// everything.
 ///
 /// Zero is passed through rather than clamped. A zero-sized terminal is a real state — a window
 /// dragged to nothing, or a `TIOCGWINSZ` on a pipe — and inventing an 80x24 here would set the
