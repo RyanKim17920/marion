@@ -3,9 +3,10 @@
 //! # The two halves, and where the seam is
 //!
 //! §9's M5 asks for *"`marion doctor` reporting their differing capabilities and the UI greying out
-//! what they cannot do"*. `marion-tui`'s [`marion_tui::tree`] is the *drawing*: it paints an
-//! unavailable action in [`marion_tui::tree::greyed`] and an available one plain, and it has no way
-//! to find out which is which — it does not depend on `marion-harness` and cannot name a harness.
+//! what they cannot do"*. `marion-tui`'s [`marion_tui::tree`] carries each node's actions with
+//! their `available` bit and owns the grey an unavailable one wears ([`marion_tui::tree::greyed`]),
+//! and it has no way to find out which is which — it does not depend on `marion-harness` and cannot
+//! name a harness.
 //!
 //! This module is the half that decides, and it decides through
 //! [`crate::doctor::capabilities_at`] — **the same function `marion doctor` builds its capability
