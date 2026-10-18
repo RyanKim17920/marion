@@ -31,7 +31,7 @@ each, so the crate links once per binary instead of once per suite:
 - `it_canned` (`tests/it_canned/`): every suite that needs no harness.
 - binaries of their own: `endpoint_matrix`, `repo_trust`, `token_off_argv` and
   `user_agent_types`, which set process environment variables and so cannot share a process;
-  `l45_tree`, the commit hook's target; and `conformance`, the opt-in battery.
+  and `conformance`, the opt-in battery.
 
 A suite in a merged binary is named by its module path:
 
@@ -58,8 +58,8 @@ cargo test -p marion-supervisor --no-default-features --lib --test endpoint_matr
 ```
 
 The test targets that need it say so with `required-features` in the crate's `Cargo.toml`:
-`it_canned`, `it_live` and `conformance` run the `marion` binary or read a pane through the emulator,
-and `l45_tree` snapshots the tree screen. Without `client` they are skipped rather than failed.
+`it_canned`, `it_live` and `conformance` run the `marion` binary or read a pane through the emulator.
+Without `client` they are skipped rather than failed.
 Everything else (the default `cargo build`, `cargo install`, the release) has the feature on.
 A node's words (its label, short id, state) live in `node_label`, not `tree`, because the daemon
 names nodes too.
@@ -113,8 +113,10 @@ git config core.hooksPath .githooks
 ```
 
 `.githooks/pre-commit` runs `cargo test -p marion-term --test l45_driver` and
-`cargo test -p marion-supervisor --test l45_tree`, checks the pass count back so a renamed
-target cannot silently no-op the gate, and blocks the commit on either failing. It names those
+`cargo test -p marion-tui --test home_screens`, checks the pass count back (at least 10 and 28)
+so a renamed target cannot silently no-op the gate, and blocks the commit on either failing. A
+test in each target holds the hook's count to the file's, so adding or deleting a test means
+changing `MIN_TESTS` or `MIN_TESTS_HOME` in the same commit. It names those
 two targets explicitly so no future test file is swept into the gate by existing. A snapshot
 diff is reviewed with `cargo insta review`, never accepted blind.
 
