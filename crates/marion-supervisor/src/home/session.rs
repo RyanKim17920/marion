@@ -1108,9 +1108,9 @@ pub fn branch_log(repo: &Path, branch: &str) -> std::process::Command {
     git_in(repo, &Effect::Diff(branch.to_string()))
 }
 
-/// `git merge --no-ff -- <branch>` in `repo`, hardened as [`git_in`] runs it: `m` here after its
+/// `git merge --no-ff -- <branch>` in `repo`, hardened as `git_in` runs it: `m` here after its
 /// `y`, and `marion merge`. Refused, with why, where the repository's own config names a program
-/// a merge would run ([`merge_refusal`]).
+/// a merge would run (`merge_refusal`).
 pub fn branch_merge(repo: &Path, branch: &str) -> Result<std::process::Command, String> {
     match merge_refusal(repo) {
         Some(why) => Err(why),
