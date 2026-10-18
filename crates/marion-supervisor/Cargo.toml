@@ -55,11 +55,6 @@ name = "it_live"
 path = "tests/it_live/main.rs"
 required-features = ["client"]
 
-[[test]]
-name = "l45_tree"
-path = "tests/l45_tree.rs"
-required-features = ["client"]
-
 [dependencies]
 # Search across runs scans its digest for every word at once, ASCII case folded, and finds a line's
 # id and end by an exact key. Both were already in the build, through `globset` and `regex`.
@@ -133,9 +128,8 @@ rustix = { version = "1", features = ["pipe"] }
 # dev-dependency reaches both.
 marion-testsupport = { path = "../marion-testsupport" }
 
-# L4.5's other half. §8 names `TestBackend` + `insta`, and `tests/l45_tree.rs` is the tree
-# screen's driver — it lives in this crate because this is where the greying is decided, and a
-# snapshot taken in `marion-tui` would be a snapshot of availability bits a test invented.
+# Snapshots of what this crate renders itself: the home screen's help and tree, and the export
+# reports.
 insta = "1"
 
 # The one package cargo-dist ships (dist-workspace.toml). Every crate here is `publish = false`,
