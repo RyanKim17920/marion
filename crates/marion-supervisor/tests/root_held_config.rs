@@ -70,7 +70,7 @@ fn a_resumed_root_holds_back_and_names_the_config_it_planted() {
         .trust;
     let resumed = prepare(&spec(Some(RootResume {
         agent_id: first.agent_id.clone(),
-        session: "s1".into(),
+        session: Some("s1".into()),
         usage: None,
         trust,
     })))

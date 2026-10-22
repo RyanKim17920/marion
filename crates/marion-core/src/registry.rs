@@ -474,7 +474,7 @@ impl ReplayedNode {
             | RecordKind::MessageDelivered(_)
             | RecordKind::MessageDropped(_) => {}
             // An audit of why the node was relaunched; the relaunch's own records move the node.
-            RecordKind::ProfileFailover(_) => {}
+            RecordKind::ProfileFailover(_) | RecordKind::Relaunched(_) => {}
             // A retired harness's intent places the node, first writer winning as for any intent;
             // its session and failover records carry nothing a node without a harness can use.
             RecordKind::RetiredHarness(r) => {

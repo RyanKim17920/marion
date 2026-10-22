@@ -256,16 +256,24 @@ fn parse_shortstat(out: &str) -> Option<DiffStat> {
 /// as its task. Best-effort by the same policy as its event record: a viewer never fails a run, so
 /// a write that fails is said on stderr and the run goes on.
 pub fn persist_root_prompt(dir: &marion_core::paths::AgentDir, prompt: &str) {
+    keep(dir, &dir.prompt(), prompt, "the root's prompt");
+}
+
+/// Keep the task a node's fresh launch was asked for ([`marion_core::paths::AgentDir::task`]),
+/// for `node/resume` to start over from. Best-effort by the same policy: a node whose task was
+/// not kept resumes by its session, as every node did before the file.
+pub fn persist_task(dir: &marion_core::paths::AgentDir, task: &str) {
+    keep(dir, &dir.task(), task, "the node's task");
+}
+
+/// `text` at `path` in the agent dir, owner-only; a write that fails is said on stderr.
+fn keep(dir: &marion_core::paths::AgentDir, path: &std::path::Path, text: &str, what: &str) {
     use std::io::Write;
-    let path = dir.prompt();
     let written = crate::agent_fs::AgentFs::open(dir.path())
-        .and_then(|d| d.create(&path))
-        .and_then(|mut f| f.write_all(prompt.as_bytes()));
+        .and_then(|d| d.create(path))
+        .and_then(|mut f| f.write_all(text.as_bytes()));
     if let Err(e) = written {
-        eprintln!(
-            "marion: cannot keep the root's prompt at {}: {e}",
-            path.display()
-        );
+        eprintln!("marion: cannot keep {what} at {}: {e}", path.display());
     }
 }
 

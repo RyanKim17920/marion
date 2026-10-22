@@ -1459,7 +1459,8 @@ mod tests {
 
     /// **A node does not write what marion shows of it**: its `contracts/`, its `events.jsonl`
     /// and that file's rotated copy sit in its own writable agent dir, and a parent's bridge and
-    /// the operator's view read them, so its sandbox refuses writes there — creating, replacing
+    /// the operator's view read them — as a resume reads its `task.txt` — so its sandbox refuses
+    /// writes there — creating, replacing
     /// and removing alike — while the rest of its agent dir stays its own.
     #[cfg(target_os = "macos")]
     #[test]
@@ -1471,10 +1472,12 @@ mod tests {
         std::fs::create_dir_all(agent.join("contracts")).unwrap();
         std::fs::write(agent.join("contracts/t.json"), "by marion").unwrap();
         std::fs::write(agent.join("events.jsonl"), "by marion").unwrap();
+        std::fs::write(agent.join("task.txt"), "by marion").unwrap();
         inv.args = vec![
             "-c".into(),
             "echo forged > ../agent/contracts/t.json; echo forged > ../agent/contracts/new.json; \
              echo forged >> ../agent/events.jsonl; echo forged > ../agent/events.jsonl.1; \
+             echo forged > ../agent/task.txt; \
              rm -f ../agent/contracts/t.json; mv ../agent/contracts ../agent/moved; \
              echo own > ../agent/scratch.txt; true"
                 .into(),
@@ -1494,6 +1497,7 @@ mod tests {
         assert_eq!(read("contracts/new.json"), None);
         assert_eq!(read("events.jsonl").as_deref(), Some("by marion"));
         assert_eq!(read("events.jsonl.1"), None);
+        assert_eq!(read("task.txt").as_deref(), Some("by marion"));
         assert!(!agent.join("moved").exists());
         assert_eq!(
             read("scratch.txt").as_deref(),

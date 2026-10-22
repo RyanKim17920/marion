@@ -2642,7 +2642,7 @@ fn a_resumed_root_keeps_its_first_launchs_trust_record() {
         state: dir.join("state"),
         resume: Some(RootResume {
             agent_id: first.agent_id.clone(),
-            session: "s1".into(),
+            session: Some("s1".into()),
             usage: None,
             trust: recorded.clone(),
         }),
@@ -2785,7 +2785,7 @@ fn a_continuation_and_a_resume_launch_ask_the_roots_trust_again() {
         assert_eq!(next.resume.as_deref(), Some("s1"));
         let resumed = prepare(&spec(Some(RootResume {
             agent_id: first.agent_id.clone(),
-            session: "s1".into(),
+            session: Some("s1".into()),
             usage: None,
             trust: first.trust.record.clone(),
         })))
@@ -2797,4 +2797,56 @@ fn a_continuation_and_a_resume_launch_ask_the_roots_trust_again() {
         );
     }
     assert!(continuing > 0, "some built-in root continues headless");
+}
+
+/// **A root's fresh launch keeps its task as the operator wrote it, and a resume that starts it
+/// over hands its harness no session.** The task is what `node/resume` starts a root over from
+/// when its model never answered, so it is the operator's words alone — the launch adds the
+/// type's instruction again — and a resume, which re-reads it, never rewrites it. Driven on every
+/// built-in root type that prepares here, so a new one is covered by existing.
+#[test]
+fn a_fresh_root_keeps_its_task_and_a_resume_that_starts_over_hands_back_no_session() {
+    let mut kept = 0;
+    for name in marion_core::agent_type::builtin_names() {
+        let (dir, repo) = temp_repo(&format!("task-kept-{name}"));
+        let spec = |resume: Option<RootResume>, prompt: &str| RootSpec {
+            repo: repo.clone(),
+            state: dir.join("state"),
+            resume,
+            prompt: prompt.into(),
+            ..root_spec(&dir, name)
+        };
+        let Ok(first) = prepare(&spec(None, "delegate it")) else {
+            continue;
+        };
+        let task = || std::fs::read_to_string(first.agent_dir.task()).unwrap();
+        assert_eq!(
+            task(),
+            "delegate it",
+            "{name}: the operator's words, unprefixed"
+        );
+        let over = prepare(&spec(
+            Some(RootResume {
+                agent_id: first.agent_id.clone(),
+                session: None,
+                usage: None,
+                trust: first.trust.record.clone(),
+            }),
+            "delegate it\n\ngo on",
+        ))
+        .expect("a resume that starts over compiles");
+        assert_eq!(
+            task(),
+            "delegate it",
+            "{name}: a resume leaves the task alone"
+        );
+        if let Some(relaunch) = &over.relaunch {
+            assert_eq!(
+                relaunch.launch.resume, None,
+                "{name}: starting over hands the harness no session"
+            );
+        }
+        kept += 1;
+    }
+    assert!(kept > 0, "some built-in root prepares");
 }

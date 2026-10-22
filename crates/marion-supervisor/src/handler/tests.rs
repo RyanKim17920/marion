@@ -9065,6 +9065,144 @@ mod owns_nodes {
         );
     }
 
+    /// The task a lost child's fresh launch kept.
+    const CHILD_TASK_TEXT: &str = "Add the marker file under src/.";
+
+    /// The lost child's stream as its first life left it: the bookend, a claude `init` and the
+    /// prompt it was sent — and, when `answered`, its model's first words.
+    fn child_stream(project: &ProjectDir, answered: bool) {
+        use crate::events::{EventSink, EventWriter};
+        let dir = project.agent(&id("child"));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let s = EventSink::new(
+            EventWriter::open_path(&dir.events(), &id("child")).unwrap(),
+            Harness::ClaudeCode,
+            "unused".into(),
+        );
+        s.lifecycle(marion_core::event::Lifecycle::Opened);
+        s.record_line(r#"{"type":"system","subtype":"init","session_id":"sess-child"}"#);
+        s.record_line(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Add the marker file under src/."}]}}"#,
+        );
+        if answered {
+            s.record_line(
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"On it."}]}}"#,
+            );
+        }
+    }
+
+    /// The task file a fresh launch writes, as `persist_task` writes it.
+    fn kept_task(project: &ProjectDir) {
+        let dir = project.agent(&id("child"));
+        std::fs::create_dir_all(dir.path()).unwrap();
+        crate::node_detail::persist_task(&dir, CHILD_TASK_TEXT);
+    }
+
+    /// `node/resume`'s decision for the lost child, read as the preflight reads it.
+    fn relaunch_of_child(fx: &Owning) -> (super::launch::Relaunch, ReplayedNode) {
+        fx.handle.live.refresh();
+        let mut node = fx
+            .handle
+            .live
+            .read(|r| r.tree().get(&id("child")).cloned())
+            .expect("the child replays");
+        let env = fx.handle.spawn_env.clone().expect("an owning handle");
+        let from = fx
+            .handle
+            .relaunch_from(&mut node, &env, 1)
+            .expect("a resume has something to start from");
+        (from, node)
+    }
+
+    /// **A child whose model never answered starts its task over; one whose model did resumes
+    /// its session.** Both children named a session and a tree, so the stream is the only thing
+    /// that differs: nothing ran in the first, so handing its harness a session it may never have
+    /// written (pi's case) is worse than starting over, which loses nothing.
+    #[test]
+    fn a_child_whose_model_never_answered_starts_its_task_over_and_one_that_did_resumes() {
+        let fx = orphaning_with("relaunch-unanswered", |_, project| {
+            child_stream(project, false);
+            kept_task(project);
+            lost_root_and_child(Some(existing_child_worktree(project)))
+        });
+        let (from, node) = relaunch_of_child(&fx);
+        assert_eq!(from, super::launch::Relaunch::Task(CHILD_TASK_TEXT.into()));
+        assert_eq!(
+            node.launch_workspace,
+            Some(existing_child_worktree(&fx.project)),
+            "it starts over in the tree its first life ran in"
+        );
+
+        let fx = orphaning_with("relaunch-answered", |_, project| {
+            child_stream(project, true);
+            kept_task(project);
+            lost_root_and_child(Some(existing_child_worktree(project)))
+        });
+        let (from, _) = relaunch_of_child(&fx);
+        assert_eq!(from, super::launch::Relaunch::Session("sess-child".into()));
+    }
+
+    /// **A child resumes by its session wherever starting over is not proved safe**: with no kept
+    /// task, as every node launched before the file did (a resume never invents one), with no
+    /// stream to read, where marion cannot tell whether its model answered, and once marion saw
+    /// its run exit.
+    #[test]
+    fn a_child_resumes_by_its_session_without_a_kept_task_or_a_readable_stream() {
+        let fx = orphaning_with("relaunch-no-task", |_, project| {
+            child_stream(project, false);
+            lost_root_and_child(Some(existing_child_worktree(project)))
+        });
+        let (from, _) = relaunch_of_child(&fx);
+        assert_eq!(from, super::launch::Relaunch::Session("sess-child".into()));
+
+        let fx = orphaning_with("relaunch-no-stream", |_, project| {
+            kept_task(project);
+            lost_root_and_child(Some(existing_child_worktree(project)))
+        });
+        let (from, _) = relaunch_of_child(&fx);
+        assert_eq!(from, super::launch::Relaunch::Session("sess-child".into()));
+
+        // A run marion watched to its exit ran, whatever its stream showed.
+        let fx = orphaning_with("relaunch-exited", |_, project| {
+            child_stream(project, false);
+            kept_task(project);
+            let mut records = lost_root_and_child(Some(existing_child_worktree(project)));
+            records.push(RecordKind::Exited(marion_core::journal::Exited {
+                agent_id: id("child"),
+                status: ExitStatus::Ok,
+                exit: ProcessExit {
+                    code: Some(0),
+                    signal: None,
+                    description: "exited 0".into(),
+                },
+            }));
+            records
+        });
+        let (from, _) = relaunch_of_child(&fx);
+        assert_eq!(from, super::launch::Relaunch::Session("sess-child".into()));
+    }
+
+    /// **A child lost before anything named its session starts over in the worktree marion cut
+    /// for it**: no record names the tree, and its agent dir does.
+    #[test]
+    fn an_unnamed_unanswered_child_starts_over_in_the_worktree_cut_for_it() {
+        let fx = orphaning_with("relaunch-unnamed", |_, project| {
+            child_stream(project, false);
+            kept_task(project);
+            existing_child_worktree(project);
+            let mut records = lost_root_and_child(None);
+            records.pop();
+            records
+        });
+        let (from, node) = relaunch_of_child(&fx);
+        assert_eq!(from, super::launch::Relaunch::Task(CHILD_TASK_TEXT.into()));
+        assert_eq!(node.harness_session, None, "nothing named a session");
+        assert_eq!(
+            node.launch_workspace.map(|w| w.path().to_path_buf()),
+            Some(fx.project.agent(&id("child")).worktree()),
+        );
+    }
+
     /// **A resume refuses by name when the tree the session was created in is gone.** `marion
     /// run`'s cleanup and `worktree_reap` both remove a child's worktree; the session id
     /// outlives it on the journal, and handing it back from a directory the harness has never

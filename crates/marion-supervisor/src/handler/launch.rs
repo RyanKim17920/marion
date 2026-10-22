@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use marion_core::agent_type;
 use marion_core::contract::{AgentId, Isolation, ProcessExit, TaskId};
-use marion_core::journal::{KillConfirmed, KillIntent, RecordKind, SpawnIntent};
+use marion_core::harness::Harness;
+use marion_core::journal::{KillConfirmed, KillIntent, RecordKind, RelaunchedFrom, SpawnIntent};
 use marion_core::node::{NodeState, ReapState};
 use marion_core::proto::{FailureKind, NativeLaunchContext, RpcError, SpawnCaller};
 use marion_core::registry::ReplayedNode;
@@ -819,6 +820,32 @@ fn listed_workspace(
             path: dir.to_path_buf(),
         }
     })
+}
+
+/// What [`RegistryHandle::relaunch_from`] decided a resumed node starts from.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Relaunch {
+    /// The harness's own session, handed back to its resume flag.
+    Session(String),
+    /// The task the node's fresh launch kept, started over under its own id.
+    Task(String),
+}
+
+/// **The task to start a node over from**: its fresh launch's, where the node's own stream shows
+/// its model never answered ([`crate::activity::answered`]). `None` — resume by session — where it
+/// answered, where marion cannot tell, and where no task was kept (a node launched before the
+/// file), so a resume never starts over a node that may have done something.
+fn unanswered_task(dir: &marion_core::paths::AgentDir, harness: Harness) -> Option<String> {
+    use std::io::Read;
+    if crate::activity::answered(&dir.events(), harness) != Some(false) {
+        return None;
+    }
+    let mut task = String::new();
+    marion_harness::tree_file::open_regular(&dir.task())
+        .ok()?
+        .read_to_string(&mut task)
+        .ok()?;
+    Some(task)
 }
 
 fn resumable_root_cwd(project_root: &std::path::Path) -> PathBuf {
@@ -2289,9 +2316,10 @@ impl RegistryHandle {
     /// 1. the node exists, and its intent says what it was — a node with no `SpawnIntent` has no
     ///    type, no harness and no depth, and a launch rebuilt from that would be a guess;
     /// 2. its process is finished — an `Orphaned`/`ReapedIdle`/exited node — never a live one;
-    /// 3. its stream named a session — or, where its row lists sessions by title, the harness's own
-    ///    listing names one under the node's title ([`Self::session_by_title`]) — else there is
-    ///    nothing to resume and the refusal says so;
+    /// 3. what its second life starts from ([`Self::relaunch_from`]): the task its fresh launch
+    ///    kept, where its model never answered; else the session its stream named — or, where its
+    ///    row lists sessions by title, one the harness's own listing names under the node's title
+    ///    ([`Self::session_by_title`]) — else there is nothing to resume and the refusal says so;
     /// 4. its recorded process is provably not still running: `AliveAndOurs` is killed first (the
     ///    same confirmed group kill `session/quit` uses), `CannotTell` refuses rather than risk a
     ///    second live process against one transcript, `Gone` proceeds.
@@ -2369,38 +2397,8 @@ impl RegistryHandle {
                 "§8, §7.2",
             ));
         }
-        // **A session the stream never named** is looked for under the title marion gave it: a node
-        // whose supervisor died during its first request may have a session its harness names only
-        // once a response streams. Where the harness says so, that listing also says where the
-        // session was created — the tree a child's resume must run in, which only a named session
-        // would otherwise have journaled.
         let mut node = node;
-        let session = match node.harness_session.clone() {
-            Some(session) => session,
-            None => {
-                let found = self.session_by_title(&node, &env).ok_or_else(|| {
-                    RpcError::refused(
-                        "agent_id",
-                        format!(
-                            "`{}` named no harness session — its stream never carried one, or it \
-                             ran on a harness marion reads no session from, and no listing of its \
-                             harness's sessions names one under its title — so marion cannot hand \
-                             a resume back to the harness. Refused by name rather than started \
-                             fresh under a resumed session's id, which would misdescribe the run.",
-                            p.agent_id.0
-                        ),
-                        "§8",
-                    )
-                })?;
-                if node.launch_workspace.is_none() && depth > 0 {
-                    node.launch_workspace = found
-                        .directory
-                        .as_deref()
-                        .and_then(|dir| listed_workspace(&node, &env, dir));
-                }
-                found.id
-            }
-        };
+        let from = self.relaunch_from(&mut node, &env, depth)?;
         // **The recorded process must be provably not still running before a second one is started
         // against the same single-writer transcript** (principle 8). A node with no recorded pid
         // never reached `command.spawn()` under the lost supervisor, so there is nothing to signal.
@@ -2451,11 +2449,38 @@ impl RegistryHandle {
         // hands a child its caller's, so one tree runs the whole fleet. A resumed node at any depth
         // therefore hands its own children what it would have handed them in its first life.
         let repo = resumable_root_cwd(&env.project_root);
-        let (agent_id, state) = if depth == 0 {
-            self.relaunch_root(me, &node, &env, &p.prompt, repo, session)?
-        } else {
-            self.relaunch_child(me, &node, &env, &p.prompt, repo, session)?
+        let (prompt, session, recorded) = match from {
+            Relaunch::Session(session) => (
+                p.prompt.clone(),
+                Some(session.clone()),
+                RelaunchedFrom::Session {
+                    session_id: session,
+                },
+            ),
+            // The task as its first life was given it, then the operator's message, if any: the
+            // launch adds the type's instruction and marion's report one exactly as it did then.
+            Relaunch::Task(task) if p.prompt.trim().is_empty() => {
+                (task, None, RelaunchedFrom::Task)
+            }
+            Relaunch::Task(task) => (
+                format!("{task}\n\n{}", p.prompt),
+                None,
+                RelaunchedFrom::Task,
+            ),
         };
+        let (agent_id, state) = if depth == 0 {
+            self.relaunch_root(me, &node, &env, &prompt, repo, session)?
+        } else {
+            self.relaunch_child(me, &node, &env, &prompt, repo, session)?
+        };
+        // Which way it came back, beside the relaunch's own `Spawned`.
+        crate::journal::record(
+            &env.project_dir,
+            RecordKind::Relaunched(marion_core::journal::Relaunched {
+                agent_id: agent_id.clone(),
+                from: recorded,
+            }),
+        );
         Ok(marion_core::proto::result::NodeResumeResult {
             agent_id,
             state,
@@ -2463,6 +2488,65 @@ impl RegistryHandle {
             // so the count the caller reads is the recorded one plus this launch.
             spawn_generation: node.spawn_generation + 1,
         })
+    }
+
+    /// **What a resumed node's second life starts from** — §8's session, handed back to its
+    /// harness, or, for a node lost mid-run (no exit on its record) whose own stream shows its
+    /// model never answered, the task its fresh launch kept ([`unanswered_task`]): nothing ran, so
+    /// starting over loses nothing, and a harness
+    /// may hold no session to resume (pi writes its session file only once an assistant message
+    /// exists, and waits in rpc mode on an id it cannot find). A child started over runs in the
+    /// tree its first life was cut, which its agent dir names when no session record did.
+    ///
+    /// **A session the stream never named** is looked for under the title marion gave it: a node
+    /// whose supervisor died between its model's first answer and the record naming the session.
+    /// Where the harness says so, that listing also says where the session was created — the tree
+    /// a child's resume must run in, which only a named session would otherwise have journaled.
+    pub(super) fn relaunch_from(
+        &self,
+        node: &mut ReplayedNode,
+        env: &crate::run::Env,
+        depth: u32,
+    ) -> Result<Relaunch, RpcError> {
+        let dir = env.project_dir.agent(&node.agent_id);
+        // A run marion watched to its end ran, whatever its stream showed: only a node lost
+        // mid-run is a candidate to start over.
+        let harness = node
+            .intent
+            .as_ref()
+            .map(|i| i.harness)
+            .filter(|_| node.exit.is_none());
+        if let Some(task) = harness.and_then(|h| unanswered_task(&dir, h)) {
+            let worktree = dir.worktree();
+            if node.launch_workspace.is_none() && depth > 0 && worktree.is_dir() {
+                node.launch_workspace = listed_workspace(node, env, &worktree);
+            }
+            return Ok(Relaunch::Task(task));
+        }
+        if let Some(session) = node.harness_session.clone() {
+            return Ok(Relaunch::Session(session));
+        }
+        let found = self.session_by_title(node, env).ok_or_else(|| {
+            RpcError::refused(
+                "agent_id",
+                format!(
+                    "`{}` named no harness session — its stream never carried one, or it ran on a \
+                     harness marion reads no session from, and no listing of its harness's \
+                     sessions names one under its title — so marion cannot hand a resume back to \
+                     the harness. Refused by name rather than started fresh under a resumed \
+                     session's id, which would misdescribe the run.",
+                    node.agent_id.0
+                ),
+                "§8",
+            )
+        })?;
+        if node.launch_workspace.is_none() && depth > 0 {
+            node.launch_workspace = found
+                .directory
+                .as_deref()
+                .and_then(|d| listed_workspace(node, env, d));
+        }
+        Ok(Relaunch::Session(found.id))
     }
 
     /// **The session a node's stream never named, found under the title marion launched it with**
@@ -2528,7 +2612,7 @@ impl RegistryHandle {
         env: &crate::run::Env,
         prompt: &str,
         repo: PathBuf,
-        session: String,
+        session: Option<String>,
     ) -> Result<(AgentId, NodeState), RpcError> {
         // §6.1 step 5's type resolution, for the wall clock the relaunch runs under — the same
         // number `marion run` and `agent/spawn` resolve, from the node's own recorded type.
@@ -2672,7 +2756,7 @@ impl RegistryHandle {
         env: &crate::run::Env,
         prompt: &str,
         repo: PathBuf,
-        session: String,
+        session: Option<String>,
     ) -> Result<(AgentId, NodeState), RpcError> {
         // **§7.5's immutable parent link, read back.** The intent is the only record that names it:
         // a node's child names its caller, and a contracted node the operator asked for directly

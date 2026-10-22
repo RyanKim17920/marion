@@ -218,6 +218,13 @@ pub enum RecordKind {
     /// `SessionObserved` say what the node is now. **Never written for a usage limit.** Not a
     /// barrier — losing one costs the audit line, not a process.
     ProfileFailover(ProfileFailover),
+    /// **Which way `node/resume` brought a node back**: its harness's session handed back to it,
+    /// or its task started over because its stream shows its model never answered — nothing ran,
+    /// so nothing is lost, and a harness may hold no session to resume (pi writes its session file
+    /// only once an assistant message exists). An audit record, written once the relaunch is
+    /// answered: its own `Spawned` and `SessionObserved` say what the node is now. Not a barrier —
+    /// losing one costs the audit line, not a process.
+    Relaunched(Relaunched),
     /// A race began: written just before its first seat's `SpawnIntent`, whose fsync makes it
     /// durable. Names the policy and the seats, never the prompt. About no one node.
     RaceOpened(RaceOpened),
@@ -308,6 +315,7 @@ impl RecordKind {
             RecordKind::MessageDelivered(r) => Some(&r.agent_id),
             RecordKind::MessageDropped(r) => Some(&r.agent_id),
             RecordKind::ProfileFailover(r) => Some(&r.agent_id),
+            RecordKind::Relaunched(r) => Some(&r.agent_id),
             RecordKind::BudgetCrossed(r) => Some(&r.agent_id),
             RecordKind::RetiredHarness(r) => Some(&r.agent_id),
             RecordKind::SupervisorExited(_)
@@ -873,6 +881,22 @@ pub struct ProfileFailover {
     pub to: String,
     /// Why — only ever `auth`: an expired or refused login is the one cause that fails over.
     pub cause: String,
+}
+
+/// See [`RecordKind::Relaunched`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Relaunched {
+    pub agent_id: AgentId,
+    pub from: RelaunchedFrom,
+}
+
+/// What a resumed node's second life started from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelaunchedFrom {
+    /// The harness's own session, handed back verbatim to its resume flag.
+    Session { session_id: String },
+    /// The node's recorded task, launched fresh under its own id, in its own tree.
+    Task,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

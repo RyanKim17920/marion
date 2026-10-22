@@ -83,6 +83,9 @@ same. `MARION_NOTIFY=on|off` overrides the file.
 
 `marion resume` survives the supervisor's own death: `kill -9` it, and `resume` relaunches the
 lost root under the same id against the same harness session, recorded as a second generation.
+A node lost before its model answered anything has no session worth resuming, so `resume` starts
+its task over under the same id, in the same tree, and the journal's `Relaunched` record says
+which of the two it did.
 
 **The first `marion claude` in a folder** shows Claude Code's own dialogs: whether you trust the
 folder, then a one-time "Loading development channels" warning, because marion loads its channel

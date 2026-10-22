@@ -27,9 +27,9 @@
   environment of any process running as you, including another node's marion bridge, which holds
   that node's token for most harnesses. On Linux it can also read other nodes' files. Treat every
   node you run, in any project, as able to act as any other through marion.
-- **What it may not write in its own agent dir.** Its `contracts/`, `events.jsonl` and
-  `events.jsonl.1` are marion's record of it, which a parent's bridge and the operator's view
-  read: on macOS the profile refuses the node's writes there (create, replace, remove, rename).
+- **What it may not write in its own agent dir.** Its `contracts/`, `events.jsonl`,
+  `events.jsonl.1` and `task.txt` are marion's record of it, which a parent's bridge, the
+  operator's view and a resume read: on macOS the profile refuses the node's writes there (create, replace, remove, rename).
   On Linux Landlock grants whole directories, so these stay writable to the node there: a
   contract a parent's bridge reads back, or an event the view shows, is read as the node's own
   process tree last left it.

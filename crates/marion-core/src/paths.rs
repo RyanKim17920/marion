@@ -226,9 +226,10 @@ pub struct AgentDir(PathBuf);
 
 /// **The entries of an agent dir that marion alone writes and others read as the node's record**:
 /// its `contracts/` (a parent's bridge reads them), its `events.jsonl` and that file's rotated
-/// copy (the operator's view, and a parent's peek). The node's OS sandbox lets it write the rest
-/// of its agent dir but refuses these ([`AgentDir::contracts_dir`], [`AgentDir::events`]).
-pub const MARION_WRITTEN: [&str; 3] = ["contracts", "events.jsonl", "events.jsonl.1"];
+/// copy (the operator's view, and a parent's peek), and its `task.txt` (what a resume starts over
+/// from). The node's OS sandbox lets it write the rest of its agent dir but refuses these
+/// ([`AgentDir::contracts_dir`], [`AgentDir::events`], [`AgentDir::task`]).
+pub const MARION_WRITTEN: [&str; 4] = ["contracts", "events.jsonl", "events.jsonl.1", "task.txt"];
 
 impl AgentDir {
     pub fn path(&self) -> &Path {
@@ -281,6 +282,14 @@ impl AgentDir {
     /// launch; a resume's message is not the task and leaves it alone.
     pub fn prompt(&self) -> PathBuf {
         self.0.join("prompt.txt")
+    }
+
+    /// `task.txt` — the task a node's **fresh** launch was asked for, as the caller wrote it:
+    /// before its type's standing instruction and marion's report instruction, which a launch
+    /// adds. 0600, written once, for a root and a child alike. What `node/resume` starts over
+    /// from when the node's model never answered, so its harness holds nothing to resume.
+    pub fn task(&self) -> PathBuf {
+        self.0.join("task.txt")
     }
 
     /// IR, append-only.

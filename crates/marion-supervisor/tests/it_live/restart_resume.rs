@@ -44,6 +44,9 @@
 //! session: the resume finds the session by the title marion launched it under, in the harness's
 //! own listing, along with the tree it was created in.
 //! And on a **pi** child over its `--mode rpc` channel, whose second life is `--session <id>`.
+//! And on a pi child killed **during its first request**, before its model answered: nothing ran,
+//! so the resume starts its task over under the same id, in the same tree, and the journal's
+//! `Relaunched` record says it did.
 //!
 //! It needs a real `codex`, `opencode` and `pi` on `PATH`. Every model call is the CannedServer's: no
 //! paid tokens.
@@ -226,17 +229,23 @@ struct Tree {
     child_type: &'static str,
     /// The wire both nodes speak under a canned provider.
     wire: &'static str,
-    /// The first request on [`Self::wire`] the gate holds: the child's first turn for codex, which
-    /// names its session before it asks anything; the child's **second** for opencode, which names
-    /// its session only on a frame of the first response (s36 `held-first/`).
+    /// The first request on [`Self::wire`] the gate holds: the child's **second**, so its model has
+    /// answered once and its harness holds a session worth resuming — or its first, for a tree
+    /// whose child is lost before anything ran.
     hold_from: u64,
     /// The child has named its session on the journal by the time it is parked — every tree but
     /// the one parked on opencode's first request, which prints no frame until it is answered.
     named_before_kill: bool,
+    /// The child is lost before its model answered, so the resume starts its task over rather
+    /// than handing its harness a session that holds nothing (or that it never wrote: pi persists
+    /// a session only once an assistant message exists).
+    starts_over: bool,
     /// The canned script, for [`Self::child_type`].
     script: fn(&str) -> Script,
 }
 
+/// Parked on the child's first turn: the root's own turn has been answered, so the root test
+/// resumes it by its session.
 const CODEX_TREE: Tree = Tree {
     program: "codex",
     root_type: "codex-impl",
@@ -244,7 +253,14 @@ const CODEX_TREE: Tree = Tree {
     wire: WIRE,
     hold_from: 2,
     named_before_kill: true,
+    starts_over: false,
     script: codex_script,
+};
+
+/// The codex tree parked on the child's **second** turn, after its model answered the first.
+const CODEX_CHILD_TREE: Tree = Tree {
+    hold_from: 3,
+    ..CODEX_TREE
 };
 
 const OPENCODE_TREE: Tree = Tree {
@@ -254,42 +270,56 @@ const OPENCODE_TREE: Tree = Tree {
     wire: "openai",
     hold_from: 3,
     named_before_kill: true,
+    starts_over: false,
     script: opencode_script,
 };
 
 /// The opencode tree parked on the child's **first** request (the root's is the first on the
 /// wire): opencode prints nothing, so no `sessionID`, while that request is in flight (s36
-/// `held-first/`), and the supervisor dies with the child's session unjournaled.
+/// `held-first/`), and the supervisor dies with the child's session unjournaled. A stream with no
+/// frame cannot show whether its model answered, so the resume hands back the session its title
+/// names rather than starting over.
 const OPENCODE_FIRST_REQUEST_TREE: Tree = Tree {
     hold_from: 2,
     named_before_kill: false,
     ..OPENCODE_TREE
 };
 
-/// An `opencode acp` child names its session in the `session/new` answer, before any request, so
-/// holding from the third request parks it with its session journaled whichever of its title
-/// request and first turn comes first.
+/// An `opencode acp` child names its session in the `session/new` answer, before any request, and
+/// asks for a title beside its first turn, so holding from the fourth request parks it after both
+/// are answered, whichever came first.
 const ACP_OPENCODE_TREE: Tree = Tree {
     program: "opencode",
     root_type: "opencode",
     child_type: "acp-opencode",
     wire: "openai",
-    hold_from: 3,
+    hold_from: 4,
     named_before_kill: true,
+    starts_over: false,
     script: opencode_script,
 };
 
-/// A pi child names its session on the `get_state` handshake's reply, before any request, so
-/// holding its first request (the root's is the first on the wire) parks it with the session
-/// journaled.
+/// A pi child names its session on the `get_state` handshake's reply, before any request, and
+/// writes its session file once its model's first answer lands, so holding its second request
+/// (the root's is the first on the wire) parks it with a session to resume.
 const PI_TREE: Tree = Tree {
     program: "pi",
     root_type: "pi-orchestrator",
     child_type: "pi",
     wire: "openai",
-    hold_from: 2,
+    hold_from: 3,
     named_before_kill: true,
+    starts_over: false,
     script: pi_script,
+};
+
+/// The pi tree parked on the child's **first** request: its session is named but pi has written
+/// no file for it, and `pi --session <id>` on an id it cannot find waits in rpc mode — so the
+/// resume starts the child's task over instead.
+const PI_FIRST_REQUEST_TREE: Tree = Tree {
+    hold_from: 2,
+    starts_over: true,
+    ..PI_TREE
 };
 
 /// A codex root and its codex child, both with **live processes**, parked on the child's first
@@ -658,7 +688,7 @@ fn a_node_resumes_into_the_same_id_after_its_supervisor_is_sigkilled_and_a_new_c
 #[test]
 #[ignore = "drives a real codex binary and a detached supervisor; run deliberately"]
 fn a_lost_child_resumes_into_its_own_node_id_under_its_parent_and_takes_its_next_turn() {
-    a_lost_child_resumes(&CODEX_TREE, "restart-resume-child-e2e");
+    a_lost_child_resumes(&CODEX_CHILD_TREE, "restart-resume-child-e2e");
 }
 
 /// **The same arc on an opencode child**: its second life is `opencode run --session <ses_…>`
@@ -698,6 +728,32 @@ fn an_opencode_child_lost_during_its_first_request_resumes_the_session_its_title
 #[ignore = "drives a real pi binary and a detached supervisor; run deliberately"]
 fn a_lost_pi_child_resumes_its_own_session_under_its_parent_and_takes_its_next_turn() {
     a_lost_child_resumes(&PI_TREE, "restart-resume-pi-child-e2e");
+}
+
+/// **And on a pi child whose supervisor was SIGKILLed during its first request**: pi named its
+/// session on the handshake but writes the file only once an assistant message exists, so the
+/// resume starts the child's task over, under its own id, in the tree it left — and says so.
+#[test]
+#[ignore = "drives a real pi binary and a detached supervisor; run deliberately"]
+fn a_pi_child_lost_during_its_first_request_starts_its_task_over() {
+    a_lost_child_resumes(
+        &PI_FIRST_REQUEST_TREE,
+        "restart-resume-pi-first-request-e2e",
+    );
+}
+
+/// Which way the resume brought `agent` back, from the journal's `Relaunched` record.
+fn relaunched_from(
+    state: &Path,
+    repo: &Path,
+    agent: &AgentId,
+) -> Option<marion_core::journal::RelaunchedFrom> {
+    common::journal::records(&project(state, repo).journal())
+        .into_iter()
+        .find_map(|k| match k {
+            marion_core::journal::RecordKind::Relaunched(r) if &r.agent_id == agent => Some(r.from),
+            _ => None,
+        })
 }
 
 fn a_lost_child_resumes(tree: &Tree, tag: &str) {
@@ -855,6 +911,30 @@ fn a_lost_child_resumes(tree: &Tree, tag: &str) {
         recorded_tree.display()
     );
 
+    // ---- and it came back the way its first life allows --------------------------------------
+    // A model that answered left a session to hand back; one that never did left nothing, and
+    // its task is started over. The journal says which, beside the relaunch's `Spawned`.
+    let mut from = None;
+    until(|| {
+        from = relaunched_from(&state, &repo, &child_id);
+        from.is_some()
+    });
+    if tree.starts_over {
+        assert_eq!(
+            from,
+            Some(marion_core::journal::RelaunchedFrom::Task),
+            "a child lost before its model answered starts its task over"
+        );
+    } else {
+        assert!(
+            matches!(
+                from,
+                Some(marion_core::journal::RelaunchedFrom::Session { .. })
+            ),
+            "a child whose model answered resumes its session: {from:?}"
+        );
+    }
+
     // ---- and the parent was not relaunched with it --------------------------------------------
     // **Generation, not `reap_state`.** The root's own codex process survived the SIGKILL in its
     // own group, so the new supervisor's derived `Orphaned` marking is retracted the moment any
@@ -876,7 +956,8 @@ fn a_lost_child_resumes(tree: &Tree, tag: &str) {
             r["seq"].as_u64().is_some_and(|seq| seq > seq_before)
                 && r["wire"].as_str() == Some(tree.wire)
                 && r.to_string().contains(RESUME_PROMPT)
-                // The first life's task, sent back from the harness's own session: a real resume.
+                // The first life's task: sent back from the harness's own session on a real
+                // resume, or given again by marion when the task starts over.
                 && r.to_string().contains("Add the marker file under src/")
         })
     };

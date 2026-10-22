@@ -243,6 +243,12 @@ impl SpawnRequest {
     pub fn is_read_only(&self) -> bool {
         self.read_only || self.review.is_some()
     }
+
+    /// The session this launch hands back to its harness; `None` on a fresh spawn, or a resume
+    /// that starts the child's task over.
+    pub fn resumed_session(&self) -> Option<&str> {
+        self.resume.as_ref().and_then(|r| r.session.as_deref())
+    }
 }
 
 /// What a child's second life is reconstructed from — all of it read off the journal, none of it
@@ -251,8 +257,10 @@ impl SpawnRequest {
 pub struct ChildResume {
     /// The node's own id, reused so the relaunch is a second lifetime and not a second node.
     pub agent_id: AgentId,
-    /// The harness's own name for the conversation, handed back verbatim.
-    pub session: String,
+    /// The harness's own name for the conversation, handed back verbatim — or `None` to start the
+    /// node's task over under its own id, in its own tree, where its model never answered
+    /// (`node/resume`).
+    pub session: Option<String>,
     /// The tree the session was created in, from the node's `SessionObserved`. A harness resumes a
     /// session only from the cwd that created it, and the caller has already proved this one is
     /// still on disk.
@@ -2275,6 +2283,8 @@ pub fn run_spawn_watched(
     // file refuses before any side effect.
     let passthrough =
         crate::child_env::passthrough(&agent_type.name).map_err(SpawnError::EnvFile)?;
+    // The task as the caller wrote it, kept once the node has a directory.
+    let task = req.prompt.as_str();
     // The type's standing instruction and marion's report instruction, once, here — and `req` is
     // the child's full request from this line on, so the four places that read its prompt read
     // one value.
@@ -2430,6 +2440,10 @@ pub fn run_spawn_watched(
     let agent_dir = env.project_dir.agent(&agent_id);
     let ch = agent_dir.config_dir();
     crate::agent_fs::AgentFs::open(agent_dir.path())?.dir(&ch)?;
+    // For a resume to start over from, should the child's model never answer.
+    if req.resume.is_none() {
+        crate::node_detail::persist_task(&agent_dir, task);
+    }
     // The child's children resolve through the same table, and are held inside the scope this
     // child was granted: handed down before the child exists.
     snapshot
@@ -2542,7 +2556,13 @@ pub fn run_spawn_watched(
     // distinguishable from one that was never recorded.
     if let Some(es) = &events {
         es.lifecycle(marion_core::event::Lifecycle::Opened);
-        es.resumed_from(req.resume.as_ref().and_then(|r| r.usage));
+        // A fresh session's counters start at zero, so only a resumed one has a total to subtract.
+        es.resumed_from(
+            req.resume
+                .as_ref()
+                .filter(|r| r.session.is_some())
+                .and_then(|r| r.usage),
+        );
     }
     // From here every way out of this function records what the stream said the node spent — the
     // contract path below does it before the terminal records, and every early return does it as
@@ -2995,9 +3015,7 @@ pub fn run_spawn_watched(
     let mut parsed = adapter.parse_stream(&run.stdout, run.exit);
     // A resume the harness answered with a fresh session (agy's unknown `--conversation`, exit 0)
     // is a run with none of the resumed node's history: the more specific claim, so it wins.
-    if let Some(why) =
-        adapter.resume_refusal(&run.stdout, req.resume.as_ref().map(|r| r.session.as_str()))
-    {
+    if let Some(why) = adapter.resume_refusal(&run.stdout, req.resumed_session()) {
         parsed.failure = Some(why);
     }
     let row = marion_harness::adapter::harness_spec(adapter.harness());
@@ -3852,7 +3870,7 @@ pub fn child_launch_spec(
         // The session this launch resumes, handed to the row's measured resume flag — or `None` on
         // every fresh spawn. A row whose caps refuse resume refuses the launch by name here rather
         // than starting fresh under a resumed node's id.
-        resume: req.resume.as_ref().map(|r| r.session.clone()),
+        resume: req.resumed_session().map(str::to_string),
         // Filled by endpoint resolution, where the child names a provider.
         wire: None,
         provider: None,

@@ -474,6 +474,38 @@ pub fn all_frames(path: &Path) -> Vec<Value> {
     frames_within(path, u64::MAX)
 }
 
+/// **Whether this node's model ever answered**: a call it made or words it wrote, read off the
+/// head of its own stream by the rule a peek reads it with. A model that never answered took no
+/// turn, so its first prompt is all its harness holds — and a harness may hold not even that (pi
+/// writes its session file only once an assistant message exists).
+///
+/// `None` where marion cannot tell, which a caller must not read as either answer: a harness with
+/// no rule for its stream, a stream that is missing or unreadable, one that rotated, one with no
+/// harness frame at all (a pane's, or a harness that says nothing until its model does — opencode
+/// `run`), or one whose first MiB holds no answer but does not end there. A model's first
+/// answer comes in its first turn, after a handshake's few frames, so a head that size is where it
+/// would be.
+pub fn answered(events: &Path, harness: Harness) -> Option<bool> {
+    let rule = adapter_for(harness).ok()?.activity()?;
+    if crate::events::rotated_path(events).exists() {
+        return None;
+    }
+    let mut head = Vec::new();
+    marion_harness::tree_file::open_regular(events)
+        .ok()?
+        .take(TAIL_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    let frames = vendor_frames(&head);
+    if frames.is_empty() {
+        return None;
+    }
+    if !activity_stream(rule, &frames).is_empty() {
+        return Some(true);
+    }
+    (head.len() < TAIL_BYTES as usize).then_some(false)
+}
+
 /// The harness frames in the last `limit` bytes of `path`. A missing or unreadable file is no
 /// frames: a peek is a view and never a reason to fail the answer it rides on.
 fn frames_within(path: &Path, limit: u64) -> Vec<Value> {
@@ -482,8 +514,13 @@ fn frames_within(path: &Path, limit: u64) -> Vec<Value> {
     else {
         return Vec::new();
     };
+    vendor_frames(&bytes)
+}
+
+/// The harness frames among the whole event records in `bytes`; a torn last record is not read.
+fn vendor_frames(bytes: &[u8]) -> Vec<Value> {
     let mut events = Vec::new();
-    EventLog::default().extend(&bytes, &mut events);
+    EventLog::default().extend(bytes, &mut events);
     events
         .into_iter()
         .filter_map(|e| match e.payload {
@@ -1002,5 +1039,90 @@ mod tests {
         assert!(got.lines.is_empty(), "{got:?}");
         let why = got.unread.expect("the page says why it read nothing");
         assert!(why.contains("`gemini`") && why.contains("retired"), "{why}");
+    }
+
+    /// A pi stream as marion records it: the bookend, then `frames`.
+    fn pi_stream(tag: &str, frames: &[Value]) -> marion_testsupport::Scratch {
+        use crate::events::{EventSink, EventWriter};
+        let dir = marion_testsupport::scratch(tag);
+        let agent = marion_core::contract::AgentId(format!("019f-{tag}"));
+        let s = EventSink::new(
+            EventWriter::open_path(&dir.join("events.jsonl"), &agent).unwrap(),
+            Harness::Pi,
+            "unused".into(),
+        );
+        s.lifecycle(marion_core::event::Lifecycle::Opened);
+        for f in frames {
+            s.record_line(&f.to_string());
+        }
+        dir
+    }
+
+    /// What pi says before its model answers: the handshake's reply and the prompt it was given,
+    /// echoed as the user's message — none of it an answer.
+    fn pi_before_an_answer() -> Vec<Value> {
+        use serde_json::json;
+        vec![
+            json!({"type": "response", "command": "get_state", "success": true,
+                   "data": {"sessionId": "s-1"}}),
+            json!({"type": "agent_start"}),
+            json!({"type": "message_end", "message": {"role": "user",
+                   "content": [{"type": "text", "text": "Add the marker file."}]}}),
+        ]
+    }
+
+    /// **A model that never answered is told apart from one that did**, on the rule a peek reads:
+    /// the prompt pi echoes back is not an answer, its model's words are, and so is a tool call
+    /// with no words around it.
+    #[test]
+    fn a_stream_says_whether_its_model_ever_answered() {
+        use serde_json::json;
+        let unanswered = pi_stream("answered-not", &pi_before_an_answer());
+        assert_eq!(
+            answered(&unanswered.join("events.jsonl"), Harness::Pi),
+            Some(false)
+        );
+
+        let mut said = pi_before_an_answer();
+        said.push(
+            json!({"type": "message_end", "message": {"role": "assistant",
+                         "content": [{"type": "text", "text": "Writing it now."}]}}),
+        );
+        let said = pi_stream("answered-said", &said);
+        assert_eq!(
+            answered(&said.join("events.jsonl"), Harness::Pi),
+            Some(true)
+        );
+
+        let mut called = pi_before_an_answer();
+        called.push(json!({"type": "tool_execution_start", "toolCallId": "c-1",
+                           "toolName": "write", "args": {"path": "a"}}));
+        let called = pi_stream("answered-called", &called);
+        assert_eq!(
+            answered(&called.join("events.jsonl"), Harness::Pi),
+            Some(true)
+        );
+    }
+
+    /// **Where marion cannot tell, it says so** rather than answering "no", which would start a
+    /// node's task over: no stream at all, one that holds no harness frame, a stream that rotated,
+    /// and a head that holds no answer but does not end there.
+    #[test]
+    fn a_stream_marion_cannot_read_whole_answers_neither_way() {
+        let missing = marion_testsupport::scratch("answered-missing");
+        assert_eq!(answered(&missing.join("events.jsonl"), Harness::Pi), None);
+
+        let silent = pi_stream("answered-silent", &[]);
+        assert_eq!(answered(&silent.join("events.jsonl"), Harness::Pi), None);
+
+        let rotated = pi_stream("answered-rotated", &pi_before_an_answer());
+        let path = rotated.join("events.jsonl");
+        std::fs::write(crate::events::rotated_path(&path), b"").unwrap();
+        assert_eq!(answered(&path, Harness::Pi), None);
+
+        let quiet = serde_json::json!({"type": "agent_start", "pad": "x".repeat(4096)});
+        let frames = vec![quiet; (TAIL_BYTES / 4096) as usize + 1];
+        let long = pi_stream("answered-long", &frames);
+        assert_eq!(answered(&long.join("events.jsonl"), Harness::Pi), None);
     }
 }
