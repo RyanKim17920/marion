@@ -82,6 +82,30 @@ impl RegistryHandle {
         }
     }
 
+    /// **A resume's hold on its node**, taken before the kill of the recorded process and held
+    /// until the relaunch's own claim replaces it: the node's entry, as a launch that has not
+    /// started looks. A second resume finds it and is refused, so the global spawn lock is never
+    /// held across the kill, the version probe or the start. `None` for a node this supervisor
+    /// already runs — another resume is relaunching it.
+    pub(super) fn claim_relaunch(
+        &self,
+        agent_id: &AgentId,
+        repo: std::path::PathBuf,
+    ) -> Option<RelaunchClaim<'_>> {
+        if lock(&self.nodes)
+            .get(agent_id)
+            .is_some_and(NodeHandle::running)
+        {
+            return None;
+        }
+        let token = self.claim(agent_id, None, repo);
+        Some(RelaunchClaim {
+            handle: self,
+            agent_id: agent_id.clone(),
+            token,
+        })
+    }
+
     /// The node's thread has seen its process end.
     pub(super) fn process_gone(&self, agent_id: &AgentId) -> bool {
         lock(&self.nodes)
@@ -955,5 +979,37 @@ impl KillBy {
                 "a race retired an already ReapedIdle seat; no process existed to signal"
             }
         }
+    }
+}
+
+/// [`RegistryHandle::claim_relaunch`]'s hold. Dropped once the resume returns: a relaunch that
+/// claimed the node has replaced the entry, and the drop leaves it; one that never got that far
+/// removes it — the supervisor owns no process for the node — and wakes whoever waits on the
+/// node's end.
+pub(super) struct RelaunchClaim<'a> {
+    handle: &'a RegistryHandle,
+    agent_id: AgentId,
+    token: marion_core::secret::Secret,
+}
+
+impl Drop for RelaunchClaim<'_> {
+    fn drop(&mut self) {
+        let h = self.handle;
+        {
+            let mut nodes = lock(&h.nodes);
+            if !nodes
+                .get(&self.agent_id)
+                .is_some_and(|n| n.token == self.token)
+            {
+                return;
+            }
+            nodes.remove(&self.agent_id);
+        }
+        h.inboxes.close(
+            &self.agent_id,
+            "the node's resume ended before it relaunched",
+        );
+        h.ended.notify_all();
+        h.live.changes().notify();
     }
 }

@@ -35,6 +35,11 @@
 //! failed handshake. A cancel after the turn has gone out but before the server has named it waits
 //! for the name (`app_server`'s `started_turn`) and interrupts the turn.
 //!
+//! One window is refused rather than killed: a node a resume has claimed, from before the kill of
+//! the orphan's process until its relaunch's process exists. The journal there still names the
+//! orphan's pid, which the resume is ending, so the cancel answers "resuming; try again in a
+//! moment" and signals nothing; the retry reaches the relaunch's own process.
+//!
 //! # Who may cancel whom (§5.4)
 //!
 //! Exactly as `node/steer`: `caller: None` is the operator ([`super::root_spawn_authorized`]),
@@ -156,6 +161,16 @@ impl RegistryHandle {
                 "§2, §6.7",
             )
         })?;
+        // A node a resume is relaunching still reads as lost on the journal until its new process
+        // exists, and its claim is what says it is coming back.
+        if self.owned_running(target) == Some(true) && self.owned_pid(target).is_none() {
+            return Err(RpcError::conflict(
+                &target.0,
+                "the node is resuming, and its relaunched process does not exist yet, so there is \
+                 nothing to cancel. Nothing was signalled; try again in a moment.",
+                "§6.7, §8",
+            ));
+        }
         if node.state.is_exited() || node.reap_state != ReapState::Live {
             return Err(RpcError::refused(
                 "agent_id",
@@ -490,6 +505,46 @@ mod tests {
                 seq: std::sync::atomic::AtomicU64::new(0),
                 aborted: Arc::default(),
             }
+        }
+
+        /// A new supervisor over the same journal, as after a restart: every node the journal
+        /// left live is an orphan.
+        fn reboot(self) -> Self {
+            let live = Arc::new(LiveRegistry::follow(
+                Registry::boot_path(&self.path).unwrap(),
+            ));
+            let runtime = Arc::new(Runtime::default());
+            let handle = RegistryHandle::with_runtime(live, runtime.clone());
+            *lock(&runtime.handle) = Arc::downgrade(&handle);
+            Fx {
+                _dir: self._dir,
+                path: self.path,
+                handle,
+                runtime,
+                seq: std::sync::atomic::AtomicU64::new(
+                    self.seq.load(std::sync::atomic::Ordering::Relaxed),
+                ),
+                aborted: Arc::default(),
+            }
+        }
+
+        /// The relaunch's process exists: its `Spawned`, as the launch journals it at
+        /// `command.spawn()`, then the pid on its entry.
+        fn relaunched(&self, agent: &str, pid: i32) {
+            self.write(RecordKind::Spawned(Spawned {
+                repo_config_held: Default::default(),
+                agent_id: id(agent),
+                harness_version: "test".into(),
+                model: None,
+                pid: Some(pid),
+                start_id: None,
+                provider: None,
+                route: None,
+                credential: None,
+            }));
+            self.handle.live.refresh();
+            lock(&self.runtime.by_pid).insert(pid, id(agent));
+            self.handle.mark_started(&id(agent), pid);
         }
 
         fn write(&self, kind: RecordKind) {
@@ -1033,29 +1088,54 @@ mod tests {
         );
     }
 
-    /// **A node claimed for a relaunch whose process has not started is refused, never signalled
-    /// by its old pid**: a resumed node is claimed before its new process exists, while the journal
-    /// still names the one the resume replaced — dead, or by now another program's.
+    /// An orphan, as a restarted supervisor sees it: journaled running under pid 101, its
+    /// process the lost supervisor's.
+    fn orphan(tag: &str) -> Fx {
+        let fx = Fx::new(tag);
+        fx.running("root", None, Harness::Pi, 101, false);
+        fx.reboot()
+    }
+
+    /// **A node a resume has claimed is refused until its relaunch's process exists, and never
+    /// signalled by its old pid**: the journal still names the orphan's process — dead, or by now
+    /// another program's. A second resume finds the claim, and one that gives it up leaves the
+    /// node as it was.
     #[test]
     fn a_relaunch_not_yet_started_is_refused_and_its_old_pid_untouched() {
-        let fx = Fx::new("cancel-relaunching");
-        fx.running("root", None, Harness::Pi, 101, false);
-        let _token = fx.handle.claim(&id("root"), None, "/repo".into());
+        let fx = orphan("cancel-relaunching");
+        let claim = fx.handle.claim_relaunch(&id("root"), "/repo".into());
+        assert!(claim.is_some(), "an orphan is claimed for its relaunch");
+        assert!(
+            fx.handle
+                .claim_relaunch(&id("root"), "/repo".into())
+                .is_none(),
+            "a second resume finds the claim"
+        );
 
         let e = fx
             .cancel("root", None)
             .expect_err("no process of this life yet");
         assert_eq!(e.kind(), Some(FailureKind::Conflict), "{e}");
+        assert!(e.to_string().contains("try again in a moment"), "{e}");
         assert!(fx.trail().is_empty(), "nothing journaled");
         assert!(
             lock(&fx.runtime.killed).is_empty(),
             "the old pid was not signalled"
         );
 
-        // The relaunch's process starts; the old pid now names nobody the fixture knows.
-        fx.handle.mark_started(&id("root"), 202);
-        lock(&fx.runtime.by_pid).remove(&101);
-        lock(&fx.runtime.by_pid).insert(202, id("root"));
+        // A resume that gives its claim up leaves the node as it was, for a later one to claim.
+        drop(claim);
+        assert_eq!(
+            fx.handle.owned_running(&id("root")),
+            None,
+            "the claim is gone"
+        );
+        let claim = fx.handle.claim_relaunch(&id("root"), "/repo".into());
+        assert!(claim.is_some(), "a later resume may claim it again");
+
+        // The launch claims the node for itself and its process starts: the cancel kills that one.
+        let _token = fx.handle.claim(&id("root"), None, "/repo".into());
+        fx.relaunched("root", 202);
         let r = fx
             .cancel("root", None)
             .expect("the relaunch's own process is cancelled");
@@ -1064,6 +1144,10 @@ mod tests {
             *lock(&fx.runtime.killed),
             [id("root")],
             "killed by the relaunch's pid, not the journal's"
+        );
+        assert_eq!(
+            fx.node("root").state,
+            NodeState::Exited(ExitStatus::Cancelled)
         );
     }
 
