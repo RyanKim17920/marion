@@ -924,8 +924,9 @@ impl AcpPeer {
     /// Whether a permission request asks about a tool call: one this agent announced in a
     /// `session/update` and has not finished — the shape S22's claude-agent-acp and codex-acp and
     /// S36's and S38's opencode send — or one whose `toolCall` carries a tool call's substance (an
-    /// ACP `kind`, `rawInput`, `content` or `locations`), since ACP does not require the
-    /// announcement first and Gemini-lineage agents ask before it (source, unmeasured).
+    /// ACP `kind`, or a [`stated`] `rawInput`, `content` or `locations`), since ACP does not
+    /// require the announcement first and Gemini-lineage agents ask before it (source,
+    /// unmeasured).
     /// A request with neither, such as auggie's ask to index the workspace, an upload of the
     /// repository, under an id and a title alone (0.36.0 source, unmeasured), is never granted.
     ///
@@ -946,8 +947,19 @@ impl AcpPeer {
             .is_some_and(|k| TOOL_KINDS.contains(&k))
             || ["rawInput", "content", "locations"]
                 .iter()
-                .any(|field| call.get(field).is_some());
+                .any(|field| call.get(field).is_some_and(stated));
         announced || substance
+    }
+}
+
+/// Whether a `toolCall` field states something: not `null`, and not an empty array, so a request
+/// padded with `"content": []` is not a tool call by that field alone. An object, even empty, is
+/// a call's input (a tool taking no arguments).
+fn stated(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
     }
 }
 
@@ -1495,14 +1507,30 @@ mod tests {
         for (field, value) in [
             ("kind", json!("execute")),
             ("rawInput", json!({})),
-            ("content", json!([])),
-            ("locations", json!([])),
+            ("content", json!([{"type": "content"}])),
+            ("locations", json!([{"path": "a.txt"}])),
         ] {
             let mut one = indexing.clone();
             one["toolCall"][field] = value;
             let r = ask(&mut peer, "session/request_permission", one);
             assert_eq!(
                 r["result"]["outcome"]["optionId"], "session-enable",
+                "{field}: {r}"
+            );
+        }
+        // Padded with nothing, a field states no tool call.
+        for (field, value) in [
+            ("rawInput", Value::Null),
+            ("content", Value::Null),
+            ("content", json!([])),
+            ("locations", Value::Null),
+            ("locations", json!([])),
+        ] {
+            let mut padded = indexing.clone();
+            padded["toolCall"][field] = value;
+            let r = ask(&mut peer, "session/request_permission", padded);
+            assert_eq!(
+                r["result"]["outcome"]["optionId"], "session-disable",
                 "{field}: {r}"
             );
         }
