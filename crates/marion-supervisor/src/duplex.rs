@@ -559,13 +559,21 @@ pub enum DuplexError {
     Io(#[from] std::io::Error),
     /// **The loud refusal §6.1 step 8 requires.** The alternative is a first turn that went out
     /// without marion's tools, ended as plain text, and exited 0 with nothing anywhere reporting it
-    /// (§12).
+    /// (§12). The node's stderr's last lines ride along, as [`Self::DiedBeforeInitialize`]'s do:
+    /// measured live (2026-10-22), a pi child resumed onto a session it had never written said
+    /// `No session found matching '…'` there and waited, and the refusal named only the marker.
     #[error(
-        "the harness never fetched marion's tool list within {0:?}: no {1} appeared. The node \
+        "the harness never fetched marion's tool list within {waited:?}: no {} appeared. The node \
          would have taken its first turn without marion's tools, so the run is refused rather than \
-         allowed to end in plain text with no error anywhere."
+         allowed to end in plain text with no error anywhere; {}",
+        .ready_file.display(),
+        last_words(.stderr)
     )]
-    McpNeverReady(StdDuration, PathBuf),
+    McpNeverReady {
+        waited: StdDuration,
+        ready_file: PathBuf,
+        stderr: String,
+    },
     /// The node exited before it answered the opening handshake (stream-json's `initialize`, a
     /// JSONL row's own). Its stderr's last lines are the reason: measured live (2026-09-30, s5), a
     /// pi child given a model its operator's pi does not list wrote `Error: Model "…" not found`
@@ -681,11 +689,12 @@ pub fn run_duplex(
     let mut outcome = DuplexOutcome::default();
 
     if !wait_for_ready(spec.ready_file, spec.mcp_ready_timeout) {
-        guard.stop(true, &mut child);
-        return Err(DuplexError::McpNeverReady(
-            spec.mcp_ready_timeout,
-            spec.ready_file.to_path_buf(),
-        ));
+        let (stderr, _) = guard.stop(true, &mut child);
+        return Err(DuplexError::McpNeverReady {
+            waited: spec.mcp_ready_timeout,
+            ready_file: spec.ready_file.to_path_buf(),
+            stderr,
+        });
     }
 
     // One round trip through the harness's event loop, after the tool list was flushed to it.
@@ -1821,7 +1830,11 @@ printf '{{"type":"result","subtype":"success","result":"{SENTINEL}"}}\n'"#
         let missing = std::env::temp_dir().join(format!("marion-never-{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);
         assert!(!wait_for_ready(&missing, StdDuration::from_millis(30)));
-        let e = DuplexError::McpNeverReady(StdDuration::from_millis(30), missing);
+        let e = DuplexError::McpNeverReady {
+            waited: StdDuration::from_millis(30),
+            ready_file: missing,
+            stderr: String::new(),
+        };
         assert!(e.to_string().contains("without marion's tools"));
         assert!(e.to_string().contains("refused"));
     }
@@ -1859,10 +1872,14 @@ printf '{{"type":"result","subtype":"success","result":"{SENTINEL}"}}\n'"#
         let dir = scratch("duplex-gate");
         let marker = dir.join("mcp-ready");
         let seen = dir.join("stdin-seen");
-        // A node that echoes anything it is given. It is never given anything, because the marker
-        // never appears — that is the assertion.
+        // A node that says why it is stuck, then echoes anything it is given. It is never given
+        // anything, because the marker never appears — that is the assertion.
+        let script = format!(
+            "printf 'No session found matching \\047s-1\\047\\n' >&2; cat > '{}'; sleep 30",
+            seen.display()
+        );
         let err = run_duplex(
-            SysCommand::new("sh").args(["-c", &format!("cat > '{}'; sleep 30", seen.display())]),
+            SysCommand::new("sh").args(["-c", &script]),
             &DuplexSpec {
                 ready_file: &marker,
                 prompt: "do the task",
@@ -1879,7 +1896,12 @@ printf '{{"type":"result","subtype":"success","result":"{SENTINEL}"}}\n'"#
             },
         )
         .expect_err("a node that never got marion's tools must be refused");
-        assert!(matches!(err, DuplexError::McpNeverReady(_, _)), "{err}");
+        assert!(matches!(err, DuplexError::McpNeverReady { .. }), "{err}");
+        assert!(
+            err.to_string()
+                .contains("its stderr ends: No session found matching 's-1'"),
+            "the refusal quotes the node's last words: {err}"
+        );
         assert!(
             !seen.exists()
                 || std::fs::read_to_string(&seen)

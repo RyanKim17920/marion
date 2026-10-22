@@ -646,11 +646,20 @@ fn the_root_allowlist_is_every_verb_an_m1_root_can_reach() {
 fn a_ready_marker_that_never_appears_is_a_refusal_not_a_silent_first_turn() {
     let missing = std::env::temp_dir().join("marion-never");
     let e = root_error(
-        crate::duplex::DuplexError::McpNeverReady(StdDuration::from_millis(30), missing),
+        crate::duplex::DuplexError::McpNeverReady {
+            waited: StdDuration::from_millis(30),
+            ready_file: missing,
+            stderr: "Error: no such session\n".into(),
+        },
         StdDuration::from_millis(30),
     );
-    assert!(matches!(e, RootError::McpNeverReady(_, _)), "{e}");
+    assert!(matches!(e, RootError::McpNeverReady { .. }), "{e}");
     assert!(e.to_string().contains("without mcp__marion__spawn"));
+    assert!(
+        e.to_string()
+            .contains("its stderr ends: Error: no such session"),
+        "the root's sentence quotes the node's last words: {e}"
+    );
 }
 
 /// A pty-only surface has no root launch path, and §5.2 forbids inventing one by handing a

@@ -588,11 +588,17 @@ pub enum RootError {
     #[error(transparent)]
     Profile(#[from] crate::profiles::ProfileError),
     #[error(
-        "the harness never fetched marion's tool list within {0:?}: no {1} appeared. \
+        "the harness never fetched marion's tool list within {waited:?}: no {} appeared. \
          The root would have taken its first turn without mcp__marion__spawn, so the run is \
-         refused rather than allowed to end in plain text with no error anywhere."
+         refused rather than allowed to end in plain text with no error anywhere; {}",
+        .ready_file.display(),
+        crate::duplex::last_words(.stderr)
     )]
-    McpNeverReady(StdDuration, PathBuf),
+    McpNeverReady {
+        waited: StdDuration,
+        ready_file: PathBuf,
+        stderr: String,
+    },
     #[error(
         "the root exited before answering marion's opening handshake; {}",
         crate::duplex::last_words(.stderr)
@@ -3469,7 +3475,13 @@ fn launch_duplex(
 fn root_error(e: DuplexError, mcp_ready_timeout: StdDuration) -> RootError {
     match e {
         DuplexError::Io(e) => RootError::Io(e),
-        DuplexError::McpNeverReady(_, path) => RootError::McpNeverReady(mcp_ready_timeout, path),
+        DuplexError::McpNeverReady {
+            ready_file, stderr, ..
+        } => RootError::McpNeverReady {
+            waited: mcp_ready_timeout,
+            ready_file,
+            stderr,
+        },
         DuplexError::DiedBeforeInitialize { stderr } => RootError::DiedBeforeInitialize { stderr },
     }
 }
