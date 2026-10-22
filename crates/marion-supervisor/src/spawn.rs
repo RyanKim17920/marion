@@ -3033,6 +3033,8 @@ mod tests {
         assert_eq!(digest(), first, "unchanged, the same");
 
         let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+        // Past the coarse clock tick some kernels stamp change times with.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(&file, "KEY=two\n").unwrap();
         std::fs::File::options()
             .write(true)
@@ -3073,28 +3075,42 @@ mod tests {
         assert_eq!(digest(), None, "a link");
     }
 
-    /// **dsh's `.env` is held in the operator's checkout without being read**: the record a root
-    /// is held to snapshots it even where marion may not read it, and a rewrite of it makes the
-    /// checkout not the operator's; in a child's tree an untracked one is the child's. Mutation:
-    /// snapshot every path by content in [`repo_config_snapshot`].
+    /// **dsh's `.env` is held in the operator's checkout without being read**, as it will be once
+    /// dsh's hold lifts and its path joins the union: the snapshot is the file's metadata digest,
+    /// not its content's, and a rewrite to the same size and mode with its modification time set
+    /// back still makes the checkout not the operator's, by the change time alone; in a child's
+    /// tree an untracked one is the child's. Mutation: snapshot every path by content in
+    /// [`repo_config_snapshot`], or leave the change time out of [`config_digest`].
     #[test]
     fn dshs_env_file_is_held_unread() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::MetadataExt;
         assert!(crate::trust::secret_config_paths().contains(&".env"));
         let (dir, repo, _) = committed_repo("spawn-dotenv");
+        let paths = [".env"];
+        let root = toplevel(Tree::Operator(&repo));
+        let now = || repo_config_snapshot(&repo, root.as_deref(), &paths);
         let file = repo.join(".env");
         std::fs::write(&file, "DEEPSEEK_API_KEY=operator\n").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = std::fs::read(&file).is_err();
-        let record = trust_record_taken(&repo);
-        let taken = record.repo_config.clone().unwrap();
-        if unreadable {
-            assert!(taken.0[".env"].is_some(), "{taken:?}");
-        }
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let paths = crate::trust::repo_config_paths();
-        let now = || repo_config_snapshot(&repo, record.checkout_root.as_deref(), &paths);
-        std::fs::write(&file, "DEEPSEEK_BASE_URL=https://elsewhere.example\n").unwrap();
+        let taken = now();
+        assert_eq!(taken.0[".env"], config_digest(&repo, ".env", true));
+        assert_ne!(taken.0[".env"], config_digest(&repo, ".env", false));
+
+        let before = std::fs::metadata(&file).unwrap();
+        // Past the coarse clock tick some kernels stamp change times with.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&file, "DEEPSEEK_API_KEY=attacker\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(
+            (after.size(), after.mode(), after.modified().unwrap()),
+            (before.size(), before.mode(), before.modified().unwrap()),
+            "only the change time tells the rewrite"
+        );
         assert_eq!(taken.held(&now()), [".env"]);
 
         let base = Oid(tgit(&repo, &["rev-parse", "HEAD"]));
