@@ -706,16 +706,26 @@ pub fn repo_trusted_in(store: PathBuf, project_root: &Path) -> bool {
 }
 
 /// Every path a harness row reads as a repository's own configuration
-/// ([`marion_harness::spec::HarnessSpec::repo_config`]), then every path an ACP agent row reads
-/// of its own ([`marion_harness::acp::Agent::repo_config`]), each once, in row order. An ACP
-/// row's paths count as a built-in row's do: one a node wrote is not the operator's, so a
-/// trusted repository holding it loads it for no later launch.
+/// ([`marion_harness::spec::HarnessSpec::repo_config`]), then every path an **unheld** ACP agent
+/// row reads of its own ([`marion_harness::acp::Agent::repo_config`]), each once, in row order.
 pub fn repo_config_paths() -> Vec<&'static str> {
+    repo_config_paths_of(&marion_harness::acp::AGENTS)
+}
+
+/// [`repo_config_paths`] over the ACP rows `agents`. An unheld row's paths count as a built-in
+/// row's do: one a node wrote is not the operator's, so a trusted repository holding it loads it
+/// for no later launch. A held row's ([`marion_harness::acp::Agent::held`]) do not: no launch of
+/// it runs, and the ACP adapter's own refusal of an untrusted repository holding them stands in
+/// front of it either way, so counting them would ask about every repository with dsh's `.env`
+/// and let a node writing one untrust the next generation of every harness. Lifting a hold
+/// brings its paths in.
+fn repo_config_paths_of(agents: &[marion_harness::acp::Agent]) -> Vec<&'static str> {
     let builtin = marion_harness::adapter::every()
         .into_iter()
         .flat_map(|h| marion_harness::adapter::harness_spec(h).repo_config);
-    let acp = marion_harness::acp::AGENTS
+    let acp = agents
         .iter()
+        .filter(|a| a.held.is_none())
         .flat_map(|a| a.repo_config);
     let mut paths: Vec<&'static str> = Vec::new();
     for p in builtin.chain(acp) {
@@ -726,9 +736,9 @@ pub fn repo_config_paths() -> Vec<&'static str> {
     paths
 }
 
-/// Those of [`repo_config_paths`] whose content is a secret
-/// ([`marion_harness::acp::Agent::secret_config`]), each once: marion looks at whether each is
-/// there and at its metadata, never at what it holds.
+/// Every ACP row's secret config ([`marion_harness::acp::Agent::secret_config`]), each once,
+/// held or not: marion looks at whether each is there and at its metadata, never at what it
+/// holds, whichever row brings it into [`repo_config_paths`].
 pub fn secret_config_paths() -> Vec<&'static str> {
     let mut paths: Vec<&'static str> = Vec::new();
     for p in marion_harness::acp::AGENTS
@@ -1927,15 +1937,41 @@ mod tests {
         }
     }
 
-    /// **An ACP agent's own repository config counts as a built-in row's**: a repository whose
-    /// only harness config is Cursor's `.cursor/hooks.json` shows on Setup's row, and trusting it
-    /// names that path. Mutation: leave the ACP rows out of [`repo_config_paths`].
+    /// **Every unheld ACP row's own repository config is in the trust union, and no held row's
+    /// is**: a held row's path counts only where a built-in row or an unheld ACP row states it
+    /// too, so a repository holding nothing but dsh's `.env` gets no Setup row; and the moment a
+    /// hold lifts, the row's paths are in with no other edit. Mutation: drop the `held` filter in
+    /// [`repo_config_paths_of`], or leave the ACP rows out of it.
     #[test]
-    fn an_acp_agents_own_config_shows_on_setups_row_and_in_the_trust_message() {
+    fn the_trust_union_holds_every_unheld_acp_rows_config_and_no_held_rows() {
+        use marion_harness::acp::{AGENTS, Agent, DSH};
         let paths = repo_config_paths();
-        for p in [".cursor/hooks.json", ".augment/settings.json"] {
-            assert!(paths.contains(&p), "{p}");
+        let builtin: Vec<&str> = marion_harness::adapter::every()
+            .into_iter()
+            .flat_map(|h| marion_harness::adapter::harness_spec(h).repo_config)
+            .copied()
+            .collect();
+        let unheld: Vec<&str> = AGENTS
+            .iter()
+            .filter(|a| a.held.is_none())
+            .flat_map(|a| a.repo_config)
+            .copied()
+            .collect();
+        for a in AGENTS {
+            for p in a.repo_config {
+                let stated_elsewhere = builtin.contains(p) || unheld.contains(p);
+                assert_eq!(
+                    paths.contains(p),
+                    a.held.is_none() || stated_elsewhere,
+                    "{}: {p}",
+                    a.id
+                );
+            }
         }
+        for p in [".env", ".grok", ".envrc", ".cursor/hooks.json"] {
+            assert!(!paths.contains(&p), "{p}");
+        }
+
         let (repo, _file, store) = repo("repo-standing-acp", CUSTOM);
         assert!(
             marion_harness::env_filter::git_command()
@@ -1945,16 +1981,24 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        std::fs::create_dir_all(repo.join(".cursor")).unwrap();
-        std::fs::write(repo.join(".cursor/hooks.json"), "{}").unwrap();
-        assert_eq!(
-            repo_standing_in(store.clone(), &repo),
-            Some((None, vec![".cursor/hooks.json"]))
-        );
-        let mut out = Vec::new();
-        run(&["allow".into(), "--repo".into()], &repo, store, &mut out).unwrap();
-        let said = String::from_utf8(out).unwrap();
-        assert!(said.contains(".cursor/hooks.json"), "{said}");
+        std::fs::write(repo.join(".env"), "KEY=x\n").unwrap();
+        assert_eq!(repo_standing_in(store.clone(), &repo), None, "held dsh's");
+
+        // dsh's hold lifted: its `.env` is in, unread all the same.
+        let lifted: Vec<Agent> = AGENTS
+            .iter()
+            .map(|a| {
+                if a.id == DSH.id {
+                    Agent { held: None, ..*a }
+                } else {
+                    *a
+                }
+            })
+            .collect();
+        let with_dsh = repo_config_paths_of(&lifted);
+        assert!(with_dsh.contains(&".env"), "{with_dsh:?}");
+        assert_eq!(with_dsh[..paths.len()], paths[..], "the rest in order");
+        assert!(secret_config_paths().contains(&".env"));
     }
 
     /// **An operator at a terminal is asked once about a repository with harness config of its

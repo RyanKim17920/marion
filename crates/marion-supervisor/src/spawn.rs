@@ -3129,43 +3129,6 @@ mod tests {
         );
     }
 
-    /// **A trusted repository's child tree is held to an ACP agent's config too**: Cursor's
-    /// `.cursor/hooks.json` or auggie's `.augment/settings.json`, written in the child's tree and
-    /// committed nowhere, is the child's, so no later launch there loads it as the operator's.
-    /// Mutation: leave the ACP rows out of [`crate::trust::repo_config_paths`].
-    #[test]
-    fn a_child_tree_is_held_to_an_acp_agents_own_config() {
-        let (dir, repo, _) = committed_repo("spawn-config-acp");
-        let base = Oid(tgit(&repo, &["rev-parse", "HEAD"]));
-        let common = crate::socket::project_root(&repo);
-        let paths = crate::trust::repo_config_paths();
-        let wt = dir.join("child-wt");
-        make_worktree(Tree::Operator(&repo), &wt, &["marion/child".into()], None)
-            .expect("the child's worktree");
-        let child = Tree::Child {
-            wt: &wt,
-            repo: &repo,
-        };
-        assert!(repo_config_unchanged(
-            child,
-            &base,
-            &common,
-            Some(&base),
-            &paths
-        ));
-        for planted in [".cursor/hooks.json", ".augment/settings.json"] {
-            let file = wt.join(planted);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, "{}").unwrap();
-            assert_eq!(
-                repo_config_held(child, &base, &common, Some(&base), &paths).paths,
-                [planted],
-                "{planted}"
-            );
-            std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
-        }
-    }
-
     /// **A child tree's harness config counts as the repository's only while it is the
     /// operator's**: a fresh worktree holds it as committed; an edit, a new untracked file and a
     /// new ignored one in a config path each make it the child's; and a grandchild cut from a
