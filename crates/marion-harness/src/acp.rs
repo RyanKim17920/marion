@@ -731,6 +731,12 @@ pub struct Agent {
     /// of them is refused on every auth, as [`spec::Arg::RefuseUntrustedAnyAuth`] refuses a
     /// built-in row's.
     pub repo_config: &'static [&'static str],
+    /// **Those of [`Self::repo_config`] whose content is a secret**, such as a `.env` holding the
+    /// operator's keys. In the operator's own checkout marion snapshots only such a path's file
+    /// metadata (device, inode, size, modification and change times), never its content, so none
+    /// of it reaches marion's journal. In a child's tree one the operator's commit does not track is
+    /// the child's on sight, unread, as any untracked config is. Empty for most rows.
+    pub secret_config: &'static [&'static str],
     /// The `agentInfo.name` this agent answered `initialize` with — its identity **on the wire**,
     /// which is how a binary behind any command line is recognised as this row
     /// ([`identity_note`]). Held to the row's S33 capture by the sweep test.
@@ -900,6 +906,7 @@ pub const OPENCODE: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "OpenCode",
     install: "brew install opencode",
     reach: Reach::Opened {
@@ -941,6 +948,7 @@ pub const CLAUDE_ACP: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "@agentclientprotocol/claude-agent-acp",
     install: "npm i -g @agentclientprotocol/claude-agent-acp",
     reach: Reach::Opened {
@@ -990,6 +998,7 @@ pub const CODEX_ACP: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "@agentclientprotocol/codex-acp",
     install: "npm i -g @agentclientprotocol/codex-acp",
     reach: Reach::Opened {
@@ -1040,6 +1049,7 @@ pub const COPILOT: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "Copilot",
     install: "npm i -g @github/copilot",
     reach: Reach::Opened {
@@ -1077,6 +1087,7 @@ pub const KILO: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "Kilo",
     install: "npm i -g @kilocode/cli",
     reach: Reach::Opened {
@@ -1108,6 +1119,7 @@ pub const QWEN: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "qwen-code",
     install: "npm i -g @qwen-code/qwen-code",
     reach: Reach::Opened {
@@ -1140,6 +1152,7 @@ pub const GOOSE: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "goose",
     install: "brew install block-goose-cli",
     reach: Reach::Opened {
@@ -1175,6 +1188,7 @@ pub const FAST_AGENT: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "fast-agent-acp",
     install: "uv tool install fast-agent-acp",
     reach: Reach::Opened {
@@ -1208,6 +1222,7 @@ pub const VIBE: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "@mistralai/mistral-vibe",
     install: "uv tool install mistral-vibe",
     reach: Reach::Opened {
@@ -1239,6 +1254,7 @@ pub const VTCODE: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "vtcode",
     install: "brew install vtcode",
     reach: Reach::Opened {
@@ -1300,6 +1316,7 @@ pub const AUGGIE: Agent = Agent {
         ".augment/settings.local.json",
         ".mcp.json",
     ],
+    secret_config: &[],
     agent_info: "auggie",
     install: "npm i -g @augmentcode/auggie",
     reach: Reach::Refused,
@@ -1327,6 +1344,7 @@ pub const QODER: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "qoder-cli",
     install: "npm i -g @qoder-ai/qodercli",
     reach: Reach::Refused,
@@ -1353,6 +1371,7 @@ pub const CLINE: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "cline",
     install: "npm i -g cline",
     reach: Reach::Refused,
@@ -1384,6 +1403,7 @@ pub const PI_ACP: Agent = Agent {
     login_refusal: None,
     residuals: &[],
     repo_config: &[],
+    secret_config: &[],
     agent_info: "pi-acp",
     install: "npm i -g pi-acp",
     reach: Reach::Refused,
@@ -1423,6 +1443,7 @@ pub const HERMES: Agent = Agent {
     // The `hermes` row's `.hermes/plugins`, inherited through the twin: project plugins load on
     // the operator's HERMES_ENABLE_PROJECT_PLUGINS (v0.22.2 source), whatever subcommand runs.
     repo_config: &[],
+    secret_config: &[],
     agent_info: "hermes-agent",
     install: "uv tool install 'hermes-agent[acp]'",
     reach: Reach::Unprobed {
@@ -1499,6 +1520,7 @@ pub const CURSOR: Agent = Agent {
         ".claude/settings.local.json",
     ],
     // Anonymous (unmeasured): source's `initialize` result carries no `agentInfo`.
+    secret_config: &[],
     agent_info: "",
     install: "curl https://cursor.com/install -fsS | bash",
     reach: Reach::Unprobed {
@@ -4744,6 +4766,17 @@ mod tests {
             identity_note(&Binding::resolve("some-agent --acp").unwrap(), &named),
             None
         );
+    }
+
+    /// **A row's secret config is among its repository config**, so a launch in an untrusted
+    /// repository holding it is refused as for any other, and only its handling differs.
+    #[test]
+    fn every_secret_config_path_is_repo_config() {
+        for a in AGENTS {
+            for p in a.secret_config {
+                assert!(a.repo_config.contains(p), "`{}`: {p}", a.id);
+            }
+        }
     }
 
     /// **An ACP agent carries its twin row's repository config by every route to its binary**,

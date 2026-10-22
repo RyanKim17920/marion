@@ -1282,14 +1282,17 @@ pub fn repo_config_snapshot(
         }
         None => vec![dir],
     };
+    let secret = crate::trust::secret_config_paths();
     marion_core::journal::RepoConfigSnapshot(
         levels
             .iter()
             .enumerate()
             .flat_map(|(up, level)| {
-                paths
-                    .iter()
-                    .map(move |p| (format!("{}{p}", "../".repeat(up)), config_digest(level, p)))
+                let secret = &secret;
+                paths.iter().map(move |p| {
+                    let digest = config_digest(level, p, secret.contains(p));
+                    (format!("{}{p}", "../".repeat(up)), digest)
+                })
             })
             .collect(),
     )
@@ -1299,7 +1302,13 @@ pub fn repo_config_snapshot(
 /// and content, length-prefixed so no two file sets hash alike. Each file is read through the
 /// tree reader ([`marion_harness::tree_file::read`]), so at most one capped file is held at a
 /// time and a FIFO or a sparse giant there is `None`, not a wait or an exhausted memory.
-fn config_digest(dir: &Path, rel: &str) -> Option<String> {
+///
+/// A `secret` path ([`marion_harness::acp::Agent::secret_config`]) is never read: present, it is
+/// one plain file and its digest is of its metadata alone (device, inode, size, and modification
+/// and change times), so a rewrite of it is a change while what it holds stays out of the
+/// journal. The change time is the one a node cannot set back: a rewrite to the same size with its
+/// modification time restored still changes it.
+fn config_digest(dir: &Path, rel: &str, secret: bool) -> Option<String> {
     let mut at = dir.to_path_buf();
     let mut found = std::collections::BTreeMap::new();
     let mut absent = false;
@@ -1314,6 +1323,22 @@ fn config_digest(dir: &Path, rel: &str) -> Option<String> {
             }
             Err(_) => return None,
         }
+    }
+    if secret && !absent {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(&at).ok()?;
+        if !m.file_type().is_file() {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"metadata");
+        for field in [m.dev(), m.ino(), m.size()] {
+            hasher.update(&field.to_le_bytes());
+        }
+        for time in [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()] {
+            hasher.update(&time.to_le_bytes());
+        }
+        return Some(hasher.finalize().to_hex().to_string());
     }
     if !absent && !plain_files(&at, Path::new(rel), &mut found) {
         return None;
@@ -2987,6 +3012,102 @@ mod tests {
             tgit(&repo, &["show", "marion/child:keep.txt"]),
             "the child's edit"
         );
+    }
+
+    /// **A secret config path is snapshotted by its metadata, never its content**: one marion may
+    /// not read still has a digest, where a path digested by content has none; a rewrite to the
+    /// same size with its modification time set back is still a change, as is a new size; absent
+    /// is not present, and a link or a directory there is `None`. Mutation: digest a secret
+    /// path's content, or leave its change time out.
+    #[test]
+    fn a_secret_config_path_is_held_by_its_metadata_never_its_content() {
+        let dir = marion_testsupport::scratch("spawn-secret-digest");
+        let rel = "keys.txt";
+        let file = dir.join(rel);
+        let digest = || config_digest(&dir, rel, true);
+        let absent = digest();
+        assert!(absent.is_some());
+        std::fs::write(&file, "KEY=one\n").unwrap();
+        let first = digest();
+        assert_ne!(first, absent, "present is not absent");
+        assert_eq!(digest(), first, "unchanged, the same");
+
+        let stamp = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, "KEY=two\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_ne!(
+            digest(),
+            first,
+            "a same-size rewrite with its mtime set back"
+        );
+        let before = digest();
+        std::fs::write(&file, "KEY=three, longer\n").unwrap();
+        assert_ne!(digest(), before, "a new size");
+
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read(&file).is_err();
+        assert!(
+            digest().is_some(),
+            "an unreadable secret is still snapshotted"
+        );
+        if unreadable {
+            assert_eq!(
+                config_digest(&dir, rel, false),
+                None,
+                "content needs a read"
+            );
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(digest(), None, "a directory");
+        std::fs::remove_dir(&file).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &file).unwrap();
+        assert_eq!(digest(), None, "a link");
+    }
+
+    /// **A trusted repository's child tree is held to an ACP agent's config too**: Cursor's
+    /// `.cursor/hooks.json` or auggie's `.augment/settings.json`, written in the child's tree and
+    /// committed nowhere, is the child's, so no later launch there loads it as the operator's.
+    /// Mutation: leave the ACP rows out of [`crate::trust::repo_config_paths`].
+    #[test]
+    fn a_child_tree_is_held_to_an_acp_agents_own_config() {
+        let (dir, repo, _) = committed_repo("spawn-config-acp");
+        let base = Oid(tgit(&repo, &["rev-parse", "HEAD"]));
+        let common = crate::socket::project_root(&repo);
+        let paths = crate::trust::repo_config_paths();
+        let wt = dir.join("child-wt");
+        make_worktree(Tree::Operator(&repo), &wt, &["marion/child".into()], None)
+            .expect("the child's worktree");
+        let child = Tree::Child {
+            wt: &wt,
+            repo: &repo,
+        };
+        assert!(repo_config_unchanged(
+            child,
+            &base,
+            &common,
+            Some(&base),
+            &paths
+        ));
+        for planted in [".cursor/hooks.json", ".augment/settings.json"] {
+            let file = wt.join(planted);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "{}").unwrap();
+            assert_eq!(
+                repo_config_held(child, &base, &common, Some(&base), &paths).paths,
+                [planted],
+                "{planted}"
+            );
+            std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        }
     }
 
     /// **A child tree's harness config counts as the repository's only while it is the

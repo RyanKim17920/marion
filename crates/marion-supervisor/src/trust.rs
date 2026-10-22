@@ -706,14 +706,37 @@ pub fn repo_trusted_in(store: PathBuf, project_root: &Path) -> bool {
 }
 
 /// Every path a harness row reads as a repository's own configuration
-/// ([`marion_harness::spec::HarnessSpec::repo_config`]), each once, in row order.
+/// ([`marion_harness::spec::HarnessSpec::repo_config`]), then every path an ACP agent row reads
+/// of its own ([`marion_harness::acp::Agent::repo_config`]), each once, in row order. An ACP
+/// row's paths count as a built-in row's do: one a node wrote is not the operator's, so a
+/// trusted repository holding it loads it for no later launch.
 pub fn repo_config_paths() -> Vec<&'static str> {
+    let builtin = marion_harness::adapter::every()
+        .into_iter()
+        .flat_map(|h| marion_harness::adapter::harness_spec(h).repo_config);
+    let acp = marion_harness::acp::AGENTS
+        .iter()
+        .flat_map(|a| a.repo_config);
     let mut paths: Vec<&'static str> = Vec::new();
-    for h in marion_harness::adapter::every() {
-        for p in marion_harness::adapter::harness_spec(h).repo_config {
-            if !paths.contains(p) {
-                paths.push(p);
-            }
+    for p in builtin.chain(acp) {
+        if !paths.contains(p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+/// Those of [`repo_config_paths`] whose content is a secret
+/// ([`marion_harness::acp::Agent::secret_config`]), each once: marion looks at whether each is
+/// there and at its metadata, never at what it holds.
+pub fn secret_config_paths() -> Vec<&'static str> {
+    let mut paths: Vec<&'static str> = Vec::new();
+    for p in marion_harness::acp::AGENTS
+        .iter()
+        .flat_map(|a| a.secret_config)
+    {
+        if !paths.contains(p) {
+            paths.push(p);
         }
     }
     paths
@@ -1902,6 +1925,36 @@ mod tests {
                 "after {verb}"
             );
         }
+    }
+
+    /// **An ACP agent's own repository config counts as a built-in row's**: a repository whose
+    /// only harness config is Cursor's `.cursor/hooks.json` shows on Setup's row, and trusting it
+    /// names that path. Mutation: leave the ACP rows out of [`repo_config_paths`].
+    #[test]
+    fn an_acp_agents_own_config_shows_on_setups_row_and_in_the_trust_message() {
+        let paths = repo_config_paths();
+        for p in [".cursor/hooks.json", ".augment/settings.json"] {
+            assert!(paths.contains(&p), "{p}");
+        }
+        let (repo, _file, store) = repo("repo-standing-acp", CUSTOM);
+        assert!(
+            marion_harness::env_filter::git_command()
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::create_dir_all(repo.join(".cursor")).unwrap();
+        std::fs::write(repo.join(".cursor/hooks.json"), "{}").unwrap();
+        assert_eq!(
+            repo_standing_in(store.clone(), &repo),
+            Some((None, vec![".cursor/hooks.json"]))
+        );
+        let mut out = Vec::new();
+        run(&["allow".into(), "--repo".into()], &repo, store, &mut out).unwrap();
+        let said = String::from_utf8(out).unwrap();
+        assert!(said.contains(".cursor/hooks.json"), "{said}");
     }
 
     /// **An operator at a terminal is asked once about a repository with harness config of its
