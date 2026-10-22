@@ -122,17 +122,17 @@ fn until(cond: impl FnMut() -> bool) -> bool {
     until_within(BOUND, Duration::from_millis(10), cond)
 }
 
-/// A codex root that spawns a codex child, both answered by the canned provider. The child writes
-/// the marker file and reports; the root reports the child completed. The shape is journal_wiring's
-/// Codex arms, for one root/child pairing.
-fn codex_script() -> Script {
+/// A codex root that spawns a `child_type` child, both answered by the canned provider. The child
+/// writes the marker file and reports; the root reports the child completed. The shape is
+/// journal_wiring's Codex arms, for one root/child pairing.
+fn codex_script(child_type: &str) -> Script {
     let mut s = Script {
         root: Some(RootScript {
             marker: ROOT_MARKER.into(),
             turn: RootTurn {
                 tool: "spawn".into(),
                 args: json!({
-                    "agent_type": "codex-impl",
+                    "agent_type": child_type,
                     "prompt": "Add the marker file under src/ and report back.",
                     "acceptance_criteria": ["a file exists under src/ containing the marker"],
                     "writable_scope": ["src/**"],
@@ -153,19 +153,10 @@ fn codex_script() -> Script {
     s
 }
 
-/// An opencode root that spawns an opencode child, both answered by the canned provider on the
-/// Chat Completions wire: the child writes the marker through opencode's own `write`, then reports.
-fn opencode_script() -> Script {
-    opencode_root_script("opencode")
-}
-
-/// The same opencode root, spawning an `opencode acp` child: the same binary, the same wire and
-/// the same tool spellings, driven over ACP.
-fn acp_opencode_script() -> Script {
-    opencode_root_script("acp-opencode")
-}
-
-fn opencode_root_script(child_type: &str) -> Script {
+/// An opencode root that spawns a `child_type` child — `opencode`, or `acp-opencode` for the same
+/// binary driven over ACP — both answered by the canned provider on the Chat Completions wire: the
+/// child writes the marker through opencode's own `write`, then reports.
+fn opencode_script(child_type: &str) -> Script {
     let mut s = Script {
         root: Some(RootScript {
             marker: ROOT_MARKER.into(),
@@ -194,17 +185,17 @@ fn opencode_root_script(child_type: &str) -> Script {
     s
 }
 
-/// A pi root that spawns a pi child over pi's `--mode rpc` channel, both answered on the Chat
-/// Completions wire: the child writes the marker through pi's own `write`, then reports through
-/// marion's extension.
-fn pi_script() -> Script {
+/// A pi root that spawns a `child_type` child over pi's `--mode rpc` channel, both answered on the
+/// Chat Completions wire: the child writes the marker through pi's own `write`, then reports
+/// through marion's extension.
+fn pi_script(child_type: &str) -> Script {
     let mut s = Script {
         root: Some(RootScript {
             marker: ROOT_MARKER.into(),
             turn: RootTurn {
                 tool: "mcp__marion__spawn".into(),
                 args: json!({
-                    "agent_type": "pi",
+                    "agent_type": child_type,
                     "prompt": "Add the marker file under src/ and report back.",
                     "acceptance_criteria": ["a file exists under src/ containing the marker"],
                     "writable_scope": ["src/**"],
@@ -230,6 +221,9 @@ fn pi_script() -> Script {
 struct Tree {
     program: &'static str,
     root_type: &'static str,
+    /// The type the root's script spawns. A pairing the delegation rule refuses by default runs
+    /// with the operator's `--allow-wider-children`, as `cross_product` runs it.
+    child_type: &'static str,
     /// The wire both nodes speak under a canned provider.
     wire: &'static str,
     /// The first request on [`Self::wire`] the gate holds: the child's first turn for codex, which
@@ -239,12 +233,14 @@ struct Tree {
     /// The child has named its session on the journal by the time it is parked — every tree but
     /// the one parked on opencode's first request, which prints no frame until it is answered.
     named_before_kill: bool,
-    script: fn() -> Script,
+    /// The canned script, for [`Self::child_type`].
+    script: fn(&str) -> Script,
 }
 
 const CODEX_TREE: Tree = Tree {
     program: "codex",
     root_type: "codex-impl",
+    child_type: "codex-impl",
     wire: WIRE,
     hold_from: 2,
     named_before_kill: true,
@@ -254,6 +250,7 @@ const CODEX_TREE: Tree = Tree {
 const OPENCODE_TREE: Tree = Tree {
     program: "opencode",
     root_type: "opencode",
+    child_type: "opencode",
     wire: "openai",
     hold_from: 3,
     named_before_kill: true,
@@ -275,10 +272,11 @@ const OPENCODE_FIRST_REQUEST_TREE: Tree = Tree {
 const ACP_OPENCODE_TREE: Tree = Tree {
     program: "opencode",
     root_type: "opencode",
+    child_type: "acp-opencode",
     wire: "openai",
     hold_from: 3,
     named_before_kill: true,
-    script: acp_opencode_script,
+    script: opencode_script,
 };
 
 /// A pi child names its session on the `get_state` handshake's reply, before any request, so
@@ -287,6 +285,7 @@ const ACP_OPENCODE_TREE: Tree = Tree {
 const PI_TREE: Tree = Tree {
     program: "pi",
     root_type: "pi-orchestrator",
+    child_type: "pi",
     wire: "openai",
     hold_from: 2,
     named_before_kill: true,
@@ -317,29 +316,33 @@ fn park_a_live_tree(dir: &Path, repo: &Path, state: &Path, tree: &Tree) -> Parke
         Config {
             addr: ([127, 0, 0, 1], 0).into(),
             reqlog: dir.join("provider-requests.jsonl"),
-            script: (tree.script)(),
+            script: (tree.script)(tree.child_type),
         },
         Some(Arc::clone(&gate)),
     )
     .expect("the canned provider binds");
     let base_url = server.base_url();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_marion"))
-        .args([
-            "run",
-            tree.root_type,
-            "--prompt",
-            &format!("{ROOT_MARKER}: delegate the marker-file task to a child."),
-            "--repo",
-            &repo.to_string_lossy(),
-            "--state-dir",
-            &state.to_string_lossy(),
-            "--base-url",
-            &base_url,
-            "--canned",
-            "--timeout",
-            ROOT_TIMEOUT,
-        ])
+    let mut run = Command::new(env!("CARGO_BIN_EXE_marion"));
+    run.args([
+        "run",
+        tree.root_type,
+        "--prompt",
+        &format!("{ROOT_MARKER}: delegate the marker-file task to a child."),
+        "--repo",
+        &repo.to_string_lossy(),
+        "--state-dir",
+        &state.to_string_lossy(),
+        "--base-url",
+        &base_url,
+        "--canned",
+        "--timeout",
+        ROOT_TIMEOUT,
+    ]);
+    if common::needs_wider_opt_in(tree.root_type, tree.child_type) {
+        run.arg("--allow-wider-children");
+    }
+    let run = run
         .current_dir(dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
