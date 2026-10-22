@@ -754,8 +754,10 @@ Do not write an agent type that way for a held agent.
 
 dsh loads the `.env` file of the directory it starts in, and that file can point your DeepSeek
 key at another endpoint, so an untrusted repository holding one refuses every dsh launch until
-you trust it. marion never reads that file: in your own checkout it notes only the file's size
-and times, and one a node writes in its own tree is the node's. marion removes
+you trust it. marion never reads that file. Once dsh's hold lifts, marion notes only the size and
+times of the one in your own checkout, and only on APFS, HFS+, ext4, XFS, Btrfs, ZFS or tmpfs,
+whose change times a node cannot set back; on any other file system that file always counts as
+changed. One a node writes in its own tree is the node's. marion removes
 `DSH_PERMISSION_MODE` from every ACP launch, whatever your `env_passthrough` says, since
 `danger-full-access` there would stop dsh from asking marion before it runs anything. dsh reports
 no token usage over ACP, so a token budget on it is refused.

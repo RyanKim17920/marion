@@ -1307,7 +1307,7 @@ pub fn repo_config_snapshot(
 /// one plain file and its digest is of its metadata alone (device, inode, size, and modification
 /// and change times), so a rewrite of it is a change while what it holds stays out of the
 /// journal. The change time is the one a node cannot set back: a rewrite to the same size with its
-/// modification time restored still changes it.
+/// modification time restored still changes it ([`secret_digest`]).
 fn config_digest(dir: &Path, rel: &str, secret: bool) -> Option<String> {
     let mut at = dir.to_path_buf();
     let mut found = std::collections::BTreeMap::new();
@@ -1325,20 +1325,7 @@ fn config_digest(dir: &Path, rel: &str, secret: bool) -> Option<String> {
         }
     }
     if secret && !absent {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(&at).ok()?;
-        if !m.file_type().is_file() {
-            return None;
-        }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"metadata");
-        for field in [m.dev(), m.ino(), m.size()] {
-            hasher.update(&field.to_le_bytes());
-        }
-        for time in [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()] {
-            hasher.update(&time.to_le_bytes());
-        }
-        return Some(hasher.finalize().to_hex().to_string());
+        return secret_digest(&at, fs_name(&at).as_deref());
     }
     if !absent && !plain_files(&at, Path::new(rel), &mut found) {
         return None;
@@ -1351,6 +1338,74 @@ fn config_digest(dir: &Path, rel: &str, secret: bool) -> Option<String> {
         hasher.update(name);
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// **The file systems a secret path's change time is trusted on** ([`secret_digest`]): each
+/// stamps it on every write and every metadata change, and gives a caller no way to set it back.
+/// A network, FUSE or FAT mount, or one marion cannot name, may not, so there a secret path has no
+/// digest at all, which is never the operator's.
+const RELIABLE_CTIME: [&str; 7] = ["apfs", "hfs", "ext4", "xfs", "btrfs", "zfs", "tmpfs"];
+
+/// The name of the file system holding `path`, in [`RELIABLE_CTIME`]'s spelling, or `None` where
+/// marion cannot name it: on Linux, by its `statfs` magic number.
+#[cfg(target_os = "linux")]
+fn fs_name(path: &Path) -> Option<String> {
+    const MAGIC: [(u32, &str); 5] = [
+        (0xEF53, "ext4"),
+        (0x5846_5342, "xfs"),
+        (0x9123_683E, "btrfs"),
+        (0x2FC1_2FC1, "zfs"),
+        (0x0102_1994, "tmpfs"),
+    ];
+    let magic = rustix::fs::statfs(path).ok()?.f_type as u32;
+    MAGIC
+        .iter()
+        .find(|(m, _)| *m == magic)
+        .map(|(_, name)| name.to_string())
+}
+
+/// The name of the file system holding `path`, in [`RELIABLE_CTIME`]'s spelling, or `None` where
+/// marion cannot name it: on macOS, its `statfs` type name.
+#[cfg(target_os = "macos")]
+fn fs_name(path: &Path) -> Option<String> {
+    let st = rustix::fs::statfs(path).ok()?;
+    let name: Vec<u8> = st
+        .f_fstypename
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    String::from_utf8(name).ok()
+}
+
+/// Elsewhere marion names no file system, so no secret path has a digest.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn fs_name(_path: &Path) -> Option<String> {
+    None
+}
+
+/// The digest of the secret file at `at` on the file system `fs` ([`fs_name`]): of its metadata
+/// alone (device, inode, size, and modification and change times), never its content. `None`
+/// for anything but a plain file, and on a file system outside [`RELIABLE_CTIME`], since there a
+/// same-size rewrite with its modification time set back might change nothing hashed.
+fn secret_digest(at: &Path, fs: Option<&str>) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if !fs.is_some_and(|fs| RELIABLE_CTIME.contains(&fs)) {
+        return None;
+    }
+    let m = std::fs::symlink_metadata(at).ok()?;
+    if !m.file_type().is_file() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"metadata");
+    for field in [m.dev(), m.ino(), m.size()] {
+        hasher.update(&field.to_le_bytes());
+    }
+    for time in [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()] {
+        hasher.update(&time.to_le_bytes());
     }
     Some(hasher.finalize().to_hex().to_string())
 }
@@ -3073,6 +3128,30 @@ mod tests {
         std::fs::remove_dir(&file).unwrap();
         std::os::unix::fs::symlink(dir.join("elsewhere"), &file).unwrap();
         assert_eq!(digest(), None, "a link");
+    }
+
+    /// **A secret path has a digest only on a file system whose change time marion trusts**: the
+    /// same file digests on each allowed one and on none other, nor where the file system has no
+    /// name; and the scratch directory's own is named and allowed, so the tests above ran on one.
+    /// Mutation: drop the [`RELIABLE_CTIME`] check in [`secret_digest`], or name no file system.
+    #[test]
+    fn a_secret_path_is_digested_only_where_its_change_time_is_trusted() {
+        let dir = marion_testsupport::scratch("spawn-secret-fs");
+        let file = dir.join("keys.txt");
+        std::fs::write(&file, "KEY=one\n").unwrap();
+        for fs in RELIABLE_CTIME {
+            assert!(secret_digest(&file, Some(fs)).is_some(), "{fs}");
+        }
+        for fs in ["nfs", "smbfs", "msdos", "fuse", "overlay", "APFS"] {
+            assert_eq!(secret_digest(&file, Some(fs)), None, "{fs}");
+        }
+        assert_eq!(secret_digest(&file, None), None, "unnamed");
+        let here = fs_name(&dir);
+        assert!(
+            here.as_deref()
+                .is_some_and(|fs| RELIABLE_CTIME.contains(&fs)),
+            "the scratch directory's file system: {here:?}"
+        );
     }
 
     /// **dsh's `.env` is held in the operator's checkout without being read**, as it will be once
