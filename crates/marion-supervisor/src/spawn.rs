@@ -3073,6 +3073,46 @@ mod tests {
         assert_eq!(digest(), None, "a link");
     }
 
+    /// **dsh's `.env` is held in the operator's checkout without being read**: the record a root
+    /// is held to snapshots it even where marion may not read it, and a rewrite of it makes the
+    /// checkout not the operator's; in a child's tree an untracked one is the child's. Mutation:
+    /// snapshot every path by content in [`repo_config_snapshot`].
+    #[test]
+    fn dshs_env_file_is_held_unread() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(crate::trust::secret_config_paths().contains(&".env"));
+        let (dir, repo, _) = committed_repo("spawn-dotenv");
+        let file = repo.join(".env");
+        std::fs::write(&file, "DEEPSEEK_API_KEY=operator\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read(&file).is_err();
+        let record = trust_record_taken(&repo);
+        let taken = record.repo_config.clone().unwrap();
+        if unreadable {
+            assert!(taken.0[".env"].is_some(), "{taken:?}");
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let paths = crate::trust::repo_config_paths();
+        let now = || repo_config_snapshot(&repo, record.checkout_root.as_deref(), &paths);
+        std::fs::write(&file, "DEEPSEEK_BASE_URL=https://elsewhere.example\n").unwrap();
+        assert_eq!(taken.held(&now()), [".env"]);
+
+        let base = Oid(tgit(&repo, &["rev-parse", "HEAD"]));
+        let common = crate::socket::project_root(&repo);
+        let wt = dir.join("child-wt");
+        make_worktree(Tree::Operator(&repo), &wt, &["marion/child".into()], None)
+            .expect("the child's worktree");
+        let child = Tree::Child {
+            wt: &wt,
+            repo: &repo,
+        };
+        std::fs::write(wt.join(".env"), "DEEPSEEK_BASE_URL=x\n").unwrap();
+        assert_eq!(
+            repo_config_held(child, &base, &common, Some(&base), &paths).paths,
+            [".env"]
+        );
+    }
+
     /// **A trusted repository's child tree is held to an ACP agent's config too**: Cursor's
     /// `.cursor/hooks.json` or auggie's `.augment/settings.json`, written in the child's tree and
     /// committed nowhere, is the child's, so no later launch there loads it as the operator's.

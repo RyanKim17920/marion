@@ -1501,6 +1501,10 @@ pub struct Fields {
     /// Environment the hook derived that no row names — appended after the row's own. ACP's
     /// per-agent canned recipe is the one user.
     pub extra_env: Vec<(String, String)>,
+    /// Variables the hook removes from the environment the launch inherits — beside a profile's
+    /// `clear` list, onto [`crate::invocation::Invocation::env_remove`] by [`render`]. An ACP
+    /// agent's withheld switches (`acp::Agent::withheld_env`) are the one user.
+    pub env_remove: Vec<String>,
     /// A read-only launch: the row's [`HarnessSpec::read_only`] switch is rendered.
     pub read_only: bool,
     /// The launch is granted writes: its availability axis names marion's `write`, and it is not
@@ -1560,6 +1564,7 @@ impl std::fmt::Debug for Fields {
             resume,
             profile_dir,
             extra_env,
+            env_remove,
             read_only,
             writes,
             env_passthrough,
@@ -1609,6 +1614,7 @@ impl std::fmt::Debug for Fields {
             .field("resume", resume)
             .field("profile_dir", profile_dir)
             .field("extra_env", &Names(extra_env))
+            .field("env_remove", env_remove)
             .field("read_only", read_only)
             .field("writes", writes)
             .finish()
@@ -2041,7 +2047,8 @@ pub fn render(spec: &HarnessSpec, shape: Shape, f: &Fields) -> Result<Invocation
         env.push((key.to_string(), value.to_string()));
     }
     env.extend(f.extra_env.iter().cloned());
-    let env_remove = crate::profile::apply(spec.profile.as_ref(), f, &mut env);
+    let mut env_remove = crate::profile::apply(spec.profile.as_ref(), f, &mut env);
+    env_remove.extend(f.env_remove.iter().cloned());
     Ok(Invocation {
         sandbox: None,
         program,

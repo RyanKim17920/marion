@@ -714,6 +714,8 @@ once pointed at a model provider through its own configuration. **Refused** rows
 | `pi-acp` | `pi-acp` | — | **refused** | shim/pi version skew |
 | `hermes` | `hermes acp` | — | not probed | read from the 0.22.2 source; held, so no launch of it runs |
 | `cursor` | `agent acp` | — | not probed | read from the 2026.10.16 source; held, so no launch of it runs |
+| `dsh` | `dsh --profile acp` | — | not probed | DeepSeek Harness, read from the 0.2.1-rc.2 source; held, so no launch of it runs |
+| `grok` | `grok agent stdio` | — | not probed | Grok Build, read from the 2bdd1d6a63 source; held, so no launch of it runs |
 
 An ACP agent that runs a built-in harness's binary (`acp:goose`, `goose acp`, or a full path to
 goose) reads that harness's repository config, listed above. ACP passes no switch to keep it out,
@@ -740,6 +742,31 @@ Once the hold lifts it runs on your own login — `agent login`, `CURSOR_API_KEY
 browser login. Cursor reports no token usage over ACP, so a token budget on it is refused. An
 untrusted repository holding `.cursor/hooks.json`, `.cursor/mcp.json` or a `.claude/settings`
 file refuses its launch, because Cursor runs them without asking.
+
+DeepSeek Harness (`dsh --profile acp`) and Grok Build (`grok agent stdio`, or `agent agent stdio`
+under the name its installer also links) are held the same way until a capture of each lands.
+Any command running `dsh` or `grok`, with whatever arguments and by any path, is held and
+guarded as the row is; as with Hermes, marion cannot see either behind a wrapper such as `npx`,
+so a command spelled that way is neither held nor guarded.
+
+dsh loads the `.env` file of the directory it starts in, and that file can point your DeepSeek
+key at another endpoint, so an untrusted repository holding one refuses every dsh launch until
+you trust it. marion never reads that file: in your own checkout it notes only the file's size
+and times, and one a node writes in its own tree is the node's. marion removes
+`DSH_PERMISSION_MODE` from every dsh launch, whatever your `env_passthrough` says, since
+`danger-full-access` there would stop dsh from asking marion before it runs anything. dsh reports
+no token usage over ACP, so a token budget on it is refused.
+
+Grok runs on your own `grok login` or `XAI_API_KEY`, and marion never sends the `authenticate`
+request that would open its browser login. Grok has a folder-trust gate of its own: marion
+removes `GROK_FOLDER_TRUST`, `GROK_SANDBOX_AUTO_ALLOW_BASH` and `GROK_WEB_FETCH_ALLOW_LOCAL` from
+every Grok launch, so a value left in your shell cannot turn that gate off, approve shell
+commands without asking marion, or let a fetch reach marion's own local bridge. Your own
+`~/.grok/config.toml` still decides for every node: `folder_trust.enabled = false`, `yolo = true`,
+an `auto` permission mode or `[sandbox] auto_allow_bash = true` there each let Grok act without
+asking marion, and marion never edits that file. An untrusted repository holding `.grok/`,
+`.envrc`, `.mcp.json`, `.cursor/mcp.json`, `.cursor/hooks.json` or `.claude` settings or agents
+refuses a Grok launch as well.
 
 auggie is held by every route too. Once the hold lifts it runs on your own `auggie login`, with
 its auto-update off (`AUGMENT_DISABLE_AUTO_UPDATE=1`), and a token budget on it is refused,

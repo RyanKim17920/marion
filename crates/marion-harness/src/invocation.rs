@@ -21,7 +21,9 @@ pub struct Invocation {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     /// Variables to **remove** from the inherited environment — a profile's `clear` list
-    /// ([`crate::profile::ProfileCarrier::clear`]). Empty on every launch without a profile.
+    /// ([`crate::profile::ProfileCarrier::clear`]) and an ACP agent's withheld switches
+    /// (`acp::Agent::withheld_env`). Removed whatever [`Self::inherit`] passes through. Empty on
+    /// every other launch.
     pub env_remove: Vec<String>,
     pub cwd: PathBuf,
     /// The model this invocation actually carries, in the harness's own spelling — or `None` where

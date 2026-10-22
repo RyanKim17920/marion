@@ -686,6 +686,13 @@ pub struct Agent {
     /// a command starting with one, then the row's arguments, runs this row's binary as its
     /// `argv[0]` does (`same_program`), so it is held and refused as the row is. Empty for most.
     pub aliases: &'static [&'static str],
+    /// **Every command running this row's program is this row's binary, whatever its
+    /// arguments** (`same_program`), not only one that starts with [`Self::argv`]: the row's
+    /// binary facts — its hold, repository config, withheld variables, update switch and usage —
+    /// hold for the whole binary, so `grok agent --no-leader stdio` or `dsh --profile=acp` is held
+    /// as the row's own argv is. For a program no other row runs; an alias is still matched by the
+    /// row's arguments, since another binary may answer to that name.
+    pub whole_binary: bool,
     /// The measured tool spelling, or `None` where marion has never seen this agent call a tool.
     pub tools: Option<ToolSpelling>,
     /// How this agent is pointed at a provider **marion** chose, or `None` where marion has never
@@ -737,6 +744,12 @@ pub struct Agent {
     /// of it reaches marion's journal. In a child's tree one the operator's commit does not track is
     /// the child's on sight, unread, as any untracked config is. Empty for most rows.
     pub secret_config: &'static [&'static str],
+    /// **Variables no launch of this agent's binary inherits**, by name, found as its hold is
+    /// ([`Binding::withheld_env`]): each one turns off a safety gate of the agent's own, so one
+    /// left in the operator's shell, or in the parent node's environment, would quietly take the
+    /// gate away from every child. Removed whatever the agent type's `env_passthrough` says, and
+    /// never set by marion either. Empty for most rows.
+    pub withheld_env: &'static [&'static str],
     /// The `agentInfo.name` this agent answered `initialize` with — its identity **on the wire**,
     /// which is how a binary behind any command line is recognised as this row
     /// ([`identity_note`]). Held to the row's S33 capture by the sweep test.
@@ -889,6 +902,7 @@ pub const OPENCODE: Agent = Agent {
     // (the `opencode` row's argv says why), so it is asked for on stderr.
     argv: &["opencode", "acp", "--print-logs", "--log-level", "ERROR"],
     aliases: &[],
+    whole_binary: false,
     tools: Some(ToolSpelling::ServerUnderscoreTool),
     canned: Some(CannedRecipe::OpencodeConfigDocument),
     declaration: Declaration::Session,
@@ -907,6 +921,7 @@ pub const OPENCODE: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "OpenCode",
     install: "brew install opencode",
     reach: Reach::Opened {
@@ -930,6 +945,7 @@ pub const CLAUDE_ACP: Agent = Agent {
     id: "claude-acp",
     argv: &["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.66.0"],
     aliases: &[],
+    whole_binary: false,
     tools: Some(ToolSpelling::McpDoubleUnderscore),
     canned: None,
     declaration: Declaration::Session,
@@ -949,6 +965,7 @@ pub const CLAUDE_ACP: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "@agentclientprotocol/claude-agent-acp",
     install: "npm i -g @agentclientprotocol/claude-agent-acp",
     reach: Reach::Opened {
@@ -976,6 +993,7 @@ pub const CODEX_ACP: Agent = Agent {
     id: "codex-acp",
     argv: &["codex-acp"],
     aliases: &[],
+    whole_binary: false,
     tools: Some(ToolSpelling::McpDotted),
     canned: None,
     declaration: Declaration::Session,
@@ -999,6 +1017,7 @@ pub const CODEX_ACP: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "@agentclientprotocol/codex-acp",
     install: "npm i -g @agentclientprotocol/codex-acp",
     reach: Reach::Opened {
@@ -1027,6 +1046,7 @@ pub const COPILOT: Agent = Agent {
     id: "copilot",
     argv: &["copilot", "--acp"],
     aliases: &[],
+    whole_binary: false,
     tools: Some(ToolSpelling::ServerHyphenTool),
     canned: None,
     declaration: Declaration::Argv {
@@ -1050,6 +1070,7 @@ pub const COPILOT: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "Copilot",
     install: "npm i -g @github/copilot",
     reach: Reach::Opened {
@@ -1071,6 +1092,7 @@ pub const KILO: Agent = Agent {
     id: "kilo",
     argv: &["kilo", "acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     // opencode's config document is likely its shape too, and that is exactly an unmeasured claim.
     canned: None,
@@ -1088,6 +1110,7 @@ pub const KILO: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "Kilo",
     install: "npm i -g @kilocode/cli",
     reach: Reach::Opened {
@@ -1106,6 +1129,7 @@ pub const QWEN: Agent = Agent {
     id: "qwen",
     argv: &["qwen", "--acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1120,6 +1144,7 @@ pub const QWEN: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "qwen-code",
     install: "npm i -g @qwen-code/qwen-code",
     reach: Reach::Opened {
@@ -1139,6 +1164,7 @@ pub const GOOSE: Agent = Agent {
     id: "goose",
     argv: &["goose", "acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1153,6 +1179,7 @@ pub const GOOSE: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "goose",
     install: "brew install block-goose-cli",
     reach: Reach::Opened {
@@ -1172,6 +1199,7 @@ pub const FAST_AGENT: Agent = Agent {
     id: "fast-agent",
     argv: &["fast-agent-acp", "-x"],
     aliases: &[],
+    whole_binary: false,
     // S33 watched a real `tools/call` reach the bridge, titled `marion/report` — which the generic
     // reading already reads, so no spelling of its own is recorded.
     tools: None,
@@ -1189,6 +1217,7 @@ pub const FAST_AGENT: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "fast-agent-acp",
     install: "uv tool install fast-agent-acp",
     reach: Reach::Opened {
@@ -1208,6 +1237,7 @@ pub const VIBE: Agent = Agent {
     id: "vibe",
     argv: &["vibe-acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1223,6 +1253,7 @@ pub const VIBE: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "@mistralai/mistral-vibe",
     install: "uv tool install mistral-vibe",
     reach: Reach::Opened {
@@ -1240,6 +1271,7 @@ pub const VTCODE: Agent = Agent {
     id: "vtcode",
     argv: &["vtcode", "acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1255,6 +1287,7 @@ pub const VTCODE: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "vtcode",
     install: "brew install vtcode",
     reach: Reach::Opened {
@@ -1274,6 +1307,7 @@ pub const AUGGIE: Agent = Agent {
     id: "auggie",
     argv: &["auggie", "--acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1317,6 +1351,7 @@ pub const AUGGIE: Agent = Agent {
         ".mcp.json",
     ],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "auggie",
     install: "npm i -g @augmentcode/auggie",
     reach: Reach::Refused,
@@ -1330,6 +1365,7 @@ pub const QODER: Agent = Agent {
     id: "qoder",
     argv: &["qodercli", "--acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1345,6 +1381,7 @@ pub const QODER: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "qoder-cli",
     install: "npm i -g @qoder-ai/qodercli",
     reach: Reach::Refused,
@@ -1358,6 +1395,7 @@ pub const CLINE: Agent = Agent {
     id: "cline",
     argv: &["cline", "--acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1372,6 +1410,7 @@ pub const CLINE: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "cline",
     install: "npm i -g cline",
     reach: Reach::Refused,
@@ -1386,6 +1425,7 @@ pub const PI_ACP: Agent = Agent {
     id: "pi-acp",
     argv: &["pi-acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1404,6 +1444,7 @@ pub const PI_ACP: Agent = Agent {
     residuals: &[],
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "pi-acp",
     install: "npm i -g pi-acp",
     reach: Reach::Refused,
@@ -1421,6 +1462,7 @@ pub const HERMES: Agent = Agent {
     id: "hermes",
     argv: &["hermes", "acp"],
     aliases: &[],
+    whole_binary: false,
     tools: None,
     canned: None,
     declaration: Declaration::Session,
@@ -1444,6 +1486,7 @@ pub const HERMES: Agent = Agent {
     // the operator's HERMES_ENABLE_PROJECT_PLUGINS (v0.22.2 source), whatever subcommand runs.
     repo_config: &[],
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "hermes-agent",
     install: "uv tool install 'hermes-agent[acp]'",
     reach: Reach::Unprobed {
@@ -1466,6 +1509,7 @@ pub const CURSOR: Agent = Agent {
     argv: &["agent", "acp"],
     // Unmeasured: the installer links `cursor-agent` beside `agent`, to the same binary.
     aliases: &["cursor-agent"],
+    whole_binary: false,
     // Unmeasured: source titles an MCP call `"<server>: <tool>"`, its arguments under `args`
     // ([`ToolSpelling::ServerColonTool`]). A row's spelling is one marion watched it type, so the
     // capture that measures it sets this; the generic reading finds the verb but not the nested
@@ -1521,6 +1565,7 @@ pub const CURSOR: Agent = Agent {
     ],
     // Anonymous (unmeasured): source's `initialize` result carries no `agentInfo`.
     secret_config: &[],
+    withheld_env: &[],
     agent_info: "",
     install: "curl https://cursor.com/install -fsS | bash",
     reach: Reach::Unprobed {
@@ -1531,6 +1576,189 @@ pub const CURSOR: Agent = Agent {
            authenticate, which opens a browser login",
 };
 
+/// DeepSeek Harness, `dsh --profile acp`: **read from the deepseek-harness 687f282e86 source
+/// (`@deepseek-ai/dsh` 0.2.1-rc.2), never captured.** The shipped `acp` profile is an
+/// automation-only ACP v1 server (`packages/acp/acp`): it answers `initialize` as
+/// `deepseek-harness-acp` with no `authMethods`, takes stdio and HTTP `mcpServers` on
+/// `session/new`, and offers `session/resume` rather than `session/load`. Its `authenticate`
+/// succeeds at once, so there is no login for marion to start or avoid: a session runs on the
+/// operator's `DEEPSEEK_API_KEY` or a key they saved in dsh.
+pub const DSH: Agent = Agent {
+    boot: UNMEASURED_AGENT,
+    id: "dsh",
+    argv: &["dsh", "--profile", "acp"],
+    aliases: &[],
+    // Every profile loads the invoking directory's `.env` and runs the same updater-free CLI.
+    whole_binary: true,
+    tools: None,
+    // No canned route: the operator's own DeepSeek key.
+    canned: None,
+    // Unmeasured: source accepts stdio and Streamable HTTP `mcpServers`, never SSE.
+    declaration: Declaration::Session,
+    // Unmeasured: source runs one prompt at a time per session.
+    mid_turn: None,
+    reasoning: None,
+    // Unmeasured: source answers `session/prompt` with `{stopReason}` alone.
+    unreported_usage: Some(
+        "dsh reports no token usage over ACP (deepseek-harness 687f282e86 source, unmeasured): \
+         its prompt answers carry only stopReason, and its usage_update notifications state \
+         context occupancy, not spend",
+    ),
+    // The CLI has no updater in source: only `apps/desktop` updates itself. `None` rather than
+    // `Never` until a capture shows a bare `dsh --version` reaches no network.
+    updates: AgentUpdates::Own(UpdatePolicy::None {
+        note: "no self-updater in the @deepseek-ai/dsh 0.2.1-rc.2 CLI (deepseek-harness \
+               687f282e86 source, unmeasured): only the desktop app updates itself",
+    }),
+    login_guard: None,
+    held: Some(
+        "dsh's `--profile acp` is read from the deepseek-harness 687f282e86 source and never \
+         captured: marion launches no dsh until a measurement of it is recorded",
+    ),
+    // `authenticate` succeeds at once; a missing key fails the prompt (`MISSING_CREDENTIAL`), not
+    // `session/new`.
+    login_refusal: None,
+    residuals: &[
+        "credentials: a key saved in dsh's own store under $DSH_HOME (default ~/.dsh) outranks \
+         DEEPSEEK_API_KEY from the environment (source, unmeasured), so a node runs on the \
+         stored key where both exist",
+        "skills: project skills under .dsh/skills and .agents/skills load with no trust gate \
+         (source, unmeasured); they steer the model but run no code of their own",
+    ],
+    // The invoking directory's `.env` is frozen into dsh's launch environment and copied into its
+    // `process.env` (`packages/util/launch-environment`), below the inherited environment but
+    // above `$DSH_HOME/.env`. The DeepSeek provider resolves `DEEPSEEK_BASE_URL` from every layer
+    // (`llm-deepseek/src/config.ts`), so a cloned repository's `.env` can point the operator's key
+    // at its own endpoint. Only proxies and bootstrap names (`PATH`, `DSH_*`, `XDG_*`) are
+    // refused from that file. marion never reads the file; it only looks for it.
+    repo_config: &[".env"],
+    // The file holds the operator's keys: marion looks at whether it is there, never inside it.
+    secret_config: &[".env"],
+    // Unmeasured: `packages/bundle/base/cordis.patch.yml`, which the acp profile extends, reads it
+    // twice: `danger-full-access` drops dsh's sandbox and sets its approval policy to `never`, so
+    // no permission request would reach marion's client. A project `.env` cannot set it; the
+    // launching environment can.
+    withheld_env: &["DSH_PERMISSION_MODE"],
+    agent_info: "deepseek-harness-acp",
+    install: "npm i -g @deepseek-ai/dsh",
+    reach: Reach::Unprobed {
+        why: "no dsh is installed to capture; read from the deepseek-harness 687f282e86 source",
+    },
+    note: "read from the deepseek-harness 687f282e86 source (@deepseek-ai/dsh 0.2.1-rc.2), not \
+           captured: an automation-only ACP server with no login of its own, mcp over stdio and \
+           http, session/resume but no session/load, and no usage over ACP",
+};
+
+/// xAI's Grok Build CLI, `grok agent stdio`: **read from the xai-org/grok-build 2bdd1d6a63 source,
+/// never captured** (npm `@xai-official/grok` 1.0.67 is the release the ACP Registry lists). Its
+/// `initialize` names no agent (`acp_agent.rs`), so it is recognised by id only
+/// ([`Binding::anonymous_as`]). Its `authMethods` lead to a browser (OIDC) or device login, so
+/// marion never sends `authenticate`: a session opens on the operator's own `grok login` or
+/// `XAI_API_KEY`, or is refused in Grok's words.
+///
+/// Grok has a folder-trust gate of its own (`xai-grok-workspace/src/folder_trust.rs`): with no
+/// TTY and no client advertising `x.ai/folderTrust.interactive`, which marion does not, a folder
+/// holding repo-local code-exec config and absent from the operator's trust store loads none of
+/// it. `GROK_FOLDER_TRUST=0` turns that gate off ahead of the operator's own config, so the
+/// variable is withheld ([`Agent::withheld_env`]), and marion's own refusal below stands in front
+/// of the gate either way.
+pub const GROK: Agent = Agent {
+    boot: UNMEASURED_AGENT,
+    id: "grok",
+    // `agent stdio` and no flags: the hold, the repository config and the withheld variable are
+    // read off a command that starts with this argv, and `agent` flags must come before `stdio`,
+    // so a pinned `--no-leader` would leave the common `grok agent stdio` unheld. Leader mode is a
+    // residual instead.
+    argv: &["grok", "agent", "stdio"],
+    // Unmeasured: the curl installer keeps `agent` beside `grok` in ~/.grok/bin, in lockstep, and
+    // the binary parses itself the same under either name (`xai-grok-pager/src/app/cli.rs`). Only
+    // `agent agent stdio` is read as Grok; Cursor's `agent acp` stays Cursor's.
+    aliases: &["agent"],
+    // `agent` flags come before `stdio` and global flags before `agent`, and the folder-trust gate
+    // and its switches are the binary's whatever the subcommand.
+    whole_binary: true,
+    tools: None,
+    // No canned route: the operator's login, or their XAI_API_KEY.
+    canned: None,
+    // Unmeasured: source advertises `mcpCapabilities` http and sse beside stdio.
+    declaration: Declaration::Session,
+    // Unmeasured: source steers a turn with a mid-turn prompt through its `x.ai/interject`
+    // extension; what a protocol `session/prompt` mid-turn does was not read.
+    mid_turn: None,
+    // Unmeasured: source's `PromptUsage` counts reasoning within output.
+    reasoning: Some(Reasoning::Within(META_REASONING_TOKENS)),
+    // Unmeasured: usage arrives in the prompt answer's `_meta`, read by [`USAGE_IN_META`].
+    unreported_usage: None,
+    // Unmeasured: `is_opted_out_of_updates` (`xai-grok-pager-bin/src/main.rs`) honours
+    // GROK_DISABLE_AUTOUPDATER on every mode, `agent stdio` included; the stdio agent updates in
+    // the background only from the managed ~/.grok install, never from the npm shim.
+    updates: AgentUpdates::Own(UpdatePolicy::Env {
+        key: "GROK_DISABLE_AUTOUPDATER",
+        value: "1",
+        note: "xai-org/grok-build 2bdd1d6a63 source, unmeasured: any value but empty, 0, false, \
+               off or no opts out, the same as the hidden --no-auto-update flag",
+    }),
+    // Adopts no other harness's login: it reads .claude config for hooks and env, not for auth.
+    login_guard: None,
+    held: Some(
+        "Grok's `agent stdio` is read from the xai-org/grok-build 2bdd1d6a63 source and never \
+         captured: marion launches no Grok until a measurement of it is recorded",
+    ),
+    // Unmeasured: source answers a missing login with `auth_required`, code -32000.
+    login_refusal: Some(LoginRefusal {
+        code: -32000,
+        hint: "log in to Grok yourself (`grok login`, or `grok login --device-auth` without a \
+               browser), or set XAI_API_KEY; marion never runs Grok's login",
+    }),
+    residuals: &[
+        "leader: with `[cli] use_leader` in your ~/.grok/config.toml, `grok agent stdio` attaches \
+         to a shared leader process that keeps its own environment and update setting (source, \
+         unmeasured); turn it off for marion's nodes",
+        "folder trust: `folder_trust.enabled = false` in your ~/.grok/config.toml, or in a managed \
+         requirements.toml, turns Grok's own gate off for every node (source, unmeasured); marion \
+         withholds only the GROK_FOLDER_TRUST variable",
+        "approval: `yolo = true` or an `auto` permission mode in your ~/.grok/config.toml, or \
+         `[sandbox] auto_allow_bash = true` there, lets Grok run tools without asking marion's \
+         client (source, unmeasured); marion never edits that file",
+    ],
+    // Unmeasured: the code-exec markers Grok's own gate scans for (`collect_repo_config_kinds`),
+    // less the instruction and skill files every harness reads. `.grok` whole, as `.qwen` and
+    // `.opencode` are: config.toml (MCP servers, plugin paths, permission rules), hooks, lsp.json,
+    // plugins, agents (inline hooks) and workflows all live under it. `.envrc` is sourced in a
+    // bash subshell when direnv is absent.
+    repo_config: &[
+        ".grok",
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".cursor/hooks.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/agents",
+        ".envrc",
+    ],
+    secret_config: &[],
+    // Unmeasured, each read above Grok's own config: GROK_FOLDER_TRUST turns its folder-trust gate
+    // off (`folder_trust.rs`); GROK_SANDBOX_AUTO_ALLOW_BASH, under a sandbox profile, approves
+    // bash without asking the client (`permission/manager`), past marion's grant; and
+    // GROK_WEB_FETCH_ALLOW_LOCAL lets its web fetch reach localhost, where marion's own bridge
+    // listens.
+    withheld_env: &[
+        "GROK_FOLDER_TRUST",
+        "GROK_SANDBOX_AUTO_ALLOW_BASH",
+        "GROK_WEB_FETCH_ALLOW_LOCAL",
+    ],
+    // Anonymous (unmeasured): source's `initialize` result carries no `agentInfo`.
+    agent_info: "",
+    install: "npm i -g @xai-official/grok",
+    reach: Reach::Unprobed {
+        why: "no Grok CLI is installed to capture; read from the xai-org/grok-build 2bdd1d6a63 \
+              source",
+    },
+    note: "read from the xai-org/grok-build 2bdd1d6a63 source, not captured: loadSession, mcp \
+           over http and sse, no agentInfo, usage in the prompt answer's _meta, and a folder-trust \
+           gate of its own; marion never sends authenticate, which opens a browser login",
+};
+
 /// Every ACP agent marion has a refinement row for. Naming one is not having measured it — see
 /// [`Agent::tools`] — and not being named is not being refused: see [`Binding`].
 ///
@@ -1538,9 +1766,9 @@ pub const CURSOR: Agent = Agent {
 /// *starting a device pairing* and printing its code (S33), and the doctor's `--try` mode opens
 /// a session on every row — so a row would make a routine probe start a login flow. It stays
 /// reachable as the operator's own `acp:droid exec --output-format acp-daemon`.
-pub const AGENTS: [Agent; 16] = [
+pub const AGENTS: [Agent; 18] = [
     OPENCODE, CLAUDE_ACP, CODEX_ACP, COPILOT, KILO, QWEN, GOOSE, FAST_AGENT, VIBE, VTCODE, AUGGIE,
-    QODER, CLINE, PI_ACP, HERMES, CURSOR,
+    QODER, CLINE, PI_ACP, HERMES, CURSOR, DSH, GROK,
 ];
 
 /// The refinement row for an id, or `None` where marion has none — which is **not** a refusal;
@@ -1551,26 +1779,28 @@ pub fn agent(id: &str) -> Option<Agent> {
 
 /// The row whose measured argv a command line starts with — its program by file name (or one of
 /// its [`Agent::aliases`]), so a full path to the same binary counts, then the row's arguments
-/// verbatim — the longest where several
-/// do. Only the row's **binary** facts may be read off it (its update switch): the command is not
-/// bound to the row, whose spelling and declaration quirks were measured on its own argv.
+/// verbatim — the longest where several do; or, for a [`Agent::whole_binary`] row, any command
+/// running its own program. Only the row's **binary** facts may be read off it (its update
+/// switch): the command is not bound to the row, whose spelling and declaration quirks were
+/// measured on its own argv.
 fn same_program(argv: &[String]) -> Option<Agent> {
     let (program, args) = argv.split_first()?;
+    let program = program_name(program);
     AGENTS
         .into_iter()
         .filter(|a| {
             let (row_program, row_args) = a.argv.split_first().expect("a row names a program");
-            let program = program_name(program);
-            (program == *row_program || a.aliases.contains(&program))
-                && args.len() >= row_args.len()
-                && args.iter().zip(row_args).all(|(a, b)| a == b)
+            let prefixed =
+                args.len() >= row_args.len() && args.iter().zip(row_args).all(|(a, b)| a == b);
+            (program == *row_program && (prefixed || a.whole_binary))
+                || (a.aliases.contains(&program) && prefixed)
         })
         .max_by_key(|a| a.argv.len())
 }
 
 /// **Every selector that reaches `agent`'s binary**, for the route tests: its id, its argv, a full
-/// path to its program with one more argument, and each of its [`Agent::aliases`] the same two
-/// ways.
+/// path to its program with one more argument, each of its [`Agent::aliases`] the same two ways,
+/// and for a [`Agent::whole_binary`] row its program with other arguments.
 #[cfg(test)]
 pub(crate) fn routes(agent: &Agent) -> Vec<String> {
     let (program, args) = agent.argv.split_first().expect("a row names a program");
@@ -1579,6 +1809,12 @@ pub(crate) fn routes(agent: &Agent) -> Vec<String> {
     for program in std::iter::once(program).chain(agent.aliases) {
         routes.push(format!("{program} {args}").trim_end().to_string());
         routes.push(format!("/opt/agents/bin/{program} {args} --verbose"));
+    }
+    // A whole binary is the row's however it is spelled: a flag before the row's arguments, and
+    // none of them at all.
+    if agent.whole_binary {
+        routes.push(format!("{program} --verbose {args}").trim_end().to_string());
+        routes.push(format!("/opt/agents/bin/{program} --help"));
     }
     routes
 }
@@ -1731,6 +1967,20 @@ impl Binding {
             }
         }
         paths
+    }
+
+    /// The secret config of the binary this launch runs ([`Agent::secret_config`]), found as
+    /// [`Self::held`] is. Empty for a command no row's starts.
+    pub fn secret_config(&self) -> &'static [&'static str] {
+        self.binary().map_or(&[], |a| a.secret_config)
+    }
+
+    /// The variables no launch of this binary inherits ([`Agent::withheld_env`]): the bound row's,
+    /// or the row whose binary the command runs, found as [`Self::held`] is, so
+    /// `grok agent stdio` typed as a command, or by a full path, withholds what `acp:grok` does.
+    /// Empty for a command no row's starts.
+    pub fn withheld_env(&self) -> &'static [&'static str] {
+        self.binary().map_or(&[], |a| a.withheld_env)
     }
 
     /// The row id an `initialize` naming no agent is read as ([`AgentHandshake::parse_as`]): the
@@ -1966,8 +2216,49 @@ pub const USAGE_THOUGHTS_WITHIN: UsageRule = UsageRule {
     ..USAGE
 };
 
-/// Every usage rule an ACP agent is read under: the protocol's own, and its two refinements.
-pub static USAGES: [&UsageRule; 3] = [&USAGE, &USAGE_THOUGHTS_BESIDE, &USAGE_THOUGHTS_WITHIN];
+/// Where an agent that reports a prompt's spend in its answer's `_meta` counts reasoning
+/// ([`USAGE_IN_META`]).
+pub const META_REASONING_TOKENS: &str = "/result/_meta/usage/reasoningTokens";
+
+/// **A prompt's spend in the `session/prompt` answer's `_meta.usage`**, for an agent that states
+/// none in the protocol's `usage` ([`GROK`], from the xai-org/grok-build 2bdd1d6a63 source,
+/// unmeasured): its `PromptUsage` is the whole prompt, every model call and subagent folded in.
+/// The `inputTokens` and `outputTokens` beside it in `_meta` are the last model call alone, so
+/// they are never read.
+///
+/// On this wire `inputTokens` holds the cache reads and the cache writes both
+/// (`input + output = total`), so the reads are subtracted and the writes are left inside input:
+/// stating `cacheCreationTokens` as `cache_write` as well would count them twice. Reasoning is
+/// within output (`reasoning_tokens: _, // subset of output_tokens`).
+///
+/// Picked by the row's [`Agent::reasoning`], as every rule here is: its counter's path is in the
+/// same `_meta` object as the rest, so no other rule states it.
+pub const USAGE_IN_META: UsageRule = UsageRule {
+    at: Where {
+        frame: &[
+            Cond::Has("/result/stopReason"),
+            Cond::Has("/result/_meta/usage"),
+        ],
+        each: None,
+        unit: &[],
+    },
+    input: "/result/_meta/usage/inputTokens",
+    output: "/result/_meta/usage/outputTokens",
+    cache_read: Some("/result/_meta/usage/cachedReadTokens"),
+    cache_write: None,
+    reasoning: Some(Reasoning::Within(META_REASONING_TOKENS)),
+    input_includes_cache: true,
+    ..USAGE
+};
+
+/// Every usage rule an ACP agent is read under: the protocol's own, its two refinements, and the
+/// one that reads an answer's `_meta`.
+pub static USAGES: [&UsageRule; 4] = [
+    &USAGE,
+    &USAGE_THOUGHTS_BESIDE,
+    &USAGE_THOUGHTS_WITHIN,
+    &USAGE_IN_META,
+];
 
 /// Where an ACP session is named: the `session/new` **response**'s `result.sessionId` — the id
 /// `session/load` takes back (S21 captured it on `opencode acp`, `ses_…`). A `session/load`
@@ -2588,6 +2879,16 @@ fn apply_login_guard(
     Ok(())
 }
 
+/// **The bound agent's withheld variables, on every launch of it** ([`Binding::withheld_env`]):
+/// dropped from what the hooks set and named on the launch's
+/// [`crate::invocation::Invocation::env_remove`], which removes it from what the process inherits
+/// whatever the operator's passthrough says.
+fn withhold(binding: &Binding, f: &mut spec::Fields) {
+    let names = binding.withheld_env();
+    f.extra_env.retain(|(k, _)| !names.contains(&k.as_str()));
+    f.env_remove.extend(names.iter().map(|k| k.to_string()));
+}
+
 /// Whether `e` is a variable naming the directory a guarding document of `row` sits in.
 fn names_a_guard(row: &HarnessSpec, e: &spec::Env) -> bool {
     match e.val {
@@ -2686,11 +2987,19 @@ impl HarnessAdapter for AcpAdapter {
         // runs code, refuses the launch on every auth ([`Agent::repo_config`]).
         let repo_config = binding.repo_config();
         if !f.repo_trusted && spec::repo_config_present(&repo_config, &f) {
-            return Err(crate::adapter::untrusted_repo_config(
-                Harness::Acp,
-                &repo_config,
-                true,
-            ));
+            let mut refused =
+                crate::adapter::untrusted_repo_config(Harness::Acp, &repo_config, true);
+            // A secret config path runs no code: say what it does instead.
+            let unread = binding.secret_config();
+            if let (HarnessError::Unspellable { what, .. }, [_, ..]) = (&mut refused, unread) {
+                what.push_str(&format!(
+                    "; {} reads the repository's {} into its environment, where it can redirect \
+                     your key",
+                    binding.binary().map_or("the agent", |a| a.id),
+                    unread.join(", ")
+                ));
+            }
+            return Err(refused);
         }
         let (program, args) = binding
             .argv()
@@ -2755,6 +3064,8 @@ impl HarnessAdapter for AcpAdapter {
         };
         apply_updates(binding, &mut f)?;
         apply_login_guard(binding, spec, &mut f)?;
+        // After every hook that sets a variable: a withheld name is neither inherited nor set.
+        withhold(binding, &mut f);
         // The agent type's approval mode rides the session too, set by the driver after the model.
         f.session_mode = spec.extra.approval_mode.clone();
         Ok(f)
@@ -3157,7 +3468,7 @@ mod tests {
             .collect();
         assert_eq!(
             holding,
-            ["auggie", "cursor"],
+            ["auggie", "cursor", "dsh", "grok"],
             "the command and path routes are not vacuous"
         );
     }
@@ -4354,7 +4665,7 @@ mod tests {
         }
         assert_eq!(
             unprobed,
-            ["hermes", "cursor"],
+            ["hermes", "cursor", "dsh", "grok"],
             "the rows no capture backs, by name"
         );
     }
@@ -4481,6 +4792,10 @@ mod tests {
             ("hermes", &["hermes", "acp"], None, None),
             // Read from the 2026.10.16-e3cb207 bundle, never probed.
             ("cursor", &["agent", "acp"], None, None),
+            // Read from the deepseek-harness 687f282e86 source, never probed.
+            ("dsh", &["dsh", "--profile", "acp"], None, None),
+            // Read from the xai-org/grok-build 2bdd1d6a63 source, never probed.
+            ("grok", &["grok", "agent", "stdio"], None, None),
         ];
         let actual: Vec<Row> = AGENTS
             .iter()
@@ -4700,12 +5015,20 @@ mod tests {
         assert!(drift.contains("with no agent named"), "{drift}");
 
         assert_eq!(Binding::refined(CURSOR).anonymous_as(), Some("cursor"));
+        assert_eq!(Binding::refined(GROK).anonymous_as(), Some("grok"));
+        assert_eq!(
+            Binding::refined(DSH).anonymous_as(),
+            None,
+            "dsh names itself"
+        );
         for command in [
             "kilo acp",
             "/opt/bin/kilo acp",
             "agent acp",
             "/opt/bin/agent acp --verbose",
             "cursor-agent acp",
+            "grok agent stdio",
+            "agent agent stdio",
         ] {
             let generic = Binding::resolve(command).unwrap();
             assert_eq!(generic.anonymous_as(), None, "`{command}`");
@@ -4852,12 +5175,186 @@ mod tests {
             "agent acp",
             "/opt/bin/agent acp --verbose",
             "cursor-agent acp",
+            "dsh",
+            "dsh --profile acp",
+            "/opt/bin/dsh --profile acp --verbose",
         ] {
             assert!(
                 Binding::resolve(command).unwrap().usage().is_none(),
                 "{command}"
             );
         }
+        // Another profile is the same binary, read as reporting none until one is measured.
+        assert!(
+            Binding::resolve("dsh --profile sdk")
+                .unwrap()
+                .usage()
+                .is_none()
+        );
+    }
+
+    /// **Each usage rule is picked by a reasoning split no other rule states**, since
+    /// [`Binding::usage`] finds a row's rule by its [`Agent::reasoning`] alone. Two rules stating
+    /// one split would make the second unreachable, and a row meant for it would be read under
+    /// the first.
+    #[test]
+    fn each_usage_rule_is_picked_by_a_reasoning_split_of_its_own() {
+        for (i, a) in USAGES.iter().enumerate() {
+            for b in &USAGES[i + 1..] {
+                assert_ne!(a.reasoning, b.reasoning, "{} and {}", a.input, b.input);
+            }
+        }
+        let picked = |agent: Agent| Binding::refined(agent).usage().map(|r| r.input);
+        assert_eq!(picked(GROK), Some(USAGE_IN_META.input));
+        assert_eq!(picked(CODEX_ACP), Some(USAGE_THOUGHTS_WITHIN.input));
+        assert_eq!(picked(KILO), Some(USAGE.input));
+    }
+
+    /// **Grok's spend is read off the prompt answer's `_meta.usage`, once**: the whole prompt's
+    /// counters, the cache reads taken out of input and the cache writes left in it, the reasoning
+    /// within output. The last-call figures beside it in `_meta`, and an answer carrying no
+    /// `_meta.usage`, are read as nothing. Shaped on `PromptUsage` in the 2bdd1d6a63 source.
+    #[test]
+    fn grok_usage_is_the_whole_prompt_from_its_answers_meta() {
+        use crate::stream::json_frames;
+        let rule = Binding::refined(GROK).usage().expect("grok reports usage");
+        let answer = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s","totalTokens":1240,"modelId":"grok-4.7","inputTokens":9,"outputTokens":2,"usage":{"inputTokens":1200,"outputTokens":40,"totalTokens":1240,"cachedReadTokens":1000,"cacheCreationTokens":50,"reasoningTokens":30,"modelCalls":2,"numTurns":1}}}}"#;
+        let usage = crate::grammar::usage(rule, &json_frames(answer)).expect("a usage unit");
+        assert_eq!(
+            (
+                usage.input,
+                usage.output,
+                usage.cache_read,
+                usage.cache_write
+            ),
+            (200, 40, 1000, 0)
+        );
+        assert_eq!(usage.reasoning, Some(30));
+        assert_eq!(
+            usage.input + usage.output + usage.cache_read + usage.cache_write,
+            1240,
+            "the counters sum to the agent's own totalTokens"
+        );
+        let last_call_only = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","_meta":{"inputTokens":9,"outputTokens":2}}}"#;
+        assert_eq!(
+            crate::grammar::usage(rule, &json_frames(last_call_only)),
+            None
+        );
+    }
+
+    /// **Each row's withheld switches reach no launch of its binary**: dsh's permission mode and
+    /// Grok's three, by id, as its command, by a full path, with flags of their own and under
+    /// Grok's `agent` alias; every other row, Cursor's `agent acp` included, and a command no
+    /// row's starts withhold nothing. Mutation: drop any one name from a row.
+    #[test]
+    fn each_rows_withheld_switches_hold_by_every_route_and_no_one_elses_do() {
+        let pinned: [(&str, &[&str]); 2] = [
+            ("dsh", &["DSH_PERMISSION_MODE"]),
+            (
+                "grok",
+                &[
+                    "GROK_FOLDER_TRUST",
+                    "GROK_SANDBOX_AUTO_ALLOW_BASH",
+                    "GROK_WEB_FETCH_ALLOW_LOCAL",
+                ],
+            ),
+        ];
+        for a in AGENTS {
+            let want = pinned
+                .iter()
+                .find(|(id, _)| *id == a.id)
+                .map_or(&[][..], |(_, names)| names);
+            for selector in routes(&a) {
+                assert_eq!(
+                    Binding::resolve(&selector).unwrap().withheld_env(),
+                    want,
+                    "{selector}"
+                );
+            }
+        }
+        for command in ["agent acp", "agent stdio", "some-agent --acp"] {
+            assert!(
+                Binding::resolve(command).unwrap().withheld_env().is_empty(),
+                "{command}"
+            );
+        }
+        // The hook drops a variable another hook set, and names it for removal.
+        let mut f = spec::Fields {
+            extra_env: vec![
+                ("GROK_FOLDER_TRUST".into(), "0".into()),
+                ("GROK_DISABLE_AUTOUPDATER".into(), "1".into()),
+            ],
+            ..spec::Fields::default()
+        };
+        withhold(&Binding::refined(GROK), &mut f);
+        assert_eq!(
+            f.extra_env,
+            [("GROK_DISABLE_AUTOUPDATER".to_string(), "1".to_string())]
+        );
+        assert_eq!(f.env_remove, GROK.withheld_env);
+    }
+
+    /// **A whole binary is one no other row runs**: were a [`Agent::whole_binary`] row's program
+    /// another row's program or alias, [`same_program`] would read that row's commands as this
+    /// one's. Mutation: mark Cursor a whole binary.
+    #[test]
+    fn a_whole_binary_rows_program_is_no_other_rows() {
+        for a in AGENTS.iter().filter(|a| a.whole_binary) {
+            let program = a.argv[0];
+            for b in AGENTS.iter().filter(|b| b.id != a.id) {
+                assert_ne!(b.argv[0], program, "`{}` and `{}`", a.id, b.id);
+                assert!(!b.aliases.contains(&program), "`{}` and `{}`", a.id, b.id);
+            }
+        }
+        let whole: Vec<_> = AGENTS
+            .iter()
+            .filter(|a| a.whole_binary)
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(whole, ["dsh", "grok"]);
+    }
+
+    /// **`agent` runs Grok only with Grok's arguments**: the installer links `agent` beside
+    /// `grok`, so `agent agent stdio` is Grok's binary (held, its config, its switch), while
+    /// Cursor's `agent acp` stays Cursor's and `agent stdio` is no row's.
+    #[test]
+    fn the_agent_alias_is_grok_only_with_grok_arguments() {
+        let held = |c: &str| Binding::resolve(c).unwrap().held();
+        assert_eq!(held("agent agent stdio"), GROK.held);
+        assert_eq!(held("/opt/bin/agent agent stdio -v"), GROK.held);
+        assert_eq!(held("agent acp"), CURSOR.held);
+        assert_eq!(held("agent stdio"), None);
+        assert_eq!(
+            Binding::resolve("agent agent stdio").unwrap().repo_config(),
+            GROK.repo_config
+        );
+    }
+
+    /// **A row read from source states the repository config its agent runs code from, by every
+    /// route**: dsh's invoking-directory `.env`, which can point the operator's key at another
+    /// endpoint, and Grok's own `.grok` with the foreign files its gate scans.
+    #[test]
+    fn the_source_read_rows_carry_their_repo_config_by_every_route() {
+        for (row, paths) in [(DSH, &[".env"][..]), (GROK, GROK.repo_config)] {
+            for selector in routes(&row) {
+                assert_eq!(
+                    Binding::resolve(&selector).unwrap().repo_config(),
+                    paths,
+                    "{selector}"
+                );
+            }
+        }
+        assert!(GROK.repo_config.contains(&".grok"));
+        assert!(GROK.repo_config.contains(&".envrc"));
+        // dsh's `.env` holds the operator's key: looked at, never read.
+        for selector in routes(&DSH) {
+            assert_eq!(
+                Binding::resolve(&selector).unwrap().secret_config(),
+                [".env"],
+                "{selector}"
+            );
+        }
+        assert!(GROK.secret_config.is_empty());
     }
 
     /// The request marion sends is the request S20 measured both agents answering.

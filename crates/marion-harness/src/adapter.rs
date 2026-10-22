@@ -4622,10 +4622,53 @@ mod tests {
         }
         assert_eq!(
             held,
-            ["auggie", "cursor"],
+            ["auggie", "cursor", "dsh", "grok"],
             "the ACP agents holding themselves, by name"
         );
         assert!(documents("opencode acp").is_ok());
+    }
+
+    /// **A withheld variable reaches no launch of its agent's binary, passthrough or not**: every
+    /// route to Grok compiles a launch that names GROK_FOLDER_TRUST for removal, sets it nowhere
+    /// and still carries the update switch, and the process builder removes it from whatever the
+    /// launch inherits, though the agent type passes it through. A row withholding nothing removes
+    /// nothing. Mutation: drop the ACP adapter's `withhold`, or the `Fields::env_remove` merge in
+    /// the row renderer.
+    #[test]
+    fn a_withheld_variable_reaches_no_launch_of_its_agents_binary() {
+        const SWITCH: &str = "GROK_FOLDER_TRUST";
+        for selector in acp::routes(&acp::GROK) {
+            let spec = LaunchSpec {
+                extra: Extras {
+                    acp_agent: Some(selector.clone()),
+                    env_passthrough: vec![SWITCH.into()],
+                    ..Extras::default()
+                },
+                ..acp_spec()
+            };
+            let inv = AcpAdapter::resolve(&selector)
+                .unwrap()
+                .compile(&spec, &ctx())
+                .unwrap_or_else(|e| panic!("acp:{selector}: {e}"));
+            assert!(inv.env_remove.iter().any(|k| k == SWITCH), "acp:{selector}");
+            assert!(inv.env.iter().all(|(k, _)| k != SWITCH), "acp:{selector}");
+            assert!(
+                inv.env
+                    .iter()
+                    .any(|(k, v)| k == "GROK_DISABLE_AUTOUPDATER" && v == "1"),
+                "acp:{selector}: the update switch"
+            );
+            let cmd = inv.command(std::path::Path::new("/nonexistent-marion-tmp"));
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == SWITCH && v.is_none()),
+                "acp:{selector}: the process builder keeps {SWITCH}"
+            );
+        }
+        let opencode = AcpAdapter::resolve(acp::OPENCODE.id)
+            .unwrap()
+            .compile(&acp_spec(), &ctx())
+            .unwrap();
+        assert!(opencode.env_remove.is_empty(), "{:?}", opencode.env_remove);
     }
 
     /// **An ACP agent's repository config refuses an untrusted repository holding it, by every
@@ -4681,6 +4724,12 @@ mod tests {
                             if what.contains("marion trust allow --repo") && what.contains(planted)),
                         "{selector} {planted}: {refused}"
                     );
+                    // A secret path says what it does, since it runs no code.
+                    assert_eq!(
+                        refused.to_string().contains("can redirect your key"),
+                        !agent.secret_config.is_empty(),
+                        "{selector} {planted}: {refused}"
+                    );
                     assert!(launch(selector, true).is_ok(), "{selector}: trusted");
                 }
             }
@@ -4697,7 +4746,9 @@ mod tests {
                 "cline",
                 "pi-acp",
                 "hermes",
-                "cursor"
+                "cursor",
+                "dsh",
+                "grok"
             ],
             "the ACP agents carrying repository config, by name"
         );

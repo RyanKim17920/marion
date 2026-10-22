@@ -320,6 +320,29 @@ fn every_acp_rows_reasoning_split_is_one_a_usage_rule_states() {
     }
 }
 
+/// Grok's prompt answers state a turn's spend in `_meta.usage` and nothing in the protocol's
+/// `usage`, so its row reads them there and the protocol's rule reads nothing from them; dsh's
+/// state none at all. Shaped on the xai-org/grok-build 2bdd1d6a63 source's `PromptUsage`, not on
+/// a capture, until the rows' hold lifts on one.
+#[test]
+fn grok_is_read_off_its_answers_meta_and_dsh_under_no_rule() {
+    let turns = [
+        r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","_meta":{"inputTokens":9,"outputTokens":2,"usage":{"inputTokens":1200,"outputTokens":40,"totalTokens":1240,"cachedReadTokens":1000,"cacheCreationTokens":50,"reasoningTokens":30}}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":300,"outputTokens":10,"totalTokens":310,"cachedReadTokens":0,"reasoningTokens":0}}}}"#,
+    ]
+    .join("\n");
+    assert_eq!(
+        usage_of(Harness::Acp, Some("grok"), &turns),
+        Some(reasoning(tokens(500, 50, 1000, 0), 30))
+    );
+    assert_eq!(
+        usage_of(Harness::Acp, Some("some-agent --acp"), &turns),
+        None
+    );
+    let dsh = r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#;
+    assert_eq!(usage_of(Harness::Acp, Some("dsh"), dsh), None);
+}
+
 #[test]
 fn an_acp_session_sums_its_turns_and_ignores_context_occupancy() {
     let turns = [
