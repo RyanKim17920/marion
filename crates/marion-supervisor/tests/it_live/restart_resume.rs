@@ -408,6 +408,16 @@ fn resume_exit(resume: &mut std::process::Child) -> Option<std::process::ExitSta
     status
 }
 
+/// **The reason marion abandoned `agent`'s second life**, when it did: a launch refused after its
+/// process existed (a harness that never fetched marion's tools) is recorded as `SpawnAborted`,
+/// never as an `Exited`, so a wait for the exit alone would sit out its whole bound on one.
+fn second_life_aborted(state: &Path, repo: &Path, agent: &AgentId) -> Option<String> {
+    journal_nodes(state, repo)
+        .iter()
+        .find(|n| &n.agent_id == agent && n.spawn_generation >= 2)
+        .and_then(|n| n.spawn_aborted.clone())
+}
+
 fn sigkill_the_supervisor(state: &Path, repo: &Path, run: &mut std::process::Child) {
     let sup = supervisor_pid(state, repo).expect("the journal names its supervisor");
     // SAFETY: `kill` on the pid this test's own supervisor journaled.
@@ -592,23 +602,26 @@ fn a_node_resumes_into_the_same_id_after_its_supervisor_is_sigkilled_and_a_new_c
             .find(|n| n.agent_id == root_id && n.spawn_generation >= 2)
             .and_then(|n| n.exit.clone())
     };
+    let aborted = || second_life_aborted(&state, &repo, &root_id);
     assert!(
-        until(|| took_turn() || second_life_exit().is_some()),
+        until(|| took_turn() || second_life_exit().is_some() || aborted().is_some()),
         "the resumed child neither took a turn nor exited within the bound"
     );
     assert!(
         took_turn(),
-        "the resumed child exited without a request carrying the resume prompt and the session's \
-         prior turns — the relaunch did not resume: {:?}",
-        second_life_exit()
+        "the resumed child ended without a request carrying the resume prompt and the session's \
+         prior turns — the relaunch did not resume: {:?} / aborted: {:?}",
+        second_life_exit(),
+        aborted()
     );
 
     // ---- and exits clean ----------------------------------------------------------------------
     // The provider answers the resumed root's turn with its final text (the transcript already
     // quotes the spawn call), so the second life runs to a code-0 exit on the same journal.
     assert!(
-        until(|| second_life_exit().is_some()),
-        "the second life never recorded its exit"
+        until(|| second_life_exit().is_some() || aborted().is_some()) && aborted().is_none(),
+        "the second life never recorded its exit: aborted: {:?}",
+        aborted()
     );
     let done = journal_nodes(&state, &repo);
     let root_done = done
@@ -967,19 +980,22 @@ fn a_lost_child_resumes(tree: &Tree, tag: &str) {
             .find(|n| n.agent_id == child_id && n.spawn_generation >= 2)
             .and_then(|n| n.exit.clone())
     };
+    let aborted = || second_life_aborted(&state, &repo, &child_id);
     assert!(
-        until(|| took_turn() || second_life_exit().is_some()),
+        until(|| took_turn() || second_life_exit().is_some() || aborted().is_some()),
         "the resumed child neither took a turn nor exited within the bound"
     );
     assert!(
         took_turn(),
-        "the resumed child exited without a request carrying the resume prompt — the relaunch did \
-         not resume: {:?}",
-        second_life_exit()
+        "the resumed child ended without a request carrying the resume prompt — the relaunch did \
+         not resume: {:?} / aborted: {:?}",
+        second_life_exit(),
+        aborted()
     );
     assert!(
-        until(|| second_life_exit().is_some()),
-        "the second life never recorded its exit"
+        until(|| second_life_exit().is_some() || aborted().is_some()) && aborted().is_none(),
+        "the second life never recorded its exit: aborted: {:?}",
+        aborted()
     );
     let exit = second_life_exit().expect("checked above");
     assert_eq!(
