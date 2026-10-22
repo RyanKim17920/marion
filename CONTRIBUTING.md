@@ -115,10 +115,10 @@ git config core.hooksPath .githooks
 `.githooks/pre-commit` runs `cargo test -p marion-term --test l45_driver` and
 `cargo test -p marion-tui --test home_screens`, checks the pass count back (at least 10 and 28)
 so a renamed target cannot silently no-op the gate, and blocks the commit on either failing. A
-test in each target holds the hook's count to the file's, so adding or deleting a test means
-changing `MIN_TESTS` or `MIN_TESTS_HOME` in the same commit. It names those
-two targets explicitly so no future test file is swept into the gate by existing. A snapshot
-diff is reviewed with `cargo insta review`, never accepted blind.
+test in each target holds the file to the hook: `l45_driver` must define exactly `MIN_TESTS`,
+and `home_screens` at least `MIN_TESTS_HOME`, so a new home screen test needs no hook edit. It
+names those two targets explicitly so no future test file is swept into the gate by existing. A
+snapshot diff is reviewed with `cargo insta review`, never accepted blind.
 
 Before pushing, run what CI runs:
 

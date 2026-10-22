@@ -1041,10 +1041,11 @@ fn agents_search_filters_and_keeps_ancestors_dim() {
     insta::assert_snapshot!(at_every_size(&screen(Body::Agents(&v), footer)));
 }
 
-/// **`.githooks/pre-commit` names this target and expects this many tests.** The hook reads back
-/// a pass count so it cannot silently no-op, and that check is only as good as its threshold:
-/// renaming this target, or deleting a test without lowering `MIN_TESTS_HOME`, fails here rather
-/// than passing vacuously. The same latch `marion-term`'s `l45_driver` installs for its target.
+/// **`.githooks/pre-commit` names this target, and this file has at least the tests it expects.**
+/// The hook reads back a pass count so it cannot silently no-op, and fails below
+/// `MIN_TESTS_HOME`; renaming this target, or deleting tests below that floor, fails here first
+/// rather than at commit time. A floor and not an exact count, as the hook's own check is, so a
+/// new screen test needs no edit to the hook.
 #[test]
 fn the_gate_names_this_target_too() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1064,8 +1065,8 @@ fn the_gate_names_this_target_too() {
         .trim()
         .parse()
         .expect("MIN_TESTS_HOME is a number");
-    assert_eq!(
-        declared, tests,
-        "the hook expects {declared} tests and this file defines {tests}"
+    assert!(
+        tests >= declared,
+        "the hook expects at least {declared} tests and this file defines {tests}"
     );
 }
