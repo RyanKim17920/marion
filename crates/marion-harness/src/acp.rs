@@ -1810,7 +1810,10 @@ fn same_program(argv: &[String], canonical: Option<&str>) -> Option<Agent> {
 /// ([`crate::invocation::which_in`]), where it differs from the typed name; `None` where nothing
 /// is found, or nothing differs.
 fn canonical_name(program: &str, path: Option<&std::ffi::OsStr>) -> Option<String> {
-    let found = crate::invocation::which_in(program, path?)?;
+    let path = path?;
+    #[cfg(test)]
+    counts::WALKS.with(|n| n.set(n.get() + 1));
+    let found = crate::invocation::which_in(program, path)?;
     let name = found.file_name()?.to_str()?;
     (name != program_name(program)).then(|| name.to_string())
 }
@@ -1861,35 +1864,80 @@ pub struct Binding {
     selector: String,
     argv: Vec<String>,
     refinement: Option<Agent>,
-    /// For a command line, the file name its program runs under this process's `PATH`, links
-    /// resolved, where that differs from the typed name ([`canonical_name`]). Looked up once.
+    /// For a command line, where its program was looked up ([`Self::looked_up_on`]), or `None`
+    /// where it has not been: then only the typed name binds a row.
+    lookup: Option<Lookup>,
+}
+
+/// One `PATH` lookup of a command line's program: the `PATH` it was made on, and the file name the
+/// program runs there with every link resolved, where that differs from the typed one
+/// ([`canonical_name`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lookup {
+    path: Option<std::ffi::OsString>,
     canonical: Option<String>,
+}
+
+/// Per-thread counts of `PATH` walks and pure resolves, for the efficiency test.
+#[cfg(test)]
+pub(crate) mod counts {
+    thread_local! {
+        pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 }
 
 impl Binding {
     /// Resolve a selector. The only refusal is the one the protocol cannot get past: no program.
+    /// **Pure**: a command line's program is looked up on no `PATH` here, so a caller that only
+    /// reads the argv or the row (trust, the bridge's listing) walks none; the ACP adapter looks
+    /// it up once, on the launch's own `PATH` ([`AcpAdapter::bound`]).
     pub fn resolve(selector: &str) -> Result<Self, BindError> {
-        Self::resolve_in(selector, std::env::var_os("PATH").as_deref())
-    }
-
-    /// [`Self::resolve`], with a command's program looked up on `path` rather than this
-    /// process's own `PATH`.
-    pub fn resolve_in(selector: &str, path: Option<&std::ffi::OsStr>) -> Result<Self, BindError> {
+        #[cfg(test)]
+        counts::RESOLVES.with(|n| n.set(n.get() + 1));
         let selector = selector.trim();
         if let Some(agent) = agent(selector) {
             return Ok(Self::refined(agent));
         }
         let argv: Vec<String> = selector.split_whitespace().map(str::to_string).collect();
-        let Some(program) = argv.first() else {
+        if argv.is_empty() {
             return Err(BindError::NoProgram);
-        };
-        let canonical = canonical_name(program, path);
+        }
         Ok(Self {
             selector: selector.to_string(),
             argv,
             refinement: None,
-            canonical,
+            lookup: None,
         })
+    }
+
+    /// [`Self::resolve`], then [`Self::looked_up_on`] `path`.
+    pub fn resolve_in(selector: &str, path: Option<&std::ffi::OsStr>) -> Result<Self, BindError> {
+        Self::resolve(selector).map(|b| b.looked_up_on(path))
+    }
+
+    /// This binding with a command line's program looked up on `path` (one walk), so a link to a
+    /// row's binary under another name binds that row (`same_program`). A row's binding is
+    /// returned as it is: its program is the row's own.
+    pub fn looked_up_on(mut self, path: Option<&std::ffi::OsStr>) -> Self {
+        if self.refinement.is_none() {
+            self.lookup = Some(Lookup {
+                path: path.map(std::ffi::OsStr::to_os_string),
+                canonical: canonical_name(&self.argv[0], path),
+            });
+        }
+        self
+    }
+
+    /// Whether `other` names the same agent by the same selector, however either was looked up.
+    fn same_selection(&self, other: &Self) -> bool {
+        (&self.selector, &self.argv, &self.refinement)
+            == (&other.selector, &other.argv, &other.refinement)
+    }
+
+    /// The canonical name this binding's lookup found, where it made one.
+    fn canonical(&self) -> Option<&str> {
+        self.lookup.as_ref()?.canonical.as_deref()
     }
 
     /// A binding straight from a refinement row — what `marion doctor` builds when it enumerates
@@ -1899,7 +1947,7 @@ impl Binding {
             selector: agent.id.to_string(),
             argv: agent.argv.iter().map(|s| s.to_string()).collect(),
             refinement: Some(agent),
-            canonical: None,
+            lookup: None,
         }
     }
 
@@ -1971,7 +2019,7 @@ impl Binding {
     /// arguments the command starts with ([`same_program`]). Only binary facts are read off it.
     fn binary(&self) -> Option<Agent> {
         self.refinement
-            .or_else(|| same_program(&self.argv, self.canonical.as_deref()))
+            .or_else(|| same_program(&self.argv, self.canonical()))
     }
 
     /// The agent's own hold ([`Agent::held`]): the bound row's, or the row whose binary the
@@ -2797,8 +2845,16 @@ impl AcpAdapter {
         Self::bound(Binding::refined(agent))
     }
 
-    /// The adapter for one resolved binding — a row or a generic command.
+    /// The adapter for one resolved binding — a row or a generic command. A command line's
+    /// program is looked up here, **once** per adapter, on the `PATH` a launch inherits: this
+    /// process's own ([`Binding::looked_up_on`]), unless the binding was already looked up. A
+    /// compiled launch that sets a `PATH` of its own is held to the same answer
+    /// ([`HarnessAdapter::verify_launch`]).
     pub fn bound(binding: Binding) -> Self {
+        let binding = match binding.lookup {
+            Some(_) => binding,
+            None => binding.looked_up_on(std::env::var_os("PATH").as_deref()),
+        };
         Self {
             binding: Some(binding),
         }
@@ -2841,7 +2897,7 @@ impl AcpAdapter {
                        agent: no argv to launch and no reading for its transcript. Bind it with \
                        `adapter_for_type`",
             }),
-            Some(bound) if *bound != named => Err(HarnessError::AcpAgent(format!(
+            Some(bound) if !bound.same_selection(&named) => Err(HarnessError::AcpAgent(format!(
                 "this adapter is bound to `{}` and the launch names `{}`; marion will not compile \
                  one agent's argv and read another's tool spelling",
                 bound.selector(),
@@ -2989,6 +3045,36 @@ impl HarnessAdapter for AcpAdapter {
 
     fn anonymous_agent(&self) -> Option<&'static str> {
         self.binding.as_ref().and_then(Binding::anonymous_as)
+    }
+
+    /// **A command's program is looked up on the `PATH` its process gets**: where the compiled
+    /// launch's ([`crate::invocation::Invocation::launch_path`]) is not the one the binding was looked up on, the
+    /// program is looked up again there, and a launch it would find another binary for is refused
+    /// rather than run under the row the first lookup chose. No second walk where the two agree.
+    fn verify_launch(
+        &self,
+        spec: &LaunchSpec,
+        inv: crate::invocation::Invocation,
+    ) -> Result<crate::invocation::Invocation, HarnessError> {
+        let binding = self.binding(spec)?;
+        let Some(lookup) = &binding.lookup else {
+            return Ok(inv);
+        };
+        let launch = inv.launch_path();
+        if launch == lookup.path {
+            return Ok(inv);
+        }
+        let there = canonical_name(&inv.program, launch.as_deref());
+        if there == lookup.canonical {
+            return Ok(inv);
+        }
+        Err(HarnessError::AcpAgent(format!(
+            "`{}` runs `{}` on the PATH this launch gets, not `{}` as marion bound it; marion will \
+             not launch one binary under another's row",
+            inv.program,
+            there.as_deref().unwrap_or(&inv.program),
+            lookup.canonical.as_deref().unwrap_or(&inv.program),
+        )))
     }
 
     /// argv is the agent's own, verbatim as S20 launched it, and **nothing else is compiled into

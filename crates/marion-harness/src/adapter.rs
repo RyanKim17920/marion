@@ -445,6 +445,18 @@ pub trait HarnessAdapter {
         let mut inv = render_row(self.spec(), spec::Shape::Headless, &f)?;
         inv.env.extend(bridge_process_env(self, spec, ctx));
         attach_sandbox(self.spec(), self.harness(), spec, &mut inv)?;
+        self.verify_launch(spec, inv)
+    }
+
+    /// **A last look at a compiled launch**, for what only the finished [`Invocation`] states —
+    /// the environment its process gets. Called by [`Self::compile`] and [`Self::compile_pane`];
+    /// the launch as it is by default. The ACP adapter holds a command's program to the row its
+    /// `PATH` lookup bound ([`crate::acp::AcpAdapter::bound`]).
+    fn verify_launch(
+        &self,
+        _spec: &LaunchSpec,
+        inv: Invocation,
+    ) -> Result<Invocation, HarnessError> {
         Ok(inv)
     }
 
@@ -604,7 +616,7 @@ pub trait HarnessAdapter {
         let mut inv = render_row(self.spec(), spec::Shape::Pane, &f)?;
         inv.env.extend(bridge_process_env(self, spec, ctx));
         attach_sandbox(self.spec(), self.harness(), spec, &mut inv)?;
-        Ok(inv)
+        self.verify_launch(spec, inv)
     }
 
     /// How this launch's node token reaches its bridge: the row's carrier for the launch's auth
@@ -4626,6 +4638,95 @@ mod tests {
             "the ACP agents holding themselves, by name"
         );
         assert!(documents("opencode acp").is_ok());
+    }
+
+    /// The ACP launch of `selector`, under the agent type that names it.
+    fn acp_launch(selector: &str) -> LaunchSpec {
+        LaunchSpec {
+            extra: Extras {
+                acp_agent: Some(selector.into()),
+                ..Extras::default()
+            },
+            ..acp_spec()
+        }
+    }
+
+    /// **A command's program is looked up on `PATH` once per launch, not once per question**:
+    /// binding the adapter, asking its hold, writing its documents and compiling it resolve the
+    /// selector several times, each of which walked `PATH` before the lookup moved onto the adapter,
+    /// and now one walk serves them all; a bare [`acp::Binding::resolve`] walks none. Mutation:
+    /// look the program up in [`acp::Binding::resolve`] again.
+    #[test]
+    fn an_acp_command_walks_path_once_per_launch() {
+        use acp::counts::{RESOLVES, WALKS};
+        let read = || (WALKS.with(|n| n.get()), RESOLVES.with(|n| n.get()));
+        let (walks, resolves) = read();
+        let spec = acp_launch("some-agent --acp");
+        let adapter = AcpAdapter::resolve("some-agent --acp").unwrap();
+        assert_eq!(adapter.held(&spec), None);
+        adapter.launch_documents(&spec, &ctx()).unwrap();
+        adapter.compile(&spec, &ctx()).unwrap();
+        let (walks, resolves) = (read().0 - walks, read().1 - resolves);
+        assert_eq!(walks, 1, "after: one walk");
+        assert!(
+            resolves >= 4,
+            "before: a walk per resolve, {resolves} of them"
+        );
+
+        let before = read().0;
+        for _ in 0..3 {
+            acp::Binding::resolve("some-agent --acp").unwrap();
+        }
+        assert_eq!(read().0, before, "a bare resolve walks no PATH");
+    }
+
+    /// **A command's program is held to the `PATH` its process gets**: an adapter bound where `g`
+    /// is some other tool refuses a launch whose own `PATH` makes `g` Grok's binary, and passes
+    /// one whose `PATH` finds the same binary or is the one it was looked up on. Mutation: pass
+    /// every launch in the ACP adapter's `verify_launch`.
+    #[test]
+    fn an_acp_command_is_held_to_the_path_its_launch_gets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = marion_testsupport::scratch("acp-launch-path");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        for name in ["grok", "other"] {
+            let file = real.join(name);
+            std::fs::write(&file, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let bin = |name: &str, to: &str| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            symlink(real.join(to), d.join("g")).unwrap();
+            d
+        };
+        let (bound_on, grok_on, same_on) = (bin("a", "other"), bin("b", "grok"), bin("c", "other"));
+        let selector = "g agent stdio";
+        let spec = acp_launch(selector);
+        let adapter = AcpAdapter::bound(
+            acp::Binding::resolve_in(selector, Some(bound_on.as_os_str())).unwrap(),
+        );
+        assert_eq!(
+            adapter.held(&spec),
+            None,
+            "`g` is not Grok where it was bound"
+        );
+        // The launch as compiled on this process's own PATH, where `g` is nothing, then given a PATH
+        // of its own.
+        let compiled = AcpAdapter::resolve(selector)
+            .unwrap()
+            .compile(&spec, &ctx())
+            .unwrap();
+        let launch = |path: &std::path::Path| {
+            let mut inv = compiled.clone();
+            inv.env.push(("PATH".into(), path.display().to_string()));
+            adapter.verify_launch(&spec, inv)
+        };
+        let refused = launch(&grok_on).expect_err("Grok's binary under another row");
+        assert!(refused.to_string().contains("`grok`"), "{refused}");
+        assert!(launch(&same_on).is_ok(), "the same binary on another PATH");
+        assert!(launch(&bound_on).is_ok(), "the PATH it was bound on");
     }
 
     /// **No withheld variable reaches any ACP launch, passthrough or not**: every route to dsh and

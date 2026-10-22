@@ -94,6 +94,21 @@ impl Invocation {
         removals_for(self.inherit.as_ref(), &self.env)
     }
 
+    /// **The `PATH` this launch's process gets**, which its program is looked up on as well
+    /// ([`Self::command`]): the one it sets, else this process's own unless the launch removes it;
+    /// `None` where it has none.
+    pub fn launch_path(&self) -> Option<OsString> {
+        if let Some((_, path)) = self.env.iter().rev().find(|(k, _)| k == "PATH") {
+            return Some(path.into());
+        }
+        let removed = self.env_remove.iter().any(|k| k == "PATH")
+            || self.inherited_removals().iter().any(|k| k == "PATH");
+        if removed {
+            return None;
+        }
+        std::env::var_os("PATH")
+    }
+
     /// **The credentials this launch's process will hold**, as values a recording of it must
     /// scrub: the credential-shaped variables it sets and those it inherits past its filter — the
     /// operator's own login key a live node runs on, above all ([`crate::env_filter::credential_values`]).
