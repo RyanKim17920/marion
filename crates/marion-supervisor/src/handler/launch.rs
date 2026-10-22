@@ -179,7 +179,7 @@ fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
 ///
 /// **Expiry is never a verdict on the node.** The thread keeps running, the table keeps the entry,
 /// and the refusal says which node marion has stopped waiting for — see [`launch_bound_expired`].
-const LAUNCH_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const LAUNCH_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// **32 bytes from `/dev/urandom`, as hex** — §5.4's per-node capability.
 ///

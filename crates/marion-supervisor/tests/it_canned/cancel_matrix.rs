@@ -663,12 +663,12 @@ fn an_acp_tree_cancelled_at_its_root_ends_bottom_up_without_a_signal() {
     }
 }
 
-/// **A cancel that lands while a resume relaunches the node is refused, and one after it ends the
-/// relaunch.** The resume kills the orphan's surviving process and starts a new one; a cancel
-/// asked for between the two is refused with a retry — never a signal to the orphan's journaled
-/// pid, the one the resume just ended — and the retry ends the process the resume started. The
-/// relaunch is held between its claim and its process (a slow `--version`), so the first cancel
-/// arrives exactly in that window. Exactly one process is journaled dead by each: the orphan's by
+/// **A cancel that lands while a resume relaunches the node ends the relaunch.** The resume kills
+/// the orphan's surviving process and starts a new one; a cancel asked for between the two waits
+/// for the new process rather than reading the node in between — where it is already dead, and
+/// its journaled pid the one the resume just ended — and ends the process the resume started. The
+/// relaunch is held between its claim and its process (a slow `--version`), so the cancel
+/// arrives exactly in that window, and waits for the process rather than being refused. Exactly one process is journaled dead by each: the orphan's by
 /// the resume, the relaunch's by the cancel, after its `Spawned`.
 #[test]
 fn a_cancel_during_a_resume_ends_the_relaunched_process() {
@@ -699,16 +699,12 @@ fn a_cancel_during_a_resume_ends_the_relaunched_process() {
                 .any(|k| matches!(k, RecordKind::KillConfirmed(c) if c.agent_id == root))
                 .then_some(())
         });
-        let refused = bed
-            .try_cancel(&root)
-            .expect_err("the relaunch has no process yet");
-        assert!(refused.contains("try again in a moment"), "{refused}");
-        let resumed = resume.join().unwrap();
-        (resumed, bed.try_cancel(&root))
+        let cancelled = bed.try_cancel(&root);
+        (resume.join().unwrap(), cancelled)
     });
     let resumed = resumed.expect("the orphan relaunches");
     assert_eq!(resumed.spawn_generation, 2);
-    let cancelled = cancelled.expect("the retry reaches the relaunched node");
+    let cancelled = cancelled.expect("the cancel reaches the relaunched node");
     assert_eq!(cancelled.state, NodeState::Exited(ExitStatus::Cancelled));
     // Whether the relaunch was still coming up — its port not yet attached, so killed at once — or
     // already in its turn and interrupted is the scheduler's; that the cancel ended it is not.

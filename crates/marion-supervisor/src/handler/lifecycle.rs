@@ -106,6 +106,27 @@ impl RegistryHandle {
         })
     }
 
+    /// **Wait until a claimed node's launch has a process, or has ended without one**, or
+    /// `deadline` — on [`Self::ended`], which [`Self::mark_started`], [`Self::mark_finished`] and
+    /// a dropped [`RelaunchClaim`] all notify.
+    pub(super) fn await_launched(&self, agent_id: &AgentId, deadline: std::time::Instant) {
+        let mut nodes = lock(&self.nodes);
+        while nodes
+            .get(agent_id)
+            .is_some_and(|n| n.running() && n.pid.is_none())
+        {
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            if wait.is_zero() {
+                return;
+            }
+            nodes = self
+                .ended
+                .wait_timeout(nodes, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
     /// The node's thread has seen its process end.
     pub(super) fn process_gone(&self, agent_id: &AgentId) -> bool {
         lock(&self.nodes)
@@ -257,6 +278,8 @@ impl RegistryHandle {
             node.pgid = (pgid > 0).then_some(pgid);
             node.started_at = Some(std::time::SystemTime::now());
         }
+        // A cancel of a node still launching waits for this ([`Self::await_launched`]).
+        self.ended.notify_all();
         self.register_budget(agent_id);
     }
 

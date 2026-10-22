@@ -35,10 +35,11 @@
 //! failed handshake. A cancel after the turn has gone out but before the server has named it waits
 //! for the name (`app_server`'s `started_turn`) and interrupts the turn.
 //!
-//! One window is refused rather than killed: a node a resume has claimed, from before the kill of
-//! the orphan's process until its relaunch's process exists. The journal there still names the
-//! orphan's pid, which the resume is ending, so the cancel answers "resuming; try again in a
-//! moment" and signals nothing; the retry reaches the relaunch's own process.
+//! A cancel of a node a resume has claimed — from before the kill of the orphan's process until
+//! its relaunch's process exists, while the journal still names the orphan's pid — waits, holding
+//! no lock, for the relaunch to start its process or end without one, then cancels as usual. A
+//! relaunch that ends without a process leaves the node lost, and the cancel is refused as for
+//! any ended node; one still coming up past the launch's own bound is refused with a retry.
 //!
 //! # Who may cancel whom (§5.4)
 //!
@@ -58,6 +59,7 @@ use marion_core::proto::params::NodeCancelParams;
 use marion_core::proto::result::{CancelledNode, NodeCancelResult};
 use marion_harness::spec::{AbortVerb, NodeShape, abort_for};
 
+use super::launch::LAUNCH_BOUND;
 use super::{
     RegistryHandle, journal_failure_after_signal_in, journal_failure_before_signal_in, lock,
     root_spawn_authorized,
@@ -124,6 +126,9 @@ impl RegistryHandle {
         target: &AgentId,
         by: CancelBy,
     ) -> Result<Vec<CancelledNode>, RpcError> {
+        // A node a resume is relaunching has no process of this life yet: wait, holding no lock,
+        // for the relaunch to start one or end without one, then cancel it as any other.
+        self.await_launched(target, Instant::now() + LAUNCH_BOUND);
         let (members, frozen) = self.freeze(target, by)?;
         let ended = self.abort_bottom_up(&members)?;
         // A journal failure part-way through the freeze still aborts what was frozen — those
@@ -1096,12 +1101,27 @@ mod tests {
         fx.reboot()
     }
 
-    /// **A node a resume has claimed is refused until its relaunch's process exists, and never
-    /// signalled by its old pid**: the journal still names the orphan's process — dead, or by now
-    /// another program's. A second resume finds the claim, and one that gives it up leaves the
-    /// node as it was.
+    /// Cancel `root` while `during` runs, from another thread: the cancel is waiting for the
+    /// node's launch, having journaled and signalled nothing, when `during` is called.
+    fn cancel_during(fx: &Fx, during: impl FnOnce()) -> Result<NodeCancelResult, RpcError> {
+        std::thread::scope(|s| {
+            let canceller = s.spawn(|| fx.cancel("root", None));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!canceller.is_finished(), "the cancel waits for the launch");
+            assert!(fx.trail().is_empty(), "nothing journaled yet");
+            assert!(lock(&fx.runtime.killed).is_empty(), "nothing signalled yet");
+            during();
+            canceller.join().unwrap()
+        })
+    }
+
+    /// **A cancel of a node a resume is relaunching waits for the relaunch's process and ends it**,
+    /// never signalling the orphan's journaled pid — dead, or by now another program's. Once the
+    /// launch publishes its process the cancel runs as any other: the node's one life ends
+    /// `Cancelled`, by the operator, its intent after the relaunch's `Spawned`. A second resume
+    /// meanwhile finds the claim.
     #[test]
-    fn a_relaunch_not_yet_started_is_refused_and_its_old_pid_untouched() {
+    fn a_cancel_during_a_relaunch_waits_for_its_process_and_ends_it() {
         let fx = orphan("cancel-relaunching");
         let claim = fx.handle.claim_relaunch(&id("root"), "/repo".into());
         assert!(claim.is_some(), "an orphan is claimed for its relaunch");
@@ -1111,34 +1131,18 @@ mod tests {
                 .is_none(),
             "a second resume finds the claim"
         );
-
-        let e = fx
-            .cancel("root", None)
-            .expect_err("no process of this life yet");
-        assert_eq!(e.kind(), Some(FailureKind::Conflict), "{e}");
-        assert!(e.to_string().contains("try again in a moment"), "{e}");
-        assert!(fx.trail().is_empty(), "nothing journaled");
+        let started = Instant::now();
+        let r = cancel_during(&fx, || {
+            // The launch claims the node for itself, then its process starts.
+            let _token = fx.handle.claim(&id("root"), None, "/repo".into());
+            fx.relaunched("root", 202);
+        })
+        .expect("the cancel ends the relaunch");
         assert!(
-            lock(&fx.runtime.killed).is_empty(),
-            "the old pid was not signalled"
+            started.elapsed() < Duration::from_secs(5),
+            "woken, not timed out"
         );
-
-        // A resume that gives its claim up leaves the node as it was, for a later one to claim.
         drop(claim);
-        assert_eq!(
-            fx.handle.owned_running(&id("root")),
-            None,
-            "the claim is gone"
-        );
-        let claim = fx.handle.claim_relaunch(&id("root"), "/repo".into());
-        assert!(claim.is_some(), "a later resume may claim it again");
-
-        // The launch claims the node for itself and its process starts: the cancel kills that one.
-        let _token = fx.handle.claim(&id("root"), None, "/repo".into());
-        fx.relaunched("root", 202);
-        let r = fx
-            .cancel("root", None)
-            .expect("the relaunch's own process is cancelled");
         assert_eq!(ended(&r), [("root".to_string(), true)]);
         assert_eq!(
             *lock(&fx.runtime.killed),
@@ -1146,9 +1150,54 @@ mod tests {
             "killed by the relaunch's pid, not the journal's"
         );
         assert_eq!(
-            fx.node("root").state,
-            NodeState::Exited(ExitStatus::Cancelled)
+            fx.trail(),
+            [
+                ("CancelRequested", "root".to_string()),
+                ("KillConfirmed", "root".to_string())
+            ]
         );
+        let node = fx.node("root");
+        assert_eq!(node.state, NodeState::Exited(ExitStatus::Cancelled));
+        assert_eq!(node.spawn_generation, 2);
+        assert_eq!(node.cancel.map(|c| c.by), Some(CancelBy::Operator));
+    }
+
+    /// **A relaunch that ends without a process leaves nothing to cancel**: whether the resume gave
+    /// its claim up before launching or the launch failed after claiming, the waiting cancel is
+    /// then refused as for any ended node, with nothing journaled or signalled, and the node is
+    /// free for a later resume.
+    #[test]
+    fn a_cancel_of_a_relaunch_that_never_starts_is_refused_once_it_resolves() {
+        for (tag, launch_claims) in [
+            ("cancel-resume-gives-up", false),
+            ("cancel-launch-fails", true),
+        ] {
+            let fx = orphan(tag);
+            let claim = fx.handle.claim_relaunch(&id("root"), "/repo".into());
+            let e = cancel_during(&fx, || {
+                if launch_claims {
+                    let _token = fx.handle.claim(&id("root"), None, "/repo".into());
+                    fx.handle.mark_finished(
+                        &id("root"),
+                        NodeOutcome::Root(Err("the version probe failed".into())),
+                    );
+                }
+                drop(claim);
+            })
+            .expect_err("no process to cancel");
+            assert_eq!(e.kind(), Some(FailureKind::Refused), "{tag}: {e}");
+            assert!(fx.trail().is_empty(), "{tag}: nothing journaled");
+            assert!(
+                lock(&fx.runtime.killed).is_empty(),
+                "{tag}: nothing signalled"
+            );
+            assert!(
+                fx.handle
+                    .claim_relaunch(&id("root"), "/repo".into())
+                    .is_some(),
+                "{tag}: a later resume may claim it"
+            );
+        }
     }
 
     /// **The refusals come before any side effect**: an unknown node, an ended one, and a subtree
