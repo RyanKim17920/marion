@@ -955,6 +955,11 @@ impl AcpPeer {
 /// Whether a `toolCall` field states something: not `null`, and not an empty array, so a request
 /// padded with `"content": []` is not a tool call by that field alone. An object, even empty, is
 /// a call's input (a tool taking no arguments).
+///
+/// **Accepted residual:** a request padded with `"rawInput": {}` alone therefore counts as a tool
+/// call. It cannot be told from a no-argument tool's own request, which sends exactly that, and
+/// counting it grants nothing by itself: the answer is still bounded by what `policy.permits`
+/// allows the node.
 fn stated(value: &Value) -> bool {
     match value {
         Value::Null => false,
