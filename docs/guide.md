@@ -753,14 +753,15 @@ dsh loads the `.env` file of the directory it starts in, and that file can point
 key at another endpoint, so an untrusted repository holding one refuses every dsh launch until
 you trust it. marion never reads that file: in your own checkout it notes only the file's size
 and times, and one a node writes in its own tree is the node's. marion removes
-`DSH_PERMISSION_MODE` from every dsh launch, whatever your `env_passthrough` says, since
+`DSH_PERMISSION_MODE` from every ACP launch, whatever your `env_passthrough` says, since
 `danger-full-access` there would stop dsh from asking marion before it runs anything. dsh reports
 no token usage over ACP, so a token budget on it is refused.
 
 Grok runs on your own `grok login` or `XAI_API_KEY`, and marion never sends the `authenticate`
 request that would open its browser login. Grok has a folder-trust gate of its own: marion
 removes `GROK_FOLDER_TRUST`, `GROK_SANDBOX_AUTO_ALLOW_BASH` and `GROK_WEB_FETCH_ALLOW_LOCAL` from
-every Grok launch, so a value left in your shell cannot turn that gate off, approve shell
+every ACP launch, Grok's or not, so that even a wrapper marion cannot see through inherits none
+of them, and a value left in your shell cannot turn that gate off, approve shell
 commands without asking marion, or let a fetch reach marion's own local bridge. Your own
 `~/.grok/config.toml` still decides for every node: `folder_trust.enabled = false`, `yolo = true`,
 an `auto` permission mode or `[sandbox] auto_allow_bash = true` there each let Grok act without

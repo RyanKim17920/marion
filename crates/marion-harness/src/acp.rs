@@ -744,11 +744,12 @@ pub struct Agent {
     /// of it reaches marion's journal. In a child's tree one the operator's commit does not track is
     /// the child's on sight, unread, as any untracked config is. Empty for most rows.
     pub secret_config: &'static [&'static str],
-    /// **Variables no launch of this agent's binary inherits**, by name, found as its hold is
-    /// ([`Binding::withheld_env`]): each one turns off a safety gate of the agent's own, so one
-    /// left in the operator's shell, or in the parent node's environment, would quietly take the
-    /// gate away from every child. Removed whatever the agent type's `env_passthrough` says, and
-    /// never set by marion either. Empty for most rows.
+    /// **Variables no launch of this agent's binary inherits**, by name: each one turns off a
+    /// safety gate of the agent's own, so one left in the operator's shell, or in the parent
+    /// node's environment, would quietly take the gate away from every child. Removed from
+    /// **every** ACP launch, whichever row it binds or none ([`withheld_env`]), since a wrapper
+    /// such as `env` or `sh -c` hides the binary from the row's match, and whatever the agent
+    /// type's `env_passthrough` says; never set by marion either. Empty for most rows.
     pub withheld_env: &'static [&'static str],
     /// The `agentInfo.name` this agent answered `initialize` with — its identity **on the wire**,
     /// which is how a binary behind any command line is recognised as this row
@@ -1975,14 +1976,6 @@ impl Binding {
         self.binary().map_or(&[], |a| a.secret_config)
     }
 
-    /// The variables no launch of this binary inherits ([`Agent::withheld_env`]): the bound row's,
-    /// or the row whose binary the command runs, found as [`Self::held`] is, so
-    /// `grok agent stdio` typed as a command, or by a full path, withholds what `acp:grok` does.
-    /// Empty for a command no row's starts.
-    pub fn withheld_env(&self) -> &'static [&'static str] {
-        self.binary().map_or(&[], |a| a.withheld_env)
-    }
-
     /// The row id an `initialize` naming no agent is read as ([`AgentHandshake::parse_as`]): the
     /// bound row's, where that row was measured answering anonymously (an empty
     /// [`Agent::agent_info`]). `None` for a command line, even one running that row's binary — the
@@ -2879,12 +2872,24 @@ fn apply_login_guard(
     Ok(())
 }
 
-/// **The bound agent's withheld variables, on every launch of it** ([`Binding::withheld_env`]):
-/// dropped from what the hooks set and named on the launch's
-/// [`crate::invocation::Invocation::env_remove`], which removes it from what the process inherits
-/// whatever the operator's passthrough says.
-fn withhold(binding: &Binding, f: &mut spec::Fields) {
-    let names = binding.withheld_env();
+/// **Every row's withheld variables** ([`Agent::withheld_env`]), each once, in row order.
+pub fn withheld_env() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for name in AGENTS.iter().flat_map(|a| a.withheld_env) {
+        if !names.contains(name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// **Every row's withheld variables, on every ACP launch** ([`withheld_env`]), whichever row the
+/// launch binds: dropped from what the hooks set and named on the launch's
+/// [`crate::invocation::Invocation::env_remove`], which removes them from what the process
+/// inherits whatever the operator's passthrough says. Not only the bound row's, since the match
+/// is by program name and a wrapper (`env grok …`, `sh -c …`) runs a row's binary under no row.
+fn withhold(f: &mut spec::Fields) {
+    let names = withheld_env();
     f.extra_env.retain(|(k, _)| !names.contains(&k.as_str()));
     f.env_remove.extend(names.iter().map(|k| k.to_string()));
 }
@@ -3065,7 +3070,7 @@ impl HarnessAdapter for AcpAdapter {
         apply_updates(binding, &mut f)?;
         apply_login_guard(binding, spec, &mut f)?;
         // After every hook that sets a variable: a withheld name is neither inherited nor set.
-        withhold(binding, &mut f);
+        withhold(&mut f);
         // The agent type's approval mode rides the session too, set by the driver after the model.
         f.session_mode = spec.extra.approval_mode.clone();
         Ok(f)
@@ -5242,12 +5247,11 @@ mod tests {
         );
     }
 
-    /// **Each row's withheld switches reach no launch of its binary**: dsh's permission mode and
-    /// Grok's three, by id, as its command, by a full path, with flags of their own and under
-    /// Grok's `agent` alias; every other row, Cursor's `agent acp` included, and a command no
-    /// row's starts withhold nothing. Mutation: drop any one name from a row.
+    /// **Each row's withheld switches are pinned, and every ACP launch withholds them all**: dsh's
+    /// permission mode and Grok's three, each once, and no other row's; the hook drops one
+    /// another hook set and names every one for removal. Mutation: drop any one name from a row.
     #[test]
-    fn each_rows_withheld_switches_hold_by_every_route_and_no_one_elses_do() {
+    fn every_rows_withheld_switches_are_pinned_and_withheld_from_every_launch() {
         let pinned: [(&str, &[&str]); 2] = [
             ("dsh", &["DSH_PERMISSION_MODE"]),
             (
@@ -5264,21 +5268,15 @@ mod tests {
                 .iter()
                 .find(|(id, _)| *id == a.id)
                 .map_or(&[][..], |(_, names)| names);
-            for selector in routes(&a) {
-                assert_eq!(
-                    Binding::resolve(&selector).unwrap().withheld_env(),
-                    want,
-                    "{selector}"
-                );
-            }
+            assert_eq!(a.withheld_env, want, "{}", a.id);
         }
-        for command in ["agent acp", "agent stdio", "some-agent --acp"] {
-            assert!(
-                Binding::resolve(command).unwrap().withheld_env().is_empty(),
-                "{command}"
-            );
-        }
-        // The hook drops a variable another hook set, and names it for removal.
+        let every: Vec<&str> = pinned
+            .iter()
+            .flat_map(|(_, names)| *names)
+            .copied()
+            .collect();
+        assert_eq!(withheld_env(), every);
+        // The hook drops a variable another hook set, and names every one for removal.
         let mut f = spec::Fields {
             extra_env: vec![
                 ("GROK_FOLDER_TRUST".into(), "0".into()),
@@ -5286,12 +5284,12 @@ mod tests {
             ],
             ..spec::Fields::default()
         };
-        withhold(&Binding::refined(GROK), &mut f);
+        withhold(&mut f);
         assert_eq!(
             f.extra_env,
             [("GROK_DISABLE_AUTOUPDATER".to_string(), "1".to_string())]
         );
-        assert_eq!(f.env_remove, GROK.withheld_env);
+        assert_eq!(f.env_remove, every);
     }
 
     /// **A whole binary is one no other row runs**: were a [`Agent::whole_binary`] row's program

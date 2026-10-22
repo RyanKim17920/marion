@@ -4628,20 +4628,34 @@ mod tests {
         assert!(documents("opencode acp").is_ok());
     }
 
-    /// **A withheld variable reaches no launch of its agent's binary, passthrough or not**: every
-    /// route to Grok compiles a launch that names GROK_FOLDER_TRUST for removal, sets it nowhere
-    /// and still carries the update switch, and the process builder removes it from whatever the
-    /// launch inherits, though the agent type passes it through. A row withholding nothing removes
-    /// nothing. Mutation: drop the ACP adapter's `withhold`, or the `Fields::env_remove` merge in
-    /// the row renderer.
+    /// **No withheld variable reaches any ACP launch, passthrough or not**: every route to dsh and
+    /// Grok, a wrapper that hides Grok's binary from its row (`sh -c`, `env`, `npx`), a command no
+    /// row's starts and opencode's own row each compile a launch that names every row's withheld
+    /// variable for removal and sets none, and the process builder removes them from whatever the
+    /// launch inherits, though the agent type passes them through; Grok's routes still carry its
+    /// update switch. Mutation: drop the ACP adapter's `withhold`, withhold the bound row's alone,
+    /// or drop the `Fields::env_remove` merge in the row renderer.
     #[test]
-    fn a_withheld_variable_reaches_no_launch_of_its_agents_binary() {
-        const SWITCH: &str = "GROK_FOLDER_TRUST";
-        for selector in acp::routes(&acp::GROK) {
+    fn no_withheld_variable_reaches_any_acp_launch() {
+        let withheld = acp::withheld_env();
+        let grok = acp::routes(&acp::GROK);
+        let wrappers = [
+            "sh -c grok",
+            "env grok agent stdio",
+            "npx @xai-official/grok agent stdio",
+            "some-agent --acp",
+            acp::OPENCODE.id,
+        ];
+        let selectors = grok
+            .iter()
+            .cloned()
+            .chain(acp::routes(&acp::DSH))
+            .chain(wrappers.map(str::to_string));
+        for selector in selectors {
             let spec = LaunchSpec {
                 extra: Extras {
                     acp_agent: Some(selector.clone()),
-                    env_passthrough: vec![SWITCH.into()],
+                    env_passthrough: withheld.iter().map(|k| k.to_string()).collect(),
                     ..Extras::default()
                 },
                 ..acp_spec()
@@ -4650,25 +4664,30 @@ mod tests {
                 .unwrap()
                 .compile(&spec, &ctx())
                 .unwrap_or_else(|e| panic!("acp:{selector}: {e}"));
-            assert!(inv.env_remove.iter().any(|k| k == SWITCH), "acp:{selector}");
-            assert!(inv.env.iter().all(|(k, _)| k != SWITCH), "acp:{selector}");
-            assert!(
-                inv.env
-                    .iter()
-                    .any(|(k, v)| k == "GROK_DISABLE_AUTOUPDATER" && v == "1"),
-                "acp:{selector}: the update switch"
-            );
             let cmd = inv.command(std::path::Path::new("/nonexistent-marion-tmp"));
-            assert!(
-                cmd.get_envs().any(|(k, v)| k == SWITCH && v.is_none()),
-                "acp:{selector}: the process builder keeps {SWITCH}"
-            );
+            for name in &withheld {
+                assert!(
+                    inv.env_remove.iter().any(|k| k == name),
+                    "acp:{selector}: {name}"
+                );
+                assert!(
+                    inv.env.iter().all(|(k, _)| k != name),
+                    "acp:{selector}: {name}"
+                );
+                assert!(
+                    cmd.get_envs().any(|(k, v)| k == *name && v.is_none()),
+                    "acp:{selector}: the process builder keeps {name}"
+                );
+            }
+            if grok.contains(&selector) {
+                assert!(
+                    inv.env
+                        .iter()
+                        .any(|(k, v)| k == "GROK_DISABLE_AUTOUPDATER" && v == "1"),
+                    "acp:{selector}: the update switch"
+                );
+            }
         }
-        let opencode = AcpAdapter::resolve(acp::OPENCODE.id)
-            .unwrap()
-            .compile(&acp_spec(), &ctx())
-            .unwrap();
-        assert!(opencode.env_remove.is_empty(), "{:?}", opencode.env_remove);
     }
 
     /// **An ACP agent's repository config refuses an untrusted repository holding it, by every

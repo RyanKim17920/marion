@@ -21,6 +21,7 @@ env:
   PWD=/wt
   OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000}}
   OPENCODE_DISABLE_AUTOUPDATE=1
+env_remove: ["DSH_PERMISSION_MODE", "GROK_FOLDER_TRUST", "GROK_SANDBOX_AUTO_ALLOW_BASH", "GROK_WEB_FETCH_ALLOW_LOCAL"]
 
 ## live headless
 program: opencode
@@ -41,6 +42,7 @@ env:
   PWD=/wt
   OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000}}
   OPENCODE_DISABLE_AUTOUPDATE=1
+env_remove: ["DSH_PERMISSION_MODE", "GROK_FOLDER_TRUST", "GROK_SANDBOX_AUTO_ALLOW_BASH", "GROK_WEB_FETCH_ALLOW_LOCAL"]
 
 ## canned tools=[read] headless
 refused: acp: no mapping for marion tool `read`; this harness's adapter provides none
@@ -76,3 +78,4 @@ env:
   PWD=/wt
   OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000}}
   OPENCODE_DISABLE_AUTOUPDATE=1
+env_remove: ["DSH_PERMISSION_MODE", "GROK_FOLDER_TRUST", "GROK_SANDBOX_AUTO_ALLOW_BASH", "GROK_WEB_FETCH_ALLOW_LOCAL"]
