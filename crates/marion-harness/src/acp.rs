@@ -1784,19 +1784,35 @@ pub fn agent(id: &str) -> Option<Agent> {
 /// running its own program. Only the row's **binary** facts may be read off it (its update
 /// switch): the command is not bound to the row, whose spelling and declaration quirks were
 /// measured on its own argv.
-fn same_program(argv: &[String]) -> Option<Agent> {
+///
+/// The program's name is the one typed, or `canonical`, the name of the file it runs once `PATH`
+/// and every link are resolved ([`canonical_name`]), whichever a row answers to: a link named
+/// `g` to Grok's binary runs Grok. A wrapper (`npx`, `env`, `sh -c`) still hides the binary.
+fn same_program(argv: &[String], canonical: Option<&str>) -> Option<Agent> {
     let (program, args) = argv.split_first()?;
-    let program = program_name(program);
+    let names = [Some(program_name(program)), canonical];
+    let names = || names.iter().flatten();
     AGENTS
         .into_iter()
         .filter(|a| {
             let (row_program, row_args) = a.argv.split_first().expect("a row names a program");
             let prefixed =
                 args.len() >= row_args.len() && args.iter().zip(row_args).all(|(a, b)| a == b);
-            (program == *row_program && (prefixed || a.whole_binary))
-                || (a.aliases.contains(&program) && prefixed)
+            names().any(|name| {
+                (*name == *row_program && (prefixed || a.whole_binary))
+                    || (a.aliases.contains(name) && prefixed)
+            })
         })
         .max_by_key(|a| a.argv.len())
+}
+
+/// The file name of what `program` runs once `path` and every link are resolved
+/// ([`crate::invocation::which_in`]), where it differs from the typed name; `None` where nothing
+/// is found, or nothing differs.
+fn canonical_name(program: &str, path: Option<&std::ffi::OsStr>) -> Option<String> {
+    let found = crate::invocation::which_in(program, path?)?;
+    let name = found.file_name()?.to_str()?;
+    (name != program_name(program)).then(|| name.to_string())
 }
 
 /// **Every selector that reaches `agent`'s binary**, for the route tests: its id, its argv, a full
@@ -1845,23 +1861,34 @@ pub struct Binding {
     selector: String,
     argv: Vec<String>,
     refinement: Option<Agent>,
+    /// For a command line, the file name its program runs under this process's `PATH`, links
+    /// resolved, where that differs from the typed name ([`canonical_name`]). Looked up once.
+    canonical: Option<String>,
 }
 
 impl Binding {
     /// Resolve a selector. The only refusal is the one the protocol cannot get past: no program.
     pub fn resolve(selector: &str) -> Result<Self, BindError> {
+        Self::resolve_in(selector, std::env::var_os("PATH").as_deref())
+    }
+
+    /// [`Self::resolve`], with a command's program looked up on `path` rather than this
+    /// process's own `PATH`.
+    pub fn resolve_in(selector: &str, path: Option<&std::ffi::OsStr>) -> Result<Self, BindError> {
         let selector = selector.trim();
         if let Some(agent) = agent(selector) {
             return Ok(Self::refined(agent));
         }
         let argv: Vec<String> = selector.split_whitespace().map(str::to_string).collect();
-        if argv.is_empty() {
+        let Some(program) = argv.first() else {
             return Err(BindError::NoProgram);
-        }
+        };
+        let canonical = canonical_name(program, path);
         Ok(Self {
             selector: selector.to_string(),
             argv,
             refinement: None,
+            canonical,
         })
     }
 
@@ -1872,6 +1899,7 @@ impl Binding {
             selector: agent.id.to_string(),
             argv: agent.argv.iter().map(|s| s.to_string()).collect(),
             refinement: Some(agent),
+            canonical: None,
         }
     }
 
@@ -1942,7 +1970,8 @@ impl Binding {
     /// The agent row of the binary this launch runs: the bound row, or the one whose program and
     /// arguments the command starts with ([`same_program`]). Only binary facts are read off it.
     fn binary(&self) -> Option<Agent> {
-        self.refinement.or_else(|| same_program(&self.argv))
+        self.refinement
+            .or_else(|| same_program(&self.argv, self.canonical.as_deref()))
     }
 
     /// The agent's own hold ([`Agent::held`]): the bound row's, or the row whose binary the
@@ -5310,6 +5339,46 @@ mod tests {
             .map(|a| a.id)
             .collect();
         assert_eq!(whole, ["dsh", "grok"]);
+    }
+
+    /// **A link to a row's binary is the row's under any name**: a link `g` to a file named `grok`,
+    /// found on `PATH` or typed as a full path, is held and guarded as Grok, and a link `dsh` to a
+    /// file named otherwise is still dsh by the name typed; a link to no row's binary, or a name
+    /// on no `PATH`, is no row's. Mutation: match on the typed name alone in [`same_program`], or
+    /// on the canonical one alone.
+    #[test]
+    fn a_link_to_a_rows_binary_is_the_rows_under_any_name() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = marion_testsupport::scratch("acp-canonical-name");
+        let (real, bin) = (dir.join("real"), dir.join("bin"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["grok", "dsh-0.2.1", "other"] {
+            let file = real.join(name);
+            std::fs::write(&file, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(real.join("grok"), bin.join("g")).unwrap();
+        symlink(real.join("dsh-0.2.1"), bin.join("dsh")).unwrap();
+        symlink(real.join("other"), bin.join("o")).unwrap();
+        let path = bin.as_os_str();
+        let bound = |c: &str| Binding::resolve_in(c, Some(path)).unwrap();
+        assert_eq!(bound("g agent stdio").held(), GROK.held);
+        assert_eq!(bound("g --help").repo_config(), GROK.repo_config);
+        let full = format!("{} agent stdio", bin.join("g").display());
+        assert_eq!(bound(&full).held(), GROK.held, "{full}");
+        assert_eq!(
+            bound("dsh --profile acp").held(),
+            DSH.held,
+            "the typed name"
+        );
+        assert_eq!(bound("o agent stdio").held(), None);
+        assert_eq!(bound("nowhere agent stdio").held(), None);
+        assert_eq!(
+            Binding::resolve_in("g agent stdio", None).unwrap().held(),
+            None,
+            "no PATH"
+        );
     }
 
     /// **`agent` runs Grok only with Grok's arguments**: the installer links `agent` beside

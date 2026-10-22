@@ -1981,23 +1981,7 @@ pub fn which(program: &str) -> Option<PathBuf> {
 }
 
 /// [`which`] on a `PATH` stated rather than this process's own.
-pub fn which_in(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    if program.contains('/') {
-        let p = Path::new(program);
-        return is_executable(p).then(|| std::fs::canonicalize(p).unwrap_or_else(|_| p.into()));
-    }
-    path.to_str()?
-        .split(':')
-        .filter(|d| !d.is_empty())
-        .map(|d| Path::new(d).join(program))
-        .find(|p| is_executable(p))
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-}
-
-fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
+pub use marion_harness::invocation::which_in;
 
 /// The model a spec that **launches nothing** is compiled with, where the operator named none.
 ///

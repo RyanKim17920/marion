@@ -137,6 +137,26 @@ pub fn inherited_marion_names(
         .collect()
 }
 
+/// The first executable match for `program` on the `PATH` stated, with every link resolved
+/// (§7.7); a `program` holding a `/` is that path itself, resolved.
+pub fn which_in(program: &str, path: &OsStr) -> Option<PathBuf> {
+    if program.contains('/') {
+        let p = Path::new(program);
+        return is_executable(p).then(|| std::fs::canonicalize(p).unwrap_or_else(|_| p.into()));
+    }
+    path.to_str()?
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| Path::new(d).join(program))
+        .find(|p| is_executable(p))
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// **`env` prints its names, never its values.** The environment is the channel every credential
 /// marion hands a harness travels on — the canned run token as `ANTHROPIC_AUTH_TOKEN`, an endpoint
 /// key as the row's key variable, a node's capability as `MARION_NODE_TOKEN`, a whole config

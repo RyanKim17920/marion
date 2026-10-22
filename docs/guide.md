@@ -746,8 +746,11 @@ file refuses its launch, because Cursor runs them without asking.
 DeepSeek Harness (`dsh --profile acp`) and Grok Build (`grok agent stdio`, or `agent agent stdio`
 under the name its installer also links) are held the same way until a capture of each lands.
 Any command running `dsh` or `grok`, with whatever arguments and by any path, is held and
-guarded as the row is; as with Hermes, marion cannot see either behind a wrapper such as `npx`,
-so a command spelled that way is neither held nor guarded.
+guarded as the row is. Every hold is by name: marion reads the program name you typed and the
+name of the file it runs once your `PATH` and links are resolved, so a link called `g` to
+`grok` is still Grok. It cannot see a binary started by another program: behind a wrapper such
+as `npx`, `env` or `sh -c`, dsh, Grok, Cursor, Hermes and auggie are neither held nor guarded.
+Do not write an agent type that way for a held agent.
 
 dsh loads the `.env` file of the directory it starts in, and that file can point your DeepSeek
 key at another endpoint, so an untrusted repository holding one refuses every dsh launch until
