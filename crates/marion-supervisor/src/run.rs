@@ -2658,29 +2658,34 @@ pub fn run_spawn_watched(
     // The latest generation's repository config held back: what its `Spawned` and the contract
     // record. A cell, because `announce` reads it for every generation and each one replaces it.
     let repo_config_held = std::cell::RefCell::new(marion_core::journal::ConfigHeld::default());
+    // The latest generation's process, as its `Spawned` named it: what a driver's refusal is
+    // checked against before the node is recorded as ended rather than abandoned.
+    let started = std::cell::Cell::new(None::<(i32, Option<marion_core::node::StartId>)>);
     // Asked of each process with what that process carries: its attempt's version, model and
     // endpoint on the first generation, and the same on every continuation generation after.
     let announce = |pid: i32,
                     version: &str,
                     model: Option<&str>,
                     endpoint: Option<&crate::endpoint::Endpoint>| {
-        let appended = crate::journal::confirm_spawned(
-            &env.project_dir,
-            child_spawned_record(
-                &agent_id,
-                version,
-                model,
-                pid,
-                endpoint,
-                repo_config_held.borrow().clone(),
-            ),
+        let record = child_spawned_record(
+            &agent_id,
+            version,
+            model,
+            pid,
+            endpoint,
+            repo_config_held.borrow().clone(),
         );
+        let start_id = record.start_id.clone();
+        let appended = crate::journal::confirm_spawned(&env.project_dir, record);
         match appended {
             // **After the append, never before.** The owner's whole reason for wanting this instant
             // is that the response it sends is a claim the journal already backs; telling it first
             // would let it answer "the node exists" a `write(2)` before the only record that says
             // so.
-            Ok(_) => observer.started(&agent_id, pid),
+            Ok(_) => {
+                started.set(Some((pid, start_id)));
+                observer.started(&agent_id, pid);
+            }
             Err(e) => {
                 // `kill_process_tree` rather than a bare `kill(pid)`: the child is a group leader
                 // and may already have started tool-call descendants of its own, and those are as
@@ -2948,6 +2953,24 @@ pub fn run_spawn_watched(
         if run.is_err() && killed {
             resolution.armed = false;
             spend.closes = false;
+        }
+        // A driver that refused a run after its process existed, and reaped it, ended the node:
+        // its `Exited` is the terminal record, not an abort over a process that is gone.
+        if let Err(e) = &run
+            && !killed
+            && let Some(exit) = started
+                .take()
+                .and_then(|(pid, id)| refused_run_exit(pid, id.as_ref(), e))
+        {
+            crate::journal::record(
+                &env.project_dir,
+                RecordKind::Exited(Exited {
+                    agent_id: agent_id.clone(),
+                    status: ExitStatus::Failed,
+                    exit,
+                }),
+            );
+            resolution.armed = false;
         }
         let mut run = spend.aborting(resolution.filed(run))?;
         // An endpoint node's key never outlives the process in what it wrote: a harness that echoes
@@ -4043,6 +4066,32 @@ fn child_spawned_record(
         route: endpoint.map(|e| e.route.as_str().to_string()),
         credential: endpoint.map(|e| e.credential.to_string()),
     }
+}
+
+/// **A child whose driver refused its run after the process existed ended; it was not abandoned** —
+/// the child's half of `root::refused_after_running`. §7.2 reserves `SpawnAborted` for a node
+/// marion decided the fate of before it produced anything, and a node past `Spawned` had a process:
+/// measured live (2026-10-22), a pi child that never fetched marion's tools was killed and reaped
+/// by the driver, journaled `Spawned`, `Running`, `SpawnAborted`, and replayed as still running —
+/// `marion resume` reported it "still running in the background" and the supervisor stayed
+/// resident for it. The exit is the refusal's own sentence, as the root's is.
+///
+/// **Only where that process is provably gone.** A driver can leave through a `?` before it
+/// reaps, and an abort written over a process that may still run is the honest record of that.
+fn refused_run_exit(
+    pid: i32,
+    start_id: Option<&marion_core::node::StartId>,
+    e: &SpawnError,
+) -> Option<ProcessExit> {
+    matches!(
+        crate::procid::resolve(start_id, crate::procid::read(pid)),
+        crate::procid::Resolution::Gone
+    )
+    .then(|| ProcessExit {
+        code: None,
+        signal: None,
+        description: e.to_string(),
+    })
 }
 
 /// Say so when the capture is a prefix. §6.7's rule for caps is that shortening is always

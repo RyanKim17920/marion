@@ -4094,3 +4094,42 @@ fn only_the_operators_request_takes_a_fresh_trust_record() {
         resumed
     );
 }
+
+/// **A refused run whose process is gone is an exit, and one whose process may still run is
+/// not.** The driver's refusal is the exit's description, so the reason survives on the record
+/// that ends the node; a process that still wears its recorded identity keeps the abort, which
+/// says marion may have left it running.
+#[test]
+fn a_refused_run_is_an_exit_only_once_its_process_is_gone() {
+    let refusal = SpawnError::Duplex(crate::duplex::DuplexError::McpNeverReady {
+        waited: StdDuration::from_millis(30),
+        ready_file: "mcp-ready".into(),
+        stderr: "No session found matching 's-1'\n".into(),
+    });
+    let identity = |pid: i32| match crate::procid::read(pid) {
+        crate::procid::Read::Id(id) => Some(id),
+        _ => None,
+    };
+
+    let mut live = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = live.id() as i32;
+    let id = identity(pid);
+    assert_eq!(
+        refused_run_exit(pid, id.as_ref(), &refusal),
+        None,
+        "a process that still runs is not called ended"
+    );
+
+    live.kill().unwrap();
+    live.wait().unwrap();
+    let exit = refused_run_exit(pid, id.as_ref(), &refusal).expect("a reaped process ended");
+    assert_eq!((exit.code, exit.signal), (None, None));
+    assert!(
+        exit.description.contains("No session found matching 's-1'"),
+        "the refusal is the exit's description: {}",
+        exit.description
+    );
+}
