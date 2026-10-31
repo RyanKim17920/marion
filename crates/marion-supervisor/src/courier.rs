@@ -20,9 +20,9 @@
 //! **1. No fallback to `run_spawn`, ever.** A dial that fails is a refusal in the bridge's own
 //! voice. The cheap alternative — spawn in-process when the socket is not there — would make a
 //! supervisor's absence invisible: the same tool result, the same contract, and a live node no
-//! supervisor owned, could kill, or could hand to a re-attaching client. `bin/marion.rs` made this
-//! same choice for the client at step 6 ([`crate::run`]'s callers are now the supervisor's own),
-//! and a silent fallback is the failure class this repository keeps re-finding. If a node is
+//! supervisor owned, could kill, or could hand to a re-attaching client. `bin/marion/run.rs` made
+//! this same choice for the client at step 6 ([`crate::run`]'s callers are now the supervisor's
+//! own), and a silent fallback is the failure class this repository keeps re-finding. If a node is
 //! running at all then a supervisor spawned it, so nothing listening means the supervisor died —
 //! which is news, not a condition to route around.
 //!

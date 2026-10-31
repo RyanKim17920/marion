@@ -427,8 +427,9 @@ pub enum StreamEvent<'a> {
 ///
 /// **`Fn`, not `FnMut`, and borrowed rather than owned.** The driver is a single reader loop that
 /// holds the spec by shared reference, so a sink that needs state carries its own `Cell`/`RefCell`
-/// and a sink that needs none — the renderer in `bin/marion.rs` writes straight to a stream — costs
-/// nothing. Nothing here is `Send`: the sink is called on the reader's own thread, between frames.
+/// and a sink that needs none — the renderer in `bin/marion/run.rs` writes straight to a stream —
+/// costs nothing. Nothing here is `Send`: the sink is called on the reader's own thread, between
+/// frames.
 pub type StreamSink<'a> = &'a dyn Fn(StreamEvent<'_>);
 
 /// What one duplex session needs, over and above the compiled [`marion_harness::Invocation`] the

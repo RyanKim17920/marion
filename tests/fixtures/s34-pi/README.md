@@ -108,7 +108,7 @@ names are under `crates/marion-supervisor/tests/it_live/` unless the conformance
 | worktree and landed branch | — | R | the same cell |
 | push delivery as a parent | R | R | `pi_rpc::a_background_childs_end_reaches_its_held_pi_parent_*` (`jsonl-rpc:next-turn`; the row has `Push::None`) |
 | mid-turn steer over `--mode rpc` | R | R | `pi_rpc`, P-midturn |
-| activity | T | R | P-activity; `marion run`'s console now reads a pi root's calls by the row (`bin/marion.rs` test) |
+| activity | T | R | P-activity; `marion run`'s console now reads a pi root's calls by the row (`bin/marion/run.rs` test) |
 | token usage | T | R | P-activity (usage folded, cache reads split) |
 | session id, resume after a supervisor restart | T | R | `restart_resume::a_lost_pi_child_resumes_its_own_session_*` (ignored by default, as its codex and opencode arcs are); P-resume (same id both lives) |
 | approval | T | R | P-approval (no grant, `report` answered) |

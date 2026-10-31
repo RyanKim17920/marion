@@ -335,12 +335,12 @@ fn a_re_attaching_client_replays_the_detached_window_and_then_hears_what_the_nod
 /// rather than from the node's own stream.
 ///
 /// **The supervisor here is a different process from the run's, and that is not a weakening.**
-/// `marion run` ends with an explicit `session/quit` (`bin/marion.rs`: §5.7's grace bridges between
-/// clients that did *not* say they were leaving, and a run did), so its supervisor is gone before
-/// this attach happens — §11 item 28's step 6 is what changes that, and it is deliberately not this
-/// step. What is left is the case §7.3.3 actually cares about: nothing of this node survives except
-/// its `events.jsonl` and the journal, and a supervisor that never saw it run must be able to hand
-/// a client its whole life from disk.
+/// `marion run` ends with an explicit `session/quit` (`bin/marion/run.rs`: §5.7's grace bridges
+/// between clients that did *not* say they were leaving, and a run did), so its supervisor is gone
+/// before this attach happens — §11 item 28's step 6 is what changes that, and it is deliberately
+/// not this step. What is left is the case §7.3.3 actually cares about: nothing of this node
+/// survives except its `events.jsonl` and the journal, and a supervisor that never saw it run must
+/// be able to hand a client its whole life from disk.
 #[test]
 fn a_node_that_lived_and_died_while_nobody_watched_replays_with_its_terminal_bookend() {
     if !common::script::require_claude_and_codex() {

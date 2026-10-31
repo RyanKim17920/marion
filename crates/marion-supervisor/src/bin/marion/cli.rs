@@ -43,7 +43,7 @@ pub const VERBS: &[Verb] = &[
         aliases: &[],
         summary: Some("start an agent on a task and watch it"),
         help: run_help,
-        main: super::run_main,
+        main: super::run::run_main,
     },
     Verb {
         name: "ls",
@@ -100,7 +100,7 @@ pub const VERBS: &[Verb] = &[
         aliases: &[],
         summary: Some("bring back an ended agent from its recorded session"),
         help: resume_help,
-        main: super::resume_main,
+        main: super::run::resume_main,
     },
     Verb {
         name: "mcp",

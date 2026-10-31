@@ -293,10 +293,7 @@ fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn words(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|s| s.to_string()).collect()
-    }
+    use crate::tests::words;
 
     /// **`marion ls` takes an optional id, `--attention` and the two flags that choose a
     /// supervisor, and nothing else** — for `parse_attach`'s reason: a mistyped `--state-dir` that

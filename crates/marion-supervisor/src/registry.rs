@@ -439,7 +439,7 @@ impl LiveRegistry {
     /// Start following: fold whenever the journal is written.
     ///
     /// **The loop reads the stop flag *before* its poll and returns *after* it**, which is the same
-    /// rule `bin/marion.rs`'s `follow_journal` is written to and for the same reason: records
+    /// rule `bin/marion/run.rs`'s `follow_journal` is written to and for the same reason: records
     /// written in the last moments before a shutdown are exactly the ones a run cares about, and a
     /// loop that returned on the flag before polling would drop them and end the reading on a lie.
     ///
@@ -517,7 +517,7 @@ impl LiveRegistry {
     /// running, and it cannot do that from inside a `PoisonError` unwrap — the processes it is
     /// holding would outlive it, untracked, which is the exact outcome §7.2 spends a page
     /// preventing. This is `watch.rs`'s rule (*the observer must never end the thing it observes*)
-    /// one layer up, and the same idiom `journal.rs` and `bin/marion.rs` already use.
+    /// one layer up, and the same idiom `journal.rs` and `bin/marion/run.rs` already use.
     ///
     /// The state behind the lock survives it because the only thing done under it is
     /// [`Registry::poll`], and `Replay::extend` is total and infallible by construction — there is
@@ -1179,8 +1179,8 @@ mod tests {
         assert!(polls > 0, "the follower polled");
 
         // Stopping joins, and the final poll happens **after** the stop is decided — the same rule
-        // `bin/marion.rs`'s `follow_journal` is written to, so the last records written before a
-        // shutdown are not lost.
+        // `bin/marion/run.rs`'s `follow_journal` is written to, so the last records written before
+        // a shutdown are not lost.
         append(&path, &line("w", 2, exited("root")));
         let final_tree = live.stop();
         assert!(

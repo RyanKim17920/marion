@@ -1184,7 +1184,8 @@ fn a_bridge_that_leaves_at_eof_leaves_its_children_running() {
 ///
 /// The dial is the only path: there is deliberately no in-process fallback, because a fallback is
 /// invisible — the same tool result, a real child, and a live node no supervisor owns, can kill, or
-/// can hand to a re-attaching client. `bin/marion.rs` made the same choice for the client at step 6.
+/// can hand to a re-attaching client. `bin/marion/run.rs` made the same choice for the client at
+/// step 6.
 ///
 /// The bridge is aimed at an empty state directory, which is the *only* way to aim one somewhere
 /// else: §2's socket path is derived from `<state>` and the tree, and no environment variable names

@@ -707,10 +707,10 @@ pub enum RootError {
 
 /// **The root's node-level bound (§9), resolved from the flag and the agent type.**
 ///
-/// Lives here rather than in `bin/marion.rs` because since §11 item 28 step 6 the value is decided
-/// by the **supervisor** — `marion run` states `--timeout` on the wire as an `Option<u64>` and the
-/// bound is resolved where the root is built. One function, so the number an operator typed and the
-/// number the node runs under cannot be two resolutions of the same rule.
+/// Lives here rather than in `bin/marion/run.rs` because since §11 item 28 step 6 the value is
+/// decided by the **supervisor** — `marion run` states `--timeout` on the wire as an `Option<u64>`
+/// and the bound is resolved where the root is built. One function, so the number an operator typed
+/// and the number the node runs under cannot be two resolutions of the same rule.
 ///
 /// Zero from either source means *unset*, not *instant*: an agent type with `timeout: 0` and a
 /// `--timeout 0` are both a bound nobody chose, and §3.1's default is what a node gets then.

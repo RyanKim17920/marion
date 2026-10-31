@@ -114,7 +114,7 @@ const HANG_BOUND: Duration = Duration::from_secs(6);
 /// carry the property deliberately read something else.
 ///
 /// It is kept, rather than dropped, because it is the only end-to-end witness that the duration
-/// marion *enforced* is the duration it was *asked* for: `bin/marion.rs` prints the value it
+/// marion *enforced* is the duration it was *asked* for: `bin/marion/run.rs` prints the value it
 /// parsed, so a `launch_only` that passed some other duration to `run_bounded` would still say
 /// "wall-clock bound" on stderr and still kill the group. Nothing else in the suite covers that
 /// hop. It is raised rather than tightened because a check that fires on a busy machine costs more
