@@ -21,9 +21,9 @@ use std::process::{Command, Stdio};
 
 use marion_core::contract::AgentId;
 use marion_core::secret::Secret;
-use marion_harness::Auth;
 use marion_harness::mcp_bridge::{NODE_TOKEN_ENV, NODE_TOKEN_FILE, NODE_TOKEN_FILE_ENV};
-use marion_supervisor::root::{RootNode, RootSpec, prepare_watched};
+use marion_harness::{Auth, HarnessError};
+use marion_supervisor::root::{RootError, RootNode, RootSpec, prepare_watched};
 use marion_testsupport::{fixture_repo, scratch};
 
 // Distinctive enough that it cannot collide with an id, a path or a model name.
@@ -213,18 +213,15 @@ fn no_harness_or_bridge_environment_holds_a_node_token_on_any_row_in_either_mode
         for auth in [Auth::Canned, Auth::Inherited] {
             let who = format!("{agent_type} {auth:?}");
             // A launch the row refuses (no canned route, a held row) starts nothing, so no
-            // environment can hold its token. A held row's refusal is recorded, in its own words.
+            // environment can hold its token. A held row's refusal is recorded by the row it
+            // names, never by its wording.
             let node = match prepare_watched(&root_spec(&dir, &agent_type, auth), &Owner) {
                 Ok(node) => node,
-                Err(e) => {
-                    let e = e.to_string();
-                    held_refused.extend(marion_core::Harness::ALL.into_iter().filter(|h| {
-                        marion_harness::adapter::harness_spec(*h)
-                            .held
-                            .is_some_and(|why| e.contains(why))
-                    }));
+                Err(RootError::Harness(HarnessError::Held { harness, .. })) => {
+                    held_refused.push(harness);
                     continue;
                 }
+                Err(_) => continue,
             };
             let token_file = node.agent_dir.config_dir().join(NODE_TOKEN_FILE);
             let path = token_file.to_string_lossy().into_owned();
