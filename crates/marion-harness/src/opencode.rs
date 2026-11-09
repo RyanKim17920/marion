@@ -97,7 +97,9 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     program: Some("opencode"),
     // Runs any vendor's model.
     vendor: None,
-    verified: &["1.17.3", "1.18.29", "1.18.30", "1.18.32", "1.18.33"],
+    verified: &[
+        "1.17.3", "1.18.29", "1.18.30", "1.18.32", "1.18.33", "1.19.5",
+    ],
     argv: &[
         Arg::Lit("run"),
         // `-s, --session  session id to continue` (1.17.3 `run --help`).

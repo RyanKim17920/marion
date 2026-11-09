@@ -601,7 +601,7 @@ per harness on your login, which makes a model call.
 |---|---|---|---|---|---|
 | `claude` | 2.1.220 – 2.1.283 | `-p` stream-json, or a pane | `--resume` | folded into the running turn | yes |
 | `codex` | 0.146.0 – 0.155.1 | `exec --json`, or a pane | `exec resume` | next generation | yes |
-| `opencode` | 1.17.3 – 1.18.32 | `run --format json` | `--session` | next generation (native: pasted) | yes |
+| `opencode` | 1.17.3 – 1.19.5 | `run --format json` | `--session` | next generation (native: pasted) | yes |
 | `pi` | 0.80.2 | `--mode rpc`; marion's tools through its own `-e` extension | `--session` | folded into the running turn | yes |
 | `copilot` | 1.0.83 | `-p` | `--resume=` | next generation (native: pasted) | yes |
 | `qwen` | 0.23.0 | `-p` stream-json | `--resume` | next generation | disabled: interactive surface unmeasured |
