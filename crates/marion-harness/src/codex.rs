@@ -321,12 +321,17 @@ pub const SPEC: HarnessSpec = HarnessSpec {
             // in marion — opens on `Folder access`: "Config, hooks, and exec policies from untrusted
             // folders stay disabled … Opening will not change saved trust.", then
             // `› 1. Open restricted` / `2. Quit`. Its default is the restriction marion chose and
-            // records nothing, so marion takes it anywhere.
+            // records nothing, so marion takes it anywhere. 0.167.0 (conformance P-tui,
+            // 2026-11-08, `tests/fixtures/s37-boot-dialogs/codex-0.167.0-restricted.raw`) draws
+            // the same screen from its new agent command center (`/agents`): option 2 became
+            // `Back to Agent Command Center` over `enter continue · esc back`, option 1 and its
+            // default unchanged. The needle is therefore option 1 under its selection marker
+            // alone, so a reworded way out cannot hide the answer again.
             BootDialog {
-                needle: "› 1. Open restricted 2. Quit",
+                needle: "› 1. Open restricted",
                 action: "open {repo} restricted in codex (Enter), or trust it with `marion trust allow --repo`",
                 answer: DialogAnswer::Decline(b"\r"),
-                note: "0.163.0 restricted open of an untrusted checkout, default `1. Open restricted`: CR opens it, nothing saved",
+                note: "0.163.0/0.167.0 restricted open of an untrusted checkout, default `1. Open restricted`: CR opens it, nothing saved",
             },
             // 0.160.1 heads both of its folder screens `Folder access`: the `Trust this folder?`
             // above (conformance P-tui, `tests/fixtures/s37-boot-dialogs/codex-0.160.1.raw`), and,
@@ -341,6 +346,14 @@ pub const SPEC: HarnessSpec = HarnessSpec {
                 action: "answer codex's folder access dialog in {repo} once (run `codex` there); worktrees inherit it",
                 answer: DialogAnswer::Hold,
                 note: "0.160.1 folder screens' last option and footer, selection not read",
+            },
+            // The same hold for 0.167.0's folder screens, whose last option and footer became
+            // `2. Back to Agent Command Center` / `enter continue · esc back` (P-tui, above).
+            BootDialog {
+                needle: "2. Back to Agent Command Center enter continue · esc back",
+                action: "answer codex's folder access dialog in {repo} once (run `codex` there); worktrees inherit it",
+                answer: DialogAnswer::Hold,
+                note: "0.167.0 folder screens' last option and footer, selection not read",
             },
         ],
         // Conformance P-tui with a scripted escalated `exec_command` under `approval_policy =
