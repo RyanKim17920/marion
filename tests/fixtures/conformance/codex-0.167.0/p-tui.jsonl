@@ -1,0 +1,99 @@
+{"dir":"note","msg":{"args":["-c","check_for_update_on_startup=false","-C","<SCRATCH>/p-tui/repo","--"],"pid":23345,"spawned in a pty":"codex"},"t":0.003}
+{"dir":"raw","msg":"\u001b[?2004h","t":0.016}
+{"dir":"raw","msg":"\u001b[>4;0m\u001b[>7u\u001b[?1004h\u001b[?u\u001b[c\u001b[6n\u001b]10;?\u001b\\\u001b]11;?\u001b\\","t":0.016}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l\u001b[?1049h\u001b[>4;0m\u001b[>7u","t":0.267}
+{"dir":"raw","msg":"\u001b[?1007l\u001b[?1000h\u001b[?1002h\u001b[?1003h\u001b[?1006h\u001b[?25l\u001b[1;1H\u001b[J","t":0.268}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l","t":0.274}
+{"dir":"raw","msg":"\u001b[1;2H\u001b[0m\u001b[49m\u001b[K\u001b[2;29H\u001b[0m\u001b[49m\u001b[K\u001b[3;13H\u001b[0m\u001b[49m\u001b[K\u001b[4;2H\u001b[0m\u001b[49m\u001b[K\u001b[5;2H\u001b[0m\u001b[49m\u001b[K\u001b[6;2H\u001b[0m\u001b[49m\u001b[K\u001b[7;2H\u001b[0m\u001b[49m\u001b[K\u001b[8;2H\u001b[0m\u001b[49m\u001b[K\u001b[9;2H\u001b[0m\u001b[49m\u001b[K\u001b[10;2H\u001b[0m\u001b[49m\u001b[K\u001b[11;2H\u001b[0m\u001b[49m\u001b[K\u001b[12;62H\u001b[0m\u001b[49m\u001b[K\u001b[13;71H\u001b[0m\u001b[49m\u001b[K\u001b[14;73H\u001b[0m\u001b[49m\u001b[K\u001b[15;74H\u001b[0m\u001b[49m\u001b[K\u001b[16;75H\u001b[0m\u001b[49m\u001b[K\u001b[17;75H\u001b[0m\u001b[49m\u001b…[698 more chars]","t":0.274}
+{"dir":"raw","msg":"⣤⣀⣀\u001b[13;1H\u001b[22m                                                    \u001b[2m⣠⣶⣿⣿⣿⣿⣿⣿⣿⣿⣦⣤⣤⣤⣤⣤⣤⡀\u001b[14;1H\u001b[22m                                                  \u001b[2m⢀⣾⣿⣿⠿⠋⠉⠉⢉⣭⣿⣿⣿⣿⣿⠿⣿⣿⣿⣿⣷⣄\u001b[15;1H\u001b[22m                                                 \u001b[2m⣀⣾⣿⣿⠃\u001b[22m \u001b[2m⣀⣴⣾⣿⣿⡿⠟⠋\u001b[22m \u001b[2m⣀⡀\u001b[22m \u001b[2m⠈⠙⢿⣿⣿⣧\u001b[16;1H\u001b[22m               …[377 more chars]","t":0.276}
+{"dir":"raw","msg":"�⢻⣿⣿⣿⣶⣤⡀\u001b[22m \u001b[2m⠹⢿⣿⣷⡄\u001b[20;1H\u001b[22m                                            \u001b[2m⢸⣿⣿⣇\u001b[22m \u001b[2m⠸⣿⣿⣷⣦⣼⣿⣿\u001b[22m      \u001b[2m⢸⣿⣿⠻⢿⣿⣿⡇\u001b[22m \u001b[2m⠘⣿⣿⣿\u001b[21;1H\u001b[22m                                            \u001b[2m⠈⢿⣿⣿⣦⡀⠈⠛⠿⣿⣿⣿⣿⣄⡀\u001b[22m  \u001b[2m⢀⣠⣼⣿⣿\u001b[22m  \u001b[2m⣿⣿⡇\u001b[22m  \u001b[2m⣿⣿⣿⠇\u001b[22;1H\u001b[22m                                              …[382 more chars]","t":0.276}
+{"dir":"raw","msg":"⣿⣿⡟⠋⠁\u001b[26;1H\u001b[22m                                                \u001b[2m⠈⠿⣿⣿⣿⣿⣶⣾⣿⣿⣿⣿⠟⠋⠁\u001b[22m  \u001b[2m⣠⣼⣿⣿⡟\u001b[27;1H\u001b[22m                                                   \u001b[2m⠙⠛⠛⠛⠻⠛⢿⣿⣿⣿⣿⣷⣾⣿⣿⣿⡿⠏\u001b[28;1H\u001b[22m                                                          \u001b[2m⠈⠙⠛⠿⠿⠿⠿⠛⠉\u001b[29;1H\u001b[22m \u001b[30;1H \u001b[31;1H \u001b[32;1H \u001b[33;1H \u001b[34;1H…[192 more chars]","t":0.276}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":0.278}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.28}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.28}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":0.282}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":0.284}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l\u001b[3;6H\u001b[2m<SCRATCH>/p-tui/repo\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.287}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.287}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.289}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.289}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.29}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.29}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.292}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.292}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":0.326}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.328}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.328}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":0.357}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.36}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.36}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.362}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.362}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.364}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.364}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":0.365}
+{"dir":"raw","msg":"\u001b[?2026l","t":0.365}
+{"dir":"raw","msg":"\u001b[?1006l\u001b[?1015l\u001b[?1003l\u001b[?1002l\u001b[?1000l\u001b[?1007h","t":0.367}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l","t":0.368}
+{"dir":"raw","msg":"\u001b[2;16H\u001b[0m\u001b[49m\u001b[K\u001b[12;2H\u001b[0m\u001b[49m\u001b[K\u001b[13;2H\u001b[0m\u001b[49m\u001b[K\u001b[14;2H\u001b[0m\u001b[49m\u001b[K\u001b[15;2H\u001b[0m\u001b[49m\u001b[K\u001b[16;2H\u001b[0m\u001b[49m\u001b[K\u001b[17;2H\u001b[0m\u001b[49m\u001b[K\u001b[18;2H\u001b[0m\u001b[49m\u001b[K\u001b[19;2H\u001b[0m\u001b[49m\u001b[K\u001b[20;2H\u001b[0m\u001b[49m\u001b[K\u001b[21;2H\u001b[0m\u001b[49m\u001b[K\u001b[22;2H\u001b[0m\u001b[49m\u001b[K\u001b[23;2H\u001b[0m\u001b[49m\u001b[K\u001b[24;2H\u001b[0m\u001b[49m\u001b[K\u001b[25;2H\u001b[0m\u001b[49m\u001b[K\u001b[26;2H\u001b[0m\u001b[49m\u001b[K\u001b[27;2H\u001b[0m\u001b[49m…[702 more chars]","t":0.368}
+{"dir":"raw","msg":"                                                                                             \u001b[9;3H\u001b[27m\u001b[22m2.\u001b[9;6HBack\u001b[9;11Hto\u001b[9;14HAgent\u001b[9;20HCommand\u001b[9;28HCenter\u001b[11;3H\u001b[1menter\u001b[22m\u001b[2m\u001b[2m continue · \u001b[22m\u001b[1mesc\u001b[22m\u001b[2m\u001b[2m back\u001b[37;1H\u001b[22m \u001b[39m\u001b[49m\u001b[0m\u001b[?2026l","t":0.368}
+{"dir":"note","msg":{"first screen":["","  Folder access","  <SCRATCH>/p-tui/repo","","  Config, hooks, and exec policies from untrusted folders stay disabled. Trusted project folders can still contribute","  settings. Skills still load, and tools follow your permission settings. Opening will not change saved trust.","","› 1. Open restricted","  2. Back to Agent Command Center","","  enter continue · esc back","","","","","","","","","","","","","","","","","","","","","","","","","","","","",""],"quiet":true},"t":1.879}
+{"dir":"c2s","msg":"\r","t":1.881}
+{"dir":"raw","msg":"\u001b[?1007l\u001b[?1000h\u001b[?1002h\u001b[?1003h\u001b[?1006h\u001b[1;1H\u001b[J","t":1.881}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[1;2H\u001b[0m\u001b[49m\u001b[K\u001b[2;29H\u001b[0m\u001b[49m\u001b[K\u001b[3;70H\u001b[0m\u001b[49m\u001b[K\u001b[4;2H\u001b[0m\u001b[49m\u001b[K\u001b[5;2H\u001b[0m\u001b[49m\u001b[K\u001b[6;2H\u001b[0m\u001b[49m\u001b[K\u001b[7;2H\u001b[0m\u001b[49m\u001b[K\u001b[8;2H\u001b[0m\u001b[49m\u001b[K\u001b[9;2H\u001b[0m\u001b[49m\u001b[K\u001b[10;2H\u001b[0m\u001b[49m\u001b[K\u001b[11;2H\u001b[0m\u001b[49m\u001b[K\u001b[12;62H\u001b[0m\u001b[49m\u001b[K\u001b[13;71H\u001b[0m\u001b[49m\u001b[K\u001b[14;73H\u001b[0m\u001b[49m\u001b[K\u001b[15;74H\u001b[0m\u001b[49m\u001b[K\u001b[16;75H\u001b[0m\u001b[49m\u001b[K\u001b[17;75H\u001b[…[660 more chars]","t":1.886}
+{"dir":"raw","msg":"                                                    \u001b[2m⣀⣤⣤⣤⣀⣀\u001b[13;1H\u001b[22m                                                    \u001b[2m⣠⣶⣿⣿⣿⣿⣿⣿⣿⣿⣦⣤⣤⣤⣤⣤⣤⡀\u001b[14;1H\u001b[22m                                                  \u001b[2m⢀⣾⣿⣿⠿⠋⠉⠉⢉⣭⣿⣿⣿⣿⣿⠿⣿⣿⣿⣿⣷⣄\u001b[15;1H\u001b[22m                                                 \u001b[2m⣀⣾⣿⣿⠃\u001b[22m \u001b[2m⣀⣴⣾⣿…[394 more chars]","t":1.887}
+{"dir":"raw","msg":"��\u001b[22m \u001b[2m⢸⣿⣿⡇\u001b[22m \u001b[2m⢸⣿⣿⠋⠁\u001b[22m  \u001b[2m⠈⠙⢻⣿⣿⣿⣶⣤⡀\u001b[22m \u001b[2m⠹⢿⣿⣷⡄\u001b[20;1H\u001b[22m                                            \u001b[2m⢸⣿⣿⣇\u001b[22m \u001b[2m⠸⣿⣿⣷⣦⣼⣿⣿\u001b[22m      \u001b[2m⢸⣿⣿⠻⢿⣿⣿⡇\u001b[22m \u001b[2m⠘⣿⣿⣿\u001b[21;1H\u001b[22m                                            \u001b[2m⠈⢿⣿⣿⣦⡀⠈⠛⠿⣿⣿⣿⣿⣄⡀\u001b[22m  \u001b[2m⢀⣠⣼⣿⣿\u001b[22m  \u001b[2m⣿⣿⡇\u001b[22m  \u001b[2m⣿⣿⣿⠇\u001b[22;1H\u001b[22m   …[384 more chars]","t":1.887}
+{"dir":"raw","msg":"[22m \u001b[2m⠈⠉\u001b[22m \u001b[2m⢀⣤⣶⣿⣿⣿⠿⠟⠁\u001b[22m \u001b[2m⣰⣿⣿⡟⠋⠁\u001b[26;1H\u001b[22m                                                \u001b[2m⠈⠿⣿⣿⣿⣿⣶⣾⣿⣿⣿⣿⠟⠋⠁\u001b[22m  \u001b[2m⣠⣼⣿⣿⡟\u001b[27;1H\u001b[22m                                                   \u001b[2m⠙⠛⠛⠛⠻⠛⢿⣿⣿⣿⣿⣷⣾⣿⣿⣿⡿⠏\u001b[28;1H\u001b[22m                                                          \u001b[2m⠈⠙⠛⠿⠿⠿⠿⠛⠉\u001b[29;1H\u001b[22…[193 more chars]","t":1.887}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":1.889}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":1.892}
+{"dir":"raw","msg":"\u001b[?2026l","t":1.892}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":1.895}
+{"dir":"raw","msg":"\u001b[?2026l","t":1.895}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":1.899}
+{"dir":"raw","msg":"\u001b[?2026l","t":1.899}
+{"dir":"raw","msg":"\u001b]0;repo\u0007","t":1.9}
+{"dir":"raw","msg":"\u001b]7501;state=idle:app=codex\u001b\\","t":1.901}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l","t":1.904}
+{"dir":"raw","msg":"\u001b[39;3H\u001b[38;2;246;226;183;49mGPT-6.1-Sol default\u001b[39;23H\u001b[39;49m·\u001b[39;25H\u001b[38;2;171;223;167;49m<SCRATCH>/p-tui/repo\u001b[40;3H\u001b[1m\u001b[39;49m←\u001b[40;9H\u001b[22magen\u001b[40;14Hs · \u001b[1m?\u001b[40;20H\u001b[22mfor\u001b[40;24Hshortcuts\u001b[40;96H⚠\u001b[40;98H\u001b[38;2;196;167;103;49m1 warning\u001b[40;108H\u001b[39;49m·\u001b[40;110H\u001b[1mf2\u001b[40;113H\u001b[22mto\u001b[40;116Hview\u001b[39m\u001b[49…[26 more chars]","t":1.904}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":1.913}
+{"dir":"raw","msg":"\u001b]0;⠋ repo\u0007","t":1.929}
+{"dir":"raw","msg":"\u001b]7501;state=working:app=codex\u001b\\","t":1.936}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":1.937}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":1.94}
+{"dir":"raw","msg":"\u001b]0;repo\u0007","t":1.957}
+{"dir":"raw","msg":"\u001b]7501;state=idle:app=codex\u001b\\","t":1.958}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":1.96}
+{"dir":"raw","msg":"\u001b[?2026l","t":1.96}
+{"dir":"note","msg":{"screen after the row's dialog keys":["","  >_ OpenAI Codex (v0.167.0)","     <SCRATCH>/p-tui/repo","","","","","","","","","                                                       ⣀⣤⣤⣤⣀⣀","                                                    ⣠⣶⣿⣿⣿⣿⣿⣿⣿⣿⣦⣤⣤⣤⣤⣤⣤⡀","                                                  ⢀⣾⣿⣿⠿⠋⠉⠉⢉⣭⣿⣿⣿⣿⣿⠿⣿⣿⣿⣿⣷⣄","                                                 ⣀⣾⣿⣿⠃ ⣀⣴⣾⣿⣿⡿⠟⠋ ⣀⡀ ⠈⠙⢿⣿⣿⣧","                                              ⣀⣶⣿⣿⣿⣿⡇ ⢸⣿⣿⡿⠛⠉⢀⣠⣴⣿⣿⣿⣷⣦⣀⠈⢻⣿⣿⡇","                                             ⣰⣿⣿⡿⢿⣿⣿⡇ ⢸⣿⣿⢀⣤⣶⣿⣿⣿⠟⠛⠻⣿⣿⣿⣿⣮⣿⣿⡷","                                            ⢰⣿⣿⡟⠁⢸⣿⣿⡇ ⢸⣿⣿⣿⣿⠿⠿⣿⣿⣿⣦⣄⡀⠈⠛⠿⣿⣿⣿⣧⡀","                                            ⣾⣿⣿⠃ ⢸⣿⣿⡇ ⢸⣿⣿⠋⠁  ⠈⠙⢻⣿⣿⣿⣶⣤⡀ ⠹⢿⣿⣷⡄","                                            ⢸⣿⣿⣇ ⠸⣿⣿⣷⣦⣼⣿⣿      ⢸⣿⣿⠻⢿⣿⣿⡇ ⠘⣿⣿⣿","                                            ⠈⢿⣿⣿⣦⡀⠈⠛⠿⣿⣿⣿⣿⣄⡀  ⢀⣠⣼⣿⣿  ⣿⣿⡇  ⣿⣿⣿⠇","                                              ⢻⣿⣿⣿⣷⣦⣀⠈⠙⠻⣿⣿⣿⣶⣶⣿⣿⣿⣿⣿  ⣿⣿⡇ ⣠⣿⣿⣿","                                              ⢸⣿⣿⡿⢿⣿⣿⣿⣦⣠⣴⣿⣿⣿⡿⠟⠋⢸⣿⣿  ⣿⣿⣷⣴⣿⣿⣿⠃","                                              ⠘⣿⣿⣷ ⠈⠛⢿⣿⣿⣿⠿⠋⠉ ⣠⣴⣿⣿⣿  ⣿⣿⣿⣿⣿⠟⠁","                                               ⠻⣿⣿⣿⣤⣀ ⠈⠉ ⢀⣤⣶⣿⣿⣿⠿⠟⠁ ⣰⣿⣿⡟⠋⠁","                                                ⠈⠿⣿⣿⣿⣿⣶⣾⣿⣿⣿⣿⠟⠋⠁  ⣠⣼⣿⣿⡟","                                                   ⠙⠛⠛⠛⠻⠛⢿⣿⣿⣿⣿⣷⣾⣿⣿⣿⡿⠏","                                                          ⠈⠙⠛⠿⠿⠿⠿⠛⠉","","","","","","","","","› Ask Codex to do anything","","  GPT-6.1-Sol default · <SCRATCH>/p-tui/repo","  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view"]},"t":3.471}
+{"dir":"c2s","msg":"\u001b[200~CONFTUI: follow the conformance script.\u001b[201~","t":3.471}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l\u001b[12;2H\u001b[0m\u001b[49m\u001b[K\u001b[13;2H\u001b[0m\u001b[49m\u001b[K\u001b[14;2H\u001b[0m\u001b[49m\u001b[K\u001b[15;2H\u001b[0m\u001b[49m\u001b[K\u001b[16;2H\u001b[0m\u001b[49m\u001b[K\u001b[17;2H\u001b[0m\u001b[49m\u001b[K\u001b[18;2H\u001b[0m\u001b[49m\u001b[K\u001b[19;2H\u001b[0m\u001b[49m\u001b[K\u001b[20;2H\u001b[0m\u001b[49m\u001b[K\u001b[21;2H\u001b[0m\u001b[49m\u001b[K\u001b[22;2H\u001b[0m\u001b[49m\u001b[K\u001b[23;2H\u001b[0m\u001b[49m\u001b[K\u001b[24;2H\u001b[0m\u001b[49m\u001b[K\u001b[25;2H\u001b[0m\u001b[49m\u001b[K\u001b[26;2H\u001b[0m\u001b[49m\u001b[K\u001b[27;2H\u001b[0m\u001b[49m\u001b[K\u001b[…[183 more chars]","t":3.473}
+{"dir":"c2s","msg":"\r","t":3.523}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;42H\u001b[?25h\u001b[?2026l","t":3.524}
+{"dir":"raw","msg":"\u001b]7501;state=working:app=codex\u001b\\","t":3.524}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l","t":3.525}
+{"dir":"raw","msg":"\u001b[5;2H\u001b[0m\u001b[48;5;8m\u001b[K\u001b[6;42H\u001b[0m\u001b[48;5;8m\u001b[K\u001b[7;2H\u001b[0m\u001b[48;5;8m\u001b[K\u001b[37;27H\u001b[0m\u001b[49m\u001b[K\u001b[5;1H\u001b[39;48;5;8m \u001b[6;1H\u001b[1m\u001b[2m› \u001b[22m\u001b[22mCONFTUI: follow the conformance script.\u001b[7;1H \u001b[37;3H\u001b[2m\u001b[39;49mAsk Codex to do anything\u001b[40;3H\u001b[22m\u001b[1m←\u001b[40;5H\u001b[22mfor\u001b[40;9Hagents\u001b[40;16H·\u001b[40;18H\u001b[1m?\u001b[40;20H\u001b[22mfor\u001b[40;24Hshortcut…[36 more chars]","t":3.525}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":3.532}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":3.535}
+{"dir":"raw","msg":"\u001b]0;⠦ repo\u0007","t":3.558}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l","t":3.56}
+{"dir":"raw","msg":"\u001b[34;1H\u001b[1m\u001b[38;2;128;128;128;49m•\u001b[34;3H\u001b[22m\u001b[2m\u001b[2m\u001b[39;49mWorking\u001b[34;11H(0s • \u001b[22m\u001b[1mesc\u001b[22m\u001b[2m\u001b[2m to interrupt)\u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":3.56}
+{"dir":"prov","msg":{"marion_tools":true,"offers_tools":false,"req":1,"turn":["CONFTUI",0],"user_texts":["<environment_context>\n  <cwd><SCRATCH>/p-tui/repo</cwd>\n  <shell>zsh</shell>\n  <current_date>2026-11-08</current_date>\n  <timezone>America/Chicago</timezone>\n  <filesystem><workspace_roots><root><SCRATCH>/p-tui/repo</root></workspace_roots><permission_profile type=\"managed\"><file_system type=\"restricted\"><entry access=…[561 more chars]","CONFTUI: follow the conformance script."],"wire":"responses"},"t":3.573}
+{"dir":"prov","msg":{"resp":"script","wire":"responses"},"t":3.575}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l\u001b[34;2H\u001b[0m\u001b[49m\u001b[K\u001b[9;1H\u001b[2m• \u001b[22mconformance\u001b[9;15Htui\u001b[9;19Hdone\u001b[34;1H \u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h\u001b[?2026l","t":3.579}
+{"dir":"raw","msg":"\u001b]0;repo\u0007","t":3.58}
+{"dir":"raw","msg":"\u001b]7501;state=done:app=codex\u001b\\","t":3.589}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l\u001b[11;1H\u001b[2m  Worked for <1s • 10:31 PM                                                                                             \u001b[39m\u001b[49m\u001b[0m\u001b[37;3H\u001b[?25h","t":3.589}
+{"dir":"raw","msg":"\u001b[?2026l","t":3.589}
+{"dir":"prov","msg":{"marion_tools":false,"offers_tools":false,"req":2,"turn":["CONFTUI",0],"user_texts":["<environment_context>\n  <current_date>2026-11-08</current_date>\n  <timezone>America/Chicago</timezone>\n</environment_context>","Generate a concise, single-line task title of at most 36 characters and under five words where possible. Start with an imperative verb. Capitalize only the first word unless the user's language, proper nouns, acronyms, or code terms require otherwise. Preserve ticket references exactly. Write in the user's language. Do…[132 more chars]"],"wire":"responses"},"t":3.608}
+{"dir":"prov","msg":{"resp":"script","wire":"responses"},"t":3.609}
+{"dir":"note","msg":{"screen after the turn":["","  >_ OpenAI Codex (v0.167.0)","     <SCRATCH>/p-tui/repo","","","› CONFTUI: follow the conformance script.","","","• conformance tui done","","  Worked for <1s • 10:31 PM","","","","","","","","","","","","","","","","","","","","","","","","","","› Ask Codex to do anything","","  GPT-6.1-Sol default · <SCRATCH>/p-tui/repo","  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view"]},"t":5.095}
+{"dir":"c2s","msg":"\u001b[200~/mcp\u001b[201~","t":5.095}
+{"dir":"raw","msg":"\u001b]7501;state=idle:app=codex\u001b\\","t":5.097}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l","t":5.097}
+{"dir":"raw","msg":"\u001b[37;7H\u001b[0m\u001b[49m\u001b[K\u001b[40;2H\u001b[0m\u001b[49m\u001b[K\u001b[35;1H\u001b[7m\u001b[1m› /mcp  \u001b[22mlist MCP tools; use /mcp verbose or /mcp login <name>\u001b[1m                                                           \u001b[37;3H\u001b[27m\u001b[22m/mcp\u001b[39m\u001b[49m\u001b[0m\u001b[37;7H\u001b[?25h\u001b[?2026l","t":5.097}
+{"dir":"c2s","msg":"\r","t":5.155}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l","t":5.157}
+{"dir":"raw","msg":"\u001b[35;2H\u001b[0m\u001b[49m\u001b[K\u001b[13;1H\u001b[1m\u001b[38;2;128;128;128;49m•\u001b[13;3H\u001b[39;49mLoading MCP inventory\u001b[22m\u001b[2m\u001b[2m…\u001b[35;1H\u001b[22m \u001b[37;3H\u001b[2mAsk Codex to do anything\u001b[40;3H\u001b[22m\u001b[1m←\u001b[40;5H\u001b[22mfor\u001b[40;9Hagents\u001b[40;16H·\u001b[40;18H\u001b[1m?\u001b[40;20H\u001b[22mfor\u001b[40;24Hshortcuts\u001b[40;96H⚠\u001b[40;98H\u001b[38;2;196;167;103;49m1 warning\u001b[40;108H\u001b[39;49m·\u001b[4…[76 more chars]","t":5.157}
+{"dir":"raw","msg":"\u001b[?2026h\u001b[?25l\u001b[13;5H\u001b[0m\u001b[49m\u001b[K\u001b[13;1H\u001b[38;5;5;49m/mcp\u001b[15;1H\u001b[39;49m🔌\u001b[15;5H\u001b[1mMCP Tools\u001b[17;1H\u001b[38;5;2;49m  • \u001b[39;49mcodex_tui\u001b[22m:\u001b[17;16H\u001b[1m\u001b[38;5;2;49mconnected\u001b[22m\u001b[2m\u001b[2m\u001b[39;49m (9 tools)\u001b[18;1H\u001b[22m\u001b[1m\u001b[38;5;2;49m  • \u001b[39;49mmarion\u001b[22m:\u001b[18;13H\u001b[1m\u001b[38;5;2;49mconnected\u001b[22m\u001b[2m\u001b[2m\u001b[39;49m (6 tools)\u001b[…[69 more chars]","t":5.189}
+{"dir":"raw","msg":"\u001b[?25h\u001b[?2026l","t":5.189}
+{"dir":"note","msg":{"/mcp screen":["","  >_ OpenAI Codex (v0.167.0)","     <SCRATCH>/p-tui/repo","","","› CONFTUI: follow the conformance script.","","","• conformance tui done","","  Worked for <1s • 10:31 PM","","/mcp","","🔌  MCP Tools","","  • codex_tui: connected (9 tools)","  • marion: connected (6 tools)","","  Use /mcp verbose for tools and resources.","","","","","","","","","","","","","","","","","› Ask Codex to do anything","","  GPT-6.1-Sol default · <SCRATCH>/p-tui/repo","  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view"]},"t":6.69}

@@ -154,6 +154,13 @@ conformance provider was fixed to report one usage per stream (the 200/40/20 aga
 held to the provider's counters: P-activity reads 522/41/25, the two tool-offering requests
 exactly. `scripts/fixture-privacy.py` was clean; read by the author.
 
+**2026-11-08, codex 0.167.0 conformance.** The standalone installer moved 0.163.0 to 0.167.0; the
+battery was rerun canned for `codex` on 4443c331 and admitted 0.167.0 on its record. No cell
+changed status. P-tui's first screen is now the restricted-open screen with `2. Back to Agent
+Command Center`, which 4443c331 answers; P-untrusted-mcp reads `n/a` (UNSUPPORTED: the row carries
+no untrusted-settings overlay) where 0.163.0's row had no cell. `scripts/fixture-privacy.py` was clean on `codex-0.167.0/`; read by the
+author.
+
 **2026-10-22, claude 2.1.308 conformance.** The native installer moved 2.1.306 to 2.1.308 within
 the hour. The battery was rerun canned for `claude-code` on f991e42b and admitted 2.1.308 on its
 record. Every cell matches 2.1.306's in status, and in observed text apart from the version, ids
