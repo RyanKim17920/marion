@@ -109,6 +109,12 @@ pub fn build_from(
         .map(RowFault::to_string)
         .collect();
     faults.extend(security_faults(spec));
+    // The release the file's measurements were taken from: what the version gate pins and doctor
+    // names a newer release against. A built-in may list none for a while (`sweep::validate`); a
+    // file has no cooldown to wait out.
+    if spec.program.is_some() && spec.verified.is_empty() {
+        faults.push("version.verified: states no verified version".into());
+    }
     if faults.is_empty() {
         Ok(spec)
     } else {
@@ -2151,7 +2157,13 @@ mod tests {
     /// missing update policy, a grammar no built-in has, a name that is not the file's stem.
     #[test]
     fn a_row_file_is_refused_for_what_would_leak_or_drift() {
-        let cases: [(&str, &str, &str, &str); 4] = [
+        let cases: [(&str, &str, &str, &str); 5] = [
+            (
+                "no-verified",
+                r#"verified = ["0.23.0", "0.24.7"]"#,
+                "verified = []",
+                "version.verified: states no verified version",
+            ),
             (
                 "token-argv",
                 r#"{ lit = "--yolo" },"#,

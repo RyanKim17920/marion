@@ -209,15 +209,14 @@ pub fn validate(row: &HarnessSpec) -> Vec<RowFault> {
             );
         }
     }
-    match row.program {
-        None if !row.verified.is_empty() => fault(
+    // A row with a binary of its own may list none: a built-in whose first measured release is
+    // still inside the release cooldown (opencode 2.x) is admitted by its conformance record alone
+    // until one is listed. A row *file* must state one ([`crate::row_file`]).
+    if row.program.is_none() && !row.verified.is_empty() {
+        fault(
             "version.verified",
             "a row whose version is not its own states none".into(),
-        ),
-        Some(_) if row.verified.is_empty() => {
-            fault("version.verified", "states no verified version".into())
-        }
-        _ => {}
+        );
     }
     for p in row.repo_config {
         if !plain_relative(p) {
@@ -455,14 +454,6 @@ mod tests {
                 },
                 "updates",
                 "updates: an update policy without the measurement behind it",
-            ),
-            (
-                HarnessSpec {
-                    verified: &[],
-                    ..qwen
-                },
-                "version.verified",
-                "version.verified: states no verified version",
             ),
             (
                 HarnessSpec {
