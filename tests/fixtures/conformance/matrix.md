@@ -18,6 +18,7 @@ Written by `crates/marion-supervisor/tests/conformance` (`scripts/conformance.sh
 | copilot | 1.0.89 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | **FAIL** | PASS | n/a | - |
 | goose | 1.55.0 | PASS | PASS | PASS | PASS | n/a | n/a | PASS | n/a | PASS | PASS | n/a | - |
 | opencode | 1.19.5 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | n/a | n/a |
+| opencode-v2 | 2.2.6 | PASS | PASS | **FAIL** | PASS | PASS | n/a | PASS | PASS | PASS | PASS | n/a | n/a |
 | pi | 0.99.1 | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - |
 | qwen | 0.24.7 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | **FAIL** | n/a | - |
 
@@ -220,6 +221,21 @@ Written by `crates/marion-supervisor/tests/conformance` (`scripts/conformance.sh
 - **P-resume** PASS: second life ended; its request carries the first life's prompt: true; session ses_e416c9ad5ffe4kzSe5BmItXty0 -> ses_e416c9ad5ffe4kzSe5BmItXty0; resume refusal: none
 - **P-lifecycle** PASS: turn end: exit 0, left []; SIGTERM mid-turn: signal 15, left [] (each after marion's end of the node)
 - **P-errors** PASS: 401: ended after 1.2 s, 1 request(s), exit 1; cause Auth { line: "timestamp=2026-11-09T04:31:39.553Z level=ERROR run=3ee1df95 message=\"stream error\" providerID=marion modelID=default session.id=ses_e416c8456ffe2NZKC8ObW2G4BB small=false agent=build mode=primary error.error=\"AI_APICallError: Incorrect API key provided: dummy.\"" }; stream failure Some("Incorrect API key provided: dummy."); refused credential read off a frame: "Incorrect API key provided: dummy." | 429: still running after 45.0 s, 5 request(s), still running; cause RateLimit { line: "timestamp=2026-11-09T04:31:40.948Z level=ERROR run=89969714 message=\"stream error\" providerID=marion modelID=default session.id=ses_e416c7ef9ffe1leaNSxO7t7WNo small=false agent=build mode=primary error.error=\"AI_APICallError: rate limit exceeded\"" }; stream failure None | 500: still running after 45.0 s, 5 request(s), still running; cause Outage { line: "timestamp=2026-11-09T04:32:26.129Z level=ERROR run=72a1e028 message=\"stream error\" providerID=marion modelID=default session.id=ses_e416bce73ffe9oKXfuBtZFMfho small=false agent=build mode=primary error.error=\"AI_APICallError: internal server error\"" }; stream failure None
+- **P-tui** UNSUPPORTED: the row has no pane shape (`pane: None`)
+- **P-untrusted-mcp** UNSUPPORTED: the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh
+
+### opencode-v2 2.2.6
+
+- **P-version** PASS: 2.2.6 (not listed in the row's verified releases); no-self-update env OPENCODE_DISABLE_AUTOUPDATE=1 carried
+- **P-launch** PASS: turn ended; provider asked for the marker true on {"openai"}; exit 0; declaration route verified at compile; auth failure line: none
+- **P-tools** FAIL: first request lists `marion_report`: true; with the bridge 4 s slow and no gate of marion's, the first request came 2.4 s after the spawn and did NOT list marion's tools
+- **P-activity** PASS: turn ended; report Some(Answered); narrative Some("conformance CONFACTIVITY"); usage TokenUsage { input: 322, output: 27, cache_read: 15, cache_write: 0, reasoning: Some(0) } (provider sent [(111, 10, 5), (211, 17, 10)]); session ses_e411f0f45ffeO95KcoKBUos4h7 ; activity marion_report
+- **P-approval** PASS: granted: `report` answered true; ungranted: `report` Some(Refused("No tool named \"marion_report\" is currently available. Please use a tool from the available tool list.")), 0 permission ask(s) reached marion
+- **P-midturn** UNSUPPORTED: headless delivery is Continuation (a relaunch per turn, no mid-turn channel): 2.2.6: `run --standalone --session <id>` continues the session in the file OPENCODE_DB names
+- **P-interrupt** PASS: the cancel ended the turn in 0.1 s (exit 130); 0 descendant(s) alive after it; marion's kill sweep confirmed the node dead and left []
+- **P-resume** PASS: second life ended; its request carries the first life's prompt: true; session ses_e411f06d8ffeX0hUgryfNo8jl4 -> ses_e411f06d8ffeX0hUgryfNo8jl4; resume refusal: none
+- **P-lifecycle** PASS: turn end: exit 0, left []; SIGTERM mid-turn: exit 143, left [] (each after marion's end of the node)
+- **P-errors** PASS: 401: ended after 0.5 s, 1 request(s), exit 1; cause Auth { line: "timestamp=2026-11-09T05:56:20.358Z level=ERROR run=c4c87c00 message=\"Failed to drain Session\" cause=\"AI.Error: Incorrect API key provided: dummy.\\n    at jce (/$bunfs/root/chunk-18wrxhae.js:3:3000)\\n    at <anonymous> (/$bunfs/root/chunk-18wrxhae.js:3:2692)\\n    at SessionStep.attempt (/$bunfs/root/chunk-czczsbnp.js:483:4059)\\n    at SessionStep.attempt (definition) (/$bunfs/root/chunk-czczsbnp.js:468:302)\\n    at SessionRunner.runStep (/$bunfs/root/chunk-czczsbnp.js:483:2974)\\n    at SessionRunner.runStep " }; stream failure Some("Incorrect API key provided: dummy."); refused credential read off a frame: "Incorrect API key provided: dummy." | 429: still running after 45.0 s, 6 request(s), still running; cause RateLimit { line: "rate limit exceeded" }; stream failure None | 500: still running after 45.0 s, 6 request(s), still running; cause Outage { line: "internal server error" }; stream failure None
 - **P-tui** UNSUPPORTED: the row has no pane shape (`pane: None`)
 - **P-untrusted-mcp** UNSUPPORTED: the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh
 

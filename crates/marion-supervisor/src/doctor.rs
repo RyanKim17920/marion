@@ -384,10 +384,11 @@ fn probe_one(h: Harness, opts: &Options, agent: Option<&acp::Binding>) -> Vec<Ro
         .collect()
 }
 
-/// **What doctor says of a built-in row's release newer than the last one marion verified**: the
-/// basic conformance battery's verdict on this exact binary, which is what the test gate admits
-/// such a release on (`row_file::admission_for`), or the command that would take one. `None` for a
-/// verified release, or with no version or binary to judge.
+/// **What doctor says of a built-in row's release newer than the last one marion verified**, or
+/// of any release of a row that lists none yet: the basic conformance battery's verdict on this
+/// exact binary, which is what the test gate admits such a release on
+/// (`row_file::admission_for`), or the command that would take one. `None` for a verified release,
+/// for a row whose version is not its own, or with no version or binary to judge.
 fn newer_release_note(
     h: Harness,
     version: Option<&str>,
@@ -396,16 +397,22 @@ fn newer_release_note(
 ) -> Option<String> {
     use marion_harness::row_file::{Admission, admission_for};
     let version = version?;
-    let newest = last_verified(h)?;
-    if !marion_harness::cmp_versions(version, newest).is_gt() {
-        return None;
-    }
+    let standing = match last_verified(h) {
+        Some(newest) if marion_harness::cmp_versions(version, newest).is_gt() => {
+            format!("{version} is newer than the last verified ({newest})")
+        }
+        Some(_) => return None,
+        None if marion_harness::adapter::harness_spec(h).program.is_some() => {
+            format!("{version}: this row lists no verified release yet")
+        }
+        None => return None,
+    };
     let admission = match (state, binary) {
         (Some(state), Some(binary)) => admission_for(state, h.as_str(), version, binary),
         _ => Admission::NeverRun,
     };
     Some(format!(
-        "conformance: {version} is newer than the last verified ({newest}); {}",
+        "conformance: {standing}; {}",
         admission.describe(h.as_str(), version)
     ))
 }
@@ -2146,6 +2153,16 @@ pub fn verdict(rows: &[Row], environment: &[crate::preflight::Check]) -> String 
                         " — unmeasured: newer than the last version marion verified ({known}); \
                          please report anything that breaks"
                     ));
+                } else if version.is_some()
+                    && last_verified(r.report.harness).is_none()
+                    && marion_harness::adapter::harness_spec(r.report.harness)
+                        .program
+                        .is_some()
+                {
+                    s.push_str(
+                        " — unmeasured: marion lists no verified release of this row yet; please \
+                         report anything that breaks",
+                    );
                 }
                 s.push('\n');
             }
@@ -2822,6 +2839,33 @@ mod tests {
         assert!(
             admitted.contains("conformance admitted codex 99.0.0"),
             "{admitted}"
+        );
+    }
+
+    /// **A row that lists no verified release yet notes every release's conformance verdict**
+    /// (opencode 2.x, whose first measured release is inside the cooldown), and a row whose
+    /// version is not its own (ACP) notes none.
+    #[test]
+    fn a_row_with_no_verified_release_notes_its_conformance_verdict() {
+        let state = marion_testsupport::scratch("doctor-unlisted-release");
+        let binary = state.join("opencode");
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        assert_eq!(last_verified(Harness::OpenCodeV2), None);
+        let note = newer_release_note(
+            Harness::OpenCodeV2,
+            Some("2.2.6"),
+            Some(&binary),
+            Some(&state),
+        )
+        .expect("an unlisted row's release is noted");
+        assert!(note.contains("lists no verified release yet"), "{note}");
+        assert!(
+            note.contains("scripts/conformance.sh --harness opencode-v2"),
+            "{note}"
+        );
+        assert_eq!(
+            newer_release_note(Harness::Acp, Some("1.0.0"), Some(&binary), Some(&state)),
+            None
         );
     }
 

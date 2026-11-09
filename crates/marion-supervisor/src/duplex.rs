@@ -1296,6 +1296,7 @@ mod tests {
                 ("claude-orchestrator", Some(LaunchPath::Duplex)),
                 ("codex", Some(LaunchPath::AppServer)),
                 ("opencode", Some(LaunchPath::LaunchOnly)),
+                ("opencode-v2", Some(LaunchPath::LaunchOnly)),
                 ("copilot", Some(LaunchPath::LaunchOnly)),
                 ("copilot-orchestrator", Some(LaunchPath::LaunchOnly)),
                 ("goose", Some(LaunchPath::LaunchOnly)),

@@ -602,6 +602,7 @@ per harness on your login, which makes a model call.
 | `claude` | 2.1.220 – 2.1.283 | `-p` stream-json, or a pane | `--resume` | folded into the running turn | yes |
 | `codex` | 0.146.0 – 0.155.1 | `exec --json`, or a pane | `exec resume` | next generation | yes |
 | `opencode` | 1.17.3 – 1.19.5 | `run --format json` | `--session` | next generation (native: pasted) | yes |
+| `opencode-v2` | none yet: 2.2.6 measured, listed once out of its release cooldown | `run --standalone --format json` | `--session` | next generation | disabled: interactive surface unmeasured |
 | `pi` | 0.80.2 | `--mode rpc`; marion's tools through its own `-e` extension | `--session` | folded into the running turn | yes |
 | `copilot` | 1.0.83 | `-p` | `--resume=` | next generation (native: pasted) | yes |
 | `qwen` | 0.23.0 | `-p` stream-json | `--resume` | next generation | disabled: interactive surface unmeasured |
@@ -619,6 +620,22 @@ config stays as it is. That scope would hide an administrator's `/etc/hermes` or
 `HERMES_MANAGED_DIR`, so marion refuses to launch Hermes while either exists. Until that switch
 is measured, Hermes is held: marion refuses every launch of it, whether from an agent type naming
 `harness = "hermes"`, an `acp:` command or `marion doctor --try`, and only reads its version.
+
+opencode 2.x is its own row, `opencode-v2` (agent type `opencode-v2`), because no one command
+line serves both majors: 1.x refuses `--standalone` and a lowercase `--log-level`, 2.x refuses
+`--pure` and an uppercase one. Measured on 2.2.6: without `--standalone` a `run` attaches to your
+background `opencode serve --service` and writes the node's session into that service's database,
+ignoring the node's `OPENCODE_DB`, so every 2.x launch, and the session listing resume reads, runs
+a private server. 2.2.6 keeps your provider logins in that database rather than in `auth.json`,
+so a live node runs on your own database, as your own `opencode run --standalone` does, and its
+session shows in your history; only a canned or endpoint node gets a store of its own. The row
+sets only the variables the 2.2.6 binary reads (the 1.x LSP-download,
+share and external-skills switches are gone), quiets the server with `OPENCODE_LOG_LEVEL=ERROR`,
+and denies `execute`, which turns off 2.x's Code Mode so marion's tools are offered by name rather
+than only through a JavaScript tool. Known gap: 2.2.6 starts MCP servers only once the prompt
+arrives and waits at most 2 s for them before the first request, so a bridge slower than that is
+missing from the first turn (conformance P-tools fails its slow-bridge leg). `marion doctor` says
+the row lists no verified release yet.
 
 On your own login a pi child runs on your agent dir as you configured it: your extensions, skills,
 prompts and packages load, and marion adds only its own `-e` extension. Canned pi keeps them out

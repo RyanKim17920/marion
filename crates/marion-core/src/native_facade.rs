@@ -843,6 +843,23 @@ pub const PRODUCTION_NATIVE_FACADES: &[NativeFacadeDescriptor] = &[
         )),
         structured: None,
     },
+    // Disabled 2026-11-08: opencode 2.x's row was measured on the headless `run --standalone`
+    // surface only; its TUI, and whether it reads the inline declaration, have not been. Named
+    // after its row, since `opencode` is 1.x's facade and the two share the executable.
+    NativeFacadeDescriptor {
+        identity: VendorIdentity::new("opencode-v2"),
+        command: "opencode-v2",
+        aliases: &[],
+        native: Some(Lane::new(
+            false,
+            NativeLane::new(
+                "opencode",
+                "opencode-v2",
+                NativeAdapterId::new("opencode-v2"),
+            ),
+        )),
+        structured: None,
+    },
     // Enabled 2026-09-27: pi's TUI loads the same `-e <extension>` the headless row names
     // (`spikes/s34/pi_tui.py`: marion's tool is offered, a bracketed paste submits, no dialog
     // stands between launch and the composer), and `native_facade_e2e` drives this lane.
@@ -1231,10 +1248,11 @@ mod tests {
                 "{}: the adapter id is the harness's row",
                 descriptor.command
             );
-            assert_eq!(
-                lane.executable(),
-                descriptor.command,
-                "{}: the facade command is the executable it stands in front of",
+            // Or, for a second row of one executable (opencode 2.x beside 1.x, both `opencode`),
+            // the row it launches: `marion opencode` keeps meaning the first.
+            assert!(
+                lane.executable() == descriptor.command || harness.as_str() == descriptor.command,
+                "{}: the facade command is the executable it stands in front of, or its row",
                 descriptor.command
             );
             assert!(

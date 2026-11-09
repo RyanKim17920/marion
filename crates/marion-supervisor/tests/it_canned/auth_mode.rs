@@ -234,7 +234,7 @@ fn codex_drops_a_gateway_base_url_under_real_auth() {
 #[test]
 fn opencode_drops_a_gateway_base_url_under_real_auth() {
     let (_, canned) = everything_the_node_is_told(
-        &OpenCodeAdapter,
+        &OpenCodeAdapter::V1,
         &canned_spec_with_gateway(Some("canned/canned-1")),
     );
     assert!(
@@ -244,7 +244,7 @@ fn opencode_drops_a_gateway_base_url_under_real_auth() {
     );
 
     let (_, live) = everything_the_node_is_told(
-        &OpenCodeAdapter,
+        &OpenCodeAdapter::V1,
         &live_spec_with_gateway(Some("acme/some-model")),
     );
     let live = without_the_bridge_declaration(&live);
@@ -413,7 +413,7 @@ fn a_live_codex_root_declares_its_child_inherited() {
 #[test]
 fn a_live_opencode_root_declares_its_child_inherited() {
     let (inv, _) = everything_the_node_is_told(
-        &OpenCodeAdapter,
+        &OpenCodeAdapter::V1,
         &live_spec_without_endpoint(Some("acme/some-model")),
     );
     let content = env_value(&inv, "OPENCODE_CONFIG_CONTENT")

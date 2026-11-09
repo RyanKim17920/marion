@@ -781,6 +781,24 @@ gap before the first response (the id could be looked up by the `marion-<agent i
 node's own `OPENCODE_DB`); ACP opencode's reasoning tokens; and the ~30 s startup limit on a
 `session/new` server, which no key lifts.
 
+**opencode 2.x is a row of its own (2026-11-08, opencode 2.2.6, `opencode-v2`;
+`tests/fixtures/conformance/opencode-v2-2.2.6/`).** No one argv serves both majors (1.x refuses
+`--standalone` and a lowercase `--log-level`, 2.x refuses `--pure` and an uppercase one), and marion
+compiles argv before it reads a version, so 2.x got a second built-in row over the shared
+`OpenCodeAdapter` rather than a version branch. Measured on 2.2.6: a `run` without `--standalone`
+attaches to the operator's background `opencode serve --service` and writes the node's session into
+that service's database, ignoring `OPENCODE_DB`, so every launch and the session lookup run a
+private server; the provider logins live in the database's `credential` table, so only a canned or
+endpoint node gets a store of its own; Code Mode hides MCP tools behind an `execute` JavaScript tool
+unless `execute` is denied; MCP servers start only once the prompt arrives and the first request
+waits at most 2 s for them, so P-tools fails its 4 s slow-bridge leg (every other probe passes).
+The row lists no verified release: 2.2.6 is inside its 7-day release cooldown until 2026-11-13, and
+2.2.5 never offered MCP tools on the first request. A built-in row may now list none, and
+`marion doctor` says so. Live, on the operator's logins: a claude root's opencode-v2 child
+(`opencode/deepseek-v4.1-flash-free`) fixed and committed, and an opencode-v2 root delegated to a
+claude child that committed; both reported. The version parse also accepts a leading `v`
+(`opencode v2.2.6`) for every harness.
+
 **pi parity with claude and codex, and live opencode and pi runs (2026-09-30, pi 0.99.1,
 opencode 1.18.33; `tests/fixtures/s34-pi/README.md`'s parity table,
 `tests/fixtures/live-oc-pi-2026-09-30/`).** Every pi cell that was unit-tested only or untested now

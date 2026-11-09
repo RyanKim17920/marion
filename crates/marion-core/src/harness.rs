@@ -46,6 +46,12 @@ pub enum Harness {
     /// v0.22.2 source; no capture yet). The twelfth name and the eleventh binary, and the first
     /// that borrows other harnesses' logins unless its config says not to.
     Hermes,
+    /// opencode 2.x, headless `run --standalone --format json` (measured on 2.2.6). The same
+    /// `opencode` binary name as [`Harness::OpenCode`], but a rewritten CLI whose argv 1.x refuses
+    /// and whose 1.x argv it refuses (`--pure` is gone, `--log-level` takes lowercase, and
+    /// `--standalone` is what keeps a node off the operator's background service), so a row of
+    /// its own rather than a version branch inside one.
+    OpenCodeV2,
     /// **A protocol, not a vendor** — §5.2's `acp` adapter row, *"one adapter serving many
     /// agents"*. The other four name a binary; this one names Agent Client Protocol and the binary
     /// arrives per launch (`Extras::acp_agent`), because the agent supplies its own identity in
@@ -125,6 +131,7 @@ impl Harness {
             Harness::Antigravity => "agy",
             Harness::Pi => "pi",
             Harness::Hermes => "hermes",
+            Harness::OpenCodeV2 => "opencode-v2",
             Harness::Acp => "acp",
             Harness::Named(id) => id.name(),
         }
@@ -142,7 +149,7 @@ impl Harness {
 
     /// Every harness marion ships — the built-ins. A loaded row's is [`Self::loaded`]; both are
     /// `marion_harness::adapter::every`.
-    pub const ALL: [Harness; 11] = [
+    pub const ALL: [Harness; 12] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::OpenCode,
@@ -153,6 +160,7 @@ impl Harness {
         Harness::Antigravity,
         Harness::Pi,
         Harness::Hermes,
+        Harness::OpenCodeV2,
         Harness::Acp,
     ];
 
@@ -370,7 +378,7 @@ impl<'de> Deserialize<'de> for RecordedHarness {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
     "unknown harness {0:?}; known harnesses are claude, codex, opencode, copilot, goose, cline, \
-     qwen, agy, pi, hermes, acp (claude-code is accepted for claude){loaded}",
+     qwen, agy, pi, hermes, opencode-v2, acp (claude-code is accepted for claude){loaded}",
     loaded = loaded_names()
 )]
 pub struct UnknownHarness(pub String);
@@ -457,6 +465,7 @@ mod tests {
         assert_eq!(Harness::Antigravity.as_str(), "agy");
         assert_eq!(Harness::Pi.as_str(), "pi");
         assert_eq!(Harness::Hermes.as_str(), "hermes");
+        assert_eq!(Harness::OpenCodeV2.as_str(), "opencode-v2");
         // §5.2's adapter row is spelled `acp`, and it names the protocol rather than an agent.
         assert_eq!(Harness::Acp.as_str(), "acp");
     }

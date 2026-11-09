@@ -1502,6 +1502,7 @@ pub const ROWS: [Row; Harness::ALL.len()] = [
     antigravity::ROW,
     pi::ROW,
     hermes::ROW,
+    opencode::ROW_V2,
     acp::ROW,
 ];
 
@@ -1979,6 +1980,7 @@ mod tests {
                 ("agy", false),
                 ("pi", false),
                 ("hermes", true),
+                ("opencode-v2", true),
                 ("acp", true),
             ]
         );
@@ -2864,7 +2866,7 @@ mod tests {
         vec![
             ("claude", Box::new(ClaudeCodeAdapter), claude_spec()),
             ("codex", Box::new(CodexAdapter), codex_spec()),
-            ("opencode", Box::new(OpenCodeAdapter), opencode_spec()),
+            ("opencode", Box::new(OpenCodeAdapter::V1), opencode_spec()),
             ("copilot", Box::new(CopilotAdapter), copilot_spec()),
             ("goose", Box::new(crate::goose::ADAPTER), goose_spec()),
         ]
@@ -2952,7 +2954,9 @@ mod tests {
     #[test]
     fn a_declared_read_on_a_harness_that_already_has_one_changes_nothing() {
         assert_eq!(
-            OpenCodeAdapter.tool_names(agent_type::TOOL_READ).unwrap(),
+            OpenCodeAdapter::V1
+                .tool_names(agent_type::TOOL_READ)
+                .unwrap(),
             ["read"],
             "a spelling collision with marion's own word, written out rather than defaulted"
         );
@@ -3076,7 +3080,9 @@ mod tests {
             "§3.1 names this exact string for this exact harness"
         );
         assert_eq!(
-            OpenCodeAdapter.tool_names(agent_type::TOOL_WRITE).unwrap(),
+            OpenCodeAdapter::V1
+                .tool_names(agent_type::TOOL_WRITE)
+                .unwrap(),
             ["write"]
         );
         for (name, adapter, spec) in adapters_and_specs() {
@@ -3588,6 +3594,7 @@ mod tests {
                 base_url: "http://127.0.0.1:8099/v1".into(),
                 api_key: None,
                 key_header: Default::default(),
+                permission: &[],
             },
             Some(&BridgeEnv {
                 node_token_file: None,
@@ -3639,7 +3646,7 @@ mod tests {
             Harness::Named(_) => unreachable!("a sweep over the built-ins"),
             Harness::ClaudeCode => claude_spec(),
             Harness::Codex => codex_spec(),
-            Harness::OpenCode => opencode_spec(),
+            Harness::OpenCode | Harness::OpenCodeV2 => opencode_spec(),
             Harness::Copilot => copilot_spec(),
             Harness::Goose => goose_spec(),
             Harness::Cline => cline_spec(),
@@ -3771,9 +3778,11 @@ mod tests {
                 Harness::ClaudeCode => &[Wire::AnthropicMessages],
                 Harness::Codex => &[Wire::OpenAiResponses],
                 Harness::Copilot => &[Wire::OpenAiChat, Wire::AnthropicMessages],
-                Harness::OpenCode | Harness::Goose | Harness::Cline | Harness::Qwen => {
-                    &[Wire::OpenAiChat]
-                }
+                Harness::OpenCode
+                | Harness::OpenCodeV2
+                | Harness::Goose
+                | Harness::Cline
+                | Harness::Qwen => &[Wire::OpenAiChat],
                 Harness::Acp | Harness::Antigravity | Harness::Pi | Harness::Hermes => &[],
             };
             assert_eq!(wires, want, "{h}");
@@ -3928,12 +3937,12 @@ mod tests {
             "anthropic/claude-sonnet-4",
             Harness::OpenCode,
         );
-        let inv = OpenCodeAdapter.compile(&spec, &ctx()).unwrap();
+        let inv = OpenCodeAdapter::V1.compile(&spec, &ctx()).unwrap();
         assert_eq!(
             inv.model.as_deref(),
             Some("marion/anthropic/claude-sonnet-4")
         );
-        let files = OpenCodeAdapter.config_files(&spec, &ctx()).unwrap();
+        let files = OpenCodeAdapter::V1.config_files(&spec, &ctx()).unwrap();
         let doc: serde_json::Value = serde_json::from_str(&files[0].1).unwrap();
         let block = &doc["provider"]["marion"];
         assert_eq!(block["options"]["baseURL"], "https://provider.example/v1");
@@ -5455,12 +5464,12 @@ mod tests {
     #[test]
     fn the_opencode_config_lands_under_the_isolated_xdg_config_root() {
         let spec = opencode_spec();
-        let files = OpenCodeAdapter.config_files(&spec, &ctx()).unwrap();
+        let files = OpenCodeAdapter::V1.config_files(&spec, &ctx()).unwrap();
         assert_eq!(
             files[0].0,
             PathBuf::from("/state/x/config/config/opencode/opencode.json")
         );
-        let inv = OpenCodeAdapter.compile(&spec, &ctx()).unwrap();
+        let inv = OpenCodeAdapter::V1.compile(&spec, &ctx()).unwrap();
         let (_, xdg) = inv
             .env
             .iter()
@@ -5483,14 +5492,14 @@ mod tests {
     fn an_opencode_node_needs_a_provider_slash_model_and_a_base_url() {
         let mut spec = opencode_spec();
         spec.model = Some("canned-1".into());
-        assert!(OpenCodeAdapter.compile(&spec, &ctx()).is_err());
+        assert!(OpenCodeAdapter::V1.compile(&spec, &ctx()).is_err());
         spec.model = None;
-        assert!(OpenCodeAdapter.compile(&spec, &ctx()).is_err());
+        assert!(OpenCodeAdapter::V1.compile(&spec, &ctx()).is_err());
 
         let mut spec = opencode_spec();
         spec.base_url = None;
         assert!(matches!(
-            OpenCodeAdapter.config_files(&spec, &ctx()).unwrap_err(),
+            OpenCodeAdapter::V1.config_files(&spec, &ctx()).unwrap_err(),
             HarnessError::MissingInput {
                 harness: Harness::OpenCode,
                 ..
@@ -5962,7 +5971,7 @@ mod tests {
     /// and `~/.opencode` under `HOME`), while the eight were always hygiene.
     #[test]
     fn a_live_opencode_node_drops_home_and_the_xdg_roots_and_keeps_the_hygiene() {
-        let inv = OpenCodeAdapter
+        let inv = OpenCodeAdapter::V1
             .compile(&opencode_live_spec(), &ctx())
             .unwrap();
         for k in [
@@ -5997,9 +6006,9 @@ mod tests {
     #[test]
     fn a_live_opencode_node_loads_the_operators_plugins_and_project_config() {
         let mut spec = opencode_live_spec();
-        let untrusted = OpenCodeAdapter.compile(&spec, &ctx()).unwrap();
+        let untrusted = OpenCodeAdapter::V1.compile(&spec, &ctx()).unwrap();
         spec.extra.repo_trusted = true;
-        let live = OpenCodeAdapter.compile(&spec, &ctx()).unwrap();
+        let live = OpenCodeAdapter::V1.compile(&spec, &ctx()).unwrap();
         for inv in [&untrusted, &live] {
             assert!(
                 !inv.args.iter().any(|a| a == "--pure"),
@@ -6023,7 +6032,9 @@ mod tests {
             "a trusted repository's project config loads: {:?}",
             live.env
         );
-        let canned = OpenCodeAdapter.compile(&opencode_spec(), &ctx()).unwrap();
+        let canned = OpenCodeAdapter::V1
+            .compile(&opencode_spec(), &ctx())
+            .unwrap();
         assert!(canned.args.iter().any(|a| a == "--pure"));
         assert!(
             canned
@@ -6039,18 +6050,18 @@ mod tests {
     fn a_live_opencode_node_declares_its_bridge_in_the_environment_and_writes_no_file() {
         let live = opencode_live_spec();
         assert_eq!(
-            OpenCodeAdapter.mcp_route(&live),
+            OpenCodeAdapter::V1.mcp_route(&live),
             McpRoute::Environment("OPENCODE_CONFIG_CONTENT"),
             "an empty config_files must never be *inferred* to mean 'fileless'"
         );
         assert!(
-            OpenCodeAdapter
+            OpenCodeAdapter::V1
                 .config_files(&live, &ctx())
                 .unwrap()
                 .is_empty(),
             "a file under an isolated $XDG_CONFIG_HOME would isolate away the login"
         );
-        let inv = OpenCodeAdapter.compile(&live, &ctx()).unwrap();
+        let inv = OpenCodeAdapter::V1.compile(&live, &ctx()).unwrap();
         let (_, content) = inv
             .env
             .iter()
@@ -6072,11 +6083,11 @@ mod tests {
         );
         // Canned is untouched: a document, in the isolated config root, exactly as before.
         assert_eq!(
-            OpenCodeAdapter.mcp_route(&opencode_spec()),
+            OpenCodeAdapter::V1.mcp_route(&opencode_spec()),
             McpRoute::Document
         );
         assert!(
-            !OpenCodeAdapter
+            !OpenCodeAdapter::V1
                 .compile(&opencode_spec(), &ctx())
                 .unwrap()
                 .env
@@ -6162,7 +6173,7 @@ mod tests {
                 model: model.clone(),
                 ..opencode_live_spec()
             };
-            let inv = OpenCodeAdapter
+            let inv = OpenCodeAdapter::V1
                 .compile(&live, &ctx())
                 .unwrap_or_else(|e| panic!("{model:?}: {e}"));
             assert!(
@@ -6176,12 +6187,12 @@ mod tests {
             );
         }
         // A real provider/model is still passed, and still checked for its form.
-        let named = OpenCodeAdapter
+        let named = OpenCodeAdapter::V1
             .compile(&opencode_live_spec(), &ctx())
             .unwrap();
         assert!(named.args.windows(2).any(|w| w[0] == "-m"));
         assert!(
-            OpenCodeAdapter
+            OpenCodeAdapter::V1
                 .compile(
                     &LaunchSpec {
                         model: Some("no-slash".into()),
@@ -6192,7 +6203,7 @@ mod tests {
                 .is_err()
         );
         // Canned: the default reaches argv and its provider block; no model at all is refused.
-        let canned = OpenCodeAdapter
+        let canned = OpenCodeAdapter::V1
             .compile(
                 &LaunchSpec {
                     model: Some(marion_core::agent_type::OPENCODE_DEFAULT_MODEL.into()),
@@ -6203,7 +6214,7 @@ mod tests {
             .unwrap();
         assert!(canned.args.iter().any(|a| a == "marion/default"));
         assert!(
-            OpenCodeAdapter
+            OpenCodeAdapter::V1
                 .compile(
                     &LaunchSpec {
                         model: None,
@@ -6634,7 +6645,7 @@ mod tests {
         // The opencode spelling is the **model-facing** one. The JSON-RPC `tools/call` that
         // opencode then sends to the bridge carries the unprefixed `report`; that is the MCP layer.
         assert_ne!(
-            OpenCodeAdapter.marion_tool_name("report"),
+            OpenCodeAdapter::V1.marion_tool_name("report"),
             "report",
             "the model-facing name is prefixed even though the wire call is not"
         );
@@ -6771,7 +6782,7 @@ mod tests {
 
     #[test]
     fn an_opencode_report_is_read_from_the_terminal_tool_use_state() {
-        let out = OpenCodeAdapter.parse_stream(OPENCODE_STREAM, ChildExit::default());
+        let out = OpenCodeAdapter::V1.parse_stream(OPENCODE_STREAM, ChildExit::default());
         assert_eq!(out.narrative.as_deref(), Some("did the work"));
         assert_eq!(out.failure, None);
         assert!(out.file_change_paths.is_empty(), "opencode announces none");
@@ -6795,7 +6806,7 @@ mod tests {
         // Truncate to *just* the report frame, unterminated: still read.
         let cut = &OPENCODE_STREAM[..OPENCODE_STREAM.find('\n').unwrap()];
         assert_eq!(
-            OpenCodeAdapter
+            OpenCodeAdapter::V1
                 .parse_stream(cut, ChildExit::default())
                 .narrative
                 .as_deref(),
@@ -6806,7 +6817,7 @@ mod tests {
     #[test]
     fn an_opencode_error_frame_is_a_failure_even_though_stderr_was_empty() {
         // S13's measured 400: one `{"type":"error"}` line on stdout, **stderr empty**, exit 1.
-        let out = OpenCodeAdapter.parse_stream(
+        let out = OpenCodeAdapter::V1.parse_stream(
             r#"{"type":"error","timestamp":"<TS>","sessionID":"<SESSION-1>","error":{"name":"APIError","data":{"message":"bad request","statusCode":400,"isRetryable":false}}}"#,
             ChildExit {
                 code: Some(1),
@@ -6822,7 +6833,7 @@ mod tests {
     /// this the contract would record a clean run in which marion's tool was refused.
     #[test]
     fn an_opencode_tool_call_that_ended_in_error_is_not_a_report() {
-        let out = OpenCodeAdapter.parse_stream(
+        let out = OpenCodeAdapter::V1.parse_stream(
             r#"{"type":"tool_use","sessionID":"s","part":{"type":"tool","tool":"marion_report","callID":"c","state":{"status":"error","error":"The user rejected permission to use this specific tool call."}}}"#,
             ChildExit {
                 code: Some(0),
@@ -6864,7 +6875,7 @@ mod tests {
                 Harness::Codex => format!(
                     r#"{{"method":"item/completed","params":{{"item":{{"type":"mcpToolCall","id":"c1","server":"marion","tool":"report","status":"completed","arguments":{args}}}}}}}"#
                 ),
-                Harness::OpenCode => format!(
+                Harness::OpenCode | Harness::OpenCodeV2 => format!(
                     r#"{{"type":"tool_use","part":{{"type":"tool","tool":"{tool}","state":{{"status":"completed","input":{args}}}}}}}"#
                 ),
                 // s24's `tool.execution_start`: the arguments arrive parsed under `data`.
@@ -6963,9 +6974,11 @@ mod tests {
                     .unwrap()
                     .parse_stream(stream, ChildExit::default())
                     .narrative;
+                // opencode 2.x's tool and text frames are 1.x's (2.2.6), so its row reads them the
+                // same way: the one other pair that legitimately reads each other's stream.
                 assert_eq!(
                     got.is_some(),
-                    h == owner,
+                    h == owner || (owner == Harness::OpenCode && h == Harness::OpenCodeV2),
                     "{h} read a {owner} stream as {got:?}"
                 );
             }
@@ -7032,7 +7045,9 @@ mod tests {
         // derivation, so the contract cannot name a model the child was not given.
         for (inv, flag) in [
             (
-                OpenCodeAdapter.compile(&opencode_spec(), &ctx()).unwrap(),
+                OpenCodeAdapter::V1
+                    .compile(&opencode_spec(), &ctx())
+                    .unwrap(),
                 "-m",
             ),
             (
@@ -7071,7 +7086,10 @@ mod tests {
                 // qwen's headless stream **is** Claude Code's, frame for frame and spelling for
                 // spelling (s25 item 2), so its row reads `claude_code::STREAM`; the one pair that
                 // legitimately reads each other's stream, and stated here so it stays the only one.
-                let reads = h == owner || (owner == Harness::ClaudeCode && h == Harness::Qwen);
+                // opencode 2.x's tool frames are 1.x's likewise (2.2.6).
+                let reads = h == owner
+                    || (owner == Harness::ClaudeCode && h == Harness::Qwen)
+                    || (owner == Harness::OpenCode && h == Harness::OpenCodeV2);
                 assert_eq!(
                     got,
                     if reads {
@@ -7111,7 +7129,7 @@ mod tests {
         }
         // And the measured report streams do count as having reached the bridge.
         assert_eq!(
-            OpenCodeAdapter.marion_tool_calls(OPENCODE_STREAM),
+            OpenCodeAdapter::V1.marion_tool_calls(OPENCODE_STREAM),
             vec!["report".to_string()]
         );
     }
@@ -10255,6 +10273,8 @@ mod tests {
             (Harness::Pi, "typed", "paste"),
             // Read from the v0.22.2 source only, so neither shape is claimed.
             (Harness::Hermes, "none", "none"),
+            // 2.2.6: `run --standalone --session <id>`; its TUI was not measured.
+            (Harness::OpenCodeV2, "continuation", "none"),
             (Harness::Acp, "typed", "none"),
         ];
         assert_eq!(
@@ -10585,8 +10605,11 @@ mod tests {
                 .is_some_and(|s| s.resumes_in_place);
             assert_eq!(
                 checks,
-                matches!(h, Harness::Antigravity | Harness::OpenCode | Harness::Codex),
-                "{h}: measured on agy, opencode and codex's app-server alone"
+                matches!(
+                    h,
+                    Harness::Antigravity | Harness::OpenCode | Harness::OpenCodeV2 | Harness::Codex
+                ),
+                "{h}: measured on agy, opencode (1.x and 2.x) and codex's app-server alone"
             );
         }
     }
@@ -10732,6 +10755,7 @@ mod tests {
                 ("agy", "operator-allowlist"),
                 ("pi", "approve-all"),
                 ("hermes", "approve-all"),
+                ("opencode-v2", "declaration-key"),
                 ("acp", "session-mode"),
             ],
             "each row's measured grant, named one at a time so a new row cannot copy a neighbour"
@@ -10879,6 +10903,7 @@ mod tests {
                 ("agy", "tools-axis"),
                 ("pi", "tools-axis"),
                 ("hermes", "scope-only"),
+                ("opencode-v2", "scope-only"),
                 ("acp", "scope-only"),
             ],
             "each row's measured switch, named one at a time so a new row cannot copy a neighbour"
@@ -10891,7 +10916,7 @@ mod tests {
             .collect();
         assert_eq!(
             unguarded,
-            ["cline", "agy", "hermes", "acp"],
+            ["cline", "agy", "hermes", "opencode-v2", "acp"],
             "a scope-only or unverified row records a write rather than refusing it"
         );
         for h in Harness::ALL {
@@ -10928,6 +10953,7 @@ mod tests {
                     "model": "claude-haiku-4-5-20251001", "session_id": ""}),
                 Harness::Codex
                 | Harness::OpenCode
+                | Harness::OpenCodeV2
                 | Harness::Goose
                 | Harness::Cline
                 | Harness::Acp => {

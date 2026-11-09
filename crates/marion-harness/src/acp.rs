@@ -2802,6 +2802,8 @@ impl HarnessAdapter for AcpAdapter {
                                 base_url,
                                 api_key: spec.api_key.clone(),
                                 key_header: Default::default(),
+                                // No `mcp` block below, so no grant either.
+                                permission: &[],
                             },
                             // **No `mcp` block.** marion's bridge is declared in `session/new`, and
                             // declaring it here as well would start a second copy of it.

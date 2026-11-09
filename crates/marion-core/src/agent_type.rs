@@ -618,6 +618,17 @@ const BUILTINS: &[Builtin] = &[
         acp_agent: None,
         delegates_writes: false,
     },
+    // opencode 2.x's row: the same binary name, the same defaults as `opencode`.
+    Builtin {
+        canonical: "opencode-v2",
+        aliases: &["opencode-v2-impl"],
+        description: "Implementer on opencode 2.x: all of opencode's own tools.",
+        harness: Harness::OpenCodeV2,
+        model: Some(OPENCODE_DEFAULT_MODEL),
+        tools: &[],
+        acp_agent: None,
+        delegates_writes: false,
+    },
     // The adapter withholds every built-in it is not told to declare (`--available-tools`), so
     // the grant has to live on the type.
     Builtin {
@@ -1254,6 +1265,7 @@ mod tests {
             ("goose", Harness::Goose),
             ("goose-orchestrator", Harness::Goose),
             ("opencode", Harness::OpenCode),
+            ("opencode-v2", Harness::OpenCodeV2),
             ("pi", Harness::Pi),
             ("pi-orchestrator", Harness::Pi),
             ("qwen", Harness::Qwen),
@@ -1266,7 +1278,7 @@ mod tests {
         }
         assert_eq!(
             builtin_names().len(),
-            25,
+            26,
             "a new built-in must be listed here too, or `marion doctor` would not name it"
         );
         // Held: the row's guard against a child adopting the operator's codex and claude logins

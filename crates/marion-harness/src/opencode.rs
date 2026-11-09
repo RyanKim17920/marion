@@ -42,7 +42,13 @@ use crate::spec::{
 /// [`live_config_json`] as the one-line value `OPENCODE_CONFIG_CONTENT` carries: the live
 /// declaration's body, and what `OpenCodeAdapter::fields` places in `Fields::inline_config`.
 pub fn live_config_document(b: &BridgeEnv) -> String {
-    serde_json::to_string(&live_config_json(Some(b))).expect("a Value always serialises")
+    serde_json::to_string(&live_config_json(Some(b), &[])).expect("a Value always serialises")
+}
+
+/// [`live_config_document`] for opencode 2.x: the same, with [`CODE_MODE_OFF`] in the grant.
+pub fn live_config_document_v2(b: &BridgeEnv) -> String {
+    serde_json::to_string(&live_config_json(Some(b), CODE_MODE_OFF))
+        .expect("a Value always serialises")
 }
 
 /// `$XDG_CONFIG_HOME`'s name under the sandbox — one spelling for [`SPEC`]'s env row and for
@@ -406,6 +412,235 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     read_only_modes: &[],
 };
 
+/// **opencode 2.x's row** — the same `opencode` binary name, a rewritten CLI. Measured against
+/// 2.2.6 (2026-11-08); everything not restated here is [`SPEC`]'s, re-measured on 2.2.6 by the
+/// conformance battery.
+///
+/// A row of its own, not a version branch inside [`SPEC`]: no single argv serves both majors.
+/// 1.19.5's yargs refuses `--standalone` and a lowercase `--log-level error`; 2.2.6 refuses
+/// `--pure` and an uppercase `--log-level ERROR`. marion compiles a row's argv before it reads the
+/// binary's version, and a version-aware row is future work.
+///
+/// **`--standalone` is isolation, not tuning.** By default a 2.x `run` attaches to the operator's
+/// background service (`opencode serve --service`), found through `service.json` under
+/// `$XDG_CONFIG_HOME/opencode/` and `$XDG_STATE_HOME/opencode/`. A live node keeps those roots, so
+/// without the flag it would run inside the operator's own server process: measured on 2.2.6 with
+/// a scratch service on its own port, a run without `--standalone` and with `OPENCODE_DB` pointing
+/// at a node file wrote its session into the *service's* database and left the node file
+/// uncreated; the same run with `--standalone` wrote it into the node file, and the service's
+/// database gained nothing. `--standalone` starts a private `serve --stdio` child that inherits
+/// the node's environment, so every variable below reaches the process that reads it. A canned
+/// node finds no `service.json` under its relocated roots, but carries the flag too: one launch
+/// shape under both modes.
+///
+/// **What 2.2.6 no longer reads**, so the row no longer sets it (`strings` of the binary, every
+/// `OPENCODE_*` name): `OPENCODE_DISABLE_EXTERNAL_SKILLS`, `OPENCODE_DISABLE_LSP_DOWNLOAD`,
+/// `OPENCODE_DISABLE_SHARE`, `OPENCODE_PURE` and `OPENCODE_PERMISSION`. The server's config reads
+/// `OPENCODE_DISABLE_PROJECT_CONFIG` (beside a new `OPENCODE_CONFIG_PROJECT_DISABLE`),
+/// `OPENCODE_DISABLE_CLAUDE_CODE`, `OPENCODE_CONFIG_CONTENT`, `OPENCODE_DISABLE_MODELS_FETCH` and
+/// `OPENCODE_DB` as 1.x did. Without `--pure` a canned node still loads none of the operator's
+/// plugins: they are listed in the global config, which the relocated `XDG_CONFIG_HOME` replaces,
+/// and the project's config is off.
+pub const SPEC_V2: HarnessSpec = HarnessSpec {
+    harness: Harness::OpenCodeV2,
+    // None yet. 2.2.6 is the release this row was measured on, published 2026-11-06, inside the
+    // 7-day release cooldown until 2026-11-13; its conformance record admits it locally until then.
+    // 2.2.5 is no baseline: it offered no MCP tool in the first request even with Code Mode off,
+    // and reported no 429 or 500 on stdout (conformance, 2026-11-08).
+    verified: &[],
+    argv: &[
+        Arg::Lit("run"),
+        // `--session, -s  Session ID to continue, or to create if it does not exist` (2.2.6).
+        Arg::Resume,
+        Arg::Lit("--standalone"),
+        Arg::Lit("--format"),
+        Arg::Lit("json"),
+        // 2.2.6: `--print-logs  Print logs to stderr (server logs require --standalone)`. The
+        // level is `OPENCODE_LOG_LEVEL` below: `--log-level error` set the CLI's own and left the
+        // private server printing every INFO line (78 on a one-turn run, none with the variable).
+        Arg::Lit("--print-logs"),
+        Arg::Flag("--title", Field::Title),
+        Arg::Flag("-m", Field::Model),
+        Arg::Lit("--"),
+        Arg::Pos(Field::Prompt),
+    ],
+    env: &[
+        Env {
+            key: "HOME",
+            val: Val::Under(""),
+            when: When::Overlay,
+        },
+        Env {
+            key: "XDG_CONFIG_HOME",
+            val: Val::Under(XDG_CONFIG_DIR),
+            when: When::Overlay,
+        },
+        Env {
+            key: "XDG_DATA_HOME",
+            val: Val::Under("data"),
+            when: When::Overlay,
+        },
+        Env {
+            key: "XDG_CACHE_HOME",
+            val: Val::Under("cache"),
+            when: When::Overlay,
+        },
+        Env {
+            key: "XDG_STATE_HOME",
+            val: Val::Under("state"),
+            when: When::Overlay,
+        },
+        // 2.2.6 reads it as `claude: !(DISABLE_CLAUDE_CODE || DISABLE_CLAUDE_CODE_SKILLS)`: one
+        // switch for `~/.claude/CLAUDE.md` and `~/.claude/skills/**`.
+        Env {
+            key: "OPENCODE_DISABLE_CLAUDE_CODE",
+            val: Val::Lit("1"),
+            when: When::Overlay,
+        },
+        Env {
+            key: "OPENCODE_DISABLE_PROJECT_CONFIG",
+            val: Val::Lit("1"),
+            when: When::Overlay,
+        },
+        Env {
+            key: "OPENCODE_DISABLE_PROJECT_CONFIG",
+            val: Val::Lit("1"),
+            when: When::Untrusted,
+        },
+        Env {
+            key: "OPENCODE_DISABLE_MODELS_FETCH",
+            val: Val::Lit("1"),
+            when: When::Always,
+        },
+        // Read upper-cased by the CLI and by the `serve --stdio` child that inherits it, so
+        // stderr carries what the failure classifier reads and not the server's INFO stream.
+        Env {
+            key: "OPENCODE_LOG_LEVEL",
+            val: Val::Lit("ERROR"),
+            when: When::Always,
+        },
+        // A file, as on 1.x: 2.2.6 resumed a session across two `--standalone` processes sharing
+        // the file. Honoured only by a private server — see the row's note on `--standalone`.
+        // **Overlay only, unlike 1.x**: 2.2.6 keeps the operator's provider logins in the
+        // database's `credential` table, not in `auth.json`. With a fresh `OPENCODE_DB` it listed
+        // only the ten free `opencode/*` models, and a live child on `google/…` failed with "Model
+        // unavailable". So a live node uses the operator's own database, as their own
+        // `opencode run --standalone` does, and its session is listed in their history.
+        Env {
+            key: "OPENCODE_DB",
+            val: Val::Under(SESSION_DB),
+            when: When::Overlay,
+        },
+        Env {
+            key: "PWD",
+            val: Val::Field(Field::Cwd),
+            when: When::Always,
+        },
+        Env {
+            key: CONFIG_CONTENT_ENV,
+            val: Val::Field(Field::InlineConfig),
+            when: When::Always,
+        },
+    ],
+    stream: Some(&STREAM_V2),
+    live_declaration: Some(LiveDeclaration::EnvInline {
+        key: CONFIG_CONTENT_ENV,
+        body: Body::Code(live_config_document_v2),
+    }),
+    updates: UpdatePolicy::Env {
+        key: "OPENCODE_DISABLE_AUTOUPDATE",
+        value: "1",
+        note: "2.2.6 binary strings: the update check returns on `OPENCODE_DISABLE_AUTOUPDATE` \
+               (`\"1\"`/`\"true\"`) before any fetch, logging `update check skipped`",
+    },
+    // `OPENCODE_PERMISSION` is not in the 2.2.6 binary at all, so 1.x's switch would be silently
+    // inert; no other read-only switch was measured.
+    read_only: ReadOnly::ScopeOnly {
+        note: "2.2.6 reads no `OPENCODE_PERMISSION` (absent from the binary's strings), and no \
+               other read-only switch was measured",
+    },
+    delivery: Deliveries {
+        headless: TurnDelivery::Continuation {
+            note: "2.2.6: `run --standalone --session <id>` continues the session in the file \
+                   OPENCODE_DB names",
+        },
+        interactive: TurnDelivery::None {
+            note: "opencode 2.x's TUI was not measured",
+        },
+    },
+    boot_dialogs: BootDialogs {
+        dialogs: &[],
+        asks: &[],
+        remembers: Remembers::Nothing,
+        note: "opencode 2.x's TUI was not measured",
+    },
+    note: "opencode 2.2.6: the run surface under --standalone, the OPENCODE_* scan of the binary \
+           behind the env, and the background-service leak --standalone closes, measured \
+           2026-11-08; the conformance battery runs this row end to end",
+    ..SPEC
+};
+
+/// [`STREAM`] on 2.x: the same turn events, measured on 2.2.6 (`step_start`, `tool_use`, `text`,
+/// `step_finish`, with `sessionID` on each); a provider error reshaped; and a session listing that
+/// must not reach the operator's background service either.
+///
+/// **A provider error is `{error: {type, message, status}}` on 2.x**, where 1.x wrote
+/// `{error: {name, data: {message, statusCode}}}`: the `error` frame that ends a 401 run
+/// (`"type": "provider.auth"`, exit 1) and a `retry` frame per attempt at a 429 or 500
+/// (`"provider.rate-limit"`, `"provider.internal"`), which 1.x reported only in its log. Measured
+/// on 2.2.6 against the canned provider's faults.
+pub const STREAM_V2: StreamGrammar = StreamGrammar {
+    failures: &[Failure::Frame {
+        at: Where {
+            frame: &[Cond::Eq("/type", "error")],
+            each: None,
+            unit: &[],
+        },
+        words: &["/error/message", "/error/type"],
+        fallback: "the child's stream carried an error frame",
+    }],
+    errors: &[
+        ErrorRule {
+            at: Where {
+                frame: &[Cond::Eq("/type", "error")],
+                each: None,
+                unit: &[],
+            },
+            status: Some("/error/status"),
+            kind: Some("/error/type"),
+            words: &["/error/message"],
+        },
+        ErrorRule {
+            at: Where {
+                frame: &[Cond::Eq("/type", "retry")],
+                each: None,
+                unit: &[],
+            },
+            status: Some("/error/status"),
+            kind: Some("/error/type"),
+            words: &["/error/message"],
+        },
+    ],
+    session: Some(SessionId {
+        at: Where {
+            frame: &[Cond::Has("/sessionID")],
+            each: None,
+            unit: &[],
+        },
+        path: "/sessionID",
+        resumes_in_place: true,
+        // 2.2.6 `session list --standalone --format json`: `[{id, title, updated, created,
+        // projectId, directory}]`, read from the node's own `OPENCODE_DB`.
+        by_title: Some(TitleLookup {
+            argv: &["session", "list", "--standalone", "--format", "json"],
+            id: "/id",
+            title: "/title",
+            directory: "/directory",
+        }),
+    }),
+    ..STREAM
+};
+
 /// How an `opencode run --pure --format json` stream is read (`tests/fixtures/s13/`).
 ///
 /// The event set is closed and measured: `step_start | step_finish | text | reasoning | tool_use |
@@ -634,6 +869,9 @@ pub struct ConfigSpec {
     /// The header the provider reads [`Self::api_key`] from: `apiKey` for a Bearer key, a
     /// `headers` entry for `x-api-key`.
     pub key_header: marion_core::provider::KeyHeader,
+    /// What the row's declaration adds to marion's grant in `permission`: nothing on 1.x,
+    /// [`CODE_MODE_OFF`] on 2.x.
+    pub permission: Permission,
 }
 
 /// The opencode config document, written under `$XDG_CONFIG_HOME/opencode/`.
@@ -692,7 +930,7 @@ pub fn config_json(spec: &ConfigSpec, mcp: Option<&BridgeEnv>) -> Value {
 
     if let Some(b) = mcp {
         config["mcp"] = json!({ MCP_ALIAS: mcp_block(b) });
-        config[APPROVAL_KEY] = approval_block();
+        config[APPROVAL_KEY] = approval_block(spec.permission);
     }
     config
 }
@@ -751,12 +989,31 @@ pub const APPROVAL_KEY: &str = "permission";
 pub const PERMISSION_ENV: &str = "OPENCODE_PERMISSION";
 pub const READ_ONLY_PERMISSION: &str = r#"{"edit":"deny","bash":"deny"}"#;
 
-fn approval_block() -> Value {
+/// `permission` entries a row's declaration carries beside marion's own grant.
+pub type Permission = &'static [(&'static str, &'static str)];
+
+/// opencode 2.x's addition to the grant: **`execute` denied, which turns Code Mode off.**
+///
+/// 2.2.6 offers the model every MCP tool only inside Code Mode: one `execute` tool runs JavaScript
+/// that calls `tools.marion.report(...)`, so the model never calls `marion_report`, and marion's
+/// reader would see an `execute` call with code in it. Measured on 2.2.6 (a stub MCP server, the
+/// canned provider): by default the request's tools are `edit, glob, grep, question, read, shell,
+/// skill, subagent, webfetch, websearch, write, execute` and the stub's tool is not among them;
+/// with `permission: {"execute": "deny"}` the stub's tool is offered directly as `stub_ping`,
+/// 1.x's `<server>_<tool>` spelling, from the first request on. The binary's tool snapshot reads
+/// the same: Code Mode is on exactly while `execute` is not denied. A live node loses Code Mode
+/// for its own run; the operator's other sessions keep it.
+pub const CODE_MODE_OFF: Permission = &[("execute", "deny")];
+
+fn approval_block(extra: Permission) -> Value {
     let mut grant = serde_json::Map::new();
     grant.insert(
         ToolSpelling::ServerUnderscoreTool.spell("*"),
         json!("allow"),
     );
+    for (key, verdict) in extra {
+        grant.insert((*key).to_string(), json!(verdict));
+    }
     Value::Object(grant)
 }
 
@@ -769,11 +1026,11 @@ fn approval_block() -> Value {
 /// would repoint their title/summary model at it too — marion overriding the model an operator
 /// chose, on a run whose whole premise is that the operator's own setup is in charge. `model` is
 /// likewise absent: `-m` already carries it and takes precedence over config.
-pub fn live_config_json(mcp: Option<&BridgeEnv>) -> Value {
+pub fn live_config_json(mcp: Option<&BridgeEnv>, permission: Permission) -> Value {
     let mut config = json!({});
     if let Some(b) = mcp {
         config["mcp"] = json!({ MCP_ALIAS: mcp_block(b) });
-        config[APPROVAL_KEY] = approval_block();
+        config[APPROVAL_KEY] = approval_block(permission);
     }
     config
 }
@@ -795,22 +1052,38 @@ pub fn acp_session_document() -> String {
 /// The provider-block id an opencode endpoint node's generated config uses.
 const ENDPOINT_PROVIDER_BLOCK: &str = "marion";
 
-/// opencode 1.17.3, `run` surface (§6.4, fixture `tests/fixtures/s13/`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OpenCodeAdapter;
+/// opencode's `run` surface (§6.4, fixture `tests/fixtures/s13/`), for either of its rows: the
+/// hooks below are the same on 1.x ([`SPEC`]) and 2.x ([`SPEC_V2`]), and which row a node runs is
+/// the one thing the adapter carries.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenCodeAdapter {
+    harness: Harness,
+    permission: Permission,
+}
 
 impl OpenCodeAdapter {
+    /// opencode 1.x, [`SPEC`].
+    pub const V1: Self = Self {
+        harness: Harness::OpenCode,
+        permission: &[],
+    };
+    /// opencode 2.x, [`SPEC_V2`].
+    pub const V2: Self = Self {
+        harness: Harness::OpenCodeV2,
+        permission: CODE_MODE_OFF,
+    };
+
     /// The `provider/model` pair, which both argv and the generated config name — parsed once so
     /// they cannot disagree — or, on a live node that names no model of its own, none: `-m` is
     /// left off and opencode runs on the operator's configured default, as it uses their login
     /// ([`requested_model`]). A canned or endpoint node always needs one, because the
     /// provider block marion generates names it.
-    fn model_ref(spec: &LaunchSpec) -> Result<Option<ModelRef>, HarnessError> {
+    fn model_ref(&self, spec: &LaunchSpec) -> Result<Option<ModelRef>, HarnessError> {
         let Some(m) = requested_model(spec.auth, spec.model.as_deref()) else {
             return match spec.auth {
                 Auth::Inherited => Ok(None),
                 Auth::Canned | Auth::Endpoint => Err(HarnessError::MissingInput {
-                    harness: Harness::OpenCode,
+                    harness: self.harness,
                     what: "an explicit -m provider/model is mandatory: there is no \
                            OPENCODE_MODEL env var, so argv and the generated provider block are \
                            the only two channels",
@@ -829,7 +1102,7 @@ impl OpenCodeAdapter {
         ModelRef::parse(m)
             .map(Some)
             .ok_or(HarnessError::MissingInput {
-                harness: Harness::OpenCode,
+                harness: self.harness,
                 what: "the model must be in `provider/model` form, which is the only spelling `-m` \
                        accepts and the one the generated provider block has to repeat",
             })
@@ -838,7 +1111,7 @@ impl OpenCodeAdapter {
 
 impl HarnessAdapter for OpenCodeAdapter {
     fn harness(&self) -> Harness {
-        Harness::OpenCode
+        self.harness
     }
 
     /// The `provider/model` pair (refused where it is not one; none on a live node that names no
@@ -861,11 +1134,14 @@ impl HarnessAdapter for OpenCodeAdapter {
         // the row reads the result — see `Self::tool_name` for why a declaration here compiles
         // nothing.
         let mut f = self.launch_fields(spec, ctx)?;
-        f.model = Self::model_ref(spec)?.map(|m| m.qualified());
+        f.model = self.model_ref(spec)?.map(|m| m.qualified());
         f.inline_config = match spec.auth {
             Auth::Canned | Auth::Endpoint => None,
-            Auth::Inherited => (spec.mcp == McpDeclaration::Marion)
-                .then(|| live_config_document(&declared_bridge(self, spec, ctx))),
+            Auth::Inherited => (spec.mcp == McpDeclaration::Marion).then(|| {
+                let bridge = declared_bridge(self, spec, ctx);
+                serde_json::to_string(&live_config_json(Some(&bridge), self.permission))
+                    .expect("a Value always serialises")
+            }),
         };
         Ok(f)
     }
@@ -893,7 +1169,7 @@ impl HarnessAdapter for OpenCodeAdapter {
             return Ok(Vec::new());
         }
         let base_url = spec.base_url.as_deref().ok_or(HarnessError::MissingInput {
-            harness: Harness::OpenCode,
+            harness: self.harness,
             what: "the provider block needs a baseURL; without one the child resolves no provider \
                    at all, and a provider that answers nothing is an unbounded hang (S13)",
         })?;
@@ -902,13 +1178,14 @@ impl HarnessAdapter for OpenCodeAdapter {
             &ConfigSpec {
                 // Canned always resolves one: `model_ref` answers `None` only under `Inherited`,
                 // which returned above.
-                model: Self::model_ref(spec)?.ok_or(HarnessError::MissingInput {
-                    harness: Harness::OpenCode,
+                model: self.model_ref(spec)?.ok_or(HarnessError::MissingInput {
+                    harness: self.harness,
                     what: "a canned node needs a provider/model for the generated provider block",
                 })?,
                 base_url: base_url.to_string(),
                 api_key: spec.api_key.clone(),
                 key_header: spec.extra.key_header.unwrap_or_default(),
+                permission: self.permission,
             },
             bridge.as_ref(),
         );
@@ -922,7 +1199,13 @@ impl HarnessAdapter for OpenCodeAdapter {
 /// This row's entry in [`crate::adapter::ROWS`].
 pub const ROW: Row = Row {
     spec: &SPEC,
-    serve: Serve::Code(|_| Ok(Box::new(OpenCodeAdapter))),
+    serve: Serve::Code(|_| Ok(Box::new(OpenCodeAdapter::V1))),
+};
+
+/// opencode 2.x's entry in [`crate::adapter::ROWS`].
+pub const ROW_V2: Row = Row {
+    spec: &SPEC_V2,
+    serve: Serve::Code(|_| Ok(Box::new(OpenCodeAdapter::V2))),
 };
 
 #[cfg(test)]
@@ -960,11 +1243,14 @@ mod tests {
             auth: Auth::Inherited,
             model: Some("anthropic/claude-sonnet-4-5".into()),
             inline_config: Some(
-                serde_json::to_string(&live_config_json(Some(&BridgeEnv {
-                    auth: Auth::Inherited,
-                    base_url: None,
-                    ..bridge()
-                })))
+                serde_json::to_string(&live_config_json(
+                    Some(&BridgeEnv {
+                        auth: Auth::Inherited,
+                        base_url: None,
+                        ..bridge()
+                    }),
+                    &[],
+                ))
                 .unwrap(),
             ),
             ..spec()
@@ -998,6 +1284,7 @@ mod tests {
             base_url: "http://127.0.0.1:8099/v1".into(),
             api_key: Some("sk-fake".into()),
             key_header: Default::default(),
+            permission: &[],
         }
     }
 
@@ -1158,7 +1445,7 @@ mod tests {
     /// live inline document, and so the native injection.
     #[test]
     fn marions_server_outlasts_the_sixty_second_call_and_thirty_second_startup_defaults() {
-        let live = live_config_json(Some(&bridge()));
+        let live = live_config_json(Some(&bridge()), &[]);
         for (route, v) in [
             ("canned", config_json(&cfg(), Some(&bridge()))),
             ("live", live),
@@ -1185,7 +1472,7 @@ mod tests {
     fn the_declaration_approves_marions_own_tools_and_nothing_else() {
         for (route, v) in [
             ("canned", config_json(&cfg(), Some(&bridge()))),
-            ("live", live_config_json(Some(&bridge()))),
+            ("live", live_config_json(Some(&bridge()), &[])),
         ] {
             assert_eq!(
                 v["permission"],
@@ -1414,7 +1701,7 @@ mod tests {
     /// a live node is meant to authenticate against.
     #[test]
     fn the_live_config_shadows_none_of_the_operators_own_provider_settings() {
-        let v = live_config_json(Some(&bridge()));
+        let v = live_config_json(Some(&bridge()), &[]);
         for shadowing in ["provider", "small_model", "model"] {
             assert!(
                 v.get(shadowing).is_none(),
@@ -1426,7 +1713,7 @@ mod tests {
             vec!["mcp", "permission"],
             "marion's bridge and the grant for its own tools, nothing else"
         );
-        assert!(live_config_json(None).as_object().unwrap().is_empty());
+        assert!(live_config_json(None, &[]).as_object().unwrap().is_empty());
     }
 
     /// **A provider reading `x-api-key` gets its key there**, in the block's `headers`, and no
@@ -1573,5 +1860,177 @@ mod tests {
                 cause("internal server error")
             );
         }
+    }
+
+    // --- opencode 2.x ([`SPEC_V2`]) --------------------------------------------------------------
+
+    fn compile_v2(f: &Fields) -> Invocation {
+        render(&SPEC_V2, Shape::Headless, f).unwrap()
+    }
+
+    fn env_of<'a>(inv: &'a Invocation, key: &str) -> Option<&'a str> {
+        inv.env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// **Every 2.x launch is `--standalone`, canned and live alike**: without it a node whose
+    /// config root is the operator's attaches to their background service, which wrote the node's
+    /// session into the service's database and ignored the node's `OPENCODE_DB` (2.2.6). And none
+    /// carries 1.x's spellings, which 2.2.6 refuses: `--pure`, an uppercase `--log-level`.
+    #[test]
+    fn a_2x_node_runs_its_own_server_and_carries_no_1x_flag() {
+        for (label, inv) in [
+            ("canned", compile_v2(&spec())),
+            ("live", compile_v2(&live_spec())),
+        ] {
+            assert_eq!(inv.args[0], "run", "{label}");
+            assert!(
+                inv.args.iter().any(|a| a == "--standalone"),
+                "{label}: {:?}",
+                inv.args
+            );
+            assert!(!inv.args.iter().any(|a| a == "--pure"), "{label}");
+            assert!(!inv.args.iter().any(|a| a == "--log-level"), "{label}");
+            assert_eq!(env_of(&inv, "OPENCODE_LOG_LEVEL"), Some("ERROR"), "{label}");
+            assert_eq!(inv.args.last().unwrap(), "do the task", "{label}");
+        }
+    }
+
+    /// **A canned 2.x node keeps a session store of its own; a live one uses the operator's**,
+    /// because 2.2.6 keeps provider logins in that database: a fresh `OPENCODE_DB` listed only the
+    /// free `opencode/*` models and a live `google/…` child failed with "Model unavailable".
+    #[test]
+    fn a_live_2x_node_reads_the_operators_database_and_a_canned_one_its_own() {
+        assert_eq!(
+            env_of(&compile_v2(&spec()), "OPENCODE_DB"),
+            Some("/tmp/sb/opencode.db")
+        );
+        assert_eq!(env_of(&compile_v2(&live_spec()), "OPENCODE_DB"), None);
+        // 1.x reads its logins from `auth.json`, so its live node keeps its own store.
+        let v1 = render(&SPEC, Shape::Headless, &live_spec()).unwrap();
+        assert_eq!(env_of(&v1, "OPENCODE_DB"), Some("/tmp/sb/opencode.db"));
+    }
+
+    /// **The 2.x row sets no variable 2.2.6 does not read**, and keeps the isolation it does read.
+    #[test]
+    fn a_2x_node_sets_only_variables_the_binary_reads() {
+        let inv = compile_v2(&spec());
+        for gone in [
+            "OPENCODE_DISABLE_EXTERNAL_SKILLS",
+            "OPENCODE_DISABLE_LSP_DOWNLOAD",
+            "OPENCODE_DISABLE_SHARE",
+            "OPENCODE_PERMISSION",
+        ] {
+            assert_eq!(
+                env_of(&inv, gone),
+                None,
+                "{gone} is not in the 2.2.6 binary"
+            );
+        }
+        for (key, want) in [
+            ("OPENCODE_DISABLE_CLAUDE_CODE", "1"),
+            ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
+            ("OPENCODE_DISABLE_MODELS_FETCH", "1"),
+            ("XDG_CONFIG_HOME", "/tmp/sb/config"),
+        ] {
+            assert_eq!(env_of(&inv, key), Some(want), "{key}");
+        }
+    }
+
+    /// **marion's tools are offered directly on 2.x**: the grant denies `execute`, which turns
+    /// Code Mode off, on the canned document and the live inline one; 1.x's grant is unchanged.
+    #[test]
+    fn the_2x_declaration_turns_code_mode_off_and_the_1x_one_does_not() {
+        let canned = |permission| {
+            config_json(
+                &ConfigSpec {
+                    permission,
+                    ..cfg()
+                },
+                Some(&bridge()),
+            )
+        };
+        assert_eq!(
+            canned(CODE_MODE_OFF)[APPROVAL_KEY],
+            json!({"marion_*": "allow", "execute": "deny"})
+        );
+        assert_eq!(canned(&[])[APPROVAL_KEY], json!({"marion_*": "allow"}));
+        let live: Value = serde_json::from_str(&live_config_document_v2(&bridge())).unwrap();
+        assert_eq!(live[APPROVAL_KEY]["execute"], "deny");
+        let live_v1: Value = serde_json::from_str(&live_config_document(&bridge())).unwrap();
+        assert!(live_v1[APPROVAL_KEY].get("execute").is_none());
+        let unbridged = config_json(
+            &ConfigSpec {
+                permission: CODE_MODE_OFF,
+                ..cfg()
+            },
+            None,
+        );
+        assert!(unbridged.get(APPROVAL_KEY).is_none(), "no bridge, no grant");
+    }
+
+    /// The listing that finds a node's session by title runs a private server too.
+    #[test]
+    fn the_2x_session_listing_stays_off_the_background_service() {
+        let lookup = STREAM_V2
+            .session
+            .as_ref()
+            .unwrap()
+            .by_title
+            .as_ref()
+            .unwrap();
+        assert!(lookup.argv.contains(&"--standalone"), "{:?}", lookup.argv);
+        assert!(!lookup.argv.contains(&"--pure"), "{:?}", lookup.argv);
+    }
+
+    /// **2.x reports a provider error on stdout**: the 401 `error` frame that ends the run, and a
+    /// `retry` frame per attempt at a 429 or 500 — the frames 2.2.6 wrote against the canned
+    /// provider's faults.
+    #[test]
+    fn a_2x_provider_error_is_classified_from_its_frames() {
+        use crate::auth::Billing;
+        use marion_core::contract::FailureCause;
+        let adapter = crate::adapter::adapter_for(Harness::OpenCodeV2).unwrap();
+        let frame = |kind: &str, ty: &str, status: u16, words: &str| {
+            json!({"type": kind, "sessionID": "ses_x", "error": {"type": ty, "message": words,
+                "status": status, "response": {"body": "{}"}}})
+            .to_string()
+        };
+        let cause = |stdout: String| adapter.failure_cause("", &stdout, Billing::ApiKey);
+        assert!(matches!(
+            cause(frame(
+                "error",
+                "provider.auth",
+                401,
+                "Incorrect API key provided."
+            )),
+            Some(FailureCause::Auth { .. })
+        ));
+        assert!(matches!(
+            cause(frame(
+                "retry",
+                "provider.rate-limit",
+                429,
+                "rate limit exceeded"
+            )),
+            Some(FailureCause::RateLimit { .. })
+        ));
+        assert!(matches!(
+            cause(frame(
+                "retry",
+                "provider.internal",
+                500,
+                "internal server error"
+            )),
+            Some(FailureCause::Outage { .. })
+        ));
+        assert_eq!(
+            adapter
+                .stream_failure(&frame("error", "provider.auth", 401, "Incorrect API key."))
+                .as_deref(),
+            Some("Incorrect API key.")
+        );
     }
 }
