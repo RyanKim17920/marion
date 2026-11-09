@@ -955,9 +955,49 @@ fn summary_facts(agent_type: &str, c: &TaskContract) -> String {
         }
     };
     format!(
-        "{agent_type} · {:?} · {checks} · {changed} · {}",
+        "{agent_type} · {:?}{} · {checks} · {changed} · {}",
         comp.status,
+        parent_checkout_line(comp),
         where_the_change_lives(c)
+    )
+}
+
+/// The parent's checkout changing while the child ran, for [`summary_facts`]: said right after
+/// the status, ahead of anything the line's cap could cut, because neither the child's
+/// `changed_paths` nor its branch shows it. Empty when nothing changed there.
+fn parent_checkout_line(comp: &marion_core::contract::Completion) -> String {
+    let Some(pc) = comp.parent_checkout_changed.as_ref() else {
+        return String::new();
+    };
+    const SHOWN: usize = 3;
+    let mut facts = Vec::new();
+    if pc.head_moved() {
+        let oid = |o: &Option<marion_core::contract::Oid>| {
+            o.as_ref().map_or("none".to_string(), |o| o.0.clone())
+        };
+        facts.push(format!(
+            "HEAD moved {} -> {}",
+            oid(&pc.head_before),
+            oid(&pc.head_after)
+        ));
+    }
+    if !pc.changed_paths.is_empty() {
+        let more = pc.changed_paths.len().saturating_sub(SHOWN) + pc.changed_paths_omitted;
+        let shown = pc
+            .changed_paths
+            .iter()
+            .take(SHOWN)
+            .map(|p| quoted_path(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        facts.push(match more {
+            0 => format!("changed {shown}"),
+            n => format!("changed {shown} (+{n} more)"),
+        });
+    }
+    format!(
+        " · WARNING: your checkout changed while this child ran, outside its worktree: {}",
+        facts.join("; ")
     )
 }
 
@@ -1965,6 +2005,44 @@ mod tests {
             announcement_of("codex-impl", &refused),
             spawn_text_of("codex-impl", &refused, None).0
         );
+    }
+
+    /// **A change to the parent's checkout while the child ran is on the line the parent reads
+    /// first**, ahead of facts the line's cap could cut, in the announcement and in `wait`'s
+    /// reply alike; a child that left the checkout alone says nothing of it.
+    #[test]
+    fn a_change_to_the_parents_checkout_during_the_run_leads_the_parents_summary() {
+        use marion_core::contract::{CheckoutChange, Oid};
+        let mut contract = contract_that_ran(crate::spawn::ChildOutcome {
+            narrative: Some("done".into()),
+            exit_code: Some(0),
+            ..Default::default()
+        });
+        assert!(!announcement_of("claude", &Ok(contract.clone())).contains("your checkout"));
+        contract
+            .completion
+            .as_mut()
+            .unwrap()
+            .parent_checkout_changed = Some(CheckoutChange {
+            head_before: Some(Oid("a".repeat(40))),
+            head_after: Some(Oid("b".repeat(40))),
+            changed_paths: vec!["escaped.txt".into()],
+            changed_paths_omitted: 0,
+        });
+        let outcome = Ok(contract);
+        let line = announcement_of("claude", &outcome);
+        let line = line.lines().next().unwrap();
+        for fact in [
+            "claude · Ok · WARNING: your checkout changed while this child ran, outside its \
+             worktree",
+            &format!("HEAD moved {} -> {}", "a".repeat(40), "b".repeat(40)),
+            "changed \"escaped.txt\"",
+        ] {
+            assert!(line.contains(fact), "{fact:?} missing from {line}");
+        }
+        let (wait, _) = spawn_text_of("claude", &outcome, None);
+        assert!(wait.contains("\"parent_checkout_changed\""), "{wait}");
+        assert!(wait.lines().next().unwrap().contains("WARNING"), "{wait}");
     }
 
     /// **A child's narrative reaches its parent fenced, whatever it says**: a narrative that

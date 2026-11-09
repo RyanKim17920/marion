@@ -209,10 +209,22 @@ fn rule_5d_paths(c: &mut TaskContract) {
         comp.result_commits_omitted += comp.result_commits.len() - MAX_COMMITS;
         comp.result_commits.truncate(MAX_COMMITS);
     }
+    // The parent checkout's paths, by the same rule: marion read them, but the child chose them.
+    if let Some(pc) = comp.parent_checkout_changed.as_mut()
+        && pc.changed_paths.len() > MAX_PATHS
+    {
+        pc.changed_paths_omitted += pc.changed_paths.len() - MAX_PATHS;
+        pc.changed_paths.truncate(MAX_PATHS);
+    }
+    let parent_paths = comp
+        .parent_checkout_changed
+        .iter_mut()
+        .flat_map(|pc| pc.changed_paths.iter_mut());
     for p in comp
         .changed_paths
         .iter_mut()
         .chain(comp.scope_violations.iter_mut())
+        .chain(parent_paths)
     {
         *p = shorten_path(&p.to_string_lossy()).into();
     }
@@ -263,6 +275,11 @@ fn stub(mut c: TaskContract) -> TaskContract {
     comp.changed_paths.clear();
     comp.scope_violations.clear();
     comp.evidence.clear();
+    // Its oids are fixed-size and stay, so the stub still says the parent's checkout moved.
+    if let Some(pc) = comp.parent_checkout_changed.as_mut() {
+        pc.changed_paths_omitted += pc.changed_paths.len();
+        pc.changed_paths.clear();
+    }
     // **Without this line rule 6 is not terminal.** Its whole claim is a size that does not depend
     // on the input, and `result_commits` is filled by the child: leaving it here makes the last
     // resort O(n) in whatever a foreign agent sent, so a large enough list defeats every rule and

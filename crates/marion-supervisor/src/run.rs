@@ -2455,6 +2455,15 @@ pub fn run_spawn_watched(
     // still compile, still be tested by a single-spawn test, and protect nothing.
     let _cwd_claim = cwd_claim;
     let wt = workspace.path().clone();
+    // The parent's checkout as it stands before the child exists, so its end can say what changed
+    // there meanwhile: the child's own diff reads only its worktree. A shared-cwd child's tree is
+    // that checkout, already measured.
+    let parent_watch = match &workspace {
+        Workspace::Worktree { .. } => {
+            crate::spawn::CheckoutWatch::open(&req.repo, &agent_dir.git_scratch())
+        }
+        Workspace::SharedCwd { .. } => None,
+    };
 
     // §6.1 step 5, through the seam, **dispatched on the agent type's harness**. This was a
     // constant until now, which meant a `claude` agent type wrote a Codex config, exec'd `codex`,
@@ -3154,6 +3163,8 @@ pub fn run_spawn_watched(
     // source would be a different measurement wearing the same field name.
     let tree = tree_of(env, &wt);
     let changed = base.as_ref().and_then(|b| changed_paths(tree, b).ok());
+    // Read at the same moment as the child's own change, before verification runs.
+    let parent_checkout_changed = parent_watch.and_then(|w| w.changed(&req.repo));
     let diff = base
         .as_ref()
         .and_then(|b| diff_text(tree, &agent_dir.git_scratch(), b).ok())
@@ -3229,6 +3240,9 @@ pub fn run_spawn_watched(
         verification,
         evidence,
     );
+    if let Some(completion) = contract.completion.as_mut() {
+        completion.parent_checkout_changed = parent_checkout_changed;
+    }
     let held = repo_config_held.into_inner();
     contract.repo_config_held = held.paths;
     contract.repo_config_unverified = held.unverified;

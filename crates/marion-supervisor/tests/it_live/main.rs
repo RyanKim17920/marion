@@ -35,6 +35,7 @@ mod node_attach;
 mod node_tmpdir;
 mod os_sandbox_escape;
 mod pane_attach;
+mod parent_checkout;
 mod permission_round_trip;
 mod pi_rpc;
 mod race;

@@ -248,6 +248,13 @@ Paths outside the child's `writable_scope` are committed too and listed in the c
 the commit it started from. If the commit fails, the worktree is kept and the contract says
 where. A `shared-cwd` child writes straight into your directory, so there is nothing to merge.
 
+A worktree child is not kept out of your checkout unless a sandbox keeps it there: on your own
+login nothing stops a child from writing or committing at an absolute path you gave it. marion
+reads your checkout's working tree and `HEAD` before the child launches and again when it ends,
+and anything that changed meanwhile is in the contract's `parent_checkout_changed` and leads the
+child's summary line as a warning. It says *while* the child ran, not *by* it: your own edits
+beside a background child land there too.
+
 ### Racing one task on several agents
 
 A node's `spawn` can name `candidates` instead of `agent_type`: two to eight `agent_type[:model]`

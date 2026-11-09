@@ -108,6 +108,7 @@ fn completion() -> Completion {
         failure_cause: None,
         usage: None,
         verification_containment: None,
+        parent_checkout_changed: None,
     }
 }
 
@@ -215,6 +216,44 @@ fn the_terminal_stub_keeps_the_branch_and_commit_the_work_landed_on() {
     );
     assert_eq!(got.branch.as_deref(), Some("marion/t1"));
     assert_eq!(got.commit, Some(Oid("a".repeat(40))));
+}
+
+/// **The parent checkout's change survives rule 6 as its oids and a count.** Its paths are git's
+/// reading of a tree a child could have filled with any number of files, so the stub clears them
+/// as it clears every other list it counts; `HEAD`'s two oids are fixed-size and stay, so even the
+/// stub still says the parent's checkout moved. Absent when nothing changed, as on older builds.
+#[test]
+fn the_terminal_stub_keeps_the_parent_checkouts_heads_and_counts_its_paths() {
+    let mut comp = completion();
+    assert!(
+        !serde_json::to_string(&comp)
+            .unwrap()
+            .contains("parent_checkout_changed")
+    );
+    comp.parent_checkout_changed = Some(CheckoutChange {
+        head_before: Some(Oid("a".repeat(40))),
+        head_after: Some(Oid("b".repeat(40))),
+        changed_paths: (0..10_000)
+            .map(|i| PathBuf::from(format!("f{i}")))
+            .collect(),
+        changed_paths_omitted: 0,
+    });
+    let mut c = contract(comp);
+    c.acceptance_criteria = (0..64).map(|_| Capped::whole("c".repeat(8192))).collect();
+
+    let out = cap_for_return(c);
+    let got = out.completion.as_ref().unwrap();
+    assert!(
+        got.narrative
+            .as_ref()
+            .is_some_and(|n| n.value.is_empty() && n.truncated),
+        "the premise: this input reaches rule 6"
+    );
+    assert!(encoded(&out) <= BACKSTOP, "{} bytes", encoded(&out));
+    let pc = got.parent_checkout_changed.as_ref().expect("kept");
+    assert!(pc.changed_paths.is_empty());
+    assert_eq!(pc.changed_paths_omitted, 10_000);
+    assert!(pc.head_moved());
 }
 
 /// **Additive on the wire.** A completion with no landed work serializes with neither key, byte-

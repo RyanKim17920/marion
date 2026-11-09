@@ -1717,6 +1717,54 @@ impl TreeSnapshot {
     }
 }
 
+/// **A child's parent checkout, read before the child launches** so that its end can say what
+/// changed there while it ran ([`Completion::parent_checkout_changed`]).
+///
+/// A worktree child's `changed_paths` come from its own tree, and nothing else on its contract
+/// looks anywhere else: a node with no sandbox (every node on the operator's own login) that is
+/// handed an absolute path to its parent's checkout and writes or commits there leaves a contract
+/// reading `changed_paths: []`, `scope_violations: []`, `scope_enforced: true`. This is the same
+/// two-tree reading a root's change record takes ([`TreeSnapshot`]), pointed at the spawn's `repo`
+/// and kept in the child's git scratch, plus `HEAD`, which a commit moves while the working tree
+/// stays clean.
+pub struct CheckoutWatch {
+    snapshot: TreeSnapshot,
+    head: Option<Oid>,
+    tree: Oid,
+}
+
+impl CheckoutWatch {
+    /// Read `repo` now. `None` where it cannot be read — not a git working tree, or a state dir
+    /// inside it ([`TreeSnapshot::open`]'s refusal) — and then nothing is recorded.
+    pub fn open(repo: &Path, scratch: &Path) -> Option<Self> {
+        let snapshot = TreeSnapshot::open(repo, &scratch.join("parent-checkout")).ok()?;
+        let head = snapshot.head(repo);
+        let tree = snapshot.take(repo).ok()?;
+        Some(Self {
+            snapshot,
+            head,
+            tree,
+        })
+    }
+
+    /// What differs in `repo` from the reading [`Self::open`] took: `None` when nothing does, or
+    /// when the second reading fails.
+    pub fn changed(&self, repo: &Path) -> Option<CheckoutChange> {
+        let changed_paths = self
+            .snapshot
+            .take(repo)
+            .and_then(|after| self.snapshot.changed_paths(repo, &self.tree, &after));
+        self.snapshot.release();
+        let change = CheckoutChange {
+            head_before: self.head.clone(),
+            head_after: self.snapshot.head(repo),
+            changed_paths: changed_paths.ok()?,
+            changed_paths_omitted: 0,
+        };
+        (change.head_moved() || !change.changed_paths.is_empty()).then_some(change)
+    }
+}
+
 /// One of git's own paths, made absolute.
 ///
 /// `--git-path` and not `<repo>/.git/<leaf>`: a linked worktree's index is under
@@ -2006,6 +2054,7 @@ pub fn build_contract(
         // Set by `run_spawn` from the node's metered stream, which this function never sees.
         usage: None,
         verification_containment: None,
+        parent_checkout_changed: None,
     };
     TaskContract {
         repo_config_unverified: false,
@@ -2170,6 +2219,50 @@ mod tests {
         assert_eq!(
             codex_reads(s).file_change_paths,
             vec![PathBuf::from("/wt/a.rs")]
+        );
+    }
+
+    /// **A write and a commit in the parent's checkout are both read**, the commit by `HEAD`
+    /// alone once the tree is clean again; an untouched checkout, including one with the
+    /// operator's own uncommitted edit already in it, reads as nothing. Mutation: drop the `HEAD`
+    /// comparison from `changed` and the committed case reads `None`.
+    #[test]
+    fn a_checkout_watch_reads_a_write_and_a_commit_and_nothing_else() {
+        let root = marion_testsupport::scratch("checkout-watch");
+        let repo = marion_testsupport::fixture_repo(&root);
+        let scratch = root.join("scratch");
+        std::fs::write(repo.join("src/keep.txt"), "the operator's own edit\n").unwrap();
+
+        let untouched = CheckoutWatch::open(&repo, &scratch).expect("the checkout reads");
+        assert_eq!(untouched.changed(&repo), None);
+
+        let written = CheckoutWatch::open(&repo, &scratch).unwrap();
+        std::fs::write(repo.join("escaped.txt"), "out\n").unwrap();
+        let change = written.changed(&repo).expect("the write is read");
+        assert_eq!(change.changed_paths, vec![PathBuf::from("escaped.txt")]);
+        assert!(!change.head_moved());
+
+        let committed = CheckoutWatch::open(&repo, &scratch).unwrap();
+        marion_testsupport::git(&repo, &["add", "escaped.txt"]);
+        marion_testsupport::git(
+            &repo,
+            &[
+                "-c",
+                "user.email=x@example.invalid",
+                "-c",
+                "user.name=x",
+                "commit",
+                "-qm",
+                "escaped",
+            ],
+        );
+        let change = committed.changed(&repo).expect("the commit is read");
+        assert!(change.head_moved(), "{change:?}");
+        assert!(change.changed_paths.is_empty(), "{change:?}");
+        assert_eq!(
+            marion_testsupport::git(&repo, &["status", "--porcelain"]).trim(),
+            "M src/keep.txt",
+            "the operator's index and tree are as they were"
         );
     }
 

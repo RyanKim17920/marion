@@ -34,6 +34,14 @@ pub fn normalize_for_cap_rules(mut v: Value) -> Value {
         ] {
             c.insert(key.to_string(), Value::Null);
         }
+        // Rules 5(d) and 6 shorten its path list; its oids stay.
+        if let Some(pc) = c
+            .get_mut("parent_checkout_changed")
+            .and_then(Value::as_object_mut)
+        {
+            pc.insert("changed_paths".into(), Value::Null);
+            pc.insert("changed_paths_omitted".into(), Value::Null);
+        }
     }
     v
 }

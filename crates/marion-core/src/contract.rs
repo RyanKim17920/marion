@@ -457,6 +457,41 @@ pub struct Completion {
     /// `None` when nothing ran, and then absent on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_containment: Option<VerificationContainment>,
+    /// **The checkout this child's worktree was cut from, where it changed while the child ran**:
+    /// the spawn's `repo`, the parent's own tree. `changed_paths` and `scope_violations` read only
+    /// the child's worktree, so a node with no sandbox (the operator's own login) that writes or
+    /// commits in its parent's checkout by absolute path is otherwise invisible on its contract.
+    ///
+    /// marion-owned, from git: the checkout's working tree and `HEAD`, read before the launch and
+    /// again when the run ends. **Not an attribution**: a parent still running beside a background
+    /// child, or anything else writing there, lands here too, so it says *while*, never *by*.
+    /// `None` when nothing changed, when the child had no worktree of its own, or when the checkout
+    /// could not be read, and then absent on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_checkout_changed: Option<CheckoutChange>,
+}
+
+/// What changed in a child's parent checkout while the child ran. See
+/// [`Completion::parent_checkout_changed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutChange {
+    /// `HEAD` when the child launched and when it ended; they differ when a commit (or a checkout)
+    /// moved it. `None` where the checkout had no commit.
+    pub head_before: Option<Oid>,
+    pub head_after: Option<Oid>,
+    /// Paths of the checkout's working tree that differ between the two readings, as git sees
+    /// them (ignored paths are not read), relative to the checkout's root.
+    pub changed_paths: Vec<PathBuf>,
+    /// Entries dropped from [`Self::changed_paths`] by the cap; 0 iff none.
+    #[serde(default)]
+    pub changed_paths_omitted: usize,
+}
+
+impl CheckoutChange {
+    /// Whether `HEAD` moved between the two readings.
+    pub fn head_moved(&self) -> bool {
+        self.head_before != self.head_after
+    }
 }
 
 /// Where a child's verification lines ran. See [`Completion::verification_containment`].

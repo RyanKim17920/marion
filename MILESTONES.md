@@ -799,6 +799,17 @@ The row lists no verified release: 2.2.6 is inside its 7-day release cooldown un
 claude child that committed; both reported. The version parse also accepts a leading `v`
 (`opencode v2.2.6`) for every harness.
 
+**A child's writes in its parent's checkout are on its contract (2026-11-09).** A live claude
+root handed its opencode-v2 child an absolute path to the root's own repository, and the child
+committed there instead of in its worktree. Reproduced on the canned provider with claude and
+opencode-v2 children alike: with no sandbox (the operator's own login) the write and commit land,
+and the contract read only the worktree (`changed_paths: [inside.txt]`, nothing else); under
+marion's sandbox (canned and endpoint nodes) the write is refused. Nothing in it is opencode's: the
+row exports `PWD`, so relative paths resolve in the worktree. A worktree child's spawn now reads the
+spawn's `repo` (working tree as a git tree object, and `HEAD`) before the launch and at the end, and
+records what changed in `completion.parent_checkout_changed`, which leads the parent's summary
+line (`tests/it_live/parent_checkout.rs`).
+
 **pi parity with claude and codex, and live opencode and pi runs (2026-09-30, pi 0.99.1,
 opencode 1.18.33; `tests/fixtures/s34-pi/README.md`'s parity table,
 `tests/fixtures/live-oc-pi-2026-09-30/`).** Every pi cell that was unit-tested only or untested now
