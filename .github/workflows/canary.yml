@@ -150,6 +150,13 @@ jobs:
       # on it. A cell that passed on the verified release and does not now fails this step; the
       # failure is held until the matrix has run, so one regressed harness does not hide what the
       # others did.
+      #
+      # The transcripts and matrix go to the runner's temp dir, never into the checkout: the
+      # battery's default out is tests/fixtures/conformance/, and the matrix step below runs unit
+      # tests that read the committed fixtures there (adapter.rs's provider-error test among them).
+      # Written into the checkout, a fresh recording of a newer release replaced them, so those
+      # tests judged whatever that release happened to say within the probe's 45 s against the
+      # committed version's expectations: cline 3.0.74 naming its 429 failed the test nightly.
       - name: Conformance on the unlisted releases
         id: conformance
         if: steps.drift.outputs.pairs != ''
@@ -164,6 +171,7 @@ jobs:
           # shellcheck disable=SC2086
           programs=$(printf '%s\n' $PAIRS | awk 'NR % 2 == 1' | paste -sd, -)
           MARION_CONFORMANCE="$programs" MARION_CONFORMANCE_BASELINE="$RUNNER_TEMP/verified-matrix.json" \
+            MARION_CONFORMANCE_OUT="$RUNNER_TEMP/conformance" \
             cargo test -p marion-supervisor --test conformance -- battery --nocapture 2>&1 | tee conformance.log
 
       - name: Releases the basic tests admitted

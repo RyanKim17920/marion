@@ -59,6 +59,34 @@ fn default_out() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/conformance")
 }
 
+/// **The canary's battery writes outside the committed fixtures.** Its matrix step runs unit tests
+/// over `tests/fixtures/conformance/` (the provider-error test in `marion-harness`'s adapter.rs
+/// among them); a battery run into the default out replaced those fixtures with whatever the
+/// newest release said that night, and the tests failed on cline 3.0.74's 429 and opencode
+/// 1.19.3's.
+#[test]
+fn the_canary_battery_writes_outside_the_committed_fixtures() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/canary.yml");
+    let text = std::fs::read_to_string(path).expect("read canary.yml");
+    let lines: Vec<&str> = text.lines().collect();
+    let runs: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].contains("--test conformance"))
+        .collect();
+    assert!(!runs.is_empty(), "canary.yml runs the battery");
+    for i in runs {
+        // The whole shell command: the line itself and the `\`-continued lines before it.
+        let mut start = i;
+        while start > 0 && lines[start - 1].trim_end().ends_with('\\') {
+            start -= 1;
+        }
+        let command = lines[start..=i].join("\n");
+        assert!(
+            command.contains("MARION_CONFORMANCE_OUT=\"$RUNNER_TEMP/"),
+            "the canary's battery must set {OUT} under $RUNNER_TEMP:\n{command}"
+        );
+    }
+}
+
 #[test]
 fn battery() {
     let Ok(selection) = std::env::var(SELECT) else {
