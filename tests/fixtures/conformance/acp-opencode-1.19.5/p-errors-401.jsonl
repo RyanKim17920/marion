@@ -1,0 +1,35 @@
+{"dir":"note","msg":{"args":["acp","--print-logs","--log-level","ERROR"],"pid":36748,"spawned":"opencode"},"t":0.003}
+{"dir":"c2s","msg":{"id":900,"jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true},"terminal":true},"protocolVersion":1}},"t":0.003}
+{"dir":"s2c","msg":{"id":900,"jsonrpc":"2.0","result":{"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":true},"promptCapabilities":{"embeddedContext":true,"image":true},"sessionCapabilities":{"close":{},"fork":{},"list":{},"resume":{}}},"agentInfo":{"name":"OpenCode","version":"1.19.5"},"authMethods":[{"description":"Run `opencode auth login` in the terminal","id":"opencode-login","name":"Login with opencode"}],"protocolVersion":1}},"t":0.47}
+{"dir":"c2s","msg":{"id":1,"jsonrpc":"2.0","method":"session/new","params":{"cwd":"<SCRATCH>/p-errors-401/repo","mcpServers":[{"args":["mcp"],"command":"<WORKTREE>/target/debug/marion-supervisor","env":[{"name":"MARION_REPO","value":"<SCRATCH>/p-errors-401/repo"},{"name":"MARION_STATE_DIR","value":"<SCRATCH>/p-errors-401/state"},{"name":"MARION_AUTH","value":"canned"},{"name":"MARION_AGENT_ID","value":"conformance-node"},{"name":"MARION_AGENT_TYPE","value":"acp-opencode"},{"name":"MARION_DEPTH","value":"1"},{"name":"MARION_BASE_URL","value":"http://127.0.0.1:49731/v1"}],"name":"marion"}]}},"t":0.471}
+{"dir":"s2c","msg":{"id":1,"jsonrpc":"2.0","result":{"configOptions":[{"category":"model","currentValue":"marion/default","id":"model","name":"Model","options":[{"name":"OpenCode/Beam Free","value":"opencode/beam-free"},{"name":"OpenCode/Big Pickle","value":"opencode/big-pickle"},{"name":"OpenCode/DeepSeek V4.1 Flash Free","value":"opencode/deepseek-v4.1-flash-free"},{"name":"OpenCode/Flint 40B Free","value":"opencode/flint-40b-free"},{"name":"OpenCode/GLM-5.3-Flash Free","value":"opencode/glm-5.3-flash-free"},{"name":"OpenCode/MiMo-V2.6-Flash Free","value":"opencode/mimo-v2.6-flash-free"},{"name":"OpenCode/Nemotron 3 Ultra Free","value":"opencode/nemotron-3-ultra-free"},{"name":"OpenCode/Nemotron 3.5 Lightning Free","value":"opencode/nemotron-3.5-lightning-free"},{"name":"OpenCode/Nemotron 3.5 Super VL Free","value":"opencode/nemotron-3.5-super-vl-free"},{"name":"marion/default","value":"marion/default"}],"type":"select"},{"category":"mode","currentValue":"build","id":"mode","name":"Session Mode","options":[{"description":"The default agent. Executes tools based on configured permissions.","name":"build","value":"build"},{"description":"Plan mode. Disallows all edit tools.","name":"plan","value":"plan"}],"type":"select"}],"sessionId":"ses_e416ac1deffetcYmn3oYKeh7Dv"}},"t":0.807}
+{"dir":"s2c","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_e416ac1deffetcYmn3oYKeh7Dv","update":{"availableCommands":[{"description":"Use ONLY when the user is editing or creating opencode's own configuration: opencode.json, opencode.jsonc, files under .opencode/, or files under ~/.config/opencode/. Also use when creating or fixing opencode agents, subagents, skills, plugins, MCP servers, or permission rules. Do not use for the user's own application…[66 more chars]","name":"customize-opencode"},{"description":"guided AGENTS.md setup","name":"init"},{"description":"review changes [commit|branch|pr], defaults to uncommitted","name":"review"}],"sessionUpdate":"available_commands_update"}}},"t":0.809}
+{"dir":"c2s","msg":{"id":11,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"CONFERR401: follow the conformance script.","type":"text"}],"sessionId":"ses_e416ac1deffetcYmn3oYKeh7Dv"}},"t":0.809}
+{"dir":"prov","msg":{"marion_tools":false,"offers_tools":false,"req":1,"turn":["CONFERR401",0],"user_texts":["Generate a title for this conversation:\n","CONFERR401: follow the conformance script."],"wire":"openai"},"t":0.829}
+{"dir":"prov","msg":{"resp":"fault","status":401},"t":0.83}
+{"dir":"err","msg":"timestamp=2026-11-09T04:33:34.287Z level=ERROR run=3cbc917c message=\"stream error\" providerID=marion modelID=default session.id=ses_e416ac1deffetcYmn3oYKeh7Dv small=true agent=title mode=primary error.error=\"AI_APICallError: Incorrect API key provided: dummy.\"","t":0.831}
+{"dir":"prov","msg":{"marion_tools":true,"offers_tools":true,"req":2,"turn":["CONFERR401",0],"user_texts":["CONFERR401: follow the conformance script."],"wire":"openai"},"t":1.186}
+{"dir":"prov","msg":{"resp":"fault","status":401},"t":1.187}
+{"dir":"err","msg":"timestamp=2026-11-09T04:33:34.644Z level=ERROR run=3cbc917c message=\"stream error\" providerID=marion modelID=default session.id=ses_e416ac1deffetcYmn3oYKeh7Dv small=false agent=build mode=primary error.error=\"AI_APICallError: Incorrect API key provided: dummy.\"","t":1.187}
+{"dir":"err","msg":"timestamp=2026-11-09T04:33:34.645Z level=ERROR run=3cbc917c message=process session.id=ses_e416ac1deffetcYmn3oYKeh7Dv messageID=msg_1be953e44001IO4B6sUhYuWi6Y error=\"Incorrect API key provided: dummy.\" stack=\"AI_APICallError: Incorrect API key provided: dummy.\\n    at <anonymous> (/$bunfs/root/chunk-s9fr4r4h.js:6:14263…[69 more chars]","t":1.188}
+{"dir":"err","msg":"Error handling request {","t":1.22}
+{"dir":"s2c","msg":{"error":{"code":-32603,"data":{"errorName":"APIError","service":"session"},"message":"Internal error: Incorrect API key provided: dummy."},"id":11,"jsonrpc":"2.0"},"t":1.22}
+{"dir":"err","msg":"  id: 11,","t":1.22}
+{"dir":"err","msg":"  jsonrpc: \"2.0\",","t":1.221}
+{"dir":"err","msg":"  method: \"session/prompt\",","t":1.221}
+{"dir":"err","msg":"  params: {","t":1.221}
+{"dir":"err","msg":"    prompt: [","t":1.221}
+{"dir":"err","msg":"      [Object ...]","t":1.221}
+{"dir":"err","msg":"    ],","t":1.221}
+{"dir":"err","msg":"    sessionId: \"ses_e416ac1deffetcYmn3oYKeh7Dv\",","t":1.221}
+{"dir":"err","msg":"  },","t":1.221}
+{"dir":"err","msg":"} {","t":1.221}
+{"dir":"err","msg":"  code: -32603,","t":1.221}
+{"dir":"err","msg":"  message: \"Internal error: Incorrect API key provided: dummy.\",","t":1.221}
+{"dir":"err","msg":"  data: {","t":1.221}
+{"dir":"err","msg":"    service: \"session\",","t":1.221}
+{"dir":"err","msg":"    errorName: \"APIError\",","t":1.221}
+{"dir":"err","msg":"  },","t":1.221}
+{"dir":"err","msg":"}","t":1.221}
+{"dir":"note","msg":"signal 9 to process group 36748","t":1.284}
+{"dir":"note","msg":{"code":null,"exited":36748,"signal":9},"t":1.315}

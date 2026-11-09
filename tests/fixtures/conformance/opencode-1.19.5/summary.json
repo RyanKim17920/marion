@@ -1,0 +1,72 @@
+{
+  "result": {
+    "fixtures": "opencode-1.19.5",
+    "probes": {
+      "P-activity": {
+        "expected": "the row's reader finds `report` answered, its narrative, and every unit the row says the stream carries (session id, activity, and usage equal to every request's counters the provider sent, added; only the tool-offering ones where the row says it leaves the rest out)",
+        "observed": "turn ended; report Some(Answered); narrative Some(\"conformance CONFACTIVITY\"); usage TokenUsage { input: 322, output: 27, cache_read: 15, cache_write: 0, reasoning: Some(0) } (provider sent [(111, 10, 5), (211, 17, 10)]); session ses_e416cac52ffexZwrAFPS9aqQE3 ; activity marion_report",
+        "status": "PASS"
+      },
+      "P-approval": {
+        "expected": "granted (declaration-key), `report` is answered; ungranted, the harness asks or refuses",
+        "observed": "granted: `report` answered true; ungranted: `report` Some(Refused(\"The user rejected permission to use this specific tool call.\")), 0 permission ask(s) reached marion",
+        "status": "PASS"
+      },
+      "P-errors": {
+        "expected": "a 401 classifies as Auth, a 429 as RateLimit and a 500 as Outage, from the harness's stderr and its row's error rules (the classifier marion's contracts use, API-key billing)",
+        "observed": "401: ended after 1.2 s, 1 request(s), exit 1; cause Auth { line: \"timestamp=2026-11-09T04:31:39.553Z level=ERROR run=3ee1df95 message=\\\"stream error\\\" providerID=marion modelID=default session.id=ses_e416c8456ffe2NZKC8ObW2G4BB small=false agent=build mode=primary error.error=\\\"AI_APICallError: Incorrect API key provided: dummy.\\\"\" }; stream failure Some(\"Incorrect API key provided: dummy.\"); refused credential read off a frame: \"Incorrect API key provided: dummy.\" | 429: still running after 45.0 s, 5 request(s), still running; cause RateLimit { line: \"timestamp=2026-11-09T04:31:40.948Z level=ERROR run=89969714 message=\\\"stream error\\\" providerID=marion modelID=default session.id=ses_e416c7ef9ffe1leaNSxO7t7WNo small=false agent=build mode=primary error.error=\\\"AI_APICallError: rate limit exceeded\\\"\" }; stream failure None | 500: still running after 45.0 s, 5 request(s), still running; cause Outage { line: \"timestamp=2026-11-09T04:32:26.129Z level=ERROR run=72a1e028 message=\\\"stream error\\\" providerID=marion modelID=default session.id=ses_e416bce73ffe9oKXfuBtZFMfho small=false agent=build mode=primary error.error=\\\"AI_APICallError: internal server error\\\"\" }; stream failure None",
+        "status": "PASS"
+      },
+      "P-interrupt": {
+        "expected": "the surface's cancel ends the turn; marion's kill sweep leaves no process behind",
+        "observed": "the cancel ended the turn in 0.0 s (signal 2); 0 descendant(s) alive after it; marion's kill sweep confirmed the node dead and left []",
+        "status": "PASS"
+      },
+      "P-launch": {
+        "expected": "the headless launch (surfaces LaunchOnly) takes one canned turn and ends it at exit 0, with marion's declaration on the route Document",
+        "observed": "turn ended; provider asked for the marker true on {\"openai\"}; exit 0; declaration route verified at compile; auth failure line: none",
+        "status": "PASS"
+      },
+      "P-lifecycle": {
+        "expected": "exit 0 at stdin EOF or turn end; SIGTERM ends the harness; nothing it started outlives the node",
+        "observed": "turn end: exit 0, left []; SIGTERM mid-turn: signal 15, left [] (each after marion's end of the node)",
+        "status": "PASS"
+      },
+      "P-midturn": {
+        "expected": "",
+        "observed": "headless delivery is Continuation (a relaunch per turn, no mid-turn channel): S31 p0b/opencode (1.18.32): `run --session <id>` continues the session with the store in a file OPENCODE_DB (db1/db2); `:memory:` failed with Session not found",
+        "reason": "headless delivery is Continuation (a relaunch per turn, no mid-turn channel): S31 p0b/opencode (1.18.32): `run --session <id>` continues the session with the store in a file OPENCODE_DB (db1/db2); `:memory:` failed with Session not found",
+        "status": "UNSUPPORTED"
+      },
+      "P-resume": {
+        "expected": "the row's resume spelling continues the killed session with its history",
+        "observed": "second life ended; its request carries the first life's prompt: true; session ses_e416c9ad5ffe4kzSe5BmItXty0 -> ses_e416c9ad5ffe4kzSe5BmItXty0; resume refusal: none",
+        "status": "PASS"
+      },
+      "P-tools": {
+        "expected": "`marion_report` is in the first model request; a slow MCP server is waited for, or marion gates the first prompt itself",
+        "observed": "first request lists `marion_report`: true; with the bridge 4 s slow and no gate of marion's, the first request came 5.3 s after the spawn and listed marion's tools",
+        "status": "PASS"
+      },
+      "P-tui": {
+        "expected": "",
+        "observed": "the row has no pane shape (`pane: None`)",
+        "reason": "the row has no pane shape (`pane: None`)",
+        "status": "UNSUPPORTED"
+      },
+      "P-untrusted-mcp": {
+        "expected": "",
+        "observed": "the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh",
+        "reason": "the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh",
+        "status": "UNSUPPORTED"
+      },
+      "P-version": {
+        "expected": "a version is read, and the row's no-self-update switch is in the compiled launch",
+        "observed": "1.19.5 (not listed in the row's verified releases); no-self-update env OPENCODE_DISABLE_AUTOUPDATE=1 carried",
+        "status": "PASS"
+      }
+    },
+    "version": "1.19.5"
+  },
+  "row": "opencode"
+}

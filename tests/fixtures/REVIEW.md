@@ -161,6 +161,15 @@ Command Center`, which 4443c331 answers; P-untrusted-mcp reads `n/a` (UNSUPPORTE
 no untrusted-settings overlay) where 0.163.0's row had no cell. `scripts/fixture-privacy.py` was clean on `codex-0.167.0/`; read by the
 author.
 
+**2026-11-08, claude 2.1.319 and opencode 1.19.5 conformance.** The battery was rerun canned for
+`claude-code`, `opencode` and `acp:opencode` on a549c747, opencode from an npm prefix of
+`opencode-ai@1.19.5`. Both CLI rows admitted on their records, matching the nightly canary's
+verdicts. Every cell keeps the status 2.1.308 and 1.19.3 recorded. acp:opencode still does not
+admit: P-approval is UNSUPPORTED and P-activity FAILs because the ACP row has no activity rule, as on
+1.19.3. Its P-untrusted-mcp cell is now recorded, as UNSUPPORTED. `scripts/fixture-privacy.py`
+found nothing in these directories. Its 12 findings were all the word `supervisor` in the untouched
+pi 0.99.1 transcripts, which matched a skill installed on this machine. Read by the author.
+
 **2026-10-22, claude 2.1.308 conformance.** The native installer moved 2.1.306 to 2.1.308 within
 the hour. The battery was rerun canned for `claude-code` on f991e42b and admitted 2.1.308 on its
 record. Every cell matches 2.1.306's in status, and in observed text apart from the version, ids
