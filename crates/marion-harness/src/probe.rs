@@ -284,13 +284,19 @@ impl PrivateDir {
     }
 }
 
-/// **A version token's release, with a trailing build id dropped**: `2026.10.16-e3cb207`, the
-/// Cursor CLI's `--version`, reads as `2026.10.16`. Only a commit id — 7 to 40 lowercase hex
+/// **A version token's release, with a leading `v` and a trailing build id dropped**:
+/// `2026.10.16-e3cb207`, the Cursor CLI's `--version`, reads as `2026.10.16`, and `v2.2.6`
+/// (opencode 2.x prints `opencode v2.2.6`) as `2.2.6`. One `v`, and only before a digit, so a word
+/// such as `version` is left alone. Only a commit id — 7 to 40 lowercase hex
 /// digits, at least one of them a letter — counts as a build id. Any other suffix (`-beta.1`,
 /// `-nightly`, a date-stamped nightly's `-20261016`) marks a pre-release, which is not the release
 /// it precedes, so the token comes back whole and no version gate reads it as that release. The
 /// letter costs the rare all-digit commit id, which then reads unparsed: the safe direction.
 pub fn release_of(token: &str) -> &str {
+    let token = match token.strip_prefix('v') {
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => rest,
+        _ => token,
+    };
     let commit = |build: &str| {
         (7..=40).contains(&build.len())
             && build
@@ -320,6 +326,8 @@ mod tests {
     fn a_build_id_is_dropped_and_a_pre_release_is_kept() {
         assert_eq!(release_of("2026.10.16-e3cb207"), "2026.10.16");
         assert_eq!(release_of("1.2.3"), "1.2.3");
+        assert_eq!(release_of("v2.2.6"), "2.2.6", "opencode 2.x's `v`");
+        assert_eq!(release_of("v1.2.3-0123abc"), "1.2.3");
         assert_eq!(
             release_of("1.2.3-0123abc"),
             "1.2.3",
@@ -335,6 +343,9 @@ mod tests {
             "0.0.0-202610161230",
             "1.2.3-1234567",
             "codex-cli",
+            "version",
+            "vv1.2.3",
+            "v",
         ] {
             assert_eq!(release_of(kept), kept, "{kept}");
         }

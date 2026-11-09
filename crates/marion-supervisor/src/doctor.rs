@@ -1957,12 +1957,11 @@ fn keyed_version(read: Option<&str>) -> &str {
 /// One trailing full stop is stripped from each token before its shape is judged, generically:
 /// copilot prints its version as a sentence (`GitHub Copilot CLI 1.0.83.`), and until this strip
 /// the doctor read that as `version undetermined`. A single stop, not every trailing stop, so a
-/// truncated `1.2.` still reads as the truncation it is. A trailing commit id is dropped
-/// ([`marion_harness::probe::release_of`]: Cursor's `2026.10.16-e3cb207`), and a pre-release is
-/// not read at all.
+/// truncated `1.2.` still reads as the truncation it is. A leading `v` and a trailing commit id
+/// are dropped ([`marion_harness::probe::release_of`]: opencode 2.x's `v2.2.6`, Cursor's
+/// `2026.10.16-e3cb207`), and a pre-release is not read at all.
 pub fn version_token(out: &str) -> Option<String> {
     out.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
-        .map(|t| t.trim_start_matches('v'))
         .map(|t| t.strip_suffix('.').unwrap_or(t))
         .map(marion_harness::probe::release_of)
         .find(|t| {
@@ -2655,6 +2654,7 @@ mod tests {
             Some("2.1.223")
         );
         assert_eq!(version_token("v1.17.3").as_deref(), Some("1.17.3"));
+        assert_eq!(version_token("opencode v2.2.6\n").as_deref(), Some("2.2.6"));
         // copilot 1.0.83 ends its sentence with a full stop and adds a second line: the token is
         // `1.0.83.` before the strip, and the doctor said `version undetermined` for it.
         assert_eq!(

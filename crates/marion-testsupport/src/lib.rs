@@ -320,6 +320,7 @@ pub fn pinned_version(program: &str) -> &'static str {
 /// | `claude`   | `2.1.222 (Claude Code)`                                                  |
 /// | `codex`    | `codex-cli 0.146.0`                                                      |
 /// | `opencode` | `1.17.3`                                                                 |
+/// | `opencode` | `opencode v2.2.6` — 2.x: a name, then a `v` before the release (2026-11-08) |
 /// | `copilot`  | `GitHub Copilot CLI 1.0.83.` then `Run 'copilot update' to check for updates.` |
 /// | `goose`    | ` 1.49.0` — a leading space, no name (measured 2026-09-05)                 |
 /// | `cline`    | `3.0.61` — bare (measured 2026-09-05)                                      |
@@ -1788,7 +1789,8 @@ mod tests {
             ("2.1.222 (Claude Code)\n", "2.1.222"), // claude
             ("codex-cli 0.146.0\n", "0.146.0"),     // codex
             ("3.0.61\n", "3.0.61"),                 // cline: bare
-            ("1.17.3\n", "1.17.3"),                 // opencode
+            ("1.17.3\n", "1.17.3"),                 // opencode 1.x
+            ("opencode v2.2.6\n", "2.2.6"),         // opencode 2.x: a name, then a `v`
             // copilot: two lines, and the version ends the first sentence with a full stop.
             (
                 "GitHub Copilot CLI 1.0.83.\nRun 'copilot update' to check for updates.\n",
