@@ -220,11 +220,21 @@ class Client:
     ) -> Handle:
         """Start a node and return as soon as its process exists.
 
-        Run by a node, it is a child of that node, in its own worktree by default, and has a
-        contract. Run by the operator, it is a root in the repository's own checkout, and has none.
-        Whether the node may write at all is its agent type's (a read-only type cannot), narrowed
-        by ``writable_scope``.
+        By default the node runs in its own worktree on a ``marion/`` branch and ends with a
+        contract: as a child when a node calls, and as a contracted node at the top of the tree
+        when the operator does. ``isolation="shared-cwd"`` runs it in the caller's directory
+        instead; for the operator that is a root in the repository's own checkout, with no
+        contract. Whether the node may write at all is its agent type's (a read-only type cannot),
+        narrowed by ``writable_scope``.
         """
+        if self._place.identity.caller() is None:
+            # A spawn with no caller is a root unless it asks for a worktree, and the supervisor
+            # refuses `isolation` on a root. So the operator's default is stated, and its
+            # "shared-cwd" is said by leaving the field out.
+            if isolation is None:
+                isolation = "worktree"
+            elif isolation == "shared-cwd":
+                isolation = None
         params: dict[str, Any] = {"agent_type": agent_type, "prompt": task}
         if model is not None:
             params["model"] = model

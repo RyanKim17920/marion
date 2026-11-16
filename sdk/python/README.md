@@ -25,7 +25,7 @@ import marion
 async def main() -> None:
     async with marion.connect() as m:
         plan = await m.agent("claude-orchestrator", "Plan a /health endpoint: one server part, one test part.")
-        assert isinstance(plan, marion.Contract), "run this inside a marion node"
+        assert isinstance(plan, marion.Contract), "a spawn in a worktree ends with a contract"
         api = await m.spawn("codex", f"Build the server part of this plan:\n{plan.narrative}",
                             writable_scope=["src/**"], verification=["cargo test"])
         tests = await m.spawn("claude", f"Write the tests in this plan:\n{plan.narrative}",
@@ -48,17 +48,21 @@ The same file is `examples/plan_build_review.py`.
 `connect()` picks its identity from the environment:
 
 - Inside a marion node (`MARION_AGENT_ID` and `MARION_NODE_TOKEN_FILE` set, or `agent_id=` and
-  `token_file=` passed), it speaks for that node. Its spawns are that node's children: each gets
-  its own git worktree and branch, and ends with a contract (status, branch, changed paths,
-  verification results, usage). The supervisor checks that the connection comes from that node's
-  own process tree, so the token is useless anywhere else.
-- Otherwise it speaks for the operator, with the key in `<state>/operator.key`. The operator can
-  only start roots. A root runs in your own checkout, has no worktree, branch or contract, and
-  `wait()` returns a `RootEnded` with its exit status.
+  `token_file=` passed), it speaks for that node, and its spawns are that node's children. The
+  supervisor checks that the connection comes from that node's own process tree, so the token is
+  useless anywhere else.
+- Otherwise it speaks for the operator, with the key in `<state>/operator.key`. Its spawns sit at
+  the top of the tree.
 
-So the example above does what it says only when it runs inside a node, for example from a shell
-an agent started. Run as the operator, the first `agent()` call returns a `RootEnded` and the
-assert stops the script.
+Either way a spawn gets its own git worktree on a `marion/` branch by default and ends with a
+contract (status, branch, changed paths, verification results, usage), so the example works from
+a plain terminal as well as from inside a node. `isolation="shared-cwd"` runs a node in the
+caller's directory instead. For the operator that is a root in your own checkout: no worktree,
+branch or contract, and `wait()` returns a `RootEnded` with its exit status.
+
+Some harnesses pass `MARION_AGENT_ID` and `MARION_NODE_TOKEN_FILE` only to marion's MCP bridge and
+not to their own shell. A script run from such a shell connects as the operator unless it is given
+`agent_id=` and `token_file=`.
 
 Read-only is a property of the agent type, not a flag: the `<harness>-orchestrator` types cannot
 write. `writable_scope` narrows what a writable child may change.
