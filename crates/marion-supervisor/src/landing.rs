@@ -170,6 +170,176 @@ const HARDENING: &[&str] = &[
     "core.attributesFile=/dev/null",
 ];
 
+/// The longest ref name marion accepts from a caller.
+const MAX_REF_NAME: usize = 200;
+
+/// **Why `name` is not a plain ref name or commit id a caller may hand marion**, or `None`: a
+/// branch, tag or hex id, spelled with letters, digits and `._/-` only — never an option (`-…`), a
+/// revision expression (`main~1`, `@{u}`, `:/text`, `a..b`) or anything git would read as more than
+/// a name. `what` names the field in the refusal.
+pub fn ref_name_refusal(what: &str, name: &str) -> Option<String> {
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+    let why = if name.is_empty() {
+        "is empty"
+    } else if name.len() > MAX_REF_NAME {
+        "is longer than any ref name marion takes"
+    } else if !plain {
+        "holds a character other than letters, digits and . _ / -"
+    } else if name.starts_with(['-', '.', '/']) || name.ends_with(['/', '.']) {
+        "starts or ends with - . or /"
+    } else if name.contains("..") || name.contains("//") || name.ends_with(".lock") {
+        "is not a ref name git would make"
+    } else {
+        return None;
+    };
+    Some(
+        marion_core::text::visible(&format!(
+            "`{what}` {why}: name a branch, a tag or a commit id of this repository"
+        ))
+        .into_owned(),
+    )
+}
+
+/// **The commit `name` names in `repo`**, a branch, tag or commit id ([`ref_name_refusal`]), or why
+/// not: it is not a plain name, or it names no commit here. Read through the hardened git
+/// ([`git_out`]), so nothing the repository configures runs.
+pub fn resolve_commit(repo: &Path, what: &str, name: &str) -> Result<String, String> {
+    if let Some(why) = ref_name_refusal(what, name) {
+        return Err(why);
+    }
+    git_out(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{name}^{{commit}}"),
+        ],
+    )
+    .ok()
+    .filter(|tip| tip.len() >= 40 && tip.bytes().all(|b| b.is_ascii_hexdigit()))
+    .ok_or_else(|| format!("`{what}` {name} names no commit in this repository"))
+}
+
+/// **Fast-forward branch `onto` to `to`**: `node/land`'s `ff` mode. Never a merge commit and never
+/// a force: refused unless `onto`'s tip is an ancestor of `to`. `repo` is anywhere git finds the
+/// repository from (marion holds its common dir). A branch checked out in the repository's main
+/// working tree, the operator's checkout, is moved by `merge --ff-only` there, and only while it
+/// has no uncommitted change to a tracked file; a branch checked out in any other worktree is
+/// refused, since moving it would leave that checkout behind its own branch; any other branch is
+/// moved by `update-ref` from the tip that was read, so a branch that moved meanwhile refuses. A
+/// branch already at `to` is landed. `Ok` says what was done.
+pub fn fast_forward_branch(repo: &Path, onto: &str, to: &str) -> Result<String, String> {
+    if let Some(why) = ref_name_refusal("onto", onto) {
+        return Err(why);
+    }
+    let _repo = crate::spawn::repo_write_guard();
+    let target = format!("refs/heads/{onto}");
+    let old = git_out(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{target}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| format!("{onto} is not a branch in this repository"))?;
+    let short = |c: &str| c.get(..12).unwrap_or(c).to_string();
+    if old == to {
+        return Ok(format!("{onto} is already at {}", short(to)));
+    }
+    if git_out(repo, &["merge-base", "--is-ancestor", &old, to]).is_err() {
+        return Err(format!(
+            "{onto} (at {}) is not an ancestor of {}, so landing it would need a merge, which \
+             marion never makes; cut the work from {onto} again, or merge it by hand",
+            short(&old),
+            short(to)
+        ));
+    }
+    let listed = git_out(repo, &["worktree", "list", "--porcelain"])
+        .map_err(|e| format!("marion could not list the repository's worktrees: {e}"))?;
+    match checked_out_at(&listed, &target) {
+        Some((at, true)) => {
+            let status = git_out(&at, &["status", "--porcelain", "--untracked-files=no"])
+                .map_err(|e| format!("marion could not read the checkout's status: {e}"))?;
+            if !status.is_empty() {
+                return Err(format!(
+                    "{onto} is checked out at {} with uncommitted changes, so marion did not \
+                     fast-forward it",
+                    at.display()
+                ));
+            }
+            git_out(
+                &at,
+                &["merge", "--ff-only", "--quiet", "--end-of-options", to],
+            )
+            .map_err(|e| format!("git refused the fast-forward: {e}"))?;
+        }
+        Some((at, false)) => {
+            return Err(format!(
+                "{onto} is checked out at {}; marion will not move a branch under another \
+                 checkout",
+                at.display()
+            ));
+        }
+        None => {
+            git_out(
+                repo,
+                &[
+                    "update-ref",
+                    "-m",
+                    &format!("marion: land {} onto {onto}", short(to)),
+                    &target,
+                    to,
+                    &old,
+                ],
+            )
+            .map_err(|e| format!("git refused to move {onto}: {e}"))?;
+        }
+    }
+    Ok(format!(
+        "fast-forwarded {onto} from {} to {}",
+        short(&old),
+        short(to)
+    ))
+}
+
+/// The worktree `git worktree list --porcelain` says has `branch` (`refs/heads/…`) checked out,
+/// and whether it is the main working tree, which git always lists first.
+fn checked_out_at(listed: &str, branch: &str) -> Option<(std::path::PathBuf, bool)> {
+    let mut at = None;
+    let mut seen = 0usize;
+    for line in listed.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            seen += 1;
+            at = Some(std::path::PathBuf::from(path));
+        } else if line.strip_prefix("branch ") == Some(branch) {
+            return at.map(|at| (at, seen == 1));
+        }
+    }
+    None
+}
+
+/// `git <args>` in `repo` under [`HARDENING`], its stdout trimmed, or its stderr as the error.
+fn git_out(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let mut argv = vec!["git".to_string()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    let out = git_in(repo, &argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// **`argv` (a `git …` line, as shown) run in `repo` with the terminal**, through
 /// [`crate::gitcmd::command`] as the operator's checkout, with [`HARDENING`] on top.
 fn git_in(repo: &Path, argv: &[String]) -> std::process::Command {
@@ -368,5 +538,135 @@ mod tests {
             assert!(why.contains(named), "{why}");
             git(&["config", "--unset", key]);
         }
+    }
+
+    /// **Only a plain branch, tag or commit id is a name marion resolves**: never an option, a
+    /// revision expression, a reflog or upstream spelling, or a name git would itself refuse.
+    #[test]
+    fn a_ref_name_is_plain_or_refused() {
+        for ok in ["main", "feature/x-1", "v1.2.3", "integration", "0123abcd"] {
+            assert_eq!(ref_name_refusal("base", ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "--upload-pack=x",
+            ".hidden",
+            "/abs",
+            "trail/",
+            "trail.",
+            "a..b",
+            "a//b",
+            "x.lock",
+            "main~1",
+            "main^",
+            "@{u}",
+            "a b",
+            "a:b",
+            "a\u{1b}[2J",
+        ] {
+            let why = ref_name_refusal("base", bad).unwrap_or_else(|| panic!("{bad:?} accepted"));
+            assert!(why.contains("`base`"), "{bad:?}: {why}");
+            assert!(!why.contains('\u{1b}'), "printable: {why:?}");
+        }
+        assert!(ref_name_refusal("base", &"a".repeat(201)).is_some());
+    }
+
+    /// A git repository at `dir` with one commit on `main`, and its `git` runner.
+    fn repo(dir: &Path) -> impl Fn(&[&str]) -> String + '_ {
+        let git = move |args: &[&str]| {
+            let out = marion_harness::env_filter::git_command()
+                .current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgSign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git
+    }
+
+    #[test]
+    fn a_base_resolves_to_a_whole_commit_of_this_repository() {
+        let dir = marion_testsupport::scratch("landing-resolve");
+        let git = repo(&dir);
+        let main = git(&["rev-parse", "main"]);
+        git(&["tag", "v1"]);
+        assert_eq!(resolve_commit(&dir, "base", "main").unwrap(), main);
+        assert_eq!(resolve_commit(&dir, "base", "v1").unwrap(), main);
+        assert_eq!(resolve_commit(&dir, "base", &main[..12]).unwrap(), main);
+        let gone = resolve_commit(&dir, "base", "nope").unwrap_err();
+        assert!(gone.contains("names no commit"), "{gone}");
+        let tree = git(&["rev-parse", "main^{tree}"]);
+        assert!(
+            resolve_commit(&dir, "base", &tree).is_err(),
+            "a tree is not a commit"
+        );
+        assert!(resolve_commit(&dir, "base", "main~1").is_err());
+    }
+
+    /// **`ff` only ever moves a branch forward, from wherever marion holds the repository**: one
+    /// checked out nowhere by compare-and-swap, the operator's checkout by `merge --ff-only` while
+    /// clean and with no hook run, and never one under another worktree or one that would need a
+    /// merge.
+    #[test]
+    fn a_fast_forward_moves_a_branch_only_forward_and_never_under_another_checkout() {
+        let dir = marion_testsupport::scratch("landing-ff");
+        let git = repo(&dir);
+        let one = git(&["rev-parse", "main"]);
+        git(&["branch", "integration"]);
+        git(&["branch", "side"]);
+        git(&["checkout", "-q", "-b", "work"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "two"]);
+        let two = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "side"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+        git(&["checkout", "-q", "main"]);
+        let common = dir.join(".git");
+        // A hook that would leave a mark, which no landing may run.
+        std::fs::create_dir_all(common.join("hooks")).unwrap();
+        let mark = dir.join("hook-ran");
+        let hook = common.join("hooks/post-merge");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+        let mut perms = std::fs::metadata(&hook).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&hook, perms).unwrap();
+
+        let done = fast_forward_branch(&common, "integration", &two).unwrap();
+        assert!(done.contains("fast-forwarded integration"), "{done}");
+        assert_eq!(git(&["rev-parse", "integration"]), two);
+        let again = fast_forward_branch(&common, "integration", &two).unwrap();
+        assert!(again.contains("already"), "{again}");
+        let merge = fast_forward_branch(&common, "side", &two).unwrap_err();
+        assert!(merge.contains("never makes"), "{merge}");
+        let back = fast_forward_branch(&common, "integration", &one).unwrap_err();
+        assert!(back.contains("never makes"), "never backwards: {back}");
+        assert!(fast_forward_branch(&common, "nope", &two).is_err());
+        assert!(fast_forward_branch(&common, "-f", &two).is_err());
+
+        std::fs::write(dir.join("a.txt"), "dirty\n").unwrap();
+        git(&["add", "a.txt"]);
+        let dirty = fast_forward_branch(&common, "main", &two).unwrap_err();
+        assert!(dirty.contains("uncommitted"), "{dirty}");
+        git(&["reset", "-q", "--hard"]);
+        fast_forward_branch(&common, "main", &two).unwrap();
+        assert_eq!(git(&["rev-parse", "HEAD"]), two);
+        assert!(
+            dir.join("a.txt").is_file(),
+            "the checkout moved with its branch"
+        );
+        assert!(!mark.exists(), "no hook ran");
+
+        let linked = dir.join("linked");
+        git(&["branch", "lane", &one]);
+        git(&["worktree", "add", "-q", linked.to_str().unwrap(), "lane"]);
+        let under = fast_forward_branch(&common, "lane", &two).unwrap_err();
+        assert!(under.contains("another checkout"), "{under}");
     }
 }
