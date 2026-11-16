@@ -45,6 +45,7 @@ use marion_harness::spec::AbortVerb;
 use marion_harness::{ControlTransport, ExecutionSurfaces, surfaces::TypedKind};
 use serde_json::{Value, json};
 
+use crate::inbox::Boundary;
 use crate::kill::{DRAIN_GRACE, kill_process_tree};
 use crate::run::Drain;
 
@@ -1119,28 +1120,23 @@ fn drive(
                 };
                 // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
                 let time_left = abort_at.is_none_or(|at| Instant::now() < at);
-                feed.ask_for_report(
-                    outcome
-                        .stdout
-                        .get(outcome.last_turn_at..)
-                        .unwrap_or_default(),
-                    time_left,
-                );
-                match feed.source.take_or_seal() {
-                    Some(msg) => {
+                let since = outcome
+                    .stdout
+                    .get(outcome.last_turn_at..)
+                    .unwrap_or_default();
+                let decided = feed.boundary(None, since, time_left, || {
+                    concluded_by_report(feed, outcome, &mut concluded)
+                });
+                match decided {
+                    Boundary::Deliver(msg) => {
                         if !deliver(stdin, spec, feed, &msg, false) {
                             return Ok(());
                         }
                         outcome.last_turn_at = outcome.stdout.len();
                         TurnPhase::InTurn { folded: false }
                     }
-                    // Owed a background child's end — unless the node reported, which concludes it.
-                    None if feed.source.held()
-                        && !concluded_by_report(feed, outcome, &mut concluded) =>
-                    {
-                        TurnPhase::Held
-                    }
-                    None => return Ok(()),
+                    Boundary::Hold => TurnPhase::Held,
+                    Boundary::End => return Ok(()),
                 }
             }
             TurnPhase::Held => match next_before(rx, abort_at) {
