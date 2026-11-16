@@ -15,10 +15,11 @@ use super::{
     BEFORE_REDELIVERY_WHILE_OWNER_HELD, BorrowedTerminalWriter, FIRST_RELAY_SIGNAL,
     HANDLED_SIGNALS, HUNG_UP, INTERRUPTED, RELAY_SIGNAL_EVENTS, RESIZED, RawPaneSession,
     RelaySignalGuard, RelayStop, SIG_BLOCK, SIG_DFL, SIG_IGN, SIGHUP, SIGINT, SIGTERM, SIGTSTP,
-    SIGWINCH, SigSet, Sigaction, TERMINATED, WHILE_STOPPED_WITH_TERMINATIONS_BLOCKED,
-    current_thread_signal_mask, empty_sigset, fail_relay_signal_install_at,
-    fail_relay_signal_restore_at, fail_relay_signal_restore_at_attempts, finish_claimed_relay,
-    on_relay_signal, owned_stop_pending, pthread_sigmask, raise, redeliver_signal, relay_claimed,
+    SIGWINCH, STATUS_REDRAW, SigSet, Sigaction, StatusOverlay, StatusRow, TERMINATED, TreeFeed,
+    WHILE_STOPPED_WITH_TERMINATIONS_BLOCKED, current_thread_signal_mask, empty_sigset,
+    fail_relay_signal_install_at, fail_relay_signal_restore_at,
+    fail_relay_signal_restore_at_attempts, finish_claimed_relay, on_relay_signal,
+    owned_stop_pending, pthread_sigmask, raise, redeliver_signal, relay_claimed,
     resolve_relay_finish, setup_after_signal_acquire, sigaction, signal, signal_in_set, signal_set,
     status_clear_bytes, status_line, status_overlay_bytes, suspend_until_continued,
     write_passive_terminal_cleanup_to,
@@ -3746,4 +3747,76 @@ fn passive_cleanup_waits_out_a_full_nonblocking_terminal_queue() {
         expected,
         "the cleanup bytes followed the frame that filled the queue"
     );
+}
+
+/// Catches a subscribe sent twice, or a refusal that a later answer could undo: the feed is asked
+/// once, and once unavailable the row says so for the relay's life.
+#[test]
+fn the_status_feed_is_asked_once_and_an_unavailable_feed_stays_unavailable() {
+    let id = AgentId("root".into());
+    let mut overlay = StatusOverlay::new((80, 24));
+    assert_eq!(overlay.line(&id), "marion: tree pending");
+    assert!(overlay.ask(), "the first request sends the subscribe");
+    assert!(!overlay.ask(), "and no later one does");
+    assert_eq!(overlay.line(&id), "marion: tree pending");
+    overlay.answered(Some(vec![]));
+    assert!(matches!(overlay.feed, TreeFeed::Live(_)));
+    assert!(overlay.dirty, "an answer is something to paint");
+
+    let mut refused = StatusOverlay::new((80, 24));
+    assert!(refused.ask());
+    refused.unavailable();
+    refused.answered(Some(vec![]));
+    assert_eq!(refused.line(&id), "marion: tree unavailable");
+    assert!(!refused.ask(), "an unavailable feed is never asked again");
+}
+
+/// Catches a repaint deadline armed while the row is down, or a row that forgets node output
+/// since its last paint: only a shown row that output touched has a deadline.
+#[test]
+fn only_a_shown_row_touched_by_output_has_a_repaint_deadline() {
+    let mut overlay = StatusOverlay::new((80, 24));
+    overlay.wanted.store(true, Ordering::SeqCst);
+    overlay.touch();
+    assert!(
+        matches!(overlay.row, StatusRow::Hidden),
+        "output does not show the row"
+    );
+    assert_eq!(overlay.next_due(), None);
+    assert!(overlay.due(), "a hidden row that is wanted is due");
+
+    overlay.painted();
+    assert!(
+        !overlay.due() && overlay.next_due().is_none(),
+        "fresh and untouched"
+    );
+    overlay.touch();
+    let StatusRow::Shown { drawn, .. } = overlay.row else {
+        panic!("a painted row is shown");
+    };
+    assert_eq!(overlay.next_due(), Some(drawn + STATUS_REDRAW));
+
+    assert!(overlay.toggled_off(), "a shown row has something to clear");
+    assert!(!overlay.dirty, "toggled off leaves nothing to repaint");
+    assert!(!overlay.toggled_off(), "and a hidden one has not");
+    overlay.painted();
+    assert!(overlay.released());
+    assert!(
+        overlay.dirty,
+        "released keeps the row wanted, to paint again on resume"
+    );
+}
+
+/// Catches a node told twice that its window shrank, or given back height it never lost.
+#[test]
+fn the_status_row_is_reserved_once_and_returned_once() {
+    let mut overlay = StatusOverlay::new((80, 24));
+    assert!(!overlay.unreserve(), "nothing to return before a reserve");
+    assert!(overlay.reserve());
+    assert_eq!(overlay.node_rows(), 23);
+    assert!(!overlay.reserve(), "once per showing");
+    assert!(overlay.unreserve());
+    assert_eq!(overlay.node_rows(), 24);
+    let mut one_row = StatusOverlay::new((80, 1));
+    assert!(!one_row.reserve(), "a one-row terminal has no row to spare");
 }

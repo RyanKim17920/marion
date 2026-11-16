@@ -1146,45 +1146,134 @@ const STATUS_REDRAW: std::time::Duration = std::time::Duration::from_millis(250)
 struct StatusOverlay {
     /// Flipped by the keyboard worker on each `^] s`; the pump reads it on its tick.
     wanted: Arc<AtomicBool>,
-    /// The tree snapshot, once the subscribe was answered; kept current by `fold_tree_event`.
-    nodes: Option<Vec<marion_core::proto::NodeSummary>>,
-    /// Whether the subscribe request has been sent.
-    subscribed: bool,
-    /// The supervisor refused the subscribe, or it could not be sent. The row says so; the relay
-    /// itself is unaffected, because a status line is never worth the node's screen.
-    unavailable: bool,
-    /// Whether the row, and the scroll region that stops above it, are on the terminal.
-    shown: bool,
+    feed: TreeFeed,
+    row: StatusRow,
     /// Whether the node was told its window is one row shorter than the operator's, so that the
     /// last row is marion's and the node never paints it.
     reserved: bool,
     /// Something to repaint at the next tick: a tree event, the toggle, or a resize.
     dirty: bool,
-    /// Node output reached the terminal since the last paint, and could have erased the row.
-    touched: bool,
-    last_drawn: Option<std::time::Instant>,
     rows: u16,
     cols: u16,
     /// Where the node's own byte stream stands: the row is written only at a boundary of it.
     stream: sequence::StreamPosition,
 }
 
+/// Where the row's `tree/subscribe` stands. Made once, at the first request, and kept.
+enum TreeFeed {
+    Unasked,
+    /// Sent, not yet answered.
+    Asked,
+    /// The snapshot, kept current by `fold_tree_event`.
+    Live(Vec<marion_core::proto::NodeSummary>),
+    /// The supervisor refused the subscribe, or it could not be sent. The row says so; the relay
+    /// itself is unaffected, because a status line is never worth the node's screen.
+    Unavailable,
+}
+
+/// Whether the row, and the scroll region that stops above it, are on the terminal.
+enum StatusRow {
+    Hidden,
+    Shown {
+        drawn: std::time::Instant,
+        /// Node output reached the terminal since `drawn`, and could have erased the row.
+        touched: bool,
+    },
+}
+
 impl StatusOverlay {
     fn new((cols, rows): (u16, u16)) -> Self {
         Self {
             wanted: Arc::new(AtomicBool::new(false)),
-            nodes: None,
-            subscribed: false,
-            unavailable: false,
-            shown: false,
+            feed: TreeFeed::Unasked,
+            row: StatusRow::Hidden,
             reserved: false,
             dirty: false,
-            touched: false,
-            last_drawn: None,
             rows,
             cols,
             stream: sequence::StreamPosition::default(),
         }
+    }
+
+    fn shown(&self) -> bool {
+        matches!(self.row, StatusRow::Shown { .. })
+    }
+
+    /// Node output reached the terminal.
+    fn touch(&mut self) {
+        if let StatusRow::Shown { touched, .. } = &mut self.row {
+            *touched = true;
+        }
+    }
+
+    /// The row was just painted.
+    fn painted(&mut self) {
+        self.row = StatusRow::Shown {
+            drawn: std::time::Instant::now(),
+            touched: false,
+        };
+        self.dirty = false;
+    }
+
+    /// The operator toggled the row off: take it down, with nothing left to repaint. Whether it
+    /// was up, so there is something to clear.
+    fn toggled_off(&mut self) -> bool {
+        let shown = self.shown();
+        if shown {
+            self.row = StatusRow::Hidden;
+            self.dirty = false;
+        }
+        shown
+    }
+
+    /// The relay is leaving the terminal: take the row down but keep it wanted, so a relay that
+    /// resumes paints it again. Whether it was up, so there is something to clear.
+    fn released(&mut self) -> bool {
+        let shown = self.shown();
+        if shown {
+            self.row = StatusRow::Hidden;
+            self.dirty = true;
+        }
+        shown
+    }
+
+    /// Whether the subscribe is to be sent now: only the first time it is asked for.
+    fn ask(&mut self) -> bool {
+        let first = matches!(self.feed, TreeFeed::Unasked);
+        if first {
+            self.feed = TreeFeed::Asked;
+        }
+        first
+    }
+
+    /// The subscribe was answered with `nodes`, or refused (`None`). Unavailable stays so.
+    fn answered(&mut self, nodes: Option<Vec<marion_core::proto::NodeSummary>>) {
+        self.dirty = true;
+        self.feed = match (&self.feed, nodes) {
+            (TreeFeed::Unavailable, _) | (_, None) => TreeFeed::Unavailable,
+            (TreeFeed::Unasked | TreeFeed::Asked | TreeFeed::Live(_), Some(nodes)) => {
+                TreeFeed::Live(nodes)
+            }
+        };
+    }
+
+    /// The subscribe could not be sent.
+    fn unavailable(&mut self) {
+        self.feed = TreeFeed::Unavailable;
+    }
+
+    /// Whether the node is to be told its window is one row shorter now: once per showing.
+    fn reserve(&mut self) -> bool {
+        let now = !self.reserved && self.rows >= 2;
+        if now {
+            self.reserved = true;
+        }
+        now
+    }
+
+    /// Whether the node is to be given its full height back now.
+    fn unreserve(&mut self) -> bool {
+        std::mem::replace(&mut self.reserved, false)
     }
 
     /// The height the node is told it has: the operator's, less the row while marion holds it.
@@ -1200,7 +1289,7 @@ impl StatusOverlay {
     /// the node's own last row, so the node's scrolling never carries the row into its text. Only
     /// while the row is shown: otherwise the whole screen is the node's.
     fn margin_repairs(&mut self, marks: &[sequence::Mark]) -> Vec<(usize, Vec<u8>)> {
-        if !self.shown || self.rows < 2 {
+        if !self.shown() || self.rows < 2 {
             return Vec::new();
         }
         let limit = self.rows - 1;
@@ -1238,7 +1327,7 @@ impl StatusOverlay {
 
     /// Fold one subscription notification into the snapshot; a change marks the row dirty.
     fn absorb(&mut self, event: &Event) {
-        if let Some(nodes) = self.nodes.as_mut()
+        if let TreeFeed::Live(nodes) = &mut self.feed
             && crate::tree::fold_tree_event(nodes, event)
         {
             self.dirty = true;
@@ -1246,10 +1335,10 @@ impl StatusOverlay {
     }
 
     fn line(&self, id: &AgentId) -> String {
-        match &self.nodes {
-            _ if self.unavailable => "marion: tree unavailable".to_string(),
-            None => "marion: tree pending".to_string(),
-            Some(nodes) => status_line(id, nodes),
+        match &self.feed {
+            TreeFeed::Unavailable => "marion: tree unavailable".to_string(),
+            TreeFeed::Unasked | TreeFeed::Asked => "marion: tree pending".to_string(),
+            TreeFeed::Live(nodes) => status_line(id, nodes),
         }
     }
 
@@ -1258,24 +1347,25 @@ impl StatusOverlay {
     /// painted now. `None` otherwise — a change to the row's text arrives with a frame or a wake,
     /// and a stream stopped mid-sequence can only be finished by more of it.
     fn next_due(&self) -> Option<std::time::Instant> {
-        if !self.wanted.load(Ordering::SeqCst)
-            || !self.touched
-            || self.rows < 2
-            || !self.stream.at_boundary()
-        {
+        if !self.wanted.load(Ordering::SeqCst) || self.rows < 2 || !self.stream.at_boundary() {
             return None;
         }
-        self.last_drawn.map(|drawn| drawn + STATUS_REDRAW)
+        match self.row {
+            StatusRow::Shown {
+                drawn,
+                touched: true,
+            } => Some(drawn + STATUS_REDRAW),
+            StatusRow::Shown { touched: false, .. } | StatusRow::Hidden => None,
+        }
     }
 
     /// Whether the row needs painting now: a change, or node output since a paint long enough ago.
     fn due(&self) -> bool {
         self.dirty
-            || self.last_drawn.is_none()
-            || (self.touched
-                && self
-                    .last_drawn
-                    .is_some_and(|drawn| drawn.elapsed() >= STATUS_REDRAW))
+            || match self.row {
+                StatusRow::Hidden => true,
+                StatusRow::Shown { drawn, touched } => touched && drawn.elapsed() >= STATUS_REDRAW,
+            }
     }
 }
 
@@ -1849,7 +1939,7 @@ impl<W: Write> RawPaneSession<W> {
         match decoded.action {
             crate::pane_client::PaneV1Action::Output(bytes) => {
                 let bytes = bytes.as_bytes();
-                self.status.touched = true;
+                self.status.touch();
                 let marks = self.status.stream.advance(bytes);
                 let repairs = self.status.margin_repairs(&marks);
                 let mut from = 0;
@@ -1895,7 +1985,7 @@ impl<W: Write> RawPaneSession<W> {
     /// refused or unsendable subscribe is only the row's.
     fn refresh_status(&mut self) -> Result<(), Refusal> {
         let wanted = self.status.wanted.load(Ordering::SeqCst);
-        if wanted != self.status.shown {
+        if wanted != self.status.shown() {
             self.status.dirty = true;
         }
         if wanted {
@@ -1911,10 +2001,7 @@ impl<W: Write> RawPaneSession<W> {
         if !wanted {
             // Off the terminal first, then back to the node: the full-height resize is the edge
             // the harness repaints its last row on, and a clear after that repaint would erase it.
-            if self.status.shown {
-                self.status.shown = false;
-                self.status.dirty = false;
-                self.status.last_drawn = None;
+            if self.status.toggled_off() {
                 self.write_status(&status_clear_bytes(self.status.rows))?;
             }
             return self.return_status_row();
@@ -1923,10 +2010,7 @@ impl<W: Write> RawPaneSession<W> {
             return Ok(());
         }
         let line = self.status.line(&self.id);
-        self.status.shown = true;
-        self.status.dirty = false;
-        self.status.touched = false;
-        self.status.last_drawn = Some(std::time::Instant::now());
+        self.status.painted();
         self.write_status(&status_overlay_bytes(
             self.status.rows,
             self.status.cols,
@@ -1937,19 +2021,17 @@ impl<W: Write> RawPaneSession<W> {
     /// Tell the node its window is one row shorter, once per showing. An ended pane has no write
     /// half and nothing left to paint, so it is only overlaid.
     fn reserve_status_row(&mut self) -> Result<(), Refusal> {
-        if !self.writable || self.status.reserved || self.status.rows < 2 {
+        if !self.writable || !self.status.reserve() {
             return Ok(());
         }
-        self.status.reserved = true;
         self.send_size(self.status.cols, self.status.node_rows())
     }
 
     /// Give the node its full height back.
     fn return_status_row(&mut self) -> Result<(), Refusal> {
-        if !self.status.reserved {
+        if !self.status.unreserve() {
             return Ok(());
         }
-        self.status.reserved = false;
         self.send_size(self.status.cols, self.status.rows)
     }
 
@@ -1959,10 +2041,7 @@ impl<W: Write> RawPaneSession<W> {
     /// still wanted, so a relay that resumes after a stop shows it again. The resize is best
     /// effort: a connection that is already gone has no node to tell.
     fn release_status(&mut self) -> Result<(), Refusal> {
-        let cleared = if self.status.shown {
-            self.status.shown = false;
-            self.status.dirty = true;
-            self.status.last_drawn = None;
+        let cleared = if self.status.released() {
             self.write_status(&status_clear_bytes(self.status.rows))
         } else {
             Ok(())
@@ -1974,8 +2053,7 @@ impl<W: Write> RawPaneSession<W> {
     /// The row's `tree/subscribe`, made once at the first request. A refused or unsendable
     /// subscribe is only the row's.
     fn subscribe_for_status(&mut self) {
-        if !self.status.subscribed {
-            self.status.subscribed = true;
+        if self.status.ask() {
             let sent = self.write_frame(
                 &Frame::Request(marion_core::proto::Request::new(
                     STATUS_SUBSCRIBE_ID,
@@ -1984,7 +2062,7 @@ impl<W: Write> RawPaneSession<W> {
                 "sending native tree/subscribe",
             );
             if sent.is_err() {
-                self.status.unavailable = true;
+                self.status.unavailable();
             }
         }
     }
@@ -1998,18 +2076,16 @@ impl<W: Write> RawPaneSession<W> {
 
     /// The subscribe answer. A refusal makes the row say so and changes nothing else.
     fn absorb_status_subscription(&mut self, response: marion_core::proto::Response) {
-        self.status.dirty = true;
-        let body = match response.outcome {
-            marion_core::proto::Outcome::Result(body) => body,
-            marion_core::proto::Outcome::Error(_) => {
-                self.status.unavailable = true;
-                return;
+        let nodes = match response.outcome {
+            marion_core::proto::Outcome::Result(body) => {
+                match marion_core::proto::Method::TreeSubscribe.decode_result(&body) {
+                    Ok(MethodResult::TreeSubscribe(snapshot)) => Some(snapshot.nodes),
+                    _ => None,
+                }
             }
+            marion_core::proto::Outcome::Error(_) => None,
         };
-        match marion_core::proto::Method::TreeSubscribe.decode_result(&body) {
-            Ok(MethodResult::TreeSubscribe(snapshot)) => self.status.nodes = Some(snapshot.nodes),
-            _ => self.status.unavailable = true,
-        }
+        self.status.answered(nodes);
     }
 
     fn send_size(&self, cols: u16, rows: u16) -> Result<(), Refusal> {
