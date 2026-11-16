@@ -9948,5 +9948,5 @@ fn a_nodes_trust_record_is_kept_for_the_nodes_it_spawns() {
 /// Runs, spawn bases and `node/land`, served.
 mod runs_land;
 
-/// What a node may read: itself and its subtree.
-mod subtree_reads;
+/// What a node may read and act on: itself and its subtree.
+mod subtree_scope;

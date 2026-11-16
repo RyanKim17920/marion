@@ -17,8 +17,10 @@
 //! hands every read path: the operator reads everything; a node reads itself and the nodes below
 //! it. A list or an event stream leaves the rest out, and a direct read of a node outside the
 //! subtree takes the very branch an unknown id takes, so the answer cannot say the node exists.
-//! Each method's own check still runs after this one (a node's `caller` is re-proved there): this
-//! is the gate in front of it, not a replacement for it.
+//! A node's writes — kill, cancel, steer, collected — resolve their target through the same
+//! scope first, so they cannot say it either. Each method's own check still runs after this one
+//! (a node's `caller` is re-proved there): this is the gate in front of it, not a replacement for
+//! it.
 
 use std::sync::atomic::Ordering;
 
@@ -35,8 +37,9 @@ use super::{RegistryHandle, lock, unminted_token};
 use crate::serve::ConnId;
 
 /// **What a connection's principal may read** — the one read rule, used by every read path:
-/// `node/get`, `node/attach`, `tree/subscribe`'s snapshot and stream, `run/get`, and a node's
-/// `review_of`. Writes are held to the nodes below the caller by their own checks
+/// `node/get`, `node/attach`, `tree/subscribe`'s snapshot and stream, `run/get`, a node's
+/// `review_of`, and the target of every write a node may make ([`RegistryHandle::node_acts_on`]).
+/// Those writes are then held to the nodes below the caller by their own checks
 /// ([`RegistryHandle::authorize_descendant`]); both stand on [`is_strict_ancestor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ReadScope {
@@ -59,6 +62,35 @@ impl ReadScope {
     /// never recorded, so a refusal built on it cannot tell the two apart.
     pub(super) fn node<'t>(&self, tree: &'t Replay, id: &AgentId) -> Option<&'t ReplayedNode> {
         tree.get(id).filter(|_| self.sees(tree, id))
+    }
+
+    /// **The one answer for an id [`Self::node`] found nothing for**, `NotFound` on the id, read
+    /// or write alike; `then` is what the verb therefore did not do (", so there is nothing to
+    /// end"). The operator's sentence says how far the registry has read (`records`); a node's
+    /// says nothing about the journal, whose length counts every node's activity, and is the same
+    /// for an unknown id as for a node outside its subtree.
+    pub(super) fn unknown(&self, id: &AgentId, records: u64, then: &str) -> RpcError {
+        match self {
+            ReadScope::Everything => RpcError::not_found(
+                &id.0,
+                format!(
+                    "this project's journal records no node `{}`{then}. The registry is current \
+                     as of {records} records read; a node spawned by another process appears here \
+                     once its `SpawnIntent` is on disk (§6.1 step 7).",
+                    id.0
+                ),
+                "§3.2",
+            ),
+            ReadScope::Subtree(_) => RpcError::not_found(
+                &id.0,
+                format!(
+                    "there is no node `{}` in this node's subtree{then}. A node reads and acts on \
+                     itself and the nodes below it.",
+                    id.0
+                ),
+                "§3.2, §5.4",
+            ),
+        }
     }
 
     /// Whether `event` may be sent to a subscriber with this scope. An event about a node goes
@@ -365,26 +397,49 @@ impl RegistryHandle {
             | Call::NodeAttach(_)
             | Call::NodeDetach(_)
             | Call::RunGet(_) => Ok(()),
-            Call::NodeKill(p) if self.is_below(me, &p.agent_id) => Ok(()),
-            Call::NodeKill(_) => Err(not_below("end")),
+            // Writes: the target is resolved through the same scope, here, before the method's
+            // own checks — so a node outside the subtree is answered as an unknown id, whichever
+            // later check (token, ancestry, parenthood) would have refused it.
+            Call::NodeKill(p) => self.node_acts_on(me, &p.agent_id, "end"),
             Call::NodeCancel(p) => {
                 as_itself(p.caller.as_ref().map(|c| &c.agent_id))?;
-                if self.is_below(me, &p.agent_id) {
-                    Ok(())
-                } else {
-                    Err(not_below("cancel"))
-                }
+                self.node_acts_on(me, &p.agent_id, "cancel")
             }
-            Call::NodeSteer(p) => as_itself(p.caller.as_ref().map(|c| &c.agent_id)),
-            Call::NodeCollected(p) => as_itself(Some(&p.caller.agent_id)),
+            Call::NodeSteer(p) => {
+                as_itself(p.caller.as_ref().map(|c| &c.agent_id))?;
+                self.node_acts_on(me, &p.agent_id, "steer")
+            }
+            Call::NodeCollected(p) => {
+                as_itself(Some(&p.caller.agent_id))?;
+                self.node_acts_on(me, &p.agent_id, "collect")
+            }
             Call::AgentSpawn(p) => as_itself(p.caller.as_ref().map(|c| &c.agent_id)),
             _ => Err(operator_only(call)),
         }
     }
 
-    fn is_below(&self, me: &AgentId, target: &AgentId) -> bool {
+    /// **Whether node `me` may `verb` node `target`**: one below it. A target outside `me`'s
+    /// subtree gets [`ReadScope::unknown`], the answer an id the journal never recorded gets; only
+    /// `me` itself, which it can see, is refused by name.
+    fn node_acts_on(&self, me: &AgentId, target: &AgentId, verb: &str) -> Result<(), RpcError> {
+        let scope = ReadScope::Subtree(me.clone());
         self.live.refresh();
-        self.live.read(|r| is_strict_ancestor(r.tree(), me, target))
+        self.live.read(|r| match scope.node(r.tree(), target) {
+            None => Err(scope.unknown(
+                target,
+                r.read_point().records,
+                &format!(", so there is nothing to {verb}"),
+            )),
+            Some(_) if target == me => Err(RpcError::refused(
+                "agent_id",
+                format!(
+                    "a node may {verb} only the nodes below it, and this is the node this \
+                     connection speaks for."
+                ),
+                "§5.4",
+            )),
+            Some(_) => Ok(()),
+        })
     }
 }
 
@@ -418,16 +473,5 @@ fn operator_only(call: &Call) -> RpcError {
             call.method().as_str()
         ),
         "§2, §5.4",
-    )
-}
-
-fn not_below(verb: &str) -> RpcError {
-    RpcError::refused(
-        "agent_id",
-        format!(
-            "a node may {verb} only a node below it in the tree, and this one is not below the \
-             node this connection speaks for."
-        ),
-        "§5.4",
     )
 }

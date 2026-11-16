@@ -1,5 +1,6 @@
-//! **A node reads itself and its subtree; the operator reads everything** — every read verb, for
-//! three callers, through the one dispatch a socket call takes ([`super::super::ReadScope`]).
+//! **A node reads and acts on itself and its subtree; the operator, on everything** — every verb
+//! that names a node, for three callers, through the one dispatch a socket call takes
+//! ([`super::super::ReadScope`]).
 //!
 //! The tree: `a → a1 → a11` and `b`, all four in one run, plus `c` in none. The callers are the
 //! operator, `a` (an ancestor of what it reads) and `b` (beside it, in the same run).
@@ -9,7 +10,9 @@ use super::*;
 use marion_core::journal::RunOpened;
 use marion_core::proto::SpawnCaller;
 use marion_core::proto::params::{
-    NodeAttachParams, NodeGetParams, RunGetParams, SessionHelloParams, TreeSubscribeParams,
+    NodeAttachParams, NodeCancelParams, NodeCollectedParams, NodeDetachParams, NodeGetParams,
+    NodeKillParams, NodeLandParams, NodePromptParams, NodeRenameParams, NodeResumeParams,
+    NodeSteerParams, RunGetParams, SessionHelloParams, TreeSubscribeParams,
 };
 use marion_core::proto::{FailureKind, Notification};
 use marion_core::runs::RunId;
@@ -81,6 +84,22 @@ fn caller(fx: &Owning, agent: &str) -> SpawnCaller {
 /// The error with `named` swapped for `ghost`, as JSON: what must match an unknown id's error.
 fn shape(e: &RpcError, named: &str) -> String {
     serde_json::to_string(e).unwrap().replace(named, "ghost")
+}
+
+/// `conn`'s answer to `call` on `target`, as JSON, beside its answer on `ghost` with `target`
+/// written where `ghost` was — the other way round from [`shape`], so a one-letter id such as `a`
+/// is never replaced inside a word.
+fn against_ghost(
+    fx: &Owning,
+    conn: ConnId,
+    call: &dyn Fn(&str) -> Call,
+    target: &str,
+) -> (String, String) {
+    let answer = |t: &str| match call_on(fx, conn, call(t)) {
+        Ok(_) => "ok".to_string(),
+        Err(e) => serde_json::to_string(&e).unwrap(),
+    };
+    (answer(target), answer("ghost").replace("ghost", target))
 }
 
 /// The ids in a list of rows, sorted.
@@ -221,6 +240,159 @@ fn reads_are_confined_to_the_callers_subtree() {
     )
     .expect_err("a node lists no runs");
     assert!(e.message.contains("operator"), "{}", e.message);
+}
+
+/// **Each write verb that names a node, for each caller, on a target in `a`'s subtree.** The
+/// operator and `a` reach the node — whatever the verb then says about it, it is not what an
+/// unknown id gets — where the verb is theirs; `b`'s answer is an unknown id's, the same JSON
+/// apart from the id, so a write cannot be used to learn that a node exists either. A verb that
+/// is the operator's alone answers a node the same whatever it names.
+#[test]
+fn writes_resolve_their_target_through_the_callers_scope() {
+    let fx = fixture("subtree-scope-writes");
+    // Whose token a node-caller field carries: the connection's own, as a node's bridge sends it.
+    let as_ = |who: &str| (who != "operator").then(|| caller(&fx, who));
+    type Build<'f> = Box<dyn Fn(&str, &str) -> Call + 'f>;
+    let verbs: Vec<(&str, Build, bool, bool)> = vec![
+        // (verb, call by `who` on a target, the operator reaches it, `a` reaches it)
+        (
+            "node/kill",
+            Box::new(|t, _| Call::NodeKill(NodeKillParams { agent_id: id(t) })),
+            true,
+            true,
+        ),
+        (
+            "node/cancel",
+            Box::new(|t, who| {
+                Call::NodeCancel(NodeCancelParams {
+                    agent_id: id(t),
+                    caller: as_(who),
+                })
+            }),
+            true,
+            true,
+        ),
+        (
+            "node/steer",
+            Box::new(|t, who| {
+                Call::NodeSteer(NodeSteerParams {
+                    agent_id: id(t),
+                    text: "stop".into(),
+                    caller: as_(who),
+                })
+            }),
+            true,
+            true,
+        ),
+        (
+            // The operator's connection says it as the target's parent.
+            "node/collected",
+            Box::new(|t, who| {
+                Call::NodeCollected(NodeCollectedParams {
+                    agent_id: id(t),
+                    caller: as_(who)
+                        .unwrap_or_else(|| caller(&fx, if t == "a11" { "a1" } else { "a" })),
+                })
+            }),
+            true,
+            true,
+        ),
+        (
+            "node/detach",
+            Box::new(|t, _| Call::NodeDetach(NodeDetachParams { agent_id: id(t) })),
+            false,
+            false,
+        ),
+        (
+            "node/prompt",
+            Box::new(|t, _| {
+                Call::NodePrompt(NodePromptParams {
+                    agent_id: id(t),
+                    text: "go on".into(),
+                })
+            }),
+            false,
+            false,
+        ),
+        (
+            "node/rename",
+            Box::new(|t, _| {
+                Call::NodeRename(NodeRenameParams {
+                    agent_id: id(t),
+                    name: "renamed".into(),
+                })
+            }),
+            false,
+            false,
+        ),
+        (
+            "node/resume",
+            Box::new(|t, _| {
+                Call::NodeResume(NodeResumeParams {
+                    agent_id: id(t),
+                    prompt: "go on".into(),
+                })
+            }),
+            true,
+            false,
+        ),
+        (
+            "node/land",
+            Box::new(|t, _| {
+                Call::NodeLand(NodeLandParams {
+                    agent_id: id(t),
+                    onto: "main".into(),
+                    mode: marion_core::workflow::LandMode::Branch,
+                })
+            }),
+            true,
+            false,
+        ),
+    ];
+    for (verb, build, operator_reaches, a_reaches) in &verbs {
+        for target in ["a1", "a11"] {
+            for (who, conn, reaches) in [
+                ("operator", OPERATOR, *operator_reaches),
+                ("a", A, *a_reaches),
+                ("b", B, false),
+            ] {
+                let (got, unknown) = against_ghost(&fx, conn, &|t| build(t, who), target);
+                if reaches {
+                    assert_ne!(got, unknown, "{verb} {target} by {who} reaches the node");
+                } else {
+                    assert_eq!(got, unknown, "{verb} {target} by {who}: as an unknown id");
+                }
+                if who == "b"
+                    && ["node/kill", "node/cancel", "node/steer", "node/collected"].contains(verb)
+                {
+                    assert!(unknown.contains("NotFound"), "{verb} by b: {unknown}");
+                }
+            }
+        }
+        // Upward and beside are outside too: `a1` acting on its parent, its parent's sibling or
+        // a node in no run is answered as for an id that does not exist.
+        for target in ["a", "b", "c"] {
+            let (got, unknown) = against_ghost(&fx, A1, &|t| build(t, "a1"), target);
+            assert_eq!(got, unknown, "{verb} {target} by a1: as an unknown id");
+        }
+    }
+    // A node may name itself — it can see itself — and is told why it may not.
+    for (verb, build, _, a_reaches) in &verbs {
+        if !a_reaches || *verb == "node/collected" {
+            continue;
+        }
+        let e = call_on(&fx, A, build("a", "a")).expect_err(verb);
+        assert_eq!(e.kind(), Some(FailureKind::Refused), "{verb}: {e:?}");
+        assert!(
+            e.message.contains("only the nodes below it"),
+            "{verb}: {e:?}"
+        );
+    }
+    // Nothing above was carried out: no node was signalled, cancelled or sent a message.
+    let journal = std::fs::read_to_string(fx.project.journal()).unwrap();
+    for kind in ["KillIntent", "CancelRequested", "MessageQueued"] {
+        assert!(!journal.contains(kind), "{kind} on the journal");
+    }
 }
 
 /// **A node reviews only work it may read.** A review hands the reviewer the reviewed node's task,
