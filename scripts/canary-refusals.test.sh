@@ -82,6 +82,12 @@ boom" claude 2.1.325
 expect 1 "a refusal naming another program's row" \
 	"$(printf '%s\n' "$refused" | sed "s/which codex's row/which claude's row/")" claude 2.1.325
 # shellcheck disable=SC2016
+adapter=$(printf '%s\n' "$refused" | sed 's/^`codex --version` reports 0.169.0, which codex/`codex-acp initialize` reports 1.14.0, which codex-acp/')
+expect 0 "an adapter's release refused off its handshake" "$adapter" claude 2.1.325
+expect 1 "an adapter refused off its handshake among the pairs" "$adapter" codex-acp 1.14.0
+expect 1 "a handshake refusal naming another program's row" \
+	"$(printf '%s\n' "$adapter" | sed "s/which codex-acp's row/which codex's row/")" claude 2.1.325
+# shellcheck disable=SC2016
 expect 1 "an unidentified binary, not an unlisted release" \
 	"$(printf '%s\n' "$refused" | sed 's/^`codex --version` reports .*/`codex --version` printed nothing this can read a version out of/')" claude 2.1.325
 expect 1 "a binary that died without a result" "$green
