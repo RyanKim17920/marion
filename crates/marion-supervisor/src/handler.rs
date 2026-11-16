@@ -210,23 +210,8 @@ pub struct NodeHandle {
     /// existed ([`crate::run::SpawnObserver::trust_recorded`]): what a node it spawns inherits.
     /// `None` between its claim and that record.
     trust: Option<marion_core::journal::TrustRecord>,
-    /// `None` until the process exists. The window is one `write(2)` plus one fsync wide — step 1
-    /// made `Spawned` durable at `command.spawn()`, and this is filled from the same hook.
-    pid: Option<i32>,
-    /// **The process this node's tree hangs from**: what its bridge's `session/hello` must descend
-    /// from (§5.4, [`crate::peer_tree`]). [`Self::pid`] for a managed node; a native root's pane
-    /// process, which `pid` leaves unset for the kill and quit paths.
-    /// Recorded with its start ([`crate::peer_tree::Root`]); `None` until the process exists, or
-    /// where its start could not be read.
-    tree_root: Option<crate::peer_tree::Root>,
-    /// The node's own process group, read with `getpgid(2)` rather than assumed equal to the pid.
-    /// `socket.rs` already records why assuming it is wrong: a reader that *computes* `getpgid(pid)`
-    /// and then treats it as `pid` has checked nothing. `None` where the call failed.
-    pgid: Option<i32>,
-    /// When the process came into existence — not when the node was claimed. The two differ by a
-    /// worktree, a config document and a `--version` probe, and only the second is a fact about a
-    /// process.
-    started_at: Option<std::time::SystemTime>,
+    /// The node's process, as far as this supervisor knows it — see [`Proc`].
+    process: Proc,
     /// The node's thread. Kept for §5.7's exit, which needs the *thread* joined and not merely its
     /// answer read — `background.rs` argues the same distinction for the same reason.
     join: Option<std::thread::JoinHandle<()>>,
@@ -265,6 +250,41 @@ enum Ending {
     CancelRequested(marion_core::journal::CancelBy),
     /// The thread saw its process end first and records the exit it observed.
     ProcessEnded,
+}
+
+/// **A node's process**, as this supervisor recorded it, in one value rather than four optional
+/// fields that could disagree — a pid with no start time, a group with no pid.
+///
+/// Written under [`RegistryHandle::nodes`]'s lock by [`NodeHandle::start`] and
+/// [`NodeHandle::root_native`] only; read through the accessors on [`NodeHandle`].
+#[derive(Debug)]
+enum Proc {
+    /// Claimed, and no process exists yet. The window to [`Proc::Started`] is one `write(2)` plus
+    /// one fsync wide — `Spawned` is made durable at `command.spawn()`, and the start is filled
+    /// from the same hook. A spawn that aborts before its process existed stays here.
+    Claimed,
+    /// A process this supervisor started and signals: the kill, quit and cancel paths' target.
+    Started {
+        pid: i32,
+        /// The node's own process group, read with `getpgid(2)` rather than assumed equal to the
+        /// pid. `socket.rs` already records why assuming it is wrong: a reader that *computes*
+        /// `getpgid(pid)` and then treats it as `pid` has checked nothing. `None` where the call
+        /// failed.
+        pgid: Option<i32>,
+        /// **The process this node's tree hangs from**: what its bridge's `session/hello` must
+        /// descend from (§5.4, [`crate::peer_tree`]). Recorded with its start
+        /// ([`crate::peer_tree::Root`]); `None` where its start could not be read.
+        root: Option<crate::peer_tree::Root>,
+        /// When the process came into existence — not when the node was claimed. The two differ
+        /// by a worktree, a config document and a `--version` probe, and only the second is a fact
+        /// about a process.
+        at: std::time::SystemTime,
+    },
+    /// A native root's pane process: the tree its bridge must descend from, and nothing the kill
+    /// and quit paths would signal — they have always read a native root as having no pid.
+    NativeRoot {
+        root: Option<crate::peer_tree::Root>,
+    },
 }
 
 /// What a node's thread produced, in the vocabulary of the kind of node it was.
@@ -340,6 +360,62 @@ impl NodeHandle {
     /// supervisor exit through, and it is the case that leaves a live process behind.
     fn running(&self) -> bool {
         self.outcome.is_none()
+    }
+
+    /// **A process exists**: its pid, group, tree root and start time, recorded together. A
+    /// launch that starts a second process for the same node (a key rotation's next attempt)
+    /// replaces the first's.
+    fn start(
+        &mut self,
+        pid: i32,
+        pgid: Option<i32>,
+        root: Option<crate::peer_tree::Root>,
+        at: std::time::SystemTime,
+    ) {
+        self.process = Proc::Started {
+            pid,
+            pgid,
+            root,
+            at,
+        };
+    }
+
+    /// **A native root's pane process exists**: only its tree root is recorded.
+    fn root_native(&mut self, root: Option<crate::peer_tree::Root>) {
+        match &mut self.process {
+            Proc::Started { root: was, .. } => *was = root,
+            Proc::Claimed | Proc::NativeRoot { .. } => self.process = Proc::NativeRoot { root },
+        }
+    }
+
+    /// The pid the kill, quit and cancel paths signal; `None` until a managed process exists, and
+    /// always for a native root.
+    fn pid(&self) -> Option<i32> {
+        match self.process {
+            Proc::Started { pid, .. } => Some(pid),
+            Proc::Claimed | Proc::NativeRoot { .. } => None,
+        }
+    }
+
+    fn pgid(&self) -> Option<i32> {
+        match self.process {
+            Proc::Started { pgid, .. } => pgid,
+            Proc::Claimed | Proc::NativeRoot { .. } => None,
+        }
+    }
+
+    fn tree_root(&self) -> Option<crate::peer_tree::Root> {
+        match self.process {
+            Proc::Started { root, .. } | Proc::NativeRoot { root } => root,
+            Proc::Claimed => None,
+        }
+    }
+
+    fn started_at(&self) -> Option<std::time::SystemTime> {
+        match self.process {
+            Proc::Started { at, .. } => Some(at),
+            Proc::Claimed | Proc::NativeRoot { .. } => None,
+        }
     }
 }
 

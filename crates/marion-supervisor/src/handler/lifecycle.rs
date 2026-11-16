@@ -236,10 +236,12 @@ impl RegistryHandle {
         // Read while this process holds the child unreaped, so the start is the root's own.
         let root = crate::peer_tree::Root::of(pid);
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.pid = Some(pid);
-            node.tree_root = root;
-            node.pgid = (pgid > 0).then_some(pgid);
-            node.started_at = Some(std::time::SystemTime::now());
+            node.start(
+                pid,
+                (pgid > 0).then_some(pgid),
+                root,
+                std::time::SystemTime::now(),
+            );
         }
         self.rooted.notify_all();
         self.register_budget(agent_id);
@@ -250,7 +252,7 @@ impl RegistryHandle {
     pub(crate) fn record_native_root(&self, agent_id: &AgentId, pid: i32) {
         let root = crate::peer_tree::Root::of(pid);
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.tree_root = root;
+            node.root_native(root);
         }
         self.rooted.notify_all();
     }
@@ -303,7 +305,7 @@ impl RegistryHandle {
 
     /// The pid this supervisor recorded for a node it owns, if a process exists yet.
     pub fn owned_pid(&self, agent_id: &AgentId) -> Option<i32> {
-        lock(&self.nodes).get(agent_id).and_then(|n| n.pid)
+        lock(&self.nodes).get(agent_id).and_then(NodeHandle::pid)
     }
 
     /// Whether one node this supervisor owns is still running. `None` if it owns no such node.
@@ -313,7 +315,7 @@ impl RegistryHandle {
 
     /// The node's own process group, as `getpgid(2)` reported it — §6.7's `killpg` target.
     pub fn owned_pgid(&self, agent_id: &AgentId) -> Option<i32> {
-        lock(&self.nodes).get(agent_id).and_then(|n| n.pgid)
+        lock(&self.nodes).get(agent_id).and_then(NodeHandle::pgid)
     }
 
     /// §9's contract this node runs under.
@@ -328,7 +330,9 @@ impl RegistryHandle {
 
     /// When the node's process came into existence.
     pub fn owned_started_at(&self, agent_id: &AgentId) -> Option<std::time::SystemTime> {
-        lock(&self.nodes).get(agent_id).and_then(|n| n.started_at)
+        lock(&self.nodes)
+            .get(agent_id)
+            .and_then(NodeHandle::started_at)
     }
 
     /// **Join every finished node's thread**, and answer whether any refused to be joined.
