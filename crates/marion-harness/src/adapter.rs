@@ -11109,11 +11109,10 @@ mod tests {
                 // v0.22.2 `stream_json.py` (read from source, not captured)
                 Harness::Hermes => json!({"type": "system", "subtype": "init",
                     "model": "claude-haiku-4-5-20251001", "session_id": ""}),
-                Harness::Codex
-                | Harness::OpenCode
-                | Harness::Goose
-                | Harness::Cline
-                | Harness::Acp => {
+                // conformance codex-0.163.0: the `thread/start` answer
+                Harness::Codex => json!({"id": 1, "result": {"thread": {"id": "t"},
+                    "model": "claude-haiku-4-5-20251001"}}),
+                Harness::OpenCode | Harness::Goose | Harness::Cline | Harness::Acp => {
                     assert!(
                         a.model_rule().is_none(),
                         "{h}: no frame was measured naming it"
