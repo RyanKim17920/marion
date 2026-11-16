@@ -65,8 +65,7 @@ marion runs cancel <run id>       # cancel its agents, keeping their work, and c
 marion merge <id> --onto integration     # land a member that passed its checks on a branch
 ```
 
-There is no command that lists every run, since the supervisor has no such method: keep the id
-`open` prints. On the home screen, `:runs open …`, `:runs get <id>` and `:runs cancel <id>` run the
+On the home screen, `:runs open …`, `:runs list`, `:runs get <id>` and `:runs cancel <id>` run the
 same commands (cancel asks first), and the `n` line takes `--run` and `--base` before the task.
 
 `--repo` defaults to the enclosing git repository, else the working directory. State
