@@ -92,6 +92,18 @@ pub fn mcp_config_document(b: &BridgeEnv) -> String {
 /// every `meta` key must be identifier-shaped, since each becomes a tag attribute. The flag's
 /// value names marion's server as every declaration does (the sweep pins it against
 /// [`crate::spec::MCP_ALIAS`]).
+///
+/// **2.1.325 prints `server:marion · no MCP server configured with that name` under its channels
+/// notice, and that line is display only.** Read from the 2.1.325 binary (no session started):
+/// the notice lists a `server:` entry as unmatched when its name is missing from the servers of
+/// the `enterprise`, `managed`, `user`, `project` and `local` scopes, and an `--mcp-config` server
+/// is in none of them. The gate that registers the channel handler checks the server's
+/// `claude/channel` capability, the protocol era, a first-party login, org policy and that the
+/// name is on this session's development-channels list, never those scopes. Silencing the line
+/// would mean writing marion's server into the operator's `~/.claude.json` or a repository's
+/// `.mcp.json`, which marion does not do. The startup dialog is the flag's own, every launch.
+/// Unconfirmed on 2.1.325: that a push still arrives as a turn (`claude --debug` logs `Channel
+/// notifications registered` for `marion`).
 pub const CHANNEL: ChannelPush = ChannelPush {
     method: "notifications/claude/channel",
     capability: "claude/channel",
