@@ -1,6 +1,6 @@
 ---
 source: crates/marion-tui/tests/home_screens.rs
-assertion_line: 648
+assertion_line: 684
 expression: "at_every_size(&screen(Body::Agents(&v), footer))"
 ---
 --- 80x24 ---
@@ -145,3 +145,82 @@ expression: "at_every_size(&screen(Body::Agents(&v), footer))"
     8  Style::new().green().bg(Color::Reset)  "●●ok4.1s"
    12  Style::new().red().bg(Color::Reset)  "✗exit1013.2s"
    36  Style::new().yellow().bg(Color::Reset)  "wantstowrite.github/work"
+
+--- 60x20 ---
+ marion  ~/code/acme-api   2 running  2 need you  1 to land
+  ● ship the rate limiter       claude opus       12m  312k
+  ├ ◐ wire the limiter into ci  codex gpt-5        3m   41k
+  ├ ✗ add bucket tests          codex gpt-5        5m  120k
+  ├ ✓ add token-bucket limiter  codex gpt-5        7m  197k
+  └ ● implement the bucket      codex gpt-5        2m   88k
+  ✓ review the orders api       claude sonnet      9m   54k
+  ○ port invoices to the new …  opencode           4m   63k
+────────────────────────────────────────────────────────────
+ codex 91cd  wire the limiter into ci
+ wants to write .github/workflows/ci.yml
+
+ 14:24:21  I'll add a token bucket keyed by API key.
+ 14:24:28  ~ crates/api/src/limits/bucket.rs
+ 14:24:35  $ cargo build -q
+ 14:24:42  exit 101 3.2s
+ 14:24:49  read .github/workflows/ci.yml
+ 14:24:56  read src/limits/mod.rs
+                                                   +3 above
+ new claude-orchestrator opus › …ests▏ tab type  enter run
+--- styles ---
+  232  Style::new().fg(Color::Reset).bg(Color::Reset)  "shiptheratelimiteraddbuc"
+   37  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marioncodex91cdnewclaude"
+  295  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-api2running2"
+    1  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "▏"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "›tabenter"
+   20  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "wirethelimiterintoci"
+   17  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├◐codexgpt-53m41k"
+    2  Style::new().green().bg(Color::Reset)  "●●"
+   12  Style::new().red().bg(Color::Reset)  "✗exit1013.2s"
+   36  Style::new().yellow().bg(Color::Reset)  "wantstowrite.github/work"
+
+--- 40x12 ---
+ mari… 2 running  2 need you  1 to land
+  ● ship the rate limiter           12m
+  ├ ◐ wire the limiter into ci       3m
+  ├ ✗ add bucket tests               5m
+  ├ ✓ add token-bucket limiter       7m
+  └ ● implement the bucket           2m
+  ✓ review the orders api      +1 below
+────────────────────────────────────────
+ codex 91cd  wire the limiter into ci
+ wants to write .github/workflows/ci.y…
+
+ new claude-orchestrator op… enter run
+--- styles ---
+  112  Style::new().fg(Color::Reset).bg(Color::Reset)  "shiptheratelimiteraddbuc"
+   36  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "mari…codex91cdnewclaude-"
+   88  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "2running2needyou1toland1"
+    5  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "enter"
+   20  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "wirethelimiterintoci"
+    4  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├◐3m"
+    2  Style::new().green().bg(Color::Reset)  "●●"
+    1  Style::new().red().bg(Color::Reset)  "✗"
+   35  Style::new().yellow().bg(Color::Reset)  "wantstowrite.github/work"
+
+--- 80x3 ---
+ marion  ~/code/acme-api                       2 running  2 need you  1 to land
+  ├ ◐ wire the limiter into ci                      codex gpt-5        3m   41k
+ new claude-orchestrator opus › … it with tests▏ tab type  ↑↓ model  enter run
+--- styles ---
+   12  Style::new().fg(Color::Reset).bg(Color::Reset)  "…itwithtests"
+   28  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marionnewclaude-orchestr"
+   54  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-api2running2"
+    1  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "▏"
+   11  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "›tab↑↓enter"
+   20  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "wirethelimiterintoci"
+   17  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├◐codexgpt-53m41k"
+
+--- 80x1 ---
+ new claude-orchestrator opus › … it with tests▏ tab type  ↑↓ model  enter run
+--- styles ---
+   12  Style::new().fg(Color::Reset).bg(Color::Reset)  "…itwithtests"
+   22  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "newclaude-orchestrator"
+   16  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "opustypemodelrun"
+    1  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "▏"
+   11  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "›tab↑↓enter"
