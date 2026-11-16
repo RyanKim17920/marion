@@ -110,6 +110,26 @@ jobs:
       - name: Three-axis checks (generality, efficiency, security)
         run: scripts/three-axis.sh
 
+  # Advisories, licences, bans and sources of the locked dependency tree, against deny.toml.
+  # cargo-deny is a pinned release, checked against its published digest, like actionlint above.
+  supply-chain:
+    name: supply chain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: cargo deny
+        run: |
+          curl -fsSL --max-time 60 -o "$RUNNER_TEMP/cargo-deny.tgz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/cargo-deny.tgz" \
+            | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 \
+            cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
+          "$RUNNER_TEMP/cargo-deny" --locked check advisories licenses bans sources
+
   test:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
