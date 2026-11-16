@@ -712,6 +712,7 @@ mod enabled_launch {
         let paths = socket_paths(&bed.state, &project_root(&bed.project), own_uid());
         let mut client = crate::common::client::Client::dial(&paths);
         client.send(Call::AgentSpawn(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,

@@ -133,6 +133,7 @@ fn tree(tag: &str, base_url: Option<String>) -> Tree {
 
 fn request(t: &Tree, agent_type: &str, model: &str) -> SpawnRequest {
     SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: agent_type.into(),

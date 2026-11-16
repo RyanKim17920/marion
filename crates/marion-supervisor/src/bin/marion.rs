@@ -51,6 +51,7 @@ fn mcp_tool_names() -> Vec<String> {
         false,
         // The operator's client is offered `workflow`; which names it lists is not help's news.
         Some(""),
+        None,
     );
     listed["result"]["tools"]
         .as_array()
@@ -3549,6 +3550,7 @@ fn spawn_root(
 ) -> Result<marion_core::proto::result::AgentSpawnResult, String> {
     let id = supervisor.send(marion_core::proto::Call::AgentSpawn(
         marion_core::proto::params::AgentSpawnParams {
+            report_schema: None,
             // The operator's own flag, and the only way it reaches the supervisor: no MCP tool and
             // no agent type sets it.
             wider_children: args.wider_children.then_some(true),

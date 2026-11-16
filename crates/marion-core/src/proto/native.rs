@@ -908,6 +908,7 @@ mod tests {
             "geometry": { "cols": 80, "rows": 24, "xpixel": 0, "ypixel": 0 },
         });
         let params = AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,

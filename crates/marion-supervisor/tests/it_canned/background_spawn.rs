@@ -553,6 +553,7 @@ fn fixture(tag: &str) -> Fixture {
     // capability, because there is no node behind it yet (`handler::root_spawn_authorized`).
     let answered = supervisor
         .call(Call::AgentSpawn(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,

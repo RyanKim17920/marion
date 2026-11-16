@@ -374,6 +374,7 @@ fn summary(id: &str, parent: Option<&str>, state: NodeState) -> NodeSummary {
 
 fn spawn_params(agent_type: &str, prompt: &str) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         budget_tokens: Some(200_000),
         review_of: None,
@@ -398,6 +399,28 @@ fn spawn_params(agent_type: &str, prompt: &str) -> AgentSpawnParams {
         candidates: vec![],
         race: None,
     }
+}
+
+/// A typed report's schema: tasks with ids and the ids they come after.
+fn plan_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "tasks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "after": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["id", "after"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["tasks"]
+    })
 }
 
 fn exited(status: ExitStatus) -> ProcessExit {
@@ -452,6 +475,7 @@ fn contract() -> TaskContract {
             exited: Some(ts()),
         },
         completion: Some(Completion {
+            data: None,
             status: ExitStatus::Ok,
             died_before_gate: false,
             reported_early: false,
@@ -567,6 +591,13 @@ fn frames() -> Vec<(&'static str, Frame)> {
     run_spawn.isolation = Some(Isolation::Worktree);
     run_spawn.run = Some(crate::runs::RunId(RUN.into()));
     run_spawn.base = Some("integration".into());
+    // A child asked for its result as data, and the contract that carries it.
+    let mut typed_spawn = spawn_params("impl", "plan the change as tasks");
+    typed_spawn.report_schema = Some(plan_schema());
+    let mut typed = contract();
+    if let Some(done) = typed.completion.as_mut() {
+        done.data = Some(json!({"tasks": [{"id": "a", "after": []}, {"id": "b", "after": ["a"]}]}));
+    }
     vec![
         (
             "hello_request_operator",
@@ -705,6 +736,21 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     node: summary(CHILD, Some(ROOT), NodeState::Exited(ExitStatus::Ok)),
                     detail: Default::default(),
                     contract: Some(Box::new(contract())),
+                }),
+            ),
+        ),
+        (
+            "typed_spawn_request",
+            request(1, Call::AgentSpawn(typed_spawn)),
+        ),
+        (
+            "typed_contract_ok",
+            ok(
+                3,
+                MethodResult::NodeGet(NodeGetResult {
+                    node: summary(CHILD, Some(ROOT), NodeState::Exited(ExitStatus::Ok)),
+                    detail: Default::default(),
+                    contract: Some(Box::new(typed)),
                 }),
             ),
         ),
@@ -998,6 +1044,7 @@ fn every_golden_frame_round_trips() {
         ("spawn_ok", Method::AgentSpawn),
         ("attach_ok_live", Method::NodeAttach),
         ("contract_ok", Method::NodeGet),
+        ("typed_contract_ok", Method::NodeGet),
         ("status_ok", Method::NodeGet),
         ("steer_ok", Method::NodeSteer),
         ("cancel_ok", Method::NodeCancel),

@@ -1341,6 +1341,7 @@ pub fn parse_stream(g: &StreamGrammar, stdout: &str, prefix: &str) -> StreamOutc
                 out.narrative = Some(n.to_string());
             }
             out.result_commits = report_commits(&call.args);
+            out.note_report(&call.args);
         }
         if let (
             CallOutcome::Refused(why),

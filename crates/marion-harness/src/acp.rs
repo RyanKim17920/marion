@@ -2390,6 +2390,7 @@ fn read_report_args(u: &Value, reading: Reading, out: &mut StreamOutcome) {
     if !commits.is_empty() {
         out.result_commits = commits;
     }
+    out.note_report(args);
 }
 
 /// Why a failed call to marion failed, in the agent's own words — or, where it gave none, the

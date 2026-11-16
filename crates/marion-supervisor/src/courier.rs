@@ -1059,6 +1059,7 @@ mod tests {
         let e = spawn(
             &sock,
             AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,

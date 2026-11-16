@@ -293,11 +293,12 @@ pub(crate) fn task_sent(c: &TaskContract) -> TaskSent {
 /// A task from the prompt as delivered, with marion's appended report instruction split off so a
 /// reader can tell the operator's words from marion's.
 pub fn task_of(delivered: &str, acceptance: Vec<String>, verification: Vec<String>) -> TaskSent {
-    let suffix = format!("\n\n{}", crate::bridge::REPORT_INSTRUCTION);
-    let (prompt, appended) = match delivered.strip_suffix(&suffix) {
-        Some(head) => (
-            head.to_string(),
-            Some(crate::bridge::REPORT_INSTRUCTION.to_string()),
+    // From the instruction to the end: a typed report's schema follows it (`run::child_prompt`).
+    let opens = format!("\n\n{}", crate::bridge::REPORT_INSTRUCTION);
+    let (prompt, appended) = match delivered.rfind(&opens) {
+        Some(at) => (
+            delivered[..at].to_string(),
+            Some(delivered[at + 2..].to_string()),
         ),
         None => (delivered.to_string(), None),
     };
@@ -726,6 +727,33 @@ mod tests {
         let c = d.completion.expect("a completion");
         assert_eq!(c.branch.as_deref(), Some("marion/t-1"));
         assert_eq!(c.commit, Some(Oid("0123456789abcdef".into())));
+    }
+
+    /// **A typed child's appended text is marion's too**: the report instruction and the schema
+    /// after it are split off the operator's words together, not left in the prompt.
+    #[test]
+    fn a_typed_childs_schema_is_split_off_with_the_report_instruction() {
+        let schema =
+            marion_core::report_schema::ReportSchema::new(serde_json::json!({"type": "object"}))
+                .unwrap();
+        let ty = marion_core::agent_type::AgentTypes::builtins_only()
+            .resolve("codex-impl")
+            .unwrap();
+        let sent = task_of(
+            &crate::run::child_prompt(&ty, "plan it", Some(&schema)),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(sent.prompt, "plan it");
+        let appended = sent.appended.unwrap();
+        assert!(
+            appended.starts_with(crate::bridge::REPORT_INSTRUCTION),
+            "{appended}"
+        );
+        assert!(
+            appended.ends_with(r#"The schema: {"type":"object"}"#),
+            "{appended}"
+        );
     }
 
     /// **A check reads the same live and ended.** A running node shows its verification lines as

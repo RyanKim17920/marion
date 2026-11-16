@@ -6766,6 +6766,7 @@ mod owns_nodes {
 
     pub(super) fn params(caller: Option<SpawnCaller>, secs: u64) -> AgentSpawnParams {
         AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,

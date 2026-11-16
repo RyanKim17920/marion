@@ -196,10 +196,11 @@ pub fn compile(
         auth: Auth::Canned,
     };
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: t.agent_type.name.clone(),
-        prompt: child_prompt(&t.agent_type, prompt),
+        prompt: child_prompt(&t.agent_type, prompt, None),
         repo: w.repo.clone(),
         acceptance_criteria: vec![],
         verification: vec![],

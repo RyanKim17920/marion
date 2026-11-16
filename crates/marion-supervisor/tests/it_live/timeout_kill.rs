@@ -396,6 +396,7 @@ fn expire_one_child(
         ..canned_env(&state, &repo, Some(server.base_url()))
     };
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: agent_type.into(),

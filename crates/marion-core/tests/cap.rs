@@ -79,6 +79,7 @@ fn contract(comp: Completion) -> TaskContract {
 
 fn completion() -> Completion {
     Completion {
+        data: None,
         status: ExitStatus::Ok,
         died_before_gate: false,
         reported_early: false,

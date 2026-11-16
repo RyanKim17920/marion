@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use marion_core::contract::*;
 use marion_core::encoding::{Duration, SystemTime};
+use marion_core::report_schema::ReportSchema;
 use marion_core::scope::Scope;
 use marion_harness::{ChildExit, StreamOutcome};
 
@@ -1802,6 +1803,10 @@ pub struct ChildOutcome {
     /// contract states it as marion's synthesis, never as the child's report
     /// (`narrative_synthesized`, §7.6 step 5).
     pub unreported_tail: Option<String>,
+    /// **The typed report**: the `data` of the report [`Self::narrative`] was taken from, where the
+    /// spawn declared a `report_schema` and that report's `data` matched it. Always `None` where no
+    /// schema was declared.
+    pub data: Option<serde_json::Value>,
 }
 
 impl ChildOutcome {
@@ -1811,13 +1816,28 @@ impl ChildOutcome {
     /// parent's `spawn` answer and the console, and an operator's pi extensions end their stderr
     /// with a screen's worth of terminal escapes (live s5, 2026-09-30), which a parent's model
     /// then read verbatim.
-    pub fn from_stream(stream: StreamOutcome, exit: ChildExit, stderr: String) -> Self {
+    ///
+    /// **Where the spawn declared a `report_schema`, a report counts only with `data` that matches
+    /// it** ([`typed_report`]): the narrative and data are the last such report's, and a child
+    /// that made none has no narrative, so it ends `Unreported` by the same rule as a child that
+    /// never reported.
+    pub fn from_stream(
+        stream: StreamOutcome,
+        exit: ChildExit,
+        stderr: String,
+        schema: Option<&ReportSchema>,
+    ) -> Self {
         let stderr = match crate::printable::printable(&stderr) {
             std::borrow::Cow::Borrowed(_) => stderr,
             std::borrow::Cow::Owned(clean) => clean,
         };
+        let (narrative, data) = match schema {
+            None => (stream.narrative, None),
+            Some(schema) => typed_report(&stream.reports, schema),
+        };
         Self {
-            narrative: stream.narrative,
+            narrative,
+            data,
             file_change_paths: stream.file_change_paths,
             result_commits: stream.result_commits.into_iter().map(Oid).collect(),
             failure: stream.failure,
@@ -1828,6 +1848,28 @@ impl ChildOutcome {
             unreported_tail: None,
         }
     }
+}
+
+/// **The typed report among a stream's `report` calls**: the last whose `data` matches `schema`,
+/// as its narrative and its data, or neither. Earlier calls were refused by the bridge
+/// (`mcp::tool_report`) and corrected; a later one that does not match was refused too, so it does
+/// not withdraw an earlier match. A call with no `data` does not match: the schema asked for it.
+pub fn typed_report(
+    reports: &[serde_json::Value],
+    schema: &ReportSchema,
+) -> (Option<String>, Option<serde_json::Value>) {
+    reports
+        .iter()
+        .rev()
+        .find_map(|args| {
+            let narrative = args.get("narrative")?.as_str()?;
+            let data = args.get("data")?;
+            schema
+                .validate(data)
+                .is_ok()
+                .then(|| (Some(narrative.to_string()), Some(data.clone())))
+        })
+        .unwrap_or((None, None))
 }
 
 /// How a synthesized narrative introduces a child's final words after its own earlier report.
@@ -1966,6 +2008,7 @@ pub fn build_contract(
         (n, None) => (n.map(str::to_string), false),
     };
     let completion = Completion {
+        data: outcome.data.clone(),
         status,
         died_before_gate: false,
         reported_early: false,
@@ -2362,6 +2405,108 @@ mod tests {
     /// carries `Oid`s, and **the conversion is a wrap and nothing else**. A future filter here —
     /// dropping a malformed or unreachable oid — would make the contract imply a check marion never
     /// performed, so the non-oid below is carried through deliberately.
+    fn plan_schema() -> ReportSchema {
+        ReportSchema::new(serde_json::json!({
+            "type": "object",
+            "properties": {"tasks": {"type": "array", "items": {"type": "string"}}},
+            "required": ["tasks"]
+        }))
+        .unwrap()
+    }
+
+    fn reported(calls: &[serde_json::Value]) -> marion_harness::StreamOutcome {
+        let mut s = marion_harness::StreamOutcome {
+            narrative: calls
+                .last()
+                .and_then(|c| c["narrative"].as_str())
+                .map(str::to_string),
+            ..Default::default()
+        };
+        for c in calls {
+            s.note_report(c);
+        }
+        s
+    }
+
+    /// **A typed report is the last report whose data matched**: a refused report followed by a
+    /// corrected one is the corrected one, and a refused one after a match does not withdraw it.
+    #[test]
+    fn a_typed_report_is_the_last_one_whose_data_matched() {
+        let bad = serde_json::json!({"narrative": "first try", "data": {"tasks": "a"}});
+        let good = serde_json::json!({"narrative": "planned", "data": {"tasks": ["a", "b"]}});
+        let bare = serde_json::json!({"narrative": "no data at all"});
+        for calls in [
+            vec![bad.clone(), good.clone()],
+            vec![good.clone(), bad.clone()],
+            vec![bad.clone(), good.clone(), bare.clone()],
+        ] {
+            let out = ChildOutcome::from_stream(
+                reported(&calls),
+                ChildExit::default(),
+                String::new(),
+                Some(&plan_schema()),
+            );
+            assert_eq!(out.narrative.as_deref(), Some("planned"), "{calls:?}");
+            assert_eq!(
+                out.data,
+                Some(serde_json::json!({"tasks": ["a", "b"]})),
+                "{calls:?}"
+            );
+        }
+    }
+
+    /// **A typed child that never reported matching data has no narrative**, which is the rule
+    /// that makes a child `Unreported`; untyped, the same stream is an ordinary report.
+    #[test]
+    fn a_typed_child_with_no_matching_report_ends_unreported() {
+        let calls = [
+            serde_json::json!({"narrative": "first try", "data": {"tasks": "a"}}),
+            serde_json::json!({"narrative": "no data at all"}),
+        ];
+        let typed = ChildOutcome::from_stream(
+            reported(&calls),
+            ChildExit::default(),
+            String::new(),
+            Some(&plan_schema()),
+        );
+        assert_eq!((typed.narrative.as_deref(), &typed.data), (None, &None));
+        let c = build_contract(
+            TaskId("t".into()),
+            AgentId("p".into()),
+            Harness::Codex,
+            RepoIdentity {
+                git_common_dir: None,
+                head_branch: None,
+            },
+            None,
+            Workspace::SharedCwd {
+                path: "/tmp".into(),
+            },
+            "task",
+            &[],
+            &[],
+            &[],
+            Duration::from_secs(60),
+            now(),
+            &typed,
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let done = c.completion.unwrap();
+        assert_eq!(done.status, ExitStatus::Unreported);
+        assert_eq!(done.data, None);
+
+        let untyped =
+            ChildOutcome::from_stream(reported(&calls), ChildExit::default(), String::new(), None);
+        assert_eq!(untyped.narrative.as_deref(), Some("no data at all"));
+        assert_eq!(
+            untyped.data, None,
+            "data is read only where a schema asked for it"
+        );
+    }
+
     #[test]
     fn from_stream_wraps_the_childs_commits_without_validating_them() {
         let stream = marion_harness::StreamOutcome {
@@ -2369,7 +2514,7 @@ mod tests {
             result_commits: vec!["not-an-oid".into(), "d".repeat(40)],
             ..Default::default()
         };
-        let out = ChildOutcome::from_stream(stream, ChildExit::default(), String::new());
+        let out = ChildOutcome::from_stream(stream, ChildExit::default(), String::new(), None);
         assert_eq!(
             out.result_commits,
             vec![Oid("not-an-oid".into()), Oid("d".repeat(40))],
@@ -2387,6 +2532,7 @@ mod tests {
             marion_harness::StreamOutcome::default(),
             ChildExit::default(),
             "[pi-reflex] loaded\n\x1b]777;notify;oh-pi;Done\x07\x1b[?2026h\x1b[r".into(),
+            None,
         );
         assert!(
             !out.stderr.contains('\x1b') && !out.stderr.contains('\x07'),

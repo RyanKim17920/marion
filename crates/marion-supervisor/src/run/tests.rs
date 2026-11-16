@@ -157,6 +157,7 @@ fn only_a_caller_in_a_marion_worktree_hands_its_child_its_uncommitted_work() {
     let project = ProjectDir::new(&dir.join("state"), &repo);
     let agent_type = builtin("codex").unwrap();
     let request = |from: &Path| SpawnRequest {
+        report_schema: None,
         review: None,
         race: None,
         agent_type: "codex".into(),
@@ -265,6 +266,7 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
     let project = ProjectDir::new(&dir.join("state"), &repo);
     let task_id = TaskId("t-1".into());
     let mut req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         race: None,
@@ -1537,6 +1539,7 @@ fn a_child_whose_intent_cannot_be_journalled_is_refused_before_any_side_effect()
         auth: Auth::Canned,
     };
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         race: None,
@@ -1742,6 +1745,7 @@ fn a_spawn_refused_after_its_worktree_exists_leaves_no_worktree_or_branch() {
         auth: Auth::Canned,
     };
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         race: None,
@@ -1971,6 +1975,7 @@ fn a_claude_agent_type_never_writes_a_codex_config_or_launches_codex() {
         auth: Auth::Canned,
     };
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         race: None,
@@ -2115,6 +2120,7 @@ fn an_owner_learns_a_nodes_identity_before_its_first_side_effect_and_its_pid_at_
         auth: Auth::Canned,
     };
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         race: None,
@@ -2693,6 +2699,7 @@ fn the_contract_records_the_compiled_constraint_and_never_the_requested_tool() {
 
 fn request(agent_type: &str, model: Option<&str>) -> SpawnRequest {
     SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: agent_type.into(),
@@ -3288,7 +3295,7 @@ fn a_user_types_prompt_prefix_is_prepended_once() {
 #[test]
 fn a_childs_prompt_ends_with_marions_one_report_instruction() {
     let plain = builtin("codex-impl").unwrap();
-    let prompt = child_prompt(&plain, "do the task");
+    let prompt = child_prompt(&plain, "do the task", None);
     assert_eq!(
         prompt,
         format!("do the task\n\n{}", crate::bridge::REPORT_INSTRUCTION)
@@ -3300,7 +3307,7 @@ fn a_childs_prompt_ends_with_marions_one_report_instruction() {
     .unwrap()
     .resolve("reviewer")
     .unwrap();
-    let prefixed = child_prompt(&reviewer, "do the task");
+    let prefixed = child_prompt(&reviewer, "do the task", None);
     assert!(
         prefixed.starts_with("Review only.\n\ndo the task\n\n"),
         "{prefixed}"

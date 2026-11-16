@@ -147,6 +147,7 @@ impl Bed {
         let answered = self
             .supervisor
             .call(Call::AgentSpawn(AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,

@@ -143,6 +143,7 @@ impl Bed {
 
     fn root_params(&self) -> AgentSpawnParams {
         AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,

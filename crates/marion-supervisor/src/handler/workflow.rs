@@ -479,6 +479,7 @@ impl RegistryHandle {
                 return Err(CANCELLED.into());
             }
             let p = marion_core::proto::params::AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
                 budget_tokens: limits.tokens,
                 review_of: None,
@@ -541,6 +542,7 @@ impl RegistryHandle {
         let mut refused = Vec::new();
         for (part, agent) in agents.iter().enumerate() {
             let req = crate::run::SpawnRequest {
+                report_schema: None,
                 budget: self.step_budget(&spec.repo, &agent.agent_type, limits.tokens),
                 review: None,
                 agent_type: agent.agent_type.clone(),
@@ -667,6 +669,7 @@ impl RegistryHandle {
                     ),
                 };
                 crate::run::SpawnRequest {
+                    report_schema: None,
                     budget: self.step_budget(&spec.repo, &agent_type, limits.tokens),
                     prompt: crate::review::prompt(&reviewed.review, &reviewed.contract),
                     review: Some(reviewed.review),
@@ -715,6 +718,7 @@ impl RegistryHandle {
                 };
                 let findings = crate::workflow::findings_text(&rev_contract).unwrap_or_default();
                 crate::run::SpawnRequest {
+                    report_schema: None,
                     budget: self.step_budget(&spec.repo, &intent.agent_type, limits.tokens),
                     review: None,
                     agent_type: intent.agent_type.clone(),

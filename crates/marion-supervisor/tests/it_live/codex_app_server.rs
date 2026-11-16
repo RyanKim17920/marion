@@ -472,6 +472,7 @@ fn a_timed_out_codex_child_is_interrupted_and_leaves_no_process_of_its_turn() {
         auth: marion_harness::Auth::Canned,
     };
     let req = SpawnRequest {
+        report_schema: None,
         review: None,
         race: None,
         agent_type: "codex".into(),

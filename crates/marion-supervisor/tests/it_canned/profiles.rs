@@ -347,6 +347,7 @@ fn root_token(root_argv: &Path) -> String {
 
 fn params() -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         budget_tokens: None,
         review_of: None,

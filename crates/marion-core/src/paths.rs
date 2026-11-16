@@ -298,6 +298,14 @@ impl AgentDir {
         self.0.join("hook-token")
     }
 
+    /// `report-schema.json` — the spawn's `report_schema`, for the node's MCP bridge to state in
+    /// `report`'s schema and to refuse a report whose `data` does not match. **A copy for the
+    /// bridge, not the authority**: the node may write its agent dir, so the supervisor holds its
+    /// reports to the schema it was given, never to this file.
+    pub fn report_schema(&self) -> PathBuf {
+        self.0.join("report-schema.json")
+    }
+
     /// Isolated harness config dir, if any (§6.4).
     pub fn config_dir(&self) -> PathBuf {
         self.0.join("config")

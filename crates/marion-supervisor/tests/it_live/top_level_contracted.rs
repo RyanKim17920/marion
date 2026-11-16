@@ -122,6 +122,7 @@ fn bed(tag: &str, supervisor: bool) -> Option<Bed> {
 
 fn operator_params(repo: &std::path::Path) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         review_of: None,
         run: None,

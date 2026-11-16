@@ -7,6 +7,7 @@ use marion_core::journal::{KillConfirmed, KillIntent, RecordKind, SpawnIntent};
 use marion_core::node::{NodeState, ReapState};
 use marion_core::proto::{FailureKind, NativeLaunchContext, RpcError, SpawnCaller};
 use marion_core::registry::ReplayedNode;
+use marion_core::report_schema::ReportSchema;
 use marion_core::secret::Secret;
 
 use super::lifecycle::{KillBy, StopReason, journal_failure_before_signal};
@@ -458,6 +459,8 @@ fn child_request(
     timeout_secs: u64,
 ) -> crate::run::SpawnRequest {
     crate::run::SpawnRequest {
+        // Checked by `agent_spawn` before any launch (`spawn_report_schema`), so never dropped here.
+        report_schema: spawn_report_schema(p).ok().flatten(),
         budget,
         review: None,
         agent_type,
@@ -505,6 +508,31 @@ fn spawn_base(
     crate::landing::resolve_commit(&env.project_root, "base", name)
         .map(|commit| Some((marion_core::contract::Oid(commit), name.to_string())))
         .map_err(|why| RpcError::refused("base", why, "spawn"))
+}
+
+/// **A spawn's `report_schema`, checked**: one marion can hold every report to
+/// ([`ReportSchema::new`]), or `None` where it named none. Refused on a root, which is the
+/// operator's own session and has no contract to carry the data, and refused whole when it uses a
+/// keyword marion does not check, so no report passes a rule marion skipped.
+fn spawn_report_schema(
+    p: &marion_core::proto::params::AgentSpawnParams,
+) -> Result<Option<ReportSchema>, RpcError> {
+    let Some(schema) = &p.report_schema else {
+        return Ok(None);
+    };
+    let racing = !p.candidates.is_empty() || p.race.is_some();
+    if p.caller.is_none() && !racing && p.review_of.is_none() && !operator_contracted(p) {
+        return Err(RpcError::refused(
+            "report_schema",
+            "a root is the operator's own session and has no contract to carry a typed report; \
+             spawn with `isolation: \"worktree\"` for a node that returns data. Refused rather \
+             than dropped.",
+            "spawn",
+        ));
+    }
+    ReportSchema::new(schema.clone())
+        .map(Some)
+        .map_err(|why| RpcError::refused("report_schema", why, "spawn"))
 }
 
 /// **What `run` and `base` do not combine with**: a race (its seats are cut and budgeted together
@@ -565,7 +593,7 @@ fn sent_task(req: &crate::run::SpawnRequest) -> Option<marion_core::proto::resul
     let prompt = crate::run::agent_types(&req.repo)
         .ok()
         .and_then(|t| t.resolve(&req.agent_type))
-        .map(|t| crate::run::child_prompt(&t, &req.prompt))?;
+        .map(|t| crate::run::child_prompt(&t, &req.prompt, req.report_schema.as_ref()))?;
     Some(crate::node_detail::task_of(
         &prompt,
         req.acceptance_criteria.clone(),
@@ -1196,6 +1224,7 @@ impl RegistryHandle {
         Self::check_child_pane(p)?;
         Self::check_child_wider(p)?;
         check_run_and_base(p)?;
+        spawn_report_schema(p)?;
         crate::profiles::check_child_profile(p)?;
         crate::trust::check_child_spawn(p)?;
         let Some(env) = self.spawn_env.clone() else {
@@ -1959,6 +1988,8 @@ impl RegistryHandle {
             .and_then(|t| crate::review::unguarded(t.harness))
             .map(str::to_string);
         let req = crate::run::SpawnRequest {
+            // A reviewer may be asked for data beside its findings; checked by `agent_spawn`.
+            report_schema: spawn_report_schema(p).ok().flatten(),
             race: None,
             budget: self.child_budget(&repo, &reviewer, None, Some(target), None),
             agent_type: reviewer,
@@ -2889,6 +2920,7 @@ impl RegistryHandle {
             .map(|target| self.reviewed(env, target).map(|r| r.review))
             .transpose()?;
         let req = crate::run::SpawnRequest {
+            report_schema: None,
             // A second life runs under the budget its first was spawned with.
             budget: node.intent.as_ref().and_then(|i| i.budget),
             review,
@@ -2956,6 +2988,55 @@ impl RegistryHandle {
             decision,
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod report_schema_tests {
+    use marion_core::proto::params::AgentSpawnParams;
+    use serde_json::json;
+
+    fn params(caller: bool, isolation: Option<super::Isolation>) -> AgentSpawnParams {
+        let mut v = json!({"agent_type": "codex-impl", "prompt": "plan"});
+        if caller {
+            v["caller"] = json!({"agent_id": "a", "node_token": "t"});
+        }
+        if let Some(i) = isolation {
+            v["isolation"] = json!(i.as_wire());
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// **A typed report is checked at the spawn**: a node's child and the operator's contracted
+    /// node may ask for one; a root, which has no contract, and a keyword marion does not check
+    /// are refused by name before anything starts.
+    #[test]
+    fn a_report_schema_is_checked_at_the_spawn_and_refused_on_a_root() {
+        let schema = json!({"type": "object", "required": ["tasks"]});
+        for (caller, isolation) in [(true, None), (false, Some(super::Isolation::Worktree))] {
+            let mut p = params(caller, isolation);
+            p.report_schema = Some(schema.clone());
+            let got = super::spawn_report_schema(&p).unwrap().unwrap();
+            assert_eq!(got.as_value(), &schema);
+        }
+        let mut root = params(false, None);
+        root.report_schema = Some(schema);
+        let e = super::spawn_report_schema(&root).unwrap_err();
+        assert_eq!(
+            e.data.as_ref().unwrap().subject.as_deref(),
+            Some("report_schema")
+        );
+        assert!(e.message.contains("no contract"), "{}", e.message);
+
+        let mut unchecked = params(true, None);
+        unchecked.report_schema = Some(json!({"type": "string", "pattern": "^a"}));
+        let e = super::spawn_report_schema(&unchecked).unwrap_err();
+        assert!(e.message.contains("`pattern`"), "{}", e.message);
+        assert!(
+            super::spawn_report_schema(&params(true, None))
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
