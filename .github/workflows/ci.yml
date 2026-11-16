@@ -151,6 +151,37 @@ jobs:
           python3 --version
           python3 -m unittest discover -s tests -v
 
+  # The TypeScript SDK's type check and unit tests. The only install is the compiler and Node's
+  # types, pinned by the committed lockfile. The type check fails when the wire types and their name
+  # tables disagree, and a unit test fails when those tables and sdk/protocol.json disagree. The
+  # integration test skips here: no supervisor is built.
+  typescript-sdk:
+    name: typescript sdk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # The tests are .ts run directly by node, which needs 22.18 or newer; the package itself
+      # targets Node 20.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.x'
+      - name: Install the compiler
+        working-directory: sdk/typescript
+        run: npm ci --ignore-scripts
+      - name: Type check
+        working-directory: sdk/typescript
+        run: npm run check
+      - name: Build
+        working-directory: sdk/typescript
+        run: npm run build
+      - name: Unit tests
+        working-directory: sdk/typescript
+        run: |
+          node --version
+          npm test
+
   test:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
