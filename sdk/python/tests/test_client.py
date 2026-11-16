@@ -4,6 +4,7 @@ harness, no real supervisor."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import unittest
 from typing import Any
@@ -25,6 +26,17 @@ from fake_supervisor import (
     golden,
     retarget,
 )
+
+
+@dataclasses.dataclass
+class Step:
+    id: str
+    after: list[str]
+
+
+@dataclasses.dataclass
+class Plan:
+    tasks: list[Step]
 
 
 def child(agent_id: str = CHILD, task_id: str = TASK) -> marion.Handle:
@@ -168,6 +180,57 @@ class SpawnAndWait(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(check.stdout, "ok\n")
         assert contract.usage is not None
         self.assertEqual(contract.usage.total, 1540)
+
+    async def test_output_sends_the_schema_and_reads_the_data_back_as_the_type(self) -> None:
+        sent = golden("typed_spawn_request")["params"]
+
+        async def spawn(session: Session, request: dict[str, Any]) -> None:
+            await session.send(answer("spawn_ok", request))
+
+        async def attach(session: Session, request: dict[str, Any]) -> None:
+            await session.send(answer("attach_ok_live", request), golden("event_exited_ok"))
+
+        async def typed_contract(session: Session, request: dict[str, Any]) -> None:
+            await session.send(answer("typed_contract_ok", request))
+
+        handlers = {
+            "session/hello": hello_node,
+            "agent/spawn": spawn,
+            "node/attach": attach,
+            "node/get": typed_contract,
+        }
+        async with FakeSupervisor(handlers) as fake:
+            async with marion.connect(
+                fake.dir,
+                state_dir=fake.state,
+                socket_path=fake.socket,
+                agent_id=ROOT,
+                token_file=fake.token_file,
+            ) as client:
+                as_dict = await client.agent(
+                    "impl",
+                    "plan the change as tasks",
+                    model="fake-model",
+                    writable_scope=["src/**"],
+                    verification=["make test"],
+                    acceptance_criteria=["the tests pass"],
+                    timeout_secs=900,
+                    budget_tokens=200_000,
+                    output=sent["report_schema"],
+                )
+                as_type = await client.agent("impl", "plan the change as tasks", output=Plan)
+
+        first, second = fake.of("agent/spawn")
+        self.assertEqual(first["params"], {k: v for k, v in sent.items() if v is not None})
+        self.assertEqual(second["params"]["report_schema"]["title"], "Plan")
+        assert isinstance(as_dict, marion.Contract) and isinstance(as_type, marion.Contract)
+        wire = {"tasks": [{"id": "a", "after": []}, {"id": "b", "after": ["a"]}]}
+        self.assertEqual(as_dict.data, wire)
+        self.assertEqual(as_type.data, Plan([Step("a", []), Step("b", ["a"])]))
+
+    async def test_an_untyped_contract_has_no_data(self) -> None:
+        contract = marion.Contract.from_wire(CHILD, golden("contract_ok")["result"]["contract"])
+        self.assertIsNone(contract.data)
 
     async def test_the_operators_spawn_names_its_repository_and_no_caller(self) -> None:
         async def spawn(session: Session, request: dict[str, Any]) -> None:

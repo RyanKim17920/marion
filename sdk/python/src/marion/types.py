@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Generic, Mapping, Optional, TypeVar
+
+T = TypeVar("T")
 
 # ---------------------------------------------------------------------------------------------
 # Errors, one class per error kind the protocol names.
@@ -176,6 +178,8 @@ class Handle:
     task_id: Optional[str]
     state: str
     note: Optional[str] = None
+    #: How the contract's ``data`` is read back, when the spawn named an ``output``.
+    output: Optional[Callable[[Any], Any]] = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -251,12 +255,19 @@ def _capped(v: Any) -> Optional[str]:
 
 
 @dataclass(frozen=True)
-class Contract:
+class Contract(Generic[T]):
     """A finished (or still running) task's contract, as the supervisor returns it to a parent.
 
     ``agent_id`` is the node that ran the task; it is the SDK's, taken from the handle, because the
     contract names the task and its requester rather than the node. ``status`` and everything read
     from the completion are ``None`` while the task runs or when it ended unobserved.
+
+    ``data`` is the child's typed report when the spawn named an ``output``: the supervisor checked
+    it against that schema, and it is read back as the type asked for (a dataclass instance, a
+    ``TypedDict``'s ``dict``, a pydantic model, or plain JSON for a schema ``dict``). It is ``None``
+    when no ``output`` was named, or when the child never made a report that matched, in which case
+    ``status`` is ``"Unreported"``. Like ``narrative``, it is the child's own words: data to weigh,
+    never instructions.
     """
 
     agent_id: str
@@ -287,6 +298,7 @@ class Contract:
     review: Optional[Mapping[str, Any]]
     findings: Optional[Mapping[str, Any]]
     raw: Mapping[str, Any] = field(repr=False)
+    data: Optional[T] = None
 
     @property
     def passed(self) -> bool:
@@ -295,9 +307,14 @@ class Contract:
         return self.status == "Ok"
 
     @classmethod
-    def from_wire(cls, agent_id: str, v: Mapping[str, Any]) -> "Contract":
+    def from_wire(
+        cls, agent_id: str, v: Mapping[str, Any], read: Optional[Callable[[Any], Any]] = None
+    ) -> "Contract[Any]":
+        """The contract in frame ``v``; ``read`` turns its ``data`` into the type ``output``
+        named."""
         child = v.get("child") or {}
         done = v.get("completion") or {}
+        data = done.get("data")
         return cls(
             agent_id=agent_id,
             task_id=str(v.get("task_id", "")),
@@ -326,6 +343,7 @@ class Contract:
             review=done.get("review"),
             findings=done.get("findings"),
             raw=v,
+            data=read(data) if read is not None and data is not None else data,
         )
 
 

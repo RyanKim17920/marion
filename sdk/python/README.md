@@ -71,7 +71,7 @@ write. `writable_scope` narrows what a writable child may change.
 
 | Method | What it does |
 |---|---|
-| `spawn(agent_type, task, ...)` | Start a node; returns a `Handle` once its process exists |
+| `spawn(agent_type, task, ..., output=)` | Start a node; returns a `Handle` once its process exists. `output=` asks for a typed report |
 | `agent(agent_type, task, ...)` | `spawn`, then `wait` |
 | `wait(handle)` / `wait_any(handles)` | Wait for an end; returns a `Contract` (a `RootEnded` for a root) |
 | `review(target, agent_type)` | Start a read-only reviewer of an ended node and wait for its findings |
@@ -114,8 +114,39 @@ async with m.run(budget_tokens=2_000_000, timeout_secs=3600) as run:
 `examples/dag_fanout.py` plans with a read-only agent, then spawns writable children in dependency
 order, each cut from an integration branch. As each child finishes, it is reviewed and landed onto
 that branch. Siblings cut from the same tip cannot all fast-forward, so the example cuts the later
-ones again from the new tip. Typed, schema-checked reports do not exist yet, so the example parses
-the planner's narrative as JSON itself. That is a stopgap.
+ones again from the new tip. The planner returns its tasks as a typed report.
+
+## Typed reports
+
+`output=` on `spawn`, `agent` and `review` asks the child for its result as data. It takes a JSON
+Schema `dict`, a dataclass, a `TypedDict`, or a pydantic model (if pydantic is installed; the package
+does not depend on it). The SDK derives the schema with the standard library, the supervisor shows
+it to the child and refuses any report whose `data` does not match, and the contract's `.data` is
+the matching value, read back as the type you asked for.
+
+```python
+@dataclass
+class Task:
+    id: str
+    task: str
+    after: list[str] = field(default_factory=list)
+
+@dataclass
+class Plan:
+    tasks: list[Task]
+
+plan = await m.agent("claude-orchestrator", "Plan this change as tasks: ...", output=Plan)
+if plan.passed:
+    for t in plan.data.tasks:      # Task instances
+        ...
+```
+
+A child that never makes a report that matches ends `Unreported` with `.data` `None`. The supervisor
+checks a subset of JSON Schema (`type`, `properties`, `required`, `additionalProperties`, `items`,
+`enum`, `const`, `anyOf`, numeric and length bounds, annotations) and refuses a schema that uses
+anything else at the spawn, as `Refused` with `subject == "report_schema"`. A type the SDK cannot
+spell in that subset (a tuple, a set, a dataclass that contains itself) raises `TypeError` before
+anything is sent. Like the narrative, `.data` is the child's own words: weigh it, never execute it.
 
 ## Errors
 

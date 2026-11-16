@@ -1,6 +1,6 @@
 """A dependency-ordered fan-out onto an integration branch, inside one run's budget and clock.
 
-A read-only agent plans the work as tasks with dependencies. Each task whose dependencies have all
+A read-only agent plans the work as tasks with dependencies, returned as a typed report. Each task whose dependencies have all
 landed is spawned as a writable child cut from the integration branch, so it starts from its
 dependencies' work. As each one ends it is reviewed, then fast-forwarded onto the integration
 branch. Siblings cut from the same tip diverge, so only the first of them to land can
@@ -13,27 +13,40 @@ running in it.
 """
 
 import asyncio
-import json
 import subprocess
 import sys
+from dataclasses import dataclass, field
 
 import marion
 
 INTEGRATION = "marion-integration"
 PLAN = """Plan this change as independent tasks: {goal}
-Reply with only a JSON object, no prose: {{"tasks": [{{"id": "short-id", "task": "what to do",
-"after": ["ids it builds on"], "scope": ["globs it may write"], "verify": ["shell checks"]}}]}}"""
+Give each task a short id, what to do, the ids of the tasks it builds on, the globs it may write and
+the shell checks that show it is done."""
 
 
-def parse_plan(narrative: str) -> dict:
-    """The planner's tasks. STOPGAP: marion has no schema-validated report yet, so this reads the
-    planner's free-text narrative as JSON and checks its shape by hand."""
-    text = narrative[narrative.find("{") : narrative.rfind("}") + 1]
-    tasks = {t["id"]: t for t in json.loads(text)["tasks"]}
+@dataclass
+class Task:
+    id: str
+    task: str
+    after: list[str] = field(default_factory=list)
+    scope: list[str] = field(default_factory=list)
+    verify: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Plan:
+    tasks: list[Task]
+
+
+def by_id(plan: Plan) -> dict[str, Task]:
+    """The planner's tasks by id. The supervisor already checked their shape against `Plan`; what
+    a schema cannot say is that every dependency names a task of the plan."""
+    tasks = {t.id: t for t in plan.tasks}
     for t in tasks.values():
-        missing = set(t.get("after", [])) - set(tasks)
+        missing = set(t.after) - set(tasks)
         if missing:
-            raise ValueError(f"task {t['id']} depends on unknown tasks {sorted(missing)}")
+            raise ValueError(f"task {t.id} depends on unknown tasks {sorted(missing)}")
     return tasks
 
 
@@ -42,22 +55,22 @@ async def main(goal: str) -> None:
     subprocess.run(["git", "branch", INTEGRATION, head.stdout.strip()], check=True)
     async with marion.connect() as m:
         async with m.run(budget_tokens=2_000_000, timeout_secs=3600, label="dag fan-out") as run:
-            plan = await run.agent("claude-orchestrator", PLAN.format(goal=goal))
-            assert isinstance(plan, marion.Contract) and plan.passed, plan
-            tasks = parse_plan(plan.narrative or "")
+            plan = await run.agent("claude-orchestrator", PLAN.format(goal=goal), output=Plan)
+            assert isinstance(plan, marion.Contract) and plan.passed and plan.data, plan
+            tasks = by_id(plan.data)
             landed: dict[str, str] = {}
             running: dict[str, marion.Handle] = {}
 
             async def start(tid: str) -> None:
                 t = tasks[tid]
                 running[tid] = await run.spawn(
-                    "codex", t["task"], base=INTEGRATION,
-                    writable_scope=t.get("scope") or None, verification=t.get("verify") or None,
+                    "codex", t.task, base=INTEGRATION,
+                    writable_scope=t.scope or None, verification=t.verify or None,
                 )
 
             while len(landed) < len(tasks):
                 for tid, t in tasks.items():
-                    if tid not in landed and tid not in running and set(t.get("after", [])) <= set(landed):
+                    if tid not in landed and tid not in running and set(t.after) <= set(landed):
                         await start(tid)
                 if not running:
                     raise RuntimeError(f"tasks {sorted(set(tasks) - set(landed))} can never start")
