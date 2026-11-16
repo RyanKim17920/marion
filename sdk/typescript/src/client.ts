@@ -24,6 +24,7 @@ import {
   nodeStatusFromWire,
   processExit,
   runStatusFromWire,
+  runSummaryFromWire,
 } from "./types.ts";
 import type {
   Cancelled,
@@ -35,6 +36,7 @@ import type {
   Landed,
   NodeStatus,
   RunStatus,
+  RunSummary,
 } from "./types.ts";
 import { Wire } from "./wire.ts";
 import type { ClosedListener, NotificationListener } from "./wire.ts";
@@ -535,6 +537,12 @@ export class Client implements AsyncDisposable {
   /** A run's state, its spend against its budget, and its members. */
   async runStatus(run: string | Run): Promise<RunStatus> {
     return runStatusFromWire(await this.call("run/get", { run_id: runIdOf(run) }));
+  }
+
+  /** Every run this project has opened, oldest first, each with its state and spend. The
+   * operator's alone. */
+  async listRuns(): Promise<RunSummary[]> {
+    return ((await this.call("run/list", {})).runs ?? []).map(runSummaryFromWire);
   }
 
   /** Cancel every live node in the run and close it; `force` kills them instead. */

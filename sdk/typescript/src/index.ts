@@ -52,6 +52,7 @@ export type {
   ProcessExit,
   RootEnded,
   RunStatus,
+  RunSummary,
   TokenUsage,
   VerificationResult,
 } from "./types.ts";

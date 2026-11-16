@@ -427,6 +427,55 @@ describe("runs", () => {
       status.nodes.map((n) => [n.agentId, n.exitStatus]),
       [[CHILD, "Ok"]],
     );
+    assert.deepEqual(
+      status.nodes.map((n) => n.run),
+      [RUN],
+      "a member's row names its run",
+    );
+  });
+
+  test("listRuns reads every run with its spend", async () => {
+    await using fake = await FakeSupervisor.start({ "run/list": replying("run_list_ok") });
+    await using client = await marion.connect(fake.connectOptions);
+    const runs = await client.listRuns();
+    assert.deepEqual(
+      fake.of("run/list").map((r) => r["params"]),
+      [golden("run_list_request")["params"]],
+    );
+    assert.deepEqual(
+      runs.map((r) => [r.runId, r.state, r.label, r.budgetTokens, r.spentTokens, r.deadline, r.nodes]),
+      [[RUN, "open", "fan-out", 2_000_000, 1540, "2026-09-21T14:13:20.000Z", 1]],
+    );
+    assert.equal(runs[0]?.remainingTokens, 2_000_000 - 1540);
+  });
+
+  test("listRuns reads a run without a budget, label or deadline", async () => {
+    const bare = { run_id: RUN, state: "closed", spent_tokens: 7, nodes: 0 };
+    await using fake = await FakeSupervisor.start({
+      "run/list": (session, request) => session.send({ ...answer("run_list_ok", request), result: { runs: [bare] } }),
+    });
+    await using client = await marion.connect(fake.connectOptions);
+    const runs = await client.listRuns();
+    assert.deepEqual(
+      runs.map((r) => [r.state, r.label, r.budgetTokens, r.remainingTokens, r.deadline, r.spentTokens]),
+      [["closed", null, null, null, null, 7]],
+    );
+  });
+
+  test("a node row from an older supervisor has no run", async () => {
+    await using fake = await FakeSupervisor.start({
+      "run/get": (session, request) => {
+        const reply = answer("run_get_ok", request);
+        delete reply["result"]["nodes"][0]["run"];
+        session.send(reply);
+      },
+    });
+    await using client = await marion.connect(fake.connectOptions);
+    const status = await client.runStatus(RUN);
+    assert.deepEqual(
+      status.nodes.map((n) => n.run),
+      [null],
+    );
   });
 
   test("a run block cancels its run when the block throws", async () => {
