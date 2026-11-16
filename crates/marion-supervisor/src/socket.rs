@@ -1323,6 +1323,45 @@ mod tests {
     use marion_testsupport::{scratch, until};
     use std::sync::{Arc, Barrier};
 
+    /// **An SDK finds the socket by this module's rule, checked against `sdk/fixtures/paths.json`**:
+    /// a short state directory's socket under `<state>/<project-hash>`, and a long one's under
+    /// the `/tmp` fallback. The SDK's own test reads the same file, so the two derivations cannot
+    /// drift apart; `MARION_UPDATE_SDK=1` writes it again.
+    #[test]
+    fn the_sdk_path_fixture_is_this_modules_rule() {
+        let root = Path::new("/fake/repo/.git");
+        let long = Path::new(
+            "/fake/a-rather-long-account-name/Library/Application Support/state/marion-supervisor",
+        );
+        let cases: Vec<serde_json::Value> = [Path::new("/fake/state"), long]
+            .into_iter()
+            .map(|state| {
+                let p = socket_paths(state, root, 501);
+                serde_json::json!({
+                    "state": state,
+                    "root": root,
+                    "uid": 501,
+                    "project_hash": project_hash(root),
+                    "fallback_key": fallback_key(state, root),
+                    "socket": p.socket(),
+                    "fallback": p.overflow().is_some(),
+                })
+            })
+            .collect();
+        let text =
+            serde_json::to_string_pretty(&serde_json::json!({ "cases": cases })).unwrap() + "\n";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/fixtures/paths.json");
+        if std::env::var_os("MARION_UPDATE_SDK").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_default(),
+            text,
+            "sdk/fixtures/paths.json is not this module's rule; write it again with \
+             MARION_UPDATE_SDK=1 cargo test -p marion-supervisor --lib sdk_path_fixture"
+        );
+    }
+
     /// §2/§4.3's path, and the `/tmp` fallback, from one rule with no environment involved.
     #[test]
     fn the_socket_path_is_the_project_dirs_until_it_does_not_fit() {

@@ -1,0 +1,22 @@
+{
+  "cases": [
+    {
+      "fallback": false,
+      "fallback_key": "1006dc9d2d11",
+      "project_hash": "d1ee0eec6d65",
+      "root": "/fake/repo/.git",
+      "socket": "/fake/state/d1ee0eec6d65/supervisor.sock",
+      "state": "/fake/state",
+      "uid": 501
+    },
+    {
+      "fallback": true,
+      "fallback_key": "65dc121e4357",
+      "project_hash": "d1ee0eec6d65",
+      "root": "/fake/repo/.git",
+      "socket": "/tmp/marion-501/65dc121e4357.sock",
+      "state": "/fake/a-rather-long-account-name/Library/Application Support/state/marion-supervisor",
+      "uid": 501
+    }
+  ]
+}
