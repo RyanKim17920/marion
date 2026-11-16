@@ -131,6 +131,9 @@ impl Supervisor {
                 "--detached",
             ])
             .env("PATH", path_env)
+            // The bed names its state with the flag and its trust store with `XDG_DATA_HOME`; an
+            // exported `MARION_STATE_DIR` would move the store away from the bed's.
+            .env_remove("MARION_STATE_DIR")
             .envs(extra.iter().map(|(k, v)| (*k, *v)))
             .env(
                 marion_harness::os_sandbox::SANDBOX_ENV,

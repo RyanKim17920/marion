@@ -94,7 +94,11 @@ fn trust_store_home() -> PathBuf {
         let data = scratch("user-types-trust-data");
         // SAFETY: inside the `OnceLock` every test enters before touching the environment, so no
         // other thread of this binary reads it concurrently.
-        unsafe { std::env::set_var("XDG_DATA_HOME", data.to_path_buf()) };
+        // An exported `MARION_STATE_DIR` would hold the store instead (`trust::store_path_from`).
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", data.to_path_buf());
+            std::env::remove_var("MARION_STATE_DIR");
+        }
         data
     })
     .to_path_buf()

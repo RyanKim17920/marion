@@ -511,6 +511,7 @@ fn a_spawn_whose_acp_child_is_refused_after_it_started_answers_the_parent() {
         ])
         .current_dir(&*dir)
         .env("XDG_DATA_HOME", &data)
+        .env_remove("MARION_STATE_DIR")
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(&stderr).unwrap())
         .spawn()

@@ -14,7 +14,11 @@ fn a_resumed_root_holds_back_and_names_the_config_it_planted() {
     let root = marion_testsupport::scratch("root-held-config");
     let data = root.join("data");
     // SAFETY: the one test in this binary, before it starts any thread or process.
-    unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+    // An exported `MARION_STATE_DIR` would hold the store instead (`trust::store_path_from`).
+    unsafe {
+        std::env::set_var("XDG_DATA_HOME", &data);
+        std::env::remove_var("MARION_STATE_DIR");
+    }
     let repo = marion_testsupport::fixture_repo(&root);
     let store = data.join("marion/trusted.toml");
     marion_supervisor::trust::run(

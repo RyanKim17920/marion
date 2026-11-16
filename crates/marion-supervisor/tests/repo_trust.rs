@@ -157,7 +157,11 @@ fn a_repositorys_command_runs_only_while_its_exact_bytes_are_allowed() {
     let root = scratch("repo-trust");
     let data = root.join("data");
     // SAFETY: the one test in this binary, before it starts any thread or process.
-    unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+    // An exported `MARION_STATE_DIR` would hold the store instead (`trust::store_path_from`).
+    unsafe {
+        std::env::set_var("XDG_DATA_HOME", &data);
+        std::env::remove_var("MARION_STATE_DIR");
+    }
     let store = data.join("marion/trusted.toml");
     let repo = fixture_repo(&root);
     let state = root.join("state");
