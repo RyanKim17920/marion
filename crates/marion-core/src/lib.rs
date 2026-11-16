@@ -20,6 +20,7 @@ pub mod journal;
 pub mod native_facade;
 pub mod node;
 pub mod paths;
+pub mod price;
 pub mod proto;
 pub mod provider;
 pub mod race;
