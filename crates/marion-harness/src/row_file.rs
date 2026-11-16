@@ -380,6 +380,34 @@ pub fn declared_none(spec: &HarnessSpec) -> Vec<(&'static str, &'static str)> {
 /// never waits on it.
 pub const ADMISSION: &[&str] = &["P-version", "P-launch", "P-tools", "P-approval"];
 
+/// **The probes a row with no canned launch must pass**: the ones that need no model, since
+/// nothing else of it can run on marion's canned provider. P-version and P-handshake (an ACP
+/// agent's protocol, held to its verified release's capabilities) must pass.
+pub const USAGE_FREE_ADMISSION: &[&str] = &["P-version", "P-handshake"];
+
+/// **Whether `probes` admit a row with no canned launch**, on [`USAGE_FREE_ADMISSION`]: each of
+/// those `PASS`, and no other probe `FAIL`. The reasons it does not, else.
+pub fn admits_usage_free(probes: &[(String, String)]) -> Result<(), Vec<String>> {
+    let word = |p: &str| {
+        probes
+            .iter()
+            .find(|(n, _)| n == p)
+            .map_or("NOT RUN", |(_, w)| w.as_str())
+    };
+    let mut why: Vec<String> = USAGE_FREE_ADMISSION
+        .iter()
+        .filter(|p| word(p) != "PASS")
+        .map(|p| format!("{p} {} (must PASS)", word(p)))
+        .collect();
+    why.extend(
+        probes
+            .iter()
+            .filter(|(n, w)| !USAGE_FREE_ADMISSION.contains(&n.as_str()) && w == "FAIL")
+            .map(|(n, w)| format!("{n} {w}")),
+    );
+    if why.is_empty() { Ok(()) } else { Err(why) }
+}
+
 /// **The state directory this machine's conformance records live under**: where the battery
 /// writes them and where the test gate and `doctor` read them, so the three cannot disagree.
 ///
@@ -2341,6 +2369,40 @@ mod tests {
         };
         assert_eq!(admits(&approve_all, &run(&unsupported_core)), Ok(()));
         assert!(admits(&approve_all, &run(&failed_other)).is_err());
+    }
+
+    /// A row with no canned launch is admitted on its usage-free probes: P-version and P-handshake
+    /// pass, the model probes unsupported, and nothing fails.
+    #[test]
+    fn a_row_with_no_canned_launch_is_admitted_on_its_usage_free_probes() {
+        let run = |cells: &[(&str, &str)]| -> Vec<(String, String)> {
+            cells
+                .iter()
+                .map(|(p, w)| (p.to_string(), w.to_string()))
+                .collect()
+        };
+        let good = [
+            ("P-version", "PASS"),
+            ("P-launch", "UNSUPPORTED"),
+            ("P-flags", "UNSUPPORTED"),
+            ("P-handshake", "PASS"),
+        ];
+        assert_eq!(admits_usage_free(&run(&good)), Ok(()));
+        let dropped = [("P-version", "PASS"), ("P-handshake", "FAIL")];
+        assert_eq!(
+            admits_usage_free(&run(&dropped)),
+            Err(vec!["P-handshake FAIL (must PASS)".to_string()])
+        );
+        let flags = [
+            ("P-version", "PASS"),
+            ("P-handshake", "PASS"),
+            ("P-flags", "FAIL"),
+        ];
+        assert_eq!(
+            admits_usage_free(&run(&flags)),
+            Err(vec!["P-flags FAIL".to_string()])
+        );
+        assert!(admits_usage_free(&run(&[("P-version", "PASS")])).is_err());
     }
 
     /// **A record admits the binary it was taken on and no other**: never run, admitted, refused
