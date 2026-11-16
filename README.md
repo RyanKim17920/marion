@@ -158,59 +158,24 @@ and never hides your credentials from the harness.
 
 ## Security and efficiency
 
-- **The node's token never goes on argv.** Each node's bridge token reaches its harness through a
-  declaration file or the environment. A lint rejects code that puts a secret on argv, and an
-  end-to-end test reads the process table to confirm it.
-- **Stored keys are never printed or logged.** A stored key's type redacts `Debug`,
-  and credential files are written `0600`. marion creates its state directory `0700`, and the
-  supervisor's socket checks each caller's uid.
-- **A node cannot act as you on the supervisor's socket.** Every connection first says who it
-  speaks for: you, by presenting the key in `<state>/operator.key` (created `0600`, never handed
-  to a node), or one node, by presenting that node's token. A node's connection may read the tree
-  and steer, attach to or end only the nodes below it; starting a root, resuming, quitting and
-  answering permission requests are yours alone. The key is a file of your own user, so a node
-  running with no OS sandbox could still read it; the supervisor therefore also refuses the key
-  from any process running inside a live node's process tree.
-- **Each node has file and process limits.** Every node starts with at most 8192 open files and a
-  4096-process cap on your user (`RLIMIT_NPROC`), never raised above what you already have.
-  Raise them under `[limits]` (`max_open_files`, `max_processes`) in
-  `~/.config/marion/config.toml`.
-- **A repository cannot redirect your keys.** Providers come only from your user-level config;
-  a repository's `.marion/` is never read for them.
-- **A repository cannot run its own command, or widen a node, without your consent.** A
-  `.marion/agents.toml` row with `harness = "acp:<command>"`, or one that sets an
-  authority-widening key (`approval_mode`, tools past `read`, `prompt_prefix`, `provider`,
-  `credentials`, `profile`), runs only after `marion trust allow` has recorded the file's exact
-  bytes, and any edit revokes that. There is never a prompt.
-- **A model cannot run a program by naming it.** A `spawn` from a node or an MCP client may name
-  `acp:<command>` only for a command you listed in `~/.config/marion/acp.toml`; your own
-  `marion run acp:<command>` needs no listing.
-- **Canned and endpoint nodes run in marion's own sandbox.** A node writes only its workspace,
-  its `TMPDIR`, its agent dir and the few paths its harness measured it needs (macOS Seatbelt
-  through `sandbox-exec`; Linux Landlock ABI 2 or later). Reads, commands and the network are
-  unchanged. This covers claude, codex, opencode, copilot, goose, qwen and pi; cline,
-  ACP agents and agy are not yet measured under it. On your own login a node runs exactly as its
-  harness normally does, in that harness's own permission or auto mode; marion adds no sandbox
-  there, since the home and the login are yours. `marion doctor` says whether this host can
-  sandbox nodes, and `MARION_SANDBOX=off` turns it off, which also drops the containment it gives.
-- **An agent never starts one with more authority than its own.** marion compares the two on
-  every axis before the child exists: a parent that cannot write or run commands cannot start
-  one that can, a sandboxed agent cannot start one with no sandbox (codex is always sandboxed,
-  and every row above is on a canned or endpoint tree; so a codex may start a claude child
-  there, but not on your own login), a child cannot take an approval mode its parent lacks, and its writable scope stays inside its
-  parent's. The built-in `*-orchestrator` planners are the one exception on writing: they write
-  nothing themselves and exist to start implementers, still bounded by containment, scope and
-  approval mode. Any other read-only agent starts only read-only ones. That includes a session
-  you started in a read-only mode, such as `marion claude --permission-mode plan` or `marion codex
-  --sandbox read-only`. marion sees only the flags you launched with: a mode you switch to inside
-  the session (claude's shift-tab) or set in the harness's own config is invisible to it. The
-  refusal names the axis and the fix: `marion run --allow-wider-children`, or `[delegation]
-  allow_wider_children = true` in `~/.config/marion/config.toml`. Only you can opt in, and every
-  child it lets through is journaled and marked on its row.
-- **An idle supervisor barely wakes up.** marion waits on events instead of polling. An idle supervisor with no
-  running nodes measured 4 context switches per second, down from 264. The release binaries
-  are 2.7 MB (`marion`) and 4.6 MB (`marion-supervisor`) on arm64 macOS.
-  `scripts/perf-idle.sh` reproduces the measurement.
+- **A node cannot act as you on the supervisor's socket.** Starting a root, resuming, quitting
+  and answering permission requests need the operator key in `<state>/operator.key`, which no node
+  is given; a node may steer, attach to or end only the nodes below it.
+- **An agent never starts one with more authority than its own.** marion checks write, shell,
+  sandbox, approval mode and writable scope before the child exists. Only you can opt in to wider
+  children, and each one is journaled.
+- **A repository cannot run its own command, or widen a node, without your consent.** Such a
+  `.marion/agents.toml` runs only after `marion trust allow` records its exact bytes, and any edit
+  revokes that. Providers come only from your user-level config.
+- **Secrets stay off argv and out of logs.** A node's token reaches its harness through a file or
+  the environment, stored keys redact `Debug` and are written `0600`, and a lint and an end-to-end
+  test hold both.
+- **Canned and endpoint nodes run in marion's own sandbox** (Seatbelt on macOS, Landlock on
+  Linux) and write only their workspace and the paths their harness needs. On your own login a
+  node runs as its harness normally does.
+
+[docs/guide.md](docs/guide.md#security-and-efficiency) has the full list, including process
+limits, the ACP command listing and the idle-wakeup measurement.
 
 ## Status
 
