@@ -583,9 +583,8 @@ fn gate_refusal(e: marion_core::agent_type::SpawnGateError) -> RpcError {
         "caller",
         format!(
             "{e}. The bound and the value that broke it are read from the **caller's** agent type \
-             and the supervisor's own registry, never from the call — §6.1 step 2 says the gates \
-             read the caller's type, and a caller that could state its own depth or child count \
-             could state one that passes."
+             and the supervisor's own registry, never from the call: a caller that could state its \
+             own depth or child count could state one that passes."
         ),
         "§6.1, §3.1",
     )
@@ -2858,5 +2857,28 @@ impl RegistryHandle {
             decision,
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod gate_refusal_tests {
+    use marion_core::agent_type::SpawnGateError;
+
+    /// **A delegation refusal is in plain words**: the model reading it is told the bound and the
+    /// value that broke it, never a section number of marion's own design notes.
+    #[test]
+    fn a_delegation_refusal_names_no_section_number() {
+        for e in [
+            SpawnGateError::DepthExceeded {
+                child_depth: 4,
+                max_depth: 3,
+            },
+            SpawnGateError::TooManyChildren { live: 2, max: 2 },
+        ] {
+            let rpc = super::gate_refusal(e.clone());
+            assert!(!rpc.message.contains('§'), "{}", rpc.message);
+            let spawn = crate::spawn::SpawnError::Gate(e).to_string();
+            assert!(!spawn.contains('§'), "{spawn}");
+        }
     }
 }
