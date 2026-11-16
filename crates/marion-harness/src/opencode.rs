@@ -100,7 +100,17 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     verified: &["1.17.3", "1.18.29", "1.18.30", "1.18.32", "1.18.33"],
     argv: &[
         Arg::Lit("run"),
-        // `-s, --session  session id to continue` (1.17.3 `run --help`).
+        // **2.x only: a private server, never the operator's background service.** 2.x's `run`
+        // attaches to a running `opencode serve --service` wherever its registration
+        // (`$XDG_STATE_HOME/opencode/service.json`) names one, and the server, not this process,
+        // reads the config, `OPENCODE_CONFIG_CONTENT` and every variable below: on the operator's
+        // own state a node ran inside their service with none of marion's tools ("NO MARION
+        // TOOLS", e2e 2026-11-16 on 2.2.6). `--standalone` spawns `opencode serve --stdio --port 0`
+        // as this process's child, its environment extended from this one (2.2.6
+        // `cli.standalone.endpoint`). 1.x has no service, and its strict parser refuses the flag
+        // as an unknown argument (1.19.5), hence the floor.
+        Arg::FromRelease("--standalone", (2, 0, 0)),
+        // `-s, --session  session id to continue` (1.17.3 `run --help`; 2.2.6 alike).
         Arg::Resume,
         Arg::Lit("--format"),
         Arg::Lit("json"),
@@ -1035,6 +1045,64 @@ mod tests {
         let f = inv.args.iter().position(|a| a == "--format").unwrap();
         assert_eq!(inv.args[f + 1], "json");
         assert_eq!(inv.args.last().unwrap(), "do the task");
+    }
+
+    /// **Every argv token is one both majors parse.** 1.x's parser is strict and its
+    /// `--log-level` takes only upper case; 2.2.6 refuses `--pure` (`Unrecognized flag`) and the
+    /// upper-case `ERROR` (`Invalid value for flag --log-level`). So the logging and plugin
+    /// switches ride the variables both read, and the one flag only 2.x takes is rendered only
+    /// for a 2.x release — never for 1.x, and never for a release nobody read.
+    #[test]
+    fn a_launch_carries_no_flag_one_major_refuses() {
+        let at = |release: Option<&str>, f: Fields| {
+            compile_run(&Fields {
+                release: release.map(str::to_string),
+                ..f
+            })
+        };
+        for f in [spec(), live_spec()] {
+            for release in [
+                None,
+                Some("1.18.33"),
+                Some("1.19.5"),
+                Some("2.2.6"),
+                Some("2.3.0"),
+            ] {
+                let args = at(release, f.clone()).args;
+                for refused in ["--pure", "--print-logs", "--log-level", "ERROR"] {
+                    assert!(!args.iter().any(|a| a == refused), "{release:?}: {args:?}");
+                }
+                assert_eq!(
+                    args.iter().any(|a| a == "--standalone"),
+                    release.is_some_and(|r| r.starts_with('2')),
+                    "{release:?}: {args:?}"
+                );
+            }
+        }
+        // Never `unknown` either: a release marion could not read is one it has not measured.
+        assert!(
+            !at(Some("unknown"), live_spec())
+                .args
+                .contains(&"--standalone".to_string())
+        );
+    }
+
+    /// **A 2.x node runs its own server, in its own environment, never the operator's service.**
+    /// 2.2.6 attaches `run` to a running background service by default, and the service is where
+    /// the config and every variable is read, so a node attached to it gets the operator's
+    /// config and none of marion's tools. `--standalone` comes before the session and the
+    /// prompt, under every auth.
+    #[test]
+    fn a_2x_node_runs_a_private_server_under_every_auth() {
+        for f in [spec(), live_spec()] {
+            let args = compile_run(&Fields {
+                release: Some("2.2.6".into()),
+                resume: Some("ses_abc".into()),
+                ..f
+            })
+            .args;
+            assert_eq!(&args[..4], ["run", "--standalone", "--session", "ses_abc"]);
+        }
     }
 
     /// Measured: 2 POSTs with `--title`, 3 without — the extra one is a title-generation call
