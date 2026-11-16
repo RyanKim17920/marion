@@ -3120,6 +3120,55 @@ fn a_continuation_rewrites_every_config_document_generation_0_edited() {
     }
 }
 
+/// **A child of a row whose argv reads its release is refused at an unread one, before anything
+/// is written**, by its harness's name; at a read release it launches, and so does a row that
+/// reads none at an unread one. [`declare_and_compile`] is the step every generation's process is
+/// started from, so this is the gate a real launch passes, while a compile alone needs no binary.
+///
+/// Mutation: drop the gate from `declare_and_compile` and the unread launch compiles, its
+/// documents written.
+#[test]
+fn a_child_at_an_unread_release_is_refused_only_where_its_row_reads_one() {
+    use marion_harness::spec::Release;
+    let root = scratch("supervisor-unread-release");
+    let ctx = launch_ctx();
+    let (mut reading, mut not_reading) = (0, 0);
+    for harness in Harness::ALL {
+        let Ok(adapter) = adapter_for(harness) else {
+            continue;
+        };
+        let mut launch = launch_spec(None);
+        launch.config_dir = root.join(format!("agents/{harness:?}/config"));
+        launch.model = Some("openai/gpt-5".into());
+        // The stand-in must compile at a read release for the unread case to mean anything.
+        let Ok(_) = declare_and_compile(adapter.as_ref(), &launch, &ctx) else {
+            continue;
+        };
+        // Absent where the row declares no document.
+        let _ = std::fs::remove_dir_all(&launch.config_dir);
+        launch.extra.release = Release::Unread;
+        let unread = declare_and_compile(adapter.as_ref(), &launch, &ctx);
+        if adapter.spec().reads_release() {
+            reading += 1;
+            let said = unread
+                .expect_err("an unread release never launches")
+                .to_string();
+            assert!(
+                said.contains(&harness.to_string()) && said.contains("`--version`"),
+                "{said}"
+            );
+            assert!(
+                !launch.config_dir.exists(),
+                "{harness}: refused before any document is written"
+            );
+        } else {
+            not_reading += 1;
+            unread.unwrap_or_else(|e| panic!("{harness}: reads no release, so launches: {e}"));
+        }
+    }
+    assert!(reading > 0 && not_reading > 0, "{reading} {not_reading}");
+}
+
 /// **A worktree the node swapped for a link is neither committed nor removed**: linked to
 /// another registered tree with work of its own (the operator's linked worktree here),
 /// `commit_child_work` refuses it and `cleanup` leaves it, so that tree's files, untracked and

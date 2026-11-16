@@ -1232,6 +1232,50 @@ fn temp(name: &str) -> marion_testsupport::Scratch {
     dir
 }
 
+/// **A root prepares at an unread release and is refused at its launch, before any process**, on
+/// a row whose argv reads the release: preparing needs no binary (the sweep below runs where none
+/// is installed), and starting the process is what the release gate holds, naming the harness and
+/// why. Driven off the built-ins whose row reads one, not a name.
+///
+/// Mutation: drop the gate from `launch_inner` and the launch runs its program.
+#[test]
+fn a_root_at_an_unread_release_is_refused_at_launch_before_any_process() {
+    let dir = temp("unread-release");
+    let mut refused = 0;
+    for name in marion_core::agent_type::builtin_names() {
+        let agent_type = builtin(name).unwrap();
+        if agent_type.acp_agent.is_some()
+            || !marion_harness::adapter::harness_spec(agent_type.harness).reads_release()
+        {
+            continue;
+        }
+        let Ok(mut node) = prepare(&root_spec(&dir, name)) else {
+            continue;
+        };
+        node.release = marion_harness::spec::Release::Unread;
+        let started = |_: i32| panic!("{name}: a process started at an unread release");
+        let err = launch_owned(
+            &node,
+            StdDuration::from_secs(5),
+            StdDuration::from_secs(5),
+            None,
+            Some(&started),
+            None,
+            None,
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{name}: launched at an unread release"))
+        .to_string();
+        assert!(
+            err.contains(&agent_type.harness.to_string()) && err.contains("`--version`"),
+            "{name}: {err}"
+        );
+        refused += 1;
+    }
+    assert!(refused > 0, "some built-in root reads its release");
+}
+
 /// **Every built-in prepares** — argv compiled, configuration on disk, prompt where its surface
 /// puts it. This is the whole of `marion run <agent-type>` short of the process itself.
 ///
