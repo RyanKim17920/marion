@@ -290,12 +290,12 @@ pub fn check_text(
     Err(invalid(
         &format!("step[{i}].on"),
         format!(
-            "no agent type is named {}; this tree's are {}. Add {} to {}, each on the harness \
-             you choose:{rows}",
+            "no agent type is named {}; this tree's are {}. Add {} to {file} on the harness \
+             you choose, then run `marion trust allow {file}`:{rows}",
             named.join(", "),
             types.names().join(", "),
             if missing.len() == 1 { "it" } else { "them" },
-            crate::run::AGENT_TYPES_FILE,
+            file = crate::run::AGENT_TYPES_FILE,
         ),
     ))
 }
@@ -574,7 +574,9 @@ mod tests {
         }
         assert!(runnable_names(&tree, None).is_empty());
         // The rows it shows, with a harness filled in, are a file that makes it load.
-        let (_, rows) = e.split_once("you choose:\n").expect("the rows follow");
+        let (_, rows) = e
+            .split_once("then run `marion trust allow .marion/agents.toml`:\n")
+            .expect("the rows follow");
         write(
             &tree.join(crate::run::AGENT_TYPES_FILE),
             &rows.replace("<harness>", "claude"),
