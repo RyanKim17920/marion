@@ -136,6 +136,17 @@ pub enum AppServerError {
     },
     #[error("marion's MCP server `{server}` failed to start: {why}")]
     McpFailed { server: String, why: String },
+    /// The server exited while marion was still setting it up: before it answered a setup step,
+    /// or before marion's tools were ready. Its exit and its stderr's last lines are the reason,
+    /// said at once and in the words the duplex transport uses, never as a wait that ran out.
+    #[error(
+        "the node {status} before marion's tools were ready; {}",
+        crate::duplex::last_words(.stderr)
+    )]
+    DiedBeforeReady {
+        status: crate::duplex::ExitWords,
+        stderr: String,
+    },
 }
 
 /// What the server told marion about its thread, off its notifications.
@@ -303,6 +314,9 @@ fn request(
         if out_of_time(node, deadline) {
             return Ok(None);
         }
+        if exited(node) {
+            return Err(died(node));
+        }
         return Err(node.refuse(|end, frames| AppServerError::Silent {
             step,
             waited,
@@ -337,6 +351,7 @@ fn gate(
             })
         }
         None if out_of_time(node, deadline) => Ok(None),
+        None if exited(node) => Err(died(node)),
         None => Err(node.refuse(|end, _| AppServerError::McpNeverReady {
             server: server.to_string(),
             waited,
@@ -573,6 +588,16 @@ fn exited(node: &mut Driver<'_>) -> bool {
     node.exited()
 }
 
+/// The refusal for a server that exited during setup: its own status (it was not marion's kill)
+/// and its stderr, collected as the session is closed.
+fn died(node: &mut Driver<'_>) -> AppServerError {
+    let (end, _) = node.finish(false);
+    AppServerError::DiedBeforeReady {
+        status: crate::duplex::ExitWords::of_parts(end.exit.code, end.exit.signal),
+        stderr: end.stderr,
+    }
+}
+
 /// The answer to `id`, taken out of the driver's index so a later request never sees it.
 fn answer_to(node: &mut Driver<'_>, id: u64) -> Option<String> {
     let at = node.responses.iter().position(|(k, _)| *k == id)?;
@@ -608,6 +633,8 @@ mod tests {
     /// - `late`: as `hold`, but the steer is refused as arriving after the turn (P6's error);
     /// - `auth`: the turn reports a provider 401 it is retrying, and never completes;
     /// - `never` / `failed`: marion's MCP server never reports ready / reports failed;
+    /// - `die` / `die0`: the server exits with a line on stderr while marion's MCP server is
+    ///   starting (3) / instead of answering `initialize` (2);
     /// - `refuse`: a `thread/resume` is refused as a missing rollout (P8).
     const FAKE: &str = r#"
 import json, os, subprocess, sys, time
@@ -626,6 +653,8 @@ for line in sys.stdin:
     meth = m.get("method"); i = m.get("id")
     u = "u-%d" % turn
     if meth == "initialize":
+        if mode == "die0":
+            sys.stderr.write("Error: not logged in\n"); sys.stderr.flush(); sys.exit(2)
         out({"id": i, "result": {"userAgent": "fake"}})
     elif meth in ("thread/start", "thread/resume"):
         if meth == "thread/resume" and mode == "refuse":
@@ -634,6 +663,8 @@ for line in sys.stdin:
         out({"id": i, "result": {"thread": {"id": tid}}})
         out({"method": "mcpServer/startupStatus/updated", "params": {"threadId": tid, "name": "marion", "status": "starting", "error": None}})
         if mode == "never": continue
+        if mode == "die":
+            sys.stderr.write("Error: model x not found\n"); sys.stderr.flush(); sys.exit(3)
         time.sleep(0.3)
         st = "failed" if mode == "failed" else "ready"
         note("startup", status=st)
@@ -838,6 +869,40 @@ for line in sys.stdin:
         let run = run_app_server(bed.spec(Duration::from_secs(1), None)).expect("a timed-out run");
         assert!(run.exit.timed_out, "{run:?}");
         assert!(bed.read("turn/start").is_none());
+    }
+
+    /// **A server that exits during setup is refused at once with its exit and its stderr**, as
+    /// the duplex transport refuses one, never after the readiness bound as a server that "did not
+    /// report ready" or "did not answer".
+    #[test]
+    fn a_server_that_dies_during_setup_is_refused_with_its_exit_and_stderr() {
+        for (mode, code, said) in [
+            ("die", 3, "Error: model x not found"),
+            ("die0", 2, "Error: not logged in"),
+        ] {
+            let bed = Bed::new(&format!("as-{mode}"), mode);
+            let started = Instant::now();
+            let e = run_app_server(bed.spec(Duration::from_secs(60), None)).unwrap_err();
+            assert!(
+                matches!(
+                    &e,
+                    AppServerError::DiedBeforeReady { status, stderr }
+                        if *status == crate::duplex::ExitWords::Code(code) && stderr.contains(said)
+                ),
+                "{mode}: {e}"
+            );
+            let words = e.to_string();
+            assert!(
+                words.contains(&format!("exited with code {code}")) && words.contains(said),
+                "{words}"
+            );
+            assert!(!words.contains("within"), "{words}");
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "refused at once, not at the readiness bound"
+            );
+            assert!(bed.read("turn/start").is_none());
+        }
     }
 
     /// A resume the server cannot honour (an ephemeral or unknown thread, P8) is a refusal in its

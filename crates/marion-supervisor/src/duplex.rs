@@ -635,7 +635,12 @@ pub enum ExitWords {
 
 impl ExitWords {
     pub fn of(status: std::process::ExitStatus) -> Self {
-        match (status.code(), status.signal()) {
+        Self::of_parts(status.code(), status.signal())
+    }
+
+    /// From an exit already read apart into its code and signal (a driver's `ChildExit`).
+    pub fn of_parts(code: Option<i32>, signal: Option<i32>) -> Self {
+        match (code, signal) {
             (Some(code), _) => Self::Code(code),
             (None, Some(signal)) => Self::Signal(signal),
             (None, None) => Self::Unknown,
