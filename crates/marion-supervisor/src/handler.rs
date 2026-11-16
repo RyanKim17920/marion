@@ -1187,7 +1187,7 @@ impl RegistryHandle {
             let events = collect(r, &mut g, &panes, &self.spending);
             deliver(&mut g, &events, r.tree());
             let nodes = project(r.tree(), &mut g, &panes, &self.spending, scope);
-            (nodes, r.read_point())
+            (nodes, scope.read_point(r.read_point()))
         });
         g.subs.push((out.clone(), scope.clone()));
         TreeSubscribeResult { nodes, read_point }

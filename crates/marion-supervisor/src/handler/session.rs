@@ -28,7 +28,7 @@ use marion_core::AgentId;
 use marion_core::proto::notify::Event;
 use marion_core::proto::params::SessionHelloParams;
 use marion_core::proto::result::{SessionHelloResult, SessionPrincipal};
-use marion_core::proto::{Call, PROTOCOL_VERSION, RpcError};
+use marion_core::proto::{Call, PROTOCOL_VERSION, ReplayPoint, RpcError};
 use marion_core::registry::{Replay, ReplayedNode};
 use marion_core::secret::Secret;
 
@@ -90,6 +90,21 @@ impl ReadScope {
                 ),
                 "§3.2, §5.4",
             ),
+        }
+    }
+
+    /// The journal position a `tree/subscribe` snapshot is as of, as this principal is told it:
+    /// the operator, the journal's own; a node, the zero point. The journal's record count and
+    /// last source sequence measure every node's activity, and a node may know only its
+    /// subtree's. Nothing on the wire resumes from this point — the snapshot-to-stream seam is
+    /// kept on the server, under one lock — so the zero point costs a node nothing it could use.
+    pub(super) fn read_point(&self, journal: ReplayPoint) -> ReplayPoint {
+        match self {
+            ReadScope::Everything => journal,
+            ReadScope::Subtree(_) => ReplayPoint {
+                records: 0,
+                src_seq: None,
+            },
         }
     }
 
