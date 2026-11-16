@@ -6075,10 +6075,11 @@ mod tests {
 
     /// **A live opencode node loads the operator's plugins, and a project's config once the
     /// operator has trusted the repository.** 1.18.32 gates the user's plugin list on `--pure`
-    /// (`Q.pure ? [] : plugin_origins`, internal plugins untouched), and an auth plugin supplies
-    /// the provider's `auth` hook. A project `opencode.json` / `.opencode/` can carry a JS plugin
-    /// opencode runs at startup, so an untrusted repository's is skipped (owner decision
-    /// 2026-10-16). Canned keeps both switches: there marion owns the provider.
+    /// (`Q.pure ? [] : plugin_origins`, internal plugins untouched), which only sets
+    /// `OPENCODE_PURE` (1.19.5), and an auth plugin supplies the provider's `auth` hook. A project
+    /// `opencode.json` / `.opencode/` can carry a JS plugin opencode runs at startup, so an
+    /// untrusted repository's is skipped (owner decision 2026-10-16). Canned keeps both switches:
+    /// there marion owns the provider.
     #[test]
     fn a_live_opencode_node_loads_the_operators_plugins_and_project_config() {
         let mut spec = opencode_live_spec();
@@ -6087,9 +6088,11 @@ mod tests {
         let live = OpenCodeAdapter.compile(&spec, &ctx()).unwrap();
         for inv in [&untrusted, &live] {
             assert!(
-                !inv.args.iter().any(|a| a == "--pure"),
-                "a live node must not skip the operator's plugins: {:?}",
-                inv.args
+                !inv.args.iter().any(|a| a == "--pure")
+                    && !inv.env.iter().any(|(k, _)| k == "OPENCODE_PURE"),
+                "a live node must not skip the operator's plugins: {:?} {:?}",
+                inv.args,
+                inv.env
             );
         }
         assert!(
@@ -6109,7 +6112,12 @@ mod tests {
             live.env
         );
         let canned = OpenCodeAdapter.compile(&opencode_spec(), &ctx()).unwrap();
-        assert!(canned.args.iter().any(|a| a == "--pure"));
+        assert!(
+            canned
+                .env
+                .iter()
+                .any(|(k, v)| k == "OPENCODE_PURE" && v == "1")
+        );
         assert!(
             canned
                 .env
@@ -7882,11 +7890,7 @@ mod tests {
         // The measured one: a launch, an isolated home, and the document that points it at marion.
         let inv = acp_adapter().compile(&canned_acp_spec(), &ctx()).unwrap();
         assert_eq!(inv.program, "opencode");
-        assert_eq!(
-            inv.args,
-            vec!["acp", "--print-logs", "--log-level", "ERROR"],
-            "still the agent's own argv"
-        );
+        assert_eq!(inv.args, vec!["acp"], "still the agent's own argv");
         let env: std::collections::BTreeMap<&str, &str> = inv
             .env
             .iter()
@@ -8172,10 +8176,7 @@ mod tests {
         };
         let inv = acp_adapter().compile(&spec, &ctx()).unwrap();
         assert_eq!(inv.program, "opencode");
-        assert_eq!(
-            inv.args,
-            vec!["acp", "--print-logs", "--log-level", "ERROR"]
-        );
+        assert_eq!(inv.args, vec!["acp"]);
         assert_eq!(
             inv.model.as_deref(),
             Some("anthropic/claude-opus-5"),
@@ -9325,6 +9326,9 @@ mod tests {
             "OFFLINE",
             "VERTEX",
             "USE_GCA",
+            // A switch that drops the operator's plugins, an auth plugin among them: opencode's
+            // `OPENCODE_PURE`, what 1.x's `--pure` sets.
+            "PURE",
         ];
         !key.starts_with("MARION_")
             && (key.starts_with("XDG_")
@@ -9334,13 +9338,8 @@ mod tests {
 
     /// Switches that keep the operator's own configuration — and so, possibly, their login — out
     /// of a node. Canned-only on every row that has one.
-    const CONFIG_EXCLUDING_FLAGS: &[&str] = &[
-        "--setting-sources",
-        "--settings",
-        "--pure",
-        "--config",
-        "--data-dir",
-    ];
+    const CONFIG_EXCLUDING_FLAGS: &[&str] =
+        &["--setting-sources", "--settings", "--config", "--data-dir"];
 
     /// The values a live launch **in a repository the operator has not trusted** may pass a
     /// [`CONFIG_EXCLUDING_FLAGS`] switch, allowed deliberately: each drops the repository's own
@@ -9563,6 +9562,7 @@ mod tests {
             "QWEN_HOME",
             "CLAUDE_CONFIG_DIR",
             "GOOGLE_GENAI_USE_VERTEXAI",
+            "OPENCODE_PURE",
         ] {
             assert!(is_credential_or_relocation(key), "{key}");
         }
@@ -9590,7 +9590,7 @@ mod tests {
                     .args
             })
             .collect();
-        for flag in ["--setting-sources", "--pure", "--config", "--data-dir"] {
+        for flag in ["--setting-sources", "--config", "--data-dir"] {
             assert!(canned.iter().any(|a| a == flag), "{flag} in {canned:?}");
         }
     }

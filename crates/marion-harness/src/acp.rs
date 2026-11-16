@@ -879,9 +879,12 @@ pub enum CannedRecipe {
 pub const OPENCODE: Agent = Agent {
     boot: crate::opencode::BOOT,
     id: "opencode",
-    // `--print-logs --log-level ERROR`: a retried 429 or 500 is named only in opencode's log
-    // (the `opencode` row's argv says why), so it is asked for on stderr.
-    argv: &["opencode", "acp", "--print-logs", "--log-level", "ERROR"],
+    // No flags: a retried 429 or 500 is named only in opencode's log, asked for on stderr by the
+    // `opencode` row's env (`OPENCODE_PRINT_LOGS`, `OPENCODE_LOG_LEVEL`), which this agent's
+    // launches render under every auth: the one spelling 1.x and 2.x both take. 2.x's `acp`
+    // always runs its own private server (`opencode serve --stdio --port 0`, 2.2.6), never the
+    // operator's background service, so it needs no `--standalone`.
+    argv: &["opencode", "acp"],
     aliases: &[],
     tools: Some(ToolSpelling::ServerUnderscoreTool),
     canned: Some(CannedRecipe::OpencodeConfigDocument),
@@ -4423,7 +4426,7 @@ mod tests {
         let expected: &[Row] = &[
             (
                 "opencode",
-                &["opencode", "acp", "--print-logs", "--log-level", "ERROR"],
+                &["opencode", "acp"],
                 Some(ToolSpelling::ServerUnderscoreTool),
                 Some(MidTurn::Fold),
             ),

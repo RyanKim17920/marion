@@ -102,20 +102,8 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         Arg::Lit("run"),
         // `-s, --session  session id to continue` (1.17.3 `run --help`).
         Arg::Resume,
-        // Skips loading external plugins. It does *not* gate the forkDetach'ed
-        // `@opencode-ai/plugin` npm install or the ripgrep auto-download (S13) — those are bounded
-        // by the throwaway HOME below, not by a flag. **Canned only**: the plugins it skips are
-        // the operator's own list, and an auth plugin is how some of them log in (1.18.32:
-        // `Q.pure ? [] : plugin_origins`, the internal plugins loaded either way).
-        Arg::CannedLit("--pure"),
         Arg::Lit("--format"),
         Arg::Lit("json"),
-        // A 429 or 500 is retried with nothing on stdout; only opencode's log names each retry
-        // (`message="stream error" … error.error="AI_APICallError: rate limit exceeded"`, 1.18.33,
-        // 2026-09-30). At ERROR, on stderr, it is what the failure classifier reads.
-        Arg::Lit("--print-logs"),
-        Arg::Lit("--log-level"),
-        Arg::Lit("ERROR"),
         // **Required.** Without `--title` opencode issues an extra `You are a title generator`
         // request against `small_model` — S13 measured 3 POSTs instead of 2. The title is the node's
         // own (`grammar::session_title`): stable, and how a node whose stream never named its
@@ -169,6 +157,19 @@ pub const SPEC: HarnessSpec = HarnessSpec {
             val: Val::Lit("1"),
             when: When::Overlay,
         },
+        // Skips loading external plugins: what 1.x's `--pure` sets (1.19.5's middleware, verbatim:
+        // `if(e.pure)process.env.OPENCODE_PURE="1"`), spelled as the variable because 2.x's parser
+        // refuses `--pure` as an unrecognized flag (2.2.6) and reads no such variable: its plugins
+        // come from the config this overlay relocates. It does *not* gate the forkDetach'ed
+        // `@opencode-ai/plugin` npm install or the ripgrep auto-download (S13); those are bounded
+        // by the throwaway HOME above. **Canned only**: the plugins it skips are the operator's
+        // own list, and an auth plugin is how some of them log in (1.18.32: `Q.pure ? [] :
+        // plugin_origins`, the internal plugins loaded either way).
+        Env {
+            key: "OPENCODE_PURE",
+            val: Val::Lit("1"),
+            when: When::Overlay,
+        },
         // A project `opencode.json` / `.opencode/` can hold a provider block, a key reference, a
         // JS plugin opencode runs at startup and local MCP commands. A canned node never loads it;
         // a live node loads it once the operator has trusted the repository (owner decision
@@ -182,6 +183,25 @@ pub const SPEC: HarnessSpec = HarnessSpec {
             key: "OPENCODE_DISABLE_PROJECT_CONFIG",
             val: Val::Lit("1"),
             when: When::Untrusted,
+        },
+        // A 429 or 500 is retried with nothing on stdout; only opencode's log names each retry
+        // (`message="stream error" … error.error="AI_APICallError: rate limit exceeded"`, 1.18.33,
+        // 2026-09-30). At ERROR, on stderr, it is what the failure classifier reads. The variables
+        // rather than `--print-logs --log-level ERROR`: 1.x's flags only set them (1.19.5
+        // middleware), both majors' loggers read them (`OPENCODE_LOG_LEVEL?.toUpperCase()`,
+        // `OPENCODE_PRINT_LOGS==="1"`), and 2.x refuses the upper-case flag value 1.x requires
+        // (`Invalid value for flag --log-level: "ERROR"`, 2.2.6). On 2.x the variable is also what
+        // hands the standalone server's stderr through (`stderr: OPENCODE_PRINT_LOGS==="1" ?
+        // "inherit" : "ignore"`), and the server is where a provider retry is logged.
+        Env {
+            key: "OPENCODE_PRINT_LOGS",
+            val: Val::Lit("1"),
+            when: When::Always,
+        },
+        Env {
+            key: "OPENCODE_LOG_LEVEL",
+            val: Val::Lit("ERROR"),
+            when: When::Always,
         },
         Env {
             key: "OPENCODE_DISABLE_MODELS_FETCH",
@@ -477,9 +497,10 @@ pub const STREAM: StreamGrammar = StreamGrammar {
         // `opencode session list --format json` (1.18.32): the node's session is listed under its
         // `--title` while its first request is still in flight, with the directory it was created
         // in (`s36-opencode-parity/held-first/session-list.json`). The listing is per project, so
-        // it runs from the project's tree; `--pure` loads none of the operator's plugins.
+        // it runs from the project's tree, under the row's env: a canned listing loads none of the
+        // operator's plugins (`OPENCODE_PURE`).
         by_title: Some(TitleLookup {
-            argv: &["session", "list", "--pure", "--format", "json"],
+            argv: &["session", "list", "--format", "json"],
             id: "/id",
             title: "/title",
             directory: "/directory",
@@ -1004,7 +1025,13 @@ mod tests {
         let inv = compile_run(&spec());
         assert_eq!(inv.program, "opencode");
         assert_eq!(inv.args[0], "run");
-        assert!(inv.args.iter().any(|a| a == "--pure"));
+        assert!(
+            inv.env
+                .iter()
+                .any(|(k, v)| k == "OPENCODE_PURE" && v == "1"),
+            "{:?}",
+            inv.env
+        );
         let f = inv.args.iter().position(|a| a == "--format").unwrap();
         assert_eq!(inv.args[f + 1], "json");
         assert_eq!(inv.args.last().unwrap(), "do the task");
@@ -1532,15 +1559,29 @@ mod tests {
     /// its log names them, each retry as `level=ERROR message="stream error" … error.error=
     /// "AI_APICallError: rate limit exceeded"` (measured 2026-09-30 in a conformance node's
     /// `$XDG_DATA_HOME/opencode/log`, and on the ACP agent alike). Both headless launches — `run`
-    /// and the ACP agent — ask for that log on stderr, at ERROR only.
+    /// and the ACP agent — ask for that log on stderr, at ERROR only, through the row's env (which
+    /// the ACP agent's launches render too), under every auth.
     #[test]
     fn a_retried_limit_or_outage_reaches_stderr_where_it_is_classified() {
         use crate::auth::Billing;
         use marion_core::contract::FailureCause;
-        let run = compile_run(&spec()).args.join(" ");
-        assert!(run.contains("--print-logs --log-level ERROR"), "{run}");
-        let acp = crate::acp::agent("opencode").unwrap().argv.join(" ");
-        assert!(acp.contains("--print-logs --log-level ERROR"), "{acp}");
+        for f in [spec(), live_spec()] {
+            let env = compile_run(&f).env;
+            for (key, value) in [
+                ("OPENCODE_PRINT_LOGS", "1"),
+                ("OPENCODE_LOG_LEVEL", "ERROR"),
+            ] {
+                assert!(
+                    env.iter().any(|(k, v)| k == key && v == value),
+                    "{:?}: {env:?}",
+                    f.auth
+                );
+            }
+        }
+        assert_eq!(
+            crate::acp::agent("opencode").unwrap().argv,
+            ["opencode", "acp"]
+        );
 
         let logged = |words: &str| {
             format!(

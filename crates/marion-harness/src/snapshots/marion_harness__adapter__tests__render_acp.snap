@@ -9,11 +9,10 @@ model: Some("marion/canned-1")
 session_mode: None
 args:
   acp
-  --print-logs
-  --log-level
-  ERROR
 env:
   OPENCODE_DISABLE_PROJECT_CONFIG=1
+  OPENCODE_PRINT_LOGS=1
+  OPENCODE_LOG_LEVEL=ERROR
   OPENCODE_DISABLE_MODELS_FETCH=1
   OPENCODE_DISABLE_LSP_DOWNLOAD=1
   OPENCODE_DISABLE_SHARE=1
@@ -29,11 +28,10 @@ model: Some("marion/canned-1")
 session_mode: None
 args:
   acp
-  --print-logs
-  --log-level
-  ERROR
 env:
   OPENCODE_DISABLE_PROJECT_CONFIG=1
+  OPENCODE_PRINT_LOGS=1
+  OPENCODE_LOG_LEVEL=ERROR
   OPENCODE_DISABLE_MODELS_FETCH=1
   OPENCODE_DISABLE_LSP_DOWNLOAD=1
   OPENCODE_DISABLE_SHARE=1
@@ -64,11 +62,10 @@ model: Some("marion/canned-1")
 session_mode: None
 args:
   acp
-  --print-logs
-  --log-level
-  ERROR
 env:
   OPENCODE_DISABLE_PROJECT_CONFIG=1
+  OPENCODE_PRINT_LOGS=1
+  OPENCODE_LOG_LEVEL=ERROR
   OPENCODE_DISABLE_MODELS_FETCH=1
   OPENCODE_DISABLE_LSP_DOWNLOAD=1
   OPENCODE_DISABLE_SHARE=1
