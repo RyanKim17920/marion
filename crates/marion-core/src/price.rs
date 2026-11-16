@@ -1,0 +1,383 @@
+//! **What a run's tokens cost**, in US dollars — the unit a budget is stated in.
+//!
+//! A cost is **priced tokens**: input, output, cache read and cache write, each at its own rate
+//! for the model that ran, so a cache-heavy run is charged what its cache reads cost rather than
+//! what as many fresh tokens would. The rates are data ([`prices.toml`](./prices.toml)), rows keyed
+//! by model-name pattern; no harness is named here.
+//!
+//! **One rule for every harness: marion prices the tokens itself**, even where a harness states a
+//! cost of its own (claude's `total_cost_usd`, opencode's `cost`, pi's `usage.cost`). Those figures
+//! come from three different price lists, and two of them read `0` for a model their list lacks —
+//! a cost that is silently free is the one a budget must never count. Pricing the tokens the
+//! journal already records keeps one path, and the live count and the resumed count agree.
+//!
+//! A model no row matches is priced at the table's fallback rate — the dearest it lists — and the
+//! cost says so ([`Basis::Fallback`]), so an over-count is visible and an under-count impossible.
+//!
+//! On a subscription login there is no per-token bill: the figure is an API-equivalent estimate.
+
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::contract::TokenUsage;
+
+/// **An amount of US dollars**, held as whole millionths so that sums and comparisons are exact.
+/// On the wire, in the journal and in an agent type it is a plain number of dollars (`2.5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Usd(u64);
+
+impl Usd {
+    pub const ZERO: Usd = Usd(0);
+
+    pub const fn from_micros(micros: u64) -> Usd {
+        Usd(micros)
+    }
+
+    pub const fn micros(self) -> u64 {
+        self.0
+    }
+
+    /// `dollars` as an amount, or `None` where it is negative, not a number, or too large.
+    pub fn from_dollars(dollars: f64) -> Option<Usd> {
+        let micros = (dollars * 1e6).round();
+        (dollars.is_finite() && dollars >= 0.0 && micros < u64::MAX as f64)
+            .then_some(Usd(micros as u64))
+    }
+
+    pub fn dollars(self) -> f64 {
+        self.0 as f64 / 1e6
+    }
+
+    pub fn saturating_add(self, other: Usd) -> Usd {
+        Usd(self.0.saturating_add(other.0))
+    }
+
+    pub fn saturating_sub(self, other: Usd) -> Usd {
+        Usd(self.0.saturating_sub(other.0))
+    }
+}
+
+impl std::fmt::Display for Usd {
+    /// Cents where there are any, else enough places to show what a tiny spend was.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == 0 || self.0 >= 10_000 {
+            write!(f, "${:.2}", self.dollars())
+        } else {
+            write!(f, "${:.4}", self.dollars())
+        }
+    }
+}
+
+impl std::str::FromStr for Usd {
+    type Err = String;
+
+    /// A plain number of dollars, with or without a leading `$`.
+    fn from_str(s: &str) -> Result<Usd, String> {
+        s.trim()
+            .trim_start_matches('$')
+            .parse::<f64>()
+            .ok()
+            .and_then(Usd::from_dollars)
+            .ok_or_else(|| format!("`{s}` is not an amount of dollars (try `2.50`)"))
+    }
+}
+
+impl Serialize for Usd {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f64(self.dollars())
+    }
+}
+
+impl<'de> Deserialize<'de> for Usd {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Usd, D::Error> {
+        struct Dollars;
+        impl serde::de::Visitor<'_> for Dollars {
+            type Value = Usd;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-negative number of US dollars")
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Usd, E> {
+                Usd::from_dollars(v).ok_or_else(|| E::custom(format!("{v} is not an amount")))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Usd, E> {
+                self.visit_f64(v as f64)
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Usd, E> {
+                self.visit_f64(v as f64)
+            }
+        }
+        d.deserialize_f64(Dollars)
+    }
+}
+
+/// US dollars per million tokens of each class.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rate {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+}
+
+impl Rate {
+    /// `usage` at this rate, rounded up to the next millionth of a dollar. A dollar per million
+    /// tokens is a millionth of a dollar per token, so each class is its count times its rate.
+    pub fn price(&self, usage: &TokenUsage) -> Usd {
+        let micros = usage.input as f64 * self.input
+            + usage.output as f64 * self.output
+            + usage.cache_read as f64 * self.cache_read
+            + usage.cache_write as f64 * self.cache_write;
+        Usd(micros.ceil().min(u64::MAX as f64) as u64)
+    }
+}
+
+/// **How a cost was priced** — an explicit state, so a guess is never mistaken for a price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    /// At the rate of the row the model matched.
+    Listed,
+    /// No row matched the model (or no model was known): priced at the table's fallback rate,
+    /// the dearest it lists, so it is over-counted rather than counted as free.
+    Fallback,
+}
+
+/// What some tokens cost, and how they were priced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Cost {
+    pub usd: Usd,
+    /// `None` for no tokens at all, which needed no price.
+    pub basis: Option<Basis>,
+}
+
+impl Cost {
+    /// Two costs together: the dollars added, and the less certain basis of the two — a sum that
+    /// holds any fallback-priced part is itself an estimate.
+    pub fn plus(self, other: Cost) -> Cost {
+        Cost {
+            usd: self.usd.saturating_add(other.usd),
+            basis: self.basis.max(other.basis),
+        }
+    }
+}
+
+/// One row of the table.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    patterns: Vec<String>,
+    #[serde(flatten)]
+    rate: Rate,
+}
+
+/// The price table: rows in order, and the fallback rate.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceTable {
+    fallback: Rate,
+    #[serde(rename = "model")]
+    rows: Vec<Row>,
+}
+
+/// The table built into marion.
+pub const BUILTIN: &str = include_str!("prices.toml");
+
+static TABLE: LazyLock<PriceTable> =
+    LazyLock::new(|| PriceTable::parse(BUILTIN).expect("prices.toml parses (tested)"));
+
+impl PriceTable {
+    pub fn parse(text: &str) -> Result<PriceTable, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    /// The built-in table.
+    pub fn builtin() -> &'static PriceTable {
+        &TABLE
+    }
+
+    /// The rate for `model`, and whether a row listed it.
+    pub fn rate(&self, model: Option<&str>) -> (Rate, Basis) {
+        model
+            .and_then(|m| {
+                self.rows
+                    .iter()
+                    .find(|r| r.patterns.iter().any(|p| glob(p, m)))
+            })
+            .map_or((self.fallback, Basis::Fallback), |r| {
+                (r.rate, Basis::Listed)
+            })
+    }
+
+    /// What `usage` cost on `model`.
+    pub fn cost(&self, model: Option<&str>, usage: &TokenUsage) -> Cost {
+        let (rate, basis) = self.rate(model);
+        Cost {
+            usd: rate.price(usage),
+            basis: Some(basis),
+        }
+    }
+}
+
+/// [`PriceTable::cost`] on the built-in table: what `usage` cost on `model`, `None` usage being no
+/// spend at all.
+pub fn cost(model: Option<&str>, usage: Option<&TokenUsage>) -> Cost {
+    usage.map_or(Cost::default(), |u| PriceTable::builtin().cost(model, u))
+}
+
+/// Whether `text` matches `pattern`, ignoring case, where `*` in the pattern is any run of
+/// characters and every other character is itself.
+fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.to_lowercase(), text.to_lowercase());
+    let mut parts = p.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = t.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsage {
+        TokenUsage {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            reasoning: None,
+        }
+    }
+
+    #[test]
+    fn the_built_in_table_parses_and_every_row_has_a_pattern() {
+        let t = PriceTable::parse(BUILTIN).unwrap();
+        assert!(t.rows.iter().all(|r| !r.patterns.is_empty()));
+        let dearest = t.rows.iter().map(|r| r.rate.output).fold(0.0_f64, f64::max);
+        assert!(
+            t.fallback.output >= dearest && t.fallback.input >= 0.0,
+            "the fallback is never cheaper than a listed model"
+        );
+    }
+
+    /// **Each token class is charged at its own rate**: a million of each, alone, costs that
+    /// class's rate in dollars.
+    #[test]
+    fn each_token_class_is_priced_at_its_own_rate() {
+        let t = PriceTable::builtin();
+        let m = Some("claude-sonnet-4-6");
+        let million = 1_000_000;
+        assert_eq!(
+            t.cost(m, &usage(million, 0, 0, 0)).usd,
+            Usd::from_micros(3_000_000)
+        );
+        assert_eq!(
+            t.cost(m, &usage(0, million, 0, 0)).usd,
+            Usd::from_micros(15_000_000)
+        );
+        assert_eq!(
+            t.cost(m, &usage(0, 0, million, 0)).usd,
+            Usd::from_micros(300_000)
+        );
+        assert_eq!(
+            t.cost(m, &usage(0, 0, 0, million)).usd,
+            Usd::from_micros(3_750_000)
+        );
+        assert_eq!(t.cost(m, &usage(1, 1, 1, 1)).basis, Some(Basis::Listed));
+    }
+
+    /// **A cache-heavy run is charged for cheap cache reads**: the sample that stopped a healthy
+    /// tree (mostly cache reads) costs a tenth of what its token total would at the input rate.
+    #[test]
+    fn a_cache_heavy_sample_costs_what_its_cache_reads_cost() {
+        let t = PriceTable::builtin();
+        let sample = usage(2_000, 30_000, 9_000_000, 200_000);
+        let cost = t.cost(Some("claude-opus-5-5-20261001"), &sample).usd;
+        // 2k×$4 + 30k×$20 + 9M×$0.20 + 200k×$5, per million.
+        assert_eq!(
+            cost,
+            Usd::from_micros(8_000 + 600_000 + 1_800_000 + 1_000_000)
+        );
+        let flat = Rate {
+            input: 4.0,
+            output: 4.0,
+            cache_read: 4.0,
+            cache_write: 4.0,
+        };
+        assert!(cost.micros() * 10 < flat.price(&sample).micros());
+    }
+
+    /// **A model with no row is never free**: it is priced at the fallback rate, and says so.
+    #[test]
+    fn an_unknown_model_is_priced_at_the_fallback_rate_and_says_so() {
+        let t = PriceTable::builtin();
+        let u = usage(1_000_000, 0, 0, 0);
+        for model in [Some("marion-canned"), None] {
+            let c = t.cost(model, &u);
+            assert_eq!(c.basis, Some(Basis::Fallback), "{model:?}");
+            assert_eq!(c.usd, Usd::from_micros(15_000_000));
+        }
+        assert_eq!(cost(None, None), Cost::default(), "no usage, no spend");
+    }
+
+    #[test]
+    fn the_first_matching_row_wins_and_names_are_matched_as_harnesses_spell_them() {
+        let t = PriceTable::builtin();
+        let input = |m: &str| t.rate(Some(m)).0.input;
+        assert_eq!(input("claude-sonnet-5-5"), 2.0);
+        assert_eq!(input("claude-sonnet-4-5-20250929"), 3.0);
+        assert_eq!(input("anthropic/claude-haiku-4-5"), 1.0);
+        assert_eq!(input("us.anthropic.claude-opus-4-1-20250805-v1:0"), 15.0);
+        assert_eq!(input("claude-opus-4-6"), 5.0);
+        assert_eq!(input("OPUS"), 4.0);
+        assert_eq!(input("gpt-5-codex"), 1.25);
+        assert_eq!(input("openai/gpt-5-mini"), 0.25);
+        assert_eq!(t.rate(Some("goopus")).1, Basis::Fallback);
+    }
+
+    #[test]
+    fn a_glob_matches_stars_as_any_run_and_nothing_else() {
+        assert!(glob("*a*b*", "xxaYYbzz"));
+        assert!(glob("ab", "AB"));
+        assert!(!glob("ab", "abc"));
+        assert!(glob("a*", "a"));
+        assert!(!glob("*aba", "ab"));
+        assert!(glob("*", ""));
+    }
+
+    #[test]
+    fn dollars_read_and_write_as_plain_numbers() {
+        let u: Usd = serde_json::from_str("2.5").unwrap();
+        assert_eq!(u, Usd::from_micros(2_500_000));
+        assert_eq!(serde_json::to_string(&u).unwrap(), "2.5");
+        assert_eq!(serde_json::from_str::<Usd>("3").unwrap().dollars(), 3.0);
+        assert!(serde_json::from_str::<Usd>("-1").is_err());
+        assert_eq!("$0.75".parse::<Usd>().unwrap(), Usd::from_micros(750_000));
+        assert!("ten".parse::<Usd>().is_err());
+        assert_eq!(Usd::from_micros(1_234_567).to_string(), "$1.23");
+        assert_eq!(Usd::from_micros(420).to_string(), "$0.0004");
+        let basis = Cost {
+            usd: Usd::ZERO,
+            basis: Some(Basis::Listed),
+        }
+        .plus(Cost {
+            usd: Usd::ZERO,
+            basis: Some(Basis::Fallback),
+        })
+        .basis;
+        assert_eq!(basis, Some(Basis::Fallback));
+    }
+}
