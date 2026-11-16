@@ -769,7 +769,8 @@ fn mcp_block(b: &BridgeEnv) -> Value {
 }
 
 /// The `permission` key that approves marion's own tools — `marion_*`, opencode's spelling of
-/// them ([`SPEC`]'s `ServerUnderscoreTool`) — and nothing else ([`SPEC`]'s `approval`). Beside the
+/// them ([`SPEC`]'s `ServerUnderscoreTool`) — and no other tool ([`SPEC`]'s `approval`), and
+/// denies 2.x's Code Mode tool so marion's reach the model at all ([`CODE_MODE_TOOL`]). Beside the
 /// `mcp` block on every route that declares it, so a headless node's calls are not auto-rejected
 /// by an operator's `"ask"`.
 pub const APPROVAL_KEY: &str = "permission";
@@ -786,8 +787,20 @@ fn approval_block() -> Value {
         ToolSpelling::ServerUnderscoreTool.spell("*"),
         json!("allow"),
     );
+    grant.insert(CODE_MODE_TOOL.to_string(), json!("deny"));
     Value::Object(grant)
 }
+
+/// **2.x's Code Mode tool, denied so that marion's tools reach the model as tools.** 2.x puts
+/// every MCP server's tools behind one `execute` tool that runs model-written code against them,
+/// unless that server says `codemode: false` or the agent's `execute` permission is denied; 2.2.6
+/// (`Tool.snapshot`): `let x=!Fn("execute",A), k = x ? <tools with codemode===false> : <all>`. A
+/// node offered only `execute` called `marion_report` and was told `No tool named "marion_report"
+/// is currently available` (conformance, 2026-11-16, P-tools and P-activity on 2.2.6, `run` and
+/// `acp` alike). The permission rather than the per-server key: an ACP agent's server arrives in
+/// `session/new`, where no `codemode` can ride, and a `permission` key names any tool on every
+/// listed 1.x release (s13), where there is no Code Mode to turn off.
+pub const CODE_MODE_TOOL: &str = "execute";
 
 /// The document [`CONFIG_CONTENT_ENV`] carries on a live node: **marion's MCP declaration and
 /// the grant for its own tools, nothing else**.
@@ -808,7 +821,7 @@ pub fn live_config_json(mcp: Option<&BridgeEnv>) -> Value {
 }
 
 /// The document [`CONFIG_CONTENT_ENV`] carries on an **`opencode acp`** node, under both modes:
-/// `experimental.mcp_timeout`, and nothing else.
+/// `experimental.mcp_timeout` and the Code Mode denial, nothing else.
 ///
 /// Under ACP marion's server is declared in `session/new`, not in any `mcp.<name>` entry, so
 /// `mcp_block`'s per-server `timeout` cannot reach it; opencode falls back to
@@ -816,9 +829,15 @@ pub fn live_config_json(mcp: Option<&BridgeEnv>) -> Value {
 /// `tools/call` at 60 s without it and completing it with it (`mcp-acp-call-*`). The ~30 s
 /// `initialize` limit on a `session/new` server was **not** lifted by it. This is the one key
 /// marion sets over an operator's own config that reaches their other MCP servers too — as the
-/// fallback only, where they named no timeout of their own.
+/// fallback only, where they named no timeout of their own. Beside it, the denial of 2.x's Code
+/// Mode tool ([`CODE_MODE_TOOL`]), the one route by which a `session/new` server's tools reach the
+/// model as tools.
 pub fn acp_session_document() -> String {
-    json!({ "experimental": { "mcp_timeout": MCP_TIMEOUT_MS } }).to_string()
+    json!({
+        "experimental": { "mcp_timeout": MCP_TIMEOUT_MS },
+        APPROVAL_KEY: { CODE_MODE_TOOL: "deny" },
+    })
+    .to_string()
 }
 
 /// The provider-block id an opencode endpoint node's generated config uses.
@@ -1282,7 +1301,7 @@ mod tests {
         ] {
             assert_eq!(
                 v["permission"],
-                json!({ "marion_*": "allow" }),
+                json!({ "marion_*": "allow", CODE_MODE_TOOL: "deny" }),
                 "{route}: without it an operator's `ask` refuses marion's verbs headless"
             );
         }
@@ -1520,6 +1539,25 @@ mod tests {
             "marion's bridge and the grant for its own tools, nothing else"
         );
         assert!(live_config_json(None).as_object().unwrap().is_empty());
+    }
+
+    /// **Every route that declares marion's server denies 2.x's Code Mode tool**, so marion's tools
+    /// reach the model as tools: the canned document, the live inline one, and the ACP agent's,
+    /// whose server rides `session/new` where no per-server switch can.
+    #[test]
+    fn every_declaring_route_turns_code_mode_off() {
+        let acp: Value = serde_json::from_str(&acp_session_document()).unwrap();
+        for (route, v) in [
+            ("canned", config_json(&cfg(), Some(&bridge()))),
+            ("live", live_config_json(Some(&bridge()))),
+            ("acp", acp),
+        ] {
+            assert_eq!(
+                v[APPROVAL_KEY][CODE_MODE_TOOL],
+                json!("deny"),
+                "{route}: {v}"
+            );
+        }
     }
 
     /// **A provider reading `x-api-key` gets its key there**, in the block's `headers`, and no
