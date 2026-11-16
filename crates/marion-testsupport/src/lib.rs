@@ -1120,6 +1120,7 @@ pub fn finished_project(project: &marion_core::paths::ProjectDir) -> FinishedPro
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         })
     };
     let spawned = |id: &AgentId| {

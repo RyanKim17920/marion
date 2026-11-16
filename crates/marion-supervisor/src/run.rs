@@ -80,18 +80,31 @@ pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 pub const MAX_VERIFICATION_BYTES: usize = 8 * 1024;
 const _: () = assert!(MAX_VERIFICATION_BYTES * 2 <= marion_core::journal::MAX_RECORD_BYTES);
 
-/// Refuses `verification` whose encoded size exceeds [`MAX_VERIFICATION_BYTES`].
+/// Refuses `verification` whose encoded size exceeds [`MAX_VERIFICATION_BYTES`], and a
+/// `report_schema` that with it would: both ride the intent, so they share the one cap.
 ///
 /// The encoded size rather than the raw one, because the record carries the escaped bytes: a NUL
 /// is one byte raw and six on disk, so a raw-length guard would pass an intent the journal drops.
-pub(crate) fn check_verification_size(verification: &[String]) -> Result<(), SpawnError> {
-    if verification.is_empty() {
-        return Ok(());
-    }
-    let bytes = serde_json::to_vec(verification)?.len();
+/// The schema is journaled as the compact JSON it is measured as.
+pub(crate) fn check_verification_size(
+    verification: &[String],
+    schema: Option<&marion_core::report_schema::ReportSchema>,
+) -> Result<(), SpawnError> {
+    let bytes = match verification {
+        [] => 0,
+        lines => serde_json::to_vec(lines)?.len(),
+    };
     if bytes > MAX_VERIFICATION_BYTES {
         return Err(SpawnError::VerificationTooLarge {
             bytes,
+            cap: MAX_VERIFICATION_BYTES,
+        });
+    }
+    let schema = schema.map_or(0, |s| s.to_json().len());
+    if bytes + schema > MAX_VERIFICATION_BYTES {
+        return Err(SpawnError::IntentPayloadTooLarge {
+            verification: bytes,
+            schema,
             cap: MAX_VERIFICATION_BYTES,
         });
     }
@@ -2362,7 +2375,7 @@ pub fn run_spawn_watched(
     check_spawn_scope(&agent_type.scope_ceiling, &requested)?;
     // The verification lines ride on the intent below, so a set too large to journal is refused
     // here, with the other refusals and before the node has an identity at all.
-    check_verification_size(&req.verification)?;
+    check_verification_size(&req.verification, req.report_schema.as_ref())?;
     // **Which of the operator's own logins this node runs on**, refused here — before the node
     // exists — when a named profile is unknown, belongs to another harness, or has lost its
     // directory. Empty under canned auth and wherever nothing names a profile.
@@ -2457,6 +2470,11 @@ pub fn run_spawn_watched(
             trust: trust_record.clone(),
             run: req.run.clone(),
             base: req.base_ref.clone(),
+            // What a resume holds its reports to, sized with the verification lines above.
+            report_schema: req
+                .report_schema
+                .as_ref()
+                .map(|s| Box::new(s.as_value().clone())),
         }),
     )
     .map_err(|source| SpawnError::SpawnIntentBarrier {

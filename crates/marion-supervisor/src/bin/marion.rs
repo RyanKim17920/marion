@@ -5138,6 +5138,7 @@ mod tests {
                             trust: Default::default(),
                             run: None,
                             base: None,
+                            report_schema: None,
                         }),
                     ),
                     // Written after the run is over, in the window between the stop and the last
@@ -6382,6 +6383,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             })
         };
         let session = |pane: bool| {

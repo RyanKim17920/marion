@@ -73,6 +73,7 @@ fn intent(agent: &str, parent: Option<&str>, ty: &str, depth: u32) -> RecordKind
         trust: Default::default(),
         run: None,
         base: None,
+        report_schema: None,
     })
 }
 
@@ -464,6 +465,7 @@ fn an_unknown_type_projects_from_its_recorded_bound_and_not_otherwise() {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         })
     };
     let bounded = node_of(&[line(0, 1, intent_with(Some(120)))], "r");
@@ -507,6 +509,7 @@ fn a_recorded_type_is_resumed_only_under_the_harness_it_was_journaled_with() {
         trust: Default::default(),
         run: None,
         base: None,
+        report_schema: None,
     };
     std::fs::write(&file, row("codex")).unwrap();
     assert_eq!(
@@ -9434,6 +9437,7 @@ mod owns_nodes {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             }),
             spawned("child"),
             session("child", workspace),

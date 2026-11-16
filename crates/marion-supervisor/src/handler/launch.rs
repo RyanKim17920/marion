@@ -539,6 +539,30 @@ fn spawn_report_schema(
         .map_err(|why| RpcError::refused("report_schema", why, "spawn"))
 }
 
+/// **The schema a resumed node's reports are held to**: the one its spawn journaled, checked
+/// again — never the copy in its agent dir, which the node may write. One this build cannot check
+/// is refused by name, since dropping it would let any report through.
+fn resumed_report_schema(node: &ReplayedNode) -> Result<Option<ReportSchema>, RpcError> {
+    let Some(schema) = node
+        .intent
+        .as_ref()
+        .and_then(|i| i.report_schema.as_deref().cloned())
+    else {
+        return Ok(None);
+    };
+    ReportSchema::new(schema).map(Some).map_err(|why| {
+        RpcError::refused(
+            "agent_id",
+            format!(
+                "`{}` was spawned with a report schema this marion cannot hold its reports to \
+                 ({why}). Nothing was started.",
+                node.agent_id.0
+            ),
+            "spawn",
+        )
+    })
+}
+
 /// **What `run` and `base` do not combine with**: a race (its seats are cut and budgeted together
 /// by the race, which takes neither yet), a review's `base` (a reviewer is cut at the work it
 /// reads), a `shared-cwd` node's `base` (it has no worktree to cut), and a root (the operator's own
@@ -2993,7 +3017,8 @@ impl RegistryHandle {
             }
         };
         let req = crate::run::SpawnRequest {
-            report_schema: None,
+            // The schema its spawn journaled, never its agent dir's copy, which it may write.
+            report_schema: resumed_report_schema(node)?,
             // A second life runs under the budget its first was spawned with.
             budget: node.intent.as_ref().and_then(|i| i.budget),
             review,
@@ -3145,6 +3170,14 @@ mod resume_bound_tests {
 
     /// A child journaled with `timeout_secs`, as its spawn resolved it.
     fn child(timeout_secs: Option<u64>) -> marion_core::registry::ReplayedNode {
+        child_with(timeout_secs, None)
+    }
+
+    /// [`child`], journaled with a spawn's `report_schema`.
+    fn child_with(
+        timeout_secs: Option<u64>,
+        report_schema: Option<serde_json::Value>,
+    ) -> marion_core::registry::ReplayedNode {
         let line = encode(&JournalRecord {
             writer: WriterId("w".into()),
             seq: 0,
@@ -3167,6 +3200,7 @@ mod resume_bound_tests {
                 workflow: None,
                 run: None,
                 base: None,
+                report_schema: report_schema.map(Box::new),
                 trust: Default::default(),
             }),
         })
@@ -3175,6 +3209,59 @@ mod resume_bound_tests {
             .get(&AgentId("c".into()))
             .cloned()
             .expect("the child replays")
+    }
+
+    /// **A resumed child is held to the schema it was spawned with, read off the journal**, never
+    /// the copy in its agent dir: a node that rewrote `report-schema.json` to accept anything still
+    /// ends `Unreported` on a report that does not match, in its first life (the spawn's schema)
+    /// and its second (the journal's). A journaled schema this build cannot check is refused by
+    /// name rather than dropped, which would let any report through.
+    #[test]
+    fn a_resumed_child_keeps_its_journaled_report_schema_whatever_its_agent_dir_says() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"tasks": {"type": "array", "items": {"type": "string"}}},
+            "required": ["tasks"]
+        });
+        let node = child_with(Some(60), Some(schema.clone()));
+        let dir = marion_testsupport::scratch("resume-report-schema");
+        let project = marion_core::paths::ProjectDir::from_hash(&dir, "p");
+        let agent_dir = project.agent(&node.agent_id);
+        std::fs::create_dir_all(agent_dir.path()).unwrap();
+        std::fs::write(agent_dir.report_schema(), "{}").unwrap();
+
+        let held = super::resumed_report_schema(&node)
+            .unwrap()
+            .expect("the journal's schema comes back");
+        assert_eq!(held.as_value(), &schema);
+        let mut stream = marion_harness::StreamOutcome {
+            narrative: Some("done".into()),
+            ..Default::default()
+        };
+        stream.note_report(&serde_json::json!({"narrative": "done", "data": {"tasks": "a"}}));
+        let out = crate::spawn::ChildOutcome::from_stream(
+            stream,
+            Default::default(),
+            String::new(),
+            Some(&held),
+        );
+        assert_eq!(
+            (out.narrative, out.data),
+            (None, None),
+            "a report that does not match is no report"
+        );
+
+        assert!(
+            super::resumed_report_schema(&child(None))
+                .unwrap()
+                .is_none()
+        );
+        let e = super::resumed_report_schema(&child_with(
+            None,
+            Some(serde_json::json!({"type": "string", "pattern": "^a"})),
+        ))
+        .unwrap_err();
+        assert!(e.message.contains("`pattern`"), "{}", e.message);
     }
 
     /// **A resumed child keeps the bound it was launched under**, never its type's longer one

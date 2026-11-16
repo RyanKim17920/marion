@@ -102,6 +102,11 @@ impl JournalRecord {
 /// **Additive by rule.** A new variant may be added; an existing one may only gain
 /// `#[serde(default)]` fields. Both directions are exercised in this module's tests, because "an
 /// older record must still deserialize" is the property the journal's whole value rests on.
+///
+/// `SpawnIntent` is the large variant. Left unboxed for [`crate::proto::method::Call`]'s reason: a
+/// record is decoded, folded and dropped one at a time (replay keeps the intent, never the
+/// record), so none is ever stored in bulk.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordKind {
     /// §6.1 step 7, first half: *"Journal the spawn intent, start the process, journal
@@ -464,6 +469,16 @@ pub struct SpawnIntent {
     /// **Additive**: absent when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// **The spawn's `report_schema`**, as compact JSON — what the node's reports are held to.
+    /// Recorded so a resumed node is held to the schema it was spawned with: the copy in its agent
+    /// dir is the node's to write, so the journal, which it cannot, is the authority. A raw value
+    /// rather than a checked [`crate::report_schema::ReportSchema`], so a schema this build could
+    /// not check never costs the intent its replay; a resume checks it again and refuses by name.
+    /// Sized with the verification lines under one cap, for the reason those are.
+    ///
+    /// **Additive**: absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_schema: Option<Box<serde_json::Value>>,
 }
 
 /// **What a node's repository-config trust is held to, decided once for its tree and never
@@ -1185,6 +1200,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         })
     }
 
@@ -1414,6 +1430,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         };
         assert!(intent(None, None).is_root(), "the operator's own session");
         assert!(
@@ -1443,6 +1460,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         };
         let plain = serde_json::to_string(&RecordKind::SpawnIntent(intent.clone())).unwrap();
         assert!(!plain.contains("workflow"), "{plain}");
@@ -1483,6 +1501,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             })
             .is_barrier()
         );
@@ -1649,6 +1668,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(without)).unwrap(),
@@ -1673,6 +1693,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         };
         let line = serde_json::to_string(&RecordKind::SpawnIntent(with.clone())).unwrap();
         assert!(
@@ -1747,6 +1768,7 @@ mod tests {
             workflow: None,
             run: None,
             base: None,
+            report_schema: None,
             trust: TrustRecord {
                 head: Some(crate::contract::Oid("c0ffee".into())),
                 checkout_root: None,
@@ -1788,6 +1810,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(intent(vec![]))).unwrap(),
@@ -1839,6 +1862,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(intent(None))).unwrap(),
@@ -2124,6 +2148,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         };
         let line = serde_json::to_string(&RecordKind::SpawnIntent(seat.clone())).unwrap();
         assert!(line.contains(r#""race":{"race_id":"019f0000-0000-7000-8000-00000000000a","role":{"Candidate":3}}"#), "{line}");

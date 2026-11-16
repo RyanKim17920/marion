@@ -113,9 +113,12 @@ fn a_reviewer_contract_says_when_its_harness_cannot_be_made_read_only() {
 #[test]
 fn verification_is_capped_at_its_encoded_size_on_the_boundary() {
     let line = |n: usize| vec!["a".repeat(n)];
-    assert!(check_verification_size(&[]).is_ok(), "no lines, no cost");
-    assert!(check_verification_size(&line(MAX_VERIFICATION_BYTES - 4)).is_ok());
-    match check_verification_size(&line(MAX_VERIFICATION_BYTES - 3)) {
+    assert!(
+        check_verification_size(&[], None).is_ok(),
+        "no lines, no cost"
+    );
+    assert!(check_verification_size(&line(MAX_VERIFICATION_BYTES - 4), None).is_ok());
+    match check_verification_size(&line(MAX_VERIFICATION_BYTES - 3), None) {
         Err(SpawnError::VerificationTooLarge { bytes, cap }) => {
             assert_eq!(
                 (bytes, cap),
@@ -131,7 +134,7 @@ fn verification_is_capped_at_its_encoded_size_on_the_boundary() {
 /// raw-length guard would let through an intent the journal then drops whole.
 #[test]
 fn verification_escaping_and_many_lines_count_against_the_cap() {
-    match check_verification_size(&["\0".repeat(2000)]) {
+    match check_verification_size(&["\0".repeat(2000)], None) {
         Err(SpawnError::VerificationTooLarge { bytes, .. }) => {
             assert_eq!(bytes, 2000 * 6 + 4)
         }
@@ -140,11 +143,41 @@ fn verification_escaping_and_many_lines_count_against_the_cap() {
     let many = vec!["x".to_string(); MAX_VERIFICATION_BYTES / 4];
     assert!(
         matches!(
-            check_verification_size(&many),
+            check_verification_size(&many, None),
             Err(SpawnError::VerificationTooLarge { .. })
         ),
         "the cap is on the total, not per line"
     );
+}
+
+/// **A report schema shares the verification lines' cap**, because both ride the intent: either
+/// may fill it alone, and together they are refused by name, before the node has an identity.
+#[test]
+fn a_report_schema_and_verification_share_one_cap() {
+    let schema = marion_core::report_schema::ReportSchema::new(serde_json::json!({
+        "type": "object",
+        "description": "d".repeat(MAX_VERIFICATION_BYTES - 64)
+    }))
+    .unwrap();
+    let size = schema.to_json().len();
+    assert!(check_verification_size(&[], Some(&schema)).is_ok());
+    let lines = vec!["a".repeat(MAX_VERIFICATION_BYTES - size - 4)];
+    assert!(
+        check_verification_size(&lines, Some(&schema)).is_ok(),
+        "exactly the cap"
+    );
+    let over = vec!["a".repeat(MAX_VERIFICATION_BYTES - size - 3)];
+    match check_verification_size(&over, Some(&schema)) {
+        Err(SpawnError::IntentPayloadTooLarge {
+            verification,
+            schema: s,
+            cap,
+        }) => assert_eq!(
+            (verification + s, cap),
+            (MAX_VERIFICATION_BYTES + 1, MAX_VERIFICATION_BYTES)
+        ),
+        other => panic!("one byte over together is refused by name, got {other:?}"),
+    }
 }
 
 /// **Whose work a new worktree carries is decided by where the caller's tree is.** A caller in

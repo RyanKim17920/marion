@@ -402,6 +402,7 @@ impl NativeNodeJournal {
                 trust: trust.clone(),
                 run: None,
                 base: None,
+                report_schema: None,
             }))
     }
 

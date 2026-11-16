@@ -273,6 +273,21 @@ pub enum SpawnError {
          command that runs it."
     )]
     VerificationTooLarge { bytes: usize, cap: usize },
+    /// `verification` and `report_schema` both ride the child's spawn intent (a resumed child is
+    /// held to both), so they share [`crate::run::MAX_VERIFICATION_BYTES`]: each may be large, not
+    /// both at once.
+    #[error(
+        "spawn refused: `verification` ({verification} bytes) and `report_schema` ({schema} \
+         bytes) together are over marion's {cap}-byte cap (MAX_VERIFICATION_BYTES). Both are \
+         recorded on the child's spawn intent so a resumed child keeps them, and a record that \
+         large could not be journaled. Nothing was started. Move long checks into a script in the \
+         repository, or ask for a smaller report."
+    )]
+    IntentPayloadTooLarge {
+        verification: usize,
+        schema: usize,
+        cap: usize,
+    },
     #[error("compiling the child's launch: {0}")]
     Harness(#[from] marion_harness::HarnessError),
     /// §6.1 step 8's gate, failed on a **child**. Carried through rather than flattened so the
