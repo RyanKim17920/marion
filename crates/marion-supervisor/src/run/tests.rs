@@ -4171,3 +4171,74 @@ fn a_read_only_node_on_a_row_that_cannot_refuse_a_write_is_refused() {
         assert!(refuse_unguarded_read_only(&request(name, None), &ty).is_ok());
     }
 }
+
+/// A child's contract as its thread builds it from what it read off the exit: `exit_code`, and a
+/// report where `narrative` is given.
+fn ended_contract(exit_code: Option<i32>, narrative: Option<&str>) -> TaskContract {
+    crate::spawn::build_contract(
+        TaskId("t".into()),
+        AgentId("child".into()),
+        marion_core::Harness::Codex,
+        RepoIdentity {
+            git_common_dir: None,
+            head_branch: None,
+        },
+        None,
+        Workspace::SharedCwd { path: "/r".into() },
+        "work",
+        &[],
+        &[Glob("**".into())],
+        &[],
+        Duration::from_secs(60),
+        SystemTime(std::time::SystemTime::now()),
+        &ChildOutcome {
+            narrative: narrative.map(str::to_string),
+            exit_code,
+            ..ChildOutcome::default()
+        },
+        Some(vec![]),
+        None,
+        vec![],
+        vec![],
+    )
+}
+
+/// **A node marion `SIGKILL`ed says so in its contract**, as the cancel's `KillConfirmed` does —
+/// never the exit its thread happened to read (live, codex: "child exited with code 0" in the
+/// contract, signal 9 on the journal, for a graceful cancel of a row with no abort verb).
+#[test]
+fn a_contract_marion_ended_with_a_signal_names_the_signal_and_the_cause() {
+    let mut contract = ended_contract(Some(0), None);
+    record_cancelled(
+        &mut contract,
+        &marion_core::journal::CancelBy::Operator,
+        Some(SIGKILL),
+    );
+    let completion = contract.completion.expect("a completion");
+    assert_eq!(completion.status, ExitStatus::Cancelled);
+    assert_eq!(
+        (completion.exit.code, completion.exit.signal),
+        (None, Some(SIGKILL))
+    );
+    let said = &completion.exit.description;
+    assert!(
+        said.contains("SIGKILL (signal 9)") && said.contains("the operator"),
+        "{said}"
+    );
+    assert!(!said.contains("exited with code"), "{said}");
+
+    // A cancel the node closed on within its grace sent no signal: what it read stands.
+    let mut contract = ended_contract(Some(0), None);
+    record_cancelled(
+        &mut contract,
+        &marion_core::journal::CancelBy::Operator,
+        None,
+    );
+    let completion = contract.completion.expect("a completion");
+    assert_eq!(completion.exit.signal, None);
+    assert!(
+        completion.exit.description.contains("exited with code 0"),
+        "{}",
+        completion.exit.description
+    );
+}
