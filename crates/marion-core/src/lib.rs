@@ -26,6 +26,7 @@ pub mod race;
 pub mod registry;
 pub mod review;
 pub mod root_change;
+pub mod runs;
 pub mod scope;
 pub mod search;
 pub mod secret;
