@@ -2318,6 +2318,244 @@ fn process_ended_for_a_node_nobody_owns_is_never_attributed_to_a_kill() {
     assert!(!fx.handle.process_ended(&id("root")));
 }
 
+/// **A spawn that aborts before its process exists**: claimed, never started, finished with
+/// marion's reason. No pid, no group, no start time; no process was ever seen ending; and its
+/// end can no longer be claimed by a kill or a cancel.
+#[test]
+fn a_node_claimed_but_never_started_finishes_without_a_process() {
+    let (fx, _) = recording_fx_with(
+        "handle-never-started",
+        vec![intent("root", None, "claude", 0)],
+    );
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    assert_eq!(fx.handle.owned_running(&root), Some(true));
+    assert_eq!(fx.handle.owned_pid(&root), None);
+    assert_eq!(fx.handle.owned_pgid(&root), None);
+    assert_eq!(fx.handle.owned_started_at(&root), None);
+
+    fx.handle.mark_finished(
+        &root,
+        NodeOutcome::Root(Err("aborted before the spawn".into())),
+    );
+    assert_eq!(fx.handle.owned_running(&root), Some(false));
+    assert_eq!(
+        fx.handle.owned_failure(&root).as_deref(),
+        Some("aborted before the spawn")
+    );
+    assert_eq!(fx.handle.owned_pid(&root), None);
+    assert!(!fx.handle.process_gone(&root), "no process ever existed");
+    assert!(!fx.handle.claim_kill(&root));
+    assert!(
+        !fx.handle
+            .claim_cancel(&root, &marion_core::journal::CancelBy::Operator)
+    );
+    assert_eq!(fx.handle.ended_by(&root), None);
+    fx.handle.join_finished_nodes();
+}
+
+/// **A start records the pid, its group and its start time at once**, read off a real process.
+#[test]
+fn a_started_node_records_its_pid_group_and_start_together() {
+    let (fx, _) = recording_fx_with("handle-started", vec![intent("root", None, "claude", 0)]);
+    let root = id("root");
+    let pid = std::process::id() as i32;
+    fx.handle.claim(&root, None, fx.path.clone());
+    let before = std::time::SystemTime::now();
+    fx.handle.mark_started(&root, pid);
+    assert_eq!(fx.handle.owned_pid(&root), Some(pid));
+    // SAFETY: reads this test process's own group.
+    let group = unsafe { getpgid(pid) };
+    assert_eq!(fx.handle.owned_pgid(&root), Some(group));
+    assert!(
+        fx.handle
+            .owned_started_at(&root)
+            .is_some_and(|at| at >= before)
+    );
+    assert_eq!(fx.handle.owned_running(&root), Some(true));
+}
+
+/// **A process that ends on its own — or on its own thread's timeout kill, which is the same
+/// moment to the table** — is its thread's to record: no kill or cancel may claim it afterwards,
+/// and asking again settles nothing new.
+#[test]
+fn a_process_that_ends_unasked_is_its_threads_to_record() {
+    let (fx, _) = recording_fx_with("handle-ends-unasked", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(!fx.handle.process_gone(&root));
+    assert!(!fx.handle.process_ended(&root));
+    assert!(fx.handle.process_gone(&root));
+    assert_eq!(fx.handle.ended_by(&root), None);
+    assert!(!fx.handle.claim_kill(&root));
+    assert!(
+        !fx.handle
+            .claim_cancel(&root, &marion_core::journal::CancelBy::Operator)
+    );
+    assert!(!fx.handle.cancelling(&root));
+    assert!(
+        !fx.handle.process_ended(&root),
+        "asked twice, answered the same"
+    );
+    assert_eq!(
+        fx.handle.owned_running(&root),
+        Some(true),
+        "until its thread finishes"
+    );
+    fx.handle.mark_finished(&root, NodeOutcome::Root(Ok(())));
+    assert_eq!(fx.handle.owned_running(&root), Some(false));
+    assert!(!fx.handle.claim_kill(&root));
+}
+
+/// **A cancel's claim, then the process's end**: the thread is told the cancel ended it. A second
+/// cancel is refused; a kill is the cancel's escalation and keeps the cancel's attribution.
+#[test]
+fn a_process_that_ends_after_a_cancel_claimed_it_is_the_cancels() {
+    use marion_core::journal::CancelBy;
+    let (fx, _) = recording_fx_with("handle-cancel-then-end", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_cancel(&root, &CancelBy::Operator));
+    assert!(fx.handle.cancelling(&root));
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+    assert!(
+        !fx.handle.claim_cancel(&root, &CancelBy::Operator),
+        "one cancel at a time"
+    );
+    assert!(fx.handle.claim_kill(&root), "a kill escalates a cancel");
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+    assert!(fx.handle.process_ended(&root));
+    assert!(fx.handle.process_gone(&root));
+    assert!(fx.handle.cancelling(&root));
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+}
+
+/// **A kill's claim, then the process's end**: a cancel arriving after the kill is refused, the
+/// thread is told the kill ended it, and the kill's claim still answers `true` until the thread
+/// has finished.
+#[test]
+fn a_cancel_after_a_kill_claimed_the_node_is_refused() {
+    use marion_core::journal::CancelBy;
+    let (fx, _) = recording_fx_with("handle-kill-then-cancel", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_kill(&root));
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+    assert!(
+        !fx.handle
+            .claim_cancel(&root, &CancelBy::Node { caller: id("p") })
+    );
+    assert!(!fx.handle.cancelling(&root));
+    assert!(fx.handle.process_ended(&root));
+    assert!(fx.handle.process_gone(&root));
+    assert!(fx.handle.claim_kill(&root));
+    fx.handle.mark_finished(&root, NodeOutcome::Root(Ok(())));
+    assert!(
+        !fx.handle.claim_kill(&root),
+        "a finished node is nobody's to claim"
+    );
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+}
+
+/// **A cancel whose intent could not be journaled hands the end back** while the process runs:
+/// the thread then records its own exit.
+#[test]
+fn an_unclaimed_cancel_hands_the_end_back_to_the_thread() {
+    use marion_core::journal::CancelBy;
+    let (fx, _) = recording_fx_with("handle-unclaim", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_cancel(&root, &CancelBy::Operator));
+    fx.handle.unclaim_cancel(&root);
+    assert!(!fx.handle.cancelling(&root));
+    assert_eq!(fx.handle.ended_by(&root), None);
+    assert!(!fx.handle.process_ended(&root));
+    fx.handle.unclaim_cancel(&root);
+    assert!(
+        !fx.handle.claim_kill(&root),
+        "an unclaim never reopens a settled end"
+    );
+}
+
+/// **Resume claims an ended node afresh**: a new entry, running, with no process, no claim on its
+/// end and nothing seen ending, whatever its previous life left behind.
+#[test]
+fn a_reclaimed_node_starts_its_lifecycle_afresh() {
+    use marion_core::journal::CancelBy;
+    let (fx, _) = recording_fx_with("handle-reclaim", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_kill(&root));
+    assert!(fx.handle.process_ended(&root));
+    fx.handle
+        .mark_finished(&root, NodeOutcome::Root(Err("killed".into())));
+
+    fx.handle.claim(&root, None, fx.path.clone());
+    assert_eq!(fx.handle.owned_running(&root), Some(true));
+    assert_eq!(fx.handle.owned_pid(&root), None);
+    assert_eq!(fx.handle.owned_pgid(&root), None);
+    assert_eq!(fx.handle.owned_started_at(&root), None);
+    assert_eq!(fx.handle.owned_failure(&root), None);
+    assert_eq!(fx.handle.ended_by(&root), None);
+    assert!(!fx.handle.process_gone(&root));
+    assert!(fx.handle.claim_cancel(&root, &CancelBy::Operator));
+}
+
+/// **A native root's three ends**, none of which leaves its entry reading as running: its pane
+/// process exits on its own; an operator's kill claimed it first; or its launch was refused
+/// before any process existed. It records a tree root but never a pid, so the kill and quit
+/// paths read it as they always have.
+#[test]
+fn a_native_roots_end_closes_its_entry_on_every_path() {
+    let (fx, _) = recording_fx_with("handle-native", vec![]);
+    let me = std::process::id() as i32;
+    for agent in ["exits", "killed", "refused"] {
+        fx.handle.claim(&id(agent), None, fx.path.clone());
+    }
+    for agent in ["exits", "killed"] {
+        fx.handle.record_native_root(&id(agent), me);
+        assert_eq!(fx.handle.owned_pid(&id(agent)), None);
+        assert_eq!(fx.handle.owned_pgid(&id(agent)), None);
+        assert_eq!(fx.handle.owned_started_at(&id(agent)), None);
+    }
+
+    assert!(!fx.handle.process_ended(&id("exits")));
+    fx.handle
+        .finished_native(&id("exits"), Err("native node exited with code 1".into()));
+
+    assert!(fx.handle.claim_kill(&id("killed")));
+    assert!(fx.handle.process_ended(&id("killed")));
+    fx.handle.finished_native(&id("killed"), Ok(()));
+
+    fx.handle
+        .finished_native(&id("refused"), Err("the native launch was refused".into()));
+
+    for agent in ["exits", "killed", "refused"] {
+        assert_eq!(fx.handle.owned_running(&id(agent)), Some(false), "{agent}");
+        assert!(!fx.handle.claim_kill(&id(agent)), "{agent}");
+    }
+    assert!(fx.handle.process_gone(&id("exits")));
+    assert!(fx.handle.process_gone(&id("killed")));
+    assert!(
+        !fx.handle.process_gone(&id("refused")),
+        "no process existed to be seen ending"
+    );
+    assert_eq!(
+        fx.handle.ended_by(&id("killed")),
+        Some(marion_core::journal::CancelBy::Operator)
+    );
+    assert_eq!(fx.handle.owned_failure(&id("killed")), None);
+    assert_eq!(
+        fx.handle.owned_failure(&id("exits")).as_deref(),
+        Some("native node exited with code 1")
+    );
+}
+
 /// **One supervisor is one writer, across every RPC it serves — `seq` and `mono_ns` say so or
 /// they are decoration.**
 ///
