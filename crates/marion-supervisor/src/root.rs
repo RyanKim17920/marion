@@ -2530,7 +2530,7 @@ fn launch_only(
         .relaunch
         .as_ref()
         .and(node.turns.as_ref())
-        .map(|feed| crate::continuation::Turns::attach(std::sync::Arc::clone(&feed.source)));
+        .map(|feed| crate::continuation::Turns::attach(feed.clone()));
     let mut outcome = launch_only_generation(
         node,
         &node.invocation,
