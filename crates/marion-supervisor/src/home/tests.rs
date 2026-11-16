@@ -1932,6 +1932,43 @@ fn a_workflow_is_one_header_row_over_its_steps() {
     );
 }
 
+/// **A workflow's budget line says when its spend is an estimate**, as `marion ls` and a node's
+/// preview do: one step priced at the fallback rate marks the run's sum, and listed steps alone
+/// do not.
+#[test]
+fn a_workflow_preview_marks_a_spend_resting_on_the_fallback_rate() {
+    use marion_core::price::Basis;
+    let priced = |id: &str, basis: Basis, tokens: u64| NodeSummary {
+        spent_basis: Some(basis),
+        ..step(id, 0, 0, "plan", NodeState::Running, tokens)
+    };
+    let budget_line = |nodes: Vec<NodeSummary>| {
+        let mut h = home();
+        h.set_nodes(nodes);
+        h.watch.tree.select(&format!("workflow:{WF}"));
+        facts(&h)
+            .into_iter()
+            .map(|(t, _)| t)
+            .find(|t| t.starts_with("budget "))
+    };
+    assert_eq!(
+        budget_line(vec![
+            priced("a", Basis::Listed, 400_000),
+            priced("b", Basis::Fallback, 1_000_000),
+        ])
+        .as_deref(),
+        Some("budget $1.40 (estimate) of $2.00")
+    );
+    assert_eq!(
+        budget_line(vec![
+            priced("a", Basis::Listed, 400_000),
+            priced("b", Basis::Listed, 1_000_000),
+        ])
+        .as_deref(),
+        Some("budget $1.40 of $2.00")
+    );
+}
+
 // ------------------------------------------------------------------ effects and their words
 
 #[test]
