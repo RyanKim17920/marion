@@ -196,6 +196,11 @@ pub struct Extras {
     /// the node read this one tree there and nothing else of the parent's. `None` where the
     /// launch has no parent tree to read.
     pub parent_tree: Option<PathBuf>,
+    /// **The release of the program this launch runs**, as the supervisor's `--version` probe
+    /// read it before compiling ([`spec::Fields::release`]): what a row's
+    /// [`spec::Arg::FromRelease`] is rendered against. `None` where nobody asked — a probe, a
+    /// test — and then no such token renders.
+    pub release: Option<String>,
 }
 
 /// What the agent type asked for, in marion's vocabulary. Nothing here is harness-native.
@@ -1153,6 +1158,7 @@ fn neutral_fields(spec: &LaunchSpec, axes: spec::Axes) -> spec::Fields {
         output_last_message: spec.extra.output_last_message.clone(),
         resume: spec.resume.clone(),
         profile_dir: spec.extra.profile_dir.clone(),
+        release: spec.extra.release.clone(),
         read_only: spec.extra.read_only,
         writes: !spec.extra.read_only
             && spec

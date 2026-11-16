@@ -2083,7 +2083,7 @@ pub fn p_flags(c: &mut Ctx<'_>) -> Outcome {
              the row does not say which of them are the harness's command and its flags",
         );
     }
-    let surfaces = match marion_harness::probe::flag_surfaces(c.t.spec) {
+    let surfaces = match marion_harness::probe::flag_surfaces(c.t.spec, None) {
         Ok(s) if s.is_empty() => {
             return Outcome::unsupported(P, "the row's argv renders no literal flag");
         }
@@ -2278,7 +2278,7 @@ mod tests {
         let mut ran = 0;
         for (selector, built) in target::all() {
             let Ok(t) = built else { continue };
-            let Ok(surfaces) = marion_harness::probe::flag_surfaces(t.spec) else {
+            let Ok(surfaces) = marion_harness::probe::flag_surfaces(t.spec, None) else {
                 continue;
             };
             if t.acp_agent().is_some() || surfaces.is_empty() {
