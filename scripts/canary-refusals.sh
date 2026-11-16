@@ -10,7 +10,8 @@
 # `canary: cargo test exited <status>` (a log without it was cut short: a timeout, a dead runner);
 # the pairs are the releases about to be listed. Every failing test must have panicked with the
 # gate's refusal of an unlisted release (`\`codex --version\` reports 0.169.0, which codex's row
-# does not list ...`) and with nothing else, every failed target must have its
+# does not list ...`, or `\`codex-acp initialize\` reports ...` for an adapter whose handshake
+# states its release) and with nothing else, every failed target must have its
 # `test result: FAILED` line, the failed counts must add up, and no refused release may be among
 # the pairs. Anything else (a compile error, a
 # crashed test binary, any other panic, a log cut short) is a failure this cannot attribute to one
@@ -34,12 +35,13 @@ function fail(why) { print "canary-refusals: " why > "/dev/stderr"; bad = 1 }
 BEGIN {
 	n = split(pairs, p, " ")
 	for (i = 1; i + 1 <= n; i += 2) listing[p[i] " " p[i + 1]] = 1
-	gate = "^`[a-z][a-z0-9-]* --version` reports [0-9][0-9A-Za-z.+-]*, which [a-z][a-z0-9-]*.s row does not list "
+	# A release is read with --version, or for an ACP adapter off its initialize answer.
+	gate = "^`[a-z][a-z0-9-]* (--version|initialize)` reports [0-9][0-9A-Za-z.+-]*, which [a-z][a-z0-9-]*.s row does not list "
 }
 # The message is the line after `panicked at`, and belongs to the thread named on it.
 panicked != "" {
 	if (match($0, gate)) {
-		prog = substr($0, 2, index($0, " --version") - 2)
+		prog = substr($0, 2, index($0, " ") - 2)
 		rest = substr($0, index($0, " reports ") + 9)
 		ver = substr(rest, 1, index(rest, ",") - 1)
 		if (index(rest, ", which " prog "\047s row does not list ") == length(ver) + 1) {

@@ -654,7 +654,7 @@ pub fn gate_agent_at(
         },
         Err(why) => Gate::Refused {
             diagnosis: format!(
-                "`{program}`'s handshake reports {found}, which its row does not list \
+                "`{program} initialize` reports {found}, which {program}'s row does not list \
                  ({verified:?}), and {why}.\nThe conformance battery is the basic test that \
                  admits it."
             ),
