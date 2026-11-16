@@ -213,8 +213,9 @@ fn a_user_defined_reviewer_runs_on_codex_and_is_journaled_under_its_own_name() {
     assert_eq!(
         contract.instructions.value,
         format!(
-            "{prefixed}\n\n{}",
-            marion_supervisor::bridge::REPORT_INSTRUCTION
+            "{prefixed}\n\n{} {}",
+            marion_supervisor::bridge::REPORT_INSTRUCTION,
+            marion_supervisor::bridge::WORKTREE_COMMIT_INSTRUCTION
         ),
         "and the contract records that prompt, with marion's report instruction last, not the \
          request's"

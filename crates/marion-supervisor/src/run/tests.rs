@@ -3378,7 +3378,7 @@ fn a_user_types_prompt_prefix_is_prepended_once() {
 #[test]
 fn a_childs_prompt_ends_with_marions_one_report_instruction() {
     let plain = builtin("codex-impl").unwrap();
-    let prompt = child_prompt(&plain, "do the task", None);
+    let prompt = child_prompt(&plain, "do the task", Isolation::SharedCwd, None);
     assert_eq!(
         prompt,
         format!("do the task\n\n{}", crate::bridge::REPORT_INSTRUCTION)
@@ -3390,7 +3390,7 @@ fn a_childs_prompt_ends_with_marions_one_report_instruction() {
     .unwrap()
     .resolve("reviewer")
     .unwrap();
-    let prefixed = child_prompt(&reviewer, "do the task", None);
+    let prefixed = child_prompt(&reviewer, "do the task", Isolation::SharedCwd, None);
     assert!(
         prefixed.starts_with("Review only.\n\ndo the task\n\n"),
         "{prefixed}"
@@ -3411,6 +3411,36 @@ fn a_childs_prompt_ends_with_marions_one_report_instruction() {
             "harness-neutral: {instruction}"
         );
     }
+}
+
+/// **A worktree child is told marion commits for it; a shared-cwd child is told nothing about
+/// commits.** A sandboxed worktree child cannot write the repository's shared objects and refs,
+/// so its own commit fails, and a codex child that tried relayed "my commit was blocked by
+/// index.lock" beside a contract recording marion's commit. The sentence follows the report
+/// instruction, so `node_detail::task_of` still splits it off as marion's words.
+#[test]
+fn a_worktree_childs_prompt_says_marion_commits_and_a_shared_cwd_childs_does_not() {
+    let plain = builtin("codex-impl").unwrap();
+    let worktree = child_prompt(&plain, "do the task", Isolation::Worktree, None);
+    assert_eq!(
+        worktree,
+        format!(
+            "do the task\n\n{} {}",
+            crate::bridge::REPORT_INSTRUCTION,
+            crate::bridge::WORKTREE_COMMIT_INSTRUCTION
+        )
+    );
+    let instruction = crate::bridge::WORKTREE_COMMIT_INSTRUCTION;
+    assert!(
+        instruction.contains("do not run `git add` or `git commit`")
+            && instruction.contains("marion commits"),
+        "{instruction}"
+    );
+    let shared = child_prompt(&plain, "do the task", Isolation::SharedCwd, None);
+    assert!(!shared.contains(instruction), "{shared}");
+    let sent = crate::node_detail::task_of(&worktree, Vec::new(), Vec::new());
+    assert_eq!(sent.prompt, "do the task");
+    assert!(sent.appended.unwrap().ends_with(instruction));
 }
 
 /// **A prefix and a prompt are two sentences, and marion keeps them apart.** A row that ends

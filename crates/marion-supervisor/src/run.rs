@@ -2190,18 +2190,27 @@ pub fn prefixed_prompt(ty: &AgentType, prompt: &str) -> String {
 /// keeps [`prefixed_prompt`] alone. Applied once, where the child's type resolves, so the launch,
 /// the frame and the contract all read the text the node actually saw.
 ///
+/// A worktree child is told next that marion commits its work and it must not
+/// ([`crate::bridge::WORKTREE_COMMIT_INSTRUCTION`]); a shared-cwd child writes the operator's own
+/// directory, where marion commits nothing, so it is told nothing about commits.
+///
 /// A child asked for a typed report is also told the schema its `data` must match
 /// ([`crate::bridge::typed_report_instruction`]), after the report instruction.
 pub fn child_prompt(
     ty: &AgentType,
     prompt: &str,
+    isolation: Isolation,
     schema: Option<&marion_core::report_schema::ReportSchema>,
 ) -> String {
+    let commits = match isolation {
+        Isolation::Worktree => format!(" {}", crate::bridge::WORKTREE_COMMIT_INSTRUCTION),
+        Isolation::SharedCwd => String::new(),
+    };
     let typed = schema
         .map(|s| format!(" {}", crate::bridge::typed_report_instruction(s)))
         .unwrap_or_default();
     format!(
-        "{}\n\n{}{typed}",
+        "{}\n\n{}{commits}{typed}",
         prefixed_prompt(ty, prompt),
         crate::bridge::REPORT_INSTRUCTION
     )
@@ -2355,7 +2364,12 @@ pub fn run_spawn_watched(
     // one value.
     let task: &str = &req.prompt;
     let req = &SpawnRequest {
-        prompt: child_prompt(&agent_type, &req.prompt, req.report_schema.as_ref()),
+        prompt: child_prompt(
+            &agent_type,
+            &req.prompt,
+            req.isolation,
+            req.report_schema.as_ref(),
+        ),
         // A type that may only read runs read-only, so its row's switch holds it to that.
         read_only: req.read_only || agent_type.reads_only(),
         ..req.clone()

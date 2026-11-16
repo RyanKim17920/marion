@@ -645,7 +645,9 @@ fn sent_task(req: &crate::run::SpawnRequest) -> Option<marion_core::proto::resul
     let prompt = crate::run::agent_types(&req.repo)
         .ok()
         .and_then(|t| t.resolve(&req.agent_type))
-        .map(|t| crate::run::child_prompt(&t, &req.prompt, req.report_schema.as_ref()))?;
+        .map(|t| {
+            crate::run::child_prompt(&t, &req.prompt, req.isolation, req.report_schema.as_ref())
+        })?;
     Some(crate::node_detail::task_of(
         &prompt,
         req.acceptance_criteria.clone(),
