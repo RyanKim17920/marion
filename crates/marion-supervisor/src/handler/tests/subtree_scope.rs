@@ -135,7 +135,8 @@ fn reads_are_confined_to_the_callers_subtree() {
             pane_stream: None,
         })
     };
-    let verbs: [(&str, &dyn Fn(&str) -> Call); 3] = [
+    type Verb<'a> = (&'a str, &'a dyn Fn(&str) -> Call);
+    let verbs: [Verb; 3] = [
         ("node/get", &get),
         ("node/get contract", &get_contract),
         ("node/attach", &attach),
@@ -493,7 +494,7 @@ fn a_subscription_hears_only_its_subtree() {
             about.push(match event {
                 Event::NodeAdded { node, .. } => format!("added {}", node.agent_id.0),
                 Event::NodeState { agent_id, .. } => format!("state {}", agent_id.0),
-                other => format!("{}", other.method()),
+                other => other.method().to_string(),
             });
         }
         about.sort();
