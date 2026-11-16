@@ -2052,6 +2052,7 @@ pub const RUN_FLAGS: &[(&str, bool)] = &[
     ("--verify", true),
     ("--run", true),
     ("--base", true),
+    ("--report-schema", true),
     ("--pane", false),
     ("--detach", false),
     ("--no-change-record", false),

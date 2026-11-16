@@ -242,7 +242,10 @@ the same turn. The answer is not marked as a tool error, because some harnesses 
 on an errored `report`. The supervisor holds the reports to the schema again when the node ends: the
 contract's `completion.data` is the data of the last report that matched, and a child that never
 made one ends `Unreported`, as a child that never reported does. Any agent can ask for one too:
-the `spawn` MCP tool takes the same `report_schema`.
+the `spawn` MCP tool takes the same `report_schema`. From the command line,
+`marion run <type> --prompt <text> --report-schema schema.json` reads the schema from a file,
+refuses one marion cannot check by naming the file and the keyword, runs the agent in a worktree,
+and prints the data it reported when it ends.
 
 marion checks a subset of JSON Schema: `type`, `properties`, `required`, `additionalProperties`,
 `items`, `enum`, `const`, `anyOf`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
