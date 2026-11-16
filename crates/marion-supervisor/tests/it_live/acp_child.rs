@@ -24,7 +24,7 @@ use marion_core::contract::{ExitStatus, TaskContract, TaskId};
 use marion_core::paths::ProjectDir;
 use marion_provider::{EditTurn, Script};
 use marion_supervisor::run::{Caller, Env, SpawnRequest, run_spawn};
-use marion_testsupport::{fixture_repo, on_path, scratch};
+use marion_testsupport::{fixture_repo, harness_available, on_path, scratch};
 
 use crate::common;
 
@@ -115,8 +115,7 @@ fn spawn_acp_child(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> 
 /// so being unable to see a swap between them — was caught by pinning against it.
 #[test]
 fn an_acp_agent_runs_as_a_child_and_reports_through_marions_bridge() {
-    if !on_path("opencode") {
-        eprintln!("skipped: `opencode` is not installed");
+    if !harness_available("opencode") {
         return;
     }
     let root = scratch("acp-child");
@@ -195,8 +194,7 @@ fn the_acp_agent_type_resolves_to_the_acp_harness_and_names_its_agent() {
 #[test]
 #[ignore = "spends the operator's Copilot tokens; run with --ignored once `copilot` is logged in"]
 fn a_real_copilot_acp_child_reports_through_the_argv_declared_bridge() {
-    if !on_path("copilot") {
-        eprintln!("skipped: `copilot` is not installed");
+    if !harness_available("copilot") {
         return;
     }
     let root = scratch("acp-copilot");
@@ -423,8 +421,7 @@ description = "An opencode acp child in a session mode opencode does not have."
 /// because nothing closed the child's stream, which a blocking `spawn` reads to its end.
 #[test]
 fn a_spawn_whose_acp_child_is_refused_after_it_started_answers_the_parent() {
-    if !on_path("opencode") || !marion_testsupport::harness_available("claude") {
-        eprintln!("skipped: `opencode` or `claude` is not installed");
+    if !harness_available("opencode") || !harness_available("claude") {
         return;
     }
     let dir = scratch("acp-mode-refused");
