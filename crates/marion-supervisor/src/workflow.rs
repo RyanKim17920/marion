@@ -24,7 +24,8 @@ pub struct Spec {
     pub workflow: Workflow,
     pub inputs: BTreeMap<String, String>,
     pub repo: PathBuf,
-    pub path: PathBuf,
+    /// `None` for a workflow built into marion, which has no file.
+    pub path: Option<PathBuf>,
     pub digest: String,
 }
 
@@ -636,7 +637,7 @@ pub(crate) mod tests {
                 workflow,
                 inputs: BTreeMap::new(),
                 repo: dir.join("repo"),
-                path: dir.join("w.toml"),
+                path: Some(dir.join("w.toml")),
                 digest: "ab".into(),
             };
             Fx {

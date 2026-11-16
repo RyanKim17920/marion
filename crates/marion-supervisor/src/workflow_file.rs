@@ -3,7 +3,10 @@
 //! A workflow lives in a repository (`.marion/workflows/<name>.toml`, a tracked file of whatever
 //! the operator cloned) or in the operator's own configuration (`$XDG_CONFIG_HOME/marion/
 //! workflows/<name>.toml`). The operator's own wins a name both define, since a cloned repository
-//! must not be able to shadow a workflow the operator wrote.
+//! must not be able to shadow a workflow the operator wrote. Last come the workflows built into
+//! marion ([`marion_core::workflow::BUILTINS`]), which either place shadows by naming a file the
+//! same: they ship with the binary, so they need no trust, and they have no file to open, so
+//! `marion workflow show` prints their text for the operator to copy.
 //!
 //! A repository's file runs only after the operator has read it and said so, exactly as a
 //! repository's command-naming agent types do ([`crate::trust`]): `marion trust allow <file>`
@@ -23,6 +26,8 @@ pub enum Source {
     User,
     /// A repository's tracked file: runs once trusted by its content.
     Repo,
+    /// Built into marion: trusted as marion's own, like its built-in agent types.
+    Builtin,
 }
 
 impl Source {
@@ -30,16 +35,44 @@ impl Source {
         match self {
             Source::User => "user",
             Source::Repo => "repo",
+            Source::Builtin => "built-in",
         }
     }
 }
 
-/// A workflow file found by name.
+/// A workflow found by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     pub name: String,
-    pub path: PathBuf,
+    /// The file it is read from; `None` for a built-in, whose text is in the binary.
+    pub path: Option<PathBuf>,
     pub source: Source,
+}
+
+impl Found {
+    /// Where its text comes from, as a listing or an error shows it.
+    pub fn whence(&self) -> String {
+        self.path.as_deref().map_or_else(
+            || format!("marion's built-in {}", self.name),
+            |p| p.display().to_string(),
+        )
+    }
+}
+
+/// The text of the workflow built into marion as `name`, where there is one.
+pub fn builtin(name: &str) -> Option<&'static str> {
+    marion_core::workflow::BUILTINS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, text)| *text)
+}
+
+fn builtin_found(name: &str) -> Found {
+    Found {
+        name: name.to_string(),
+        path: None,
+        source: Source::Builtin,
+    }
 }
 
 /// A workflow read and checked, with what it was read from.
@@ -74,23 +107,27 @@ fn dirs(tree: &Path, user: Option<&Path>) -> Vec<(Source, PathBuf)> {
     dirs
 }
 
-/// The workflow named `name`, where one is defined.
+/// The workflow named `name`, where one is defined: the operator's file, else the repository's,
+/// else marion's built-in.
 pub fn find(tree: &Path, user: Option<&Path>, name: &str) -> Option<Found> {
     if !marion_core::agent_type::is_valid_name(name) {
         return None;
     }
-    dirs(tree, user).into_iter().find_map(|(source, dir)| {
-        let path = dir.join(format!("{name}.toml"));
-        path.is_file().then(|| Found {
-            name: name.to_string(),
-            path,
-            source,
+    dirs(tree, user)
+        .into_iter()
+        .find_map(|(source, dir)| {
+            let path = dir.join(format!("{name}.toml"));
+            path.is_file().then(|| Found {
+                name: name.to_string(),
+                path: Some(path),
+                source,
+            })
         })
-    })
+        .or_else(|| builtin(name).map(|_| builtin_found(name)))
 }
 
-/// Every workflow file either place holds, one per name (the operator's own shadowing the
-/// repository's), sorted by name.
+/// Every workflow either place holds and every built-in, one per name (the operator's own
+/// shadowing the repository's, and either shadowing a built-in), sorted by name.
 pub fn all(tree: &Path, user: Option<&Path>) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
     for (source, dir) in dirs(tree, user) {
@@ -112,9 +149,14 @@ pub fn all(tree: &Path, user: Option<&Path>) -> Vec<Found> {
             }
             found.push(Found {
                 name: name.to_string(),
-                path: path.clone(),
+                path: Some(path.clone()),
                 source,
             });
+        }
+    }
+    for (name, _) in marion_core::workflow::BUILTINS {
+        if !found.iter().any(|f| f.name == *name) {
+            found.push(builtin_found(name));
         }
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));
@@ -143,9 +185,10 @@ pub enum LoadError {
     },
     #[error("{}: {why}", path.display())]
     Read { path: PathBuf, why: String },
-    #[error("{}: {error}", path.display())]
+    #[error("{whence}: {error}")]
     Invalid {
-        path: PathBuf,
+        /// The file's path, or which built-in it is ([`Found::whence`]).
+        whence: String,
         error: marion_core::workflow::WorkflowError,
     },
     #[error(transparent)]
@@ -153,52 +196,98 @@ pub enum LoadError {
 }
 
 /// **Read and check `path`** as a workflow of `tree`: the file (never through a link out of its
-/// directory, for a repository's), the workflow it parses as, its stem against its name, and every
-/// agent type it names against the tree's table. No trust is asked: that is [`load`]'s.
+/// directory, for a repository's), then [`check_text`] against its stem. No trust is asked: that
+/// is [`load`]'s.
 pub fn check(tree: &Path, path: &Path) -> Result<(String, Workflow), LoadError> {
     let text = read(path)?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let workflow = check_text(tree, &path.display().to_string(), stem, &text)?;
+    Ok((text, workflow))
+}
+
+/// [`check`] whatever [`find`] found: its file, or a built-in's text.
+pub fn check_found(tree: &Path, found: &Found) -> Result<(String, Workflow), LoadError> {
+    match (&found.path, builtin(&found.name)) {
+        (Some(path), _) => check(tree, path),
+        (None, Some(text)) => check_text(tree, &found.whence(), &found.name, text)
+            .map(|workflow| (text.to_string(), workflow)),
+        (None, None) => Err(LoadError::NotFound {
+            name: found.name.clone(),
+            repo: repo_dir(tree),
+            user: None,
+        }),
+    }
+}
+
+/// **Check `text` as the workflow named `name`** of `tree` (`whence` says where it came from): the
+/// workflow it parses as, its name against `name`, and every agent type it names against the
+/// tree's table. Every missing type is named at once, with the rows that would define them: a
+/// built-in names role types (planner, coder, …) that only the operator can put on a harness.
+pub fn check_text(
+    tree: &Path,
+    whence: &str,
+    name: &str,
+    text: &str,
+) -> Result<Workflow, LoadError> {
     let invalid = |key_path: &str, msg: String| LoadError::Invalid {
-        path: path.to_path_buf(),
+        whence: whence.to_string(),
         error: marion_core::workflow::WorkflowError {
             key_path: key_path.into(),
             msg,
         },
     };
-    let workflow = marion_core::workflow::parse(&text).map_err(|error| LoadError::Invalid {
-        path: path.to_path_buf(),
+    let workflow = marion_core::workflow::parse(text).map_err(|error| LoadError::Invalid {
+        whence: whence.to_string(),
         error,
     })?;
-    if path.file_stem().and_then(|s| s.to_str()) != Some(workflow.name.as_str()) {
+    if workflow.name != name {
         return Err(invalid(
             "name",
             format!(
-                "`{}` is not this file's name; a workflow is named by its file, {}.toml",
-                workflow.name,
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
+                "`{}` is not this file's name; a workflow is named by its file, {name}.toml",
+                workflow.name
             ),
         ));
     }
     let types = crate::run::agent_types(tree).map_err(|e| LoadError::Read {
-        path: path.to_path_buf(),
+        path: tree.join(crate::run::AGENT_TYPES_FILE),
         why: e.to_string(),
     })?;
+    let mut first_step = None;
+    let mut missing: Vec<&str> = Vec::new();
     for (i, step) in workflow.steps.iter().enumerate() {
         for c in step.kind.agents() {
-            if types.resolve(&c.agent_type).is_none() {
-                return Err(invalid(
-                    &format!("step[{i}].on"),
-                    format!(
-                        "no agent type is named `{}`; this tree's are {}",
-                        c.agent_type,
-                        types.names().join(", ")
-                    ),
-                ));
+            let t = c.agent_type.as_str();
+            if types.resolve(t).is_none() && !missing.contains(&t) {
+                first_step.get_or_insert(i);
+                missing.push(t);
             }
         }
     }
-    Ok((text, workflow))
+    let Some(i) = first_step else {
+        return Ok(workflow);
+    };
+    let named: Vec<String> = missing.iter().map(|t| format!("`{t}`")).collect();
+    let rows: String = missing
+        .iter()
+        .map(|t| {
+            format!("\n[[agent]]\nname = \"{t}\"\nharness = \"<harness>\"\ndescription = \"{t}\"")
+        })
+        .collect();
+    Err(invalid(
+        &format!("step[{i}].on"),
+        format!(
+            "no agent type is named {}; this tree's are {}. Add {} to {}, on the harness you \
+             choose:{rows}",
+            named.join(", "),
+            types.names().join(", "),
+            if missing.len() == 1 { "it" } else { "them" },
+            crate::run::AGENT_TYPES_FILE,
+        ),
+    ))
 }
 
 /// A file's text, refusing a link that leaves its directory (a repository's file must be the
@@ -221,9 +310,11 @@ pub fn load(tree: &Path, user: Option<&Path>, name: &str) -> Result<Loaded, Load
         repo: repo_dir(tree),
         user: user.map(Path::to_path_buf),
     })?;
-    let (text, workflow) = check(tree, &found.path)?;
-    if found.source == Source::Repo {
-        crate::trust::require_workflow(&found.path, &text)?;
+    let (text, workflow) = check_found(tree, &found)?;
+    // A repository's file must be trusted by its bytes; the operator's own and a built-in are
+    // trusted as their authors' words.
+    if let (Source::Repo, Some(path)) = (found.source, &found.path) {
+        crate::trust::require_workflow(path, &text)?;
     }
     Ok(Loaded {
         digest: crate::inbox::sha256_hex(text.as_bytes()),
@@ -358,7 +449,8 @@ mod tests {
             names,
             [
                 ("other".to_string(), Source::Repo),
-                ("plan".to_string(), Source::User)
+                ("plan".to_string(), Source::User),
+                ("swe".to_string(), Source::Builtin)
             ]
         );
     }
@@ -387,6 +479,97 @@ mod tests {
         assert!(
             e.to_string()
                 .contains("step[1].on: no agent type is named `nosuch`"),
+            "{e}"
+        );
+    }
+
+    const ROLES: &str = "[[agent]]\nname = \"planner\"\nharness = \"claude\"\ndescription = \"p\"\n\
+        [[agent]]\nname = \"coder\"\nharness = \"codex\"\ndescription = \"c\"\n\
+        [[agent]]\nname = \"reviewer\"\nharness = \"opencode\"\ndescription = \"r\"\n";
+
+    fn swe_text() -> &'static str {
+        builtin("swe").expect("swe is built in")
+    }
+
+    /// **A built-in is found last**: the operator's file shadows the repository's, which shadows
+    /// the built-in, and a listing shows the built-in only where neither defines its name.
+    #[test]
+    fn a_builtin_is_shadowed_by_a_repository_and_the_operators_own() {
+        let dir = marion_testsupport::scratch("wf-builtin-find");
+        let (tree, user) = (dir.join("tree"), dir.join("user"));
+        let source = |user: Option<&Path>| find(&tree, user, "swe").map(|f| (f.source, f.path));
+        assert_eq!(source(Some(&user)), Some((Source::Builtin, None)));
+        let listed = all(&tree, Some(&user));
+        assert_eq!(listed.len(), marion_core::workflow::BUILTINS.len());
+        assert_eq!(listed[0].whence(), "marion's built-in swe");
+        let repo_copy = repo_dir(&tree).join("swe.toml");
+        write(&repo_copy, swe_text());
+        assert_eq!(
+            source(Some(&user)),
+            Some((Source::Repo, Some(repo_copy.clone())))
+        );
+        let user_copy = user.join("swe.toml");
+        write(&user_copy, swe_text());
+        assert_eq!(source(Some(&user)), Some((Source::User, Some(user_copy))));
+        assert_eq!(source(None), Some((Source::Repo, Some(repo_copy))));
+        let swe: Vec<_> = all(&tree, Some(&user))
+            .into_iter()
+            .filter(|f| f.name == "swe")
+            .map(|f| f.source)
+            .collect();
+        assert_eq!(swe, [Source::User], "one row per name");
+    }
+
+    /// **A built-in loads with no trust asked**, once the tree defines its role types — where the
+    /// repository's byte-identical copy is refused until trusted.
+    #[test]
+    fn a_builtin_needs_no_trust_and_a_repository_copy_does() {
+        let dir = marion_testsupport::scratch("wf-builtin-trust");
+        let tree = dir.join("tree");
+        write(&tree.join(crate::run::AGENT_TYPES_FILE), ROLES);
+        let loaded = load(&tree, None, "swe").expect("the built-in loads untrusted");
+        assert_eq!(loaded.found.source, Source::Builtin);
+        assert_eq!(loaded.text, swe_text());
+        assert_eq!(loaded.workflow.steps.len(), 8);
+        assert_eq!(runnable_names(&tree, None), ["swe"]);
+        write(&repo_dir(&tree).join("swe.toml"), swe_text());
+        let e = load(&tree, None, "swe").unwrap_err();
+        assert!(matches!(e, LoadError::Untrusted(_)), "{e}");
+    }
+
+    /// **A tree without the role types gets one refusal naming all of them**, each once, and the
+    /// rows that would define them; the workflow is not runnable until it does.
+    #[test]
+    fn a_builtin_whose_role_types_are_missing_names_each_with_its_row() {
+        let dir = marion_testsupport::scratch("wf-builtin-roles");
+        let tree = dir.join("tree");
+        let e = load(&tree, None, "swe").unwrap_err().to_string();
+        assert!(
+            e.starts_with(
+                "marion's built-in swe: step[0].on: no agent type is named `planner`, `coder`, \
+                 `reviewer`; this tree's are "
+            ),
+            "{e}"
+        );
+        assert!(e.contains("Add them to .marion/agents.toml"), "{e}");
+        for t in ["planner", "coder", "reviewer"] {
+            assert!(
+                e.contains(&format!(
+                    "[[agent]]\nname = \"{t}\"\nharness = \"<harness>\"\ndescription = \"{t}\""
+                )),
+                "{e}"
+            );
+            assert_eq!(e.matches(&format!("`{t}`")).count(), 1, "{t} once: {e}");
+        }
+        assert!(runnable_names(&tree, None).is_empty());
+        // With only one missing, it is named alone, at the first step that uses it.
+        write(
+            &tree.join(crate::run::AGENT_TYPES_FILE),
+            &ROLES.replace("\"reviewer\"", "\"other\""),
+        );
+        let e = load(&tree, None, "swe").unwrap_err().to_string();
+        assert!(
+            e.contains("step[2].on: no agent type is named `reviewer`;") && e.contains("Add it to"),
             "{e}"
         );
     }
