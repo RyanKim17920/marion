@@ -254,7 +254,7 @@ fn compile_as(
         budget: None,
         review: None,
         agent_type: t.agent_type.name.clone(),
-        prompt: child_prompt(&t.agent_type, prompt, None),
+        prompt: child_prompt(&t.agent_type, prompt, Isolation::SharedCwd, None),
         repo: w.repo.clone(),
         acceptance_criteria: vec![],
         verification: vec![],
