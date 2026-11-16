@@ -23,8 +23,9 @@ use crate::auth::Auth;
 use crate::caps::Capabilities;
 use crate::env_filter::{EnvGrant, LoginEnv};
 use crate::grammar::{
-    ActivityRule, CallEnd, CallShape, Cond, ErrorRule, Name, OnRefusedReport, Pairing, PathList,
-    Reasoning, SessionId, StreamGrammar, TextUnit, ToolUnit, UsageFold, UsageRule, Verdict, Where,
+    ActivityRule, CallEnd, CallShape, Cond, ErrorRule, ModelName, Name, OnRefusedReport, Pairing,
+    PathList, Reasoning, SessionId, StreamGrammar, TextUnit, ToolUnit, UsageFold, UsageRule,
+    Verdict, Where,
 };
 pub use crate::mcp_bridge::BridgeEnv;
 use crate::profile::{ProfileCarrier, Status as ProfileStatus};
@@ -879,8 +880,17 @@ pub const APP_STREAM: StreamGrammar = StreamGrammar {
         list: "/params/item/changes",
         path: "/path",
     }),
-    // No S36 frame was read for the running model; the exec row's measurement is not this one.
-    model: None,
+    // The answer to `thread/start` (and to `thread/resume`) names the model the thread runs, the
+    // operator's configured default included, beside the thread it opens
+    // (`conformance/codex-0.163.0/p-launch.jsonl`, `p-resume.jsonl`: `result.model`).
+    model: Some(ModelName {
+        at: Where {
+            frame: &[Cond::Has("/result/thread/id"), Cond::Has("/result/model")],
+            each: None,
+            unit: &[],
+        },
+        path: "/result/model",
+    }),
     session: Some(SessionId {
         at: Where {
             frame: &[Cond::Has("/result/thread/id")],

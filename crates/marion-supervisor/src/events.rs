@@ -2267,7 +2267,132 @@ mod tests {
             "unused".into(),
         );
         codex.record_line(r#"{"type":"thread.started","model":"gpt"}"#);
-        assert_eq!(codex.model(), None, "codex's row reads no model");
+        assert_eq!(codex.model(), None, "only the measured frame names it");
+
+        let opencode = EventSink::new(
+            EventWriter::open_path(&dir.join("opencode.jsonl"), &node()).unwrap(),
+            Harness::OpenCode,
+            "unused".into(),
+        );
+        opencode.record_line(r#"{"type":"step_start","model":"gpt"}"#);
+        assert_eq!(opencode.model(), None, "opencode's row reads no model");
+    }
+
+    /// The frames a node wrote, as a committed capture holds them: a conformance transcript's
+    /// `s2c` messages, or each line of a raw stream. `swap` stands a listed model in for a canned
+    /// one, so the frames priced are the measured frames with only the name changed.
+    fn recorded_frames(fixture: &str, swap: Option<(&str, &str)>) -> Vec<serde_json::Value> {
+        let path = format!(
+            "{}/../../tests/fixtures/{fixture}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        if let Some((from, to)) = swap {
+            text = text.replace(from, to);
+        }
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| match v.get("dir") {
+                Some(dir) if dir == "s2c" => Some(v["msg"].clone()),
+                Some(_) => None,
+                None => Some(v),
+            })
+            .filter(serde_json::Value::is_object)
+            .collect()
+    }
+
+    /// **Each harness's recorded stream names the model its spend is priced at**, read by the
+    /// row's data alone, so a child on the harness's default model is priced at its listed rate
+    /// rather than the fallback. The precedence is the sink's: a model the stream names wins over
+    /// the one the launch asked for, and the launch's stands only where the stream names none
+    /// (opencode's `run --format json`, which never does).
+    #[test]
+    fn a_recorded_stream_names_the_model_its_usage_is_priced_at() {
+        use marion_core::price::{Basis, PriceTable};
+        let dir = scratch("events-priced");
+        // (harness, capture, canned name -> listed name, the model the stream names)
+        let cases: &[(Harness, &str, Option<(&str, &str)>, Option<&str>)] = &[
+            (
+                Harness::ClaudeCode,
+                "conformance/claude-code-2.1.308/p-activity.jsonl",
+                None,
+                Some("claude-opus-5-5"),
+            ),
+            (
+                Harness::Codex,
+                "conformance/codex-0.163.0/p-activity.jsonl",
+                Some(("gpt-6.1-sol", "gpt-5.1-codex")),
+                Some("gpt-5.1-codex"),
+            ),
+            (
+                Harness::Copilot,
+                "conformance/copilot-1.0.89/p-activity.jsonl",
+                Some(("marion-canned", "claude-haiku-4-5")),
+                Some("claude-haiku-4-5"),
+            ),
+            (
+                Harness::Pi,
+                "conformance/pi-0.99.1/p-activity.jsonl",
+                Some(("marion-canned", "claude-haiku-4-5")),
+                Some("claude-haiku-4-5"),
+            ),
+            (
+                Harness::Qwen,
+                "conformance/qwen-0.24.7/p-activity.jsonl",
+                Some(("marion-canned", "gemini-2.5-flash")),
+                Some("gemini-2.5-flash"),
+            ),
+            (
+                Harness::OpenCode,
+                "conformance/opencode-1.19.3/p-activity.jsonl",
+                None,
+                None,
+            ),
+        ];
+        for (i, (h, fixture, swap, named)) in cases.iter().enumerate() {
+            let asked = "claude-sonnet-4-5";
+            let s = EventSink::new(
+                EventWriter::open_path(&dir.join(format!("{i}.jsonl")), &node()).unwrap(),
+                *h,
+                "unused".into(),
+            );
+            s.asked_for(Some(asked));
+            for frame in recorded_frames(fixture, *swap) {
+                s.record(StreamEvent::Frame(&frame));
+            }
+            assert_eq!(
+                s.model().as_deref(),
+                *named,
+                "{h}: the model its stream names"
+            );
+            let spent = s.spent();
+            let (model, usage) = match spent.usage {
+                Some(u) => (spent.model, u),
+                // copilot's stream states no token count (its row reads none), so its sink meters
+                // nothing: the model it names prices a sample instead.
+                None if *h == Harness::Copilot => (
+                    s.model(),
+                    marion_core::contract::TokenUsage {
+                        input: 1_000,
+                        output: 100,
+                        ..Default::default()
+                    },
+                ),
+                None => panic!("{h}: {fixture} spent tokens"),
+            };
+            let priced_at = named.unwrap_or(asked);
+            assert_eq!(model.as_deref(), Some(priced_at), "{h}");
+            let (rate, basis) = PriceTable::builtin().rate(Some(priced_at));
+            assert_eq!(basis, Basis::Listed, "{h}: {priced_at} has a row");
+            assert_eq!(
+                marion_core::price::cost(model.as_deref(), Some(&usage)),
+                marion_core::price::Cost {
+                    usd: rate.price(&usage),
+                    basis: Some(Basis::Listed),
+                },
+                "{h}"
+            );
+        }
     }
 
     /// A capture read after the process died is not a live observation, and §4.1 has an axis that
