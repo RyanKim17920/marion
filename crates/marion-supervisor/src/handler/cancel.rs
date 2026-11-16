@@ -799,6 +799,72 @@ mod tests {
         assert_eq!(fx.node("root").cancel.unwrap().by, CancelBy::Operator);
     }
 
+    /// **A node that takes its abort and ignores it is killed when its grace ends** — the whole
+    /// grace waited out on the condvar, then `SIGKILL`, and the one confirmation, forced.
+    #[test]
+    fn a_node_that_ignores_its_abort_is_killed_when_its_grace_ends() {
+        let fx = Fx::new("cancel-grace-expires");
+        fx.running("root", None, Harness::Pi, 101, true);
+        assert!(
+            fx.handle
+                .inboxes
+                .attach_port(&id("root"), Arc::new(Ignores))
+        );
+        let started = Instant::now();
+        let r = fx.cancel("root", None).expect("cancelled");
+        assert!(
+            started.elapsed() >= Duration::from_millis(5_000),
+            "the grace was waited out"
+        );
+        assert_eq!(ended(&r), [("root".to_string(), true)]);
+        assert_eq!(*lock(&fx.runtime.killed), [id("root")]);
+        assert_eq!(
+            fx.trail(),
+            [
+                ("CancelRequested", "root".to_string()),
+                ("KillConfirmed", "root".to_string())
+            ]
+        );
+        let node = fx.node("root");
+        assert_eq!(node.exit.as_ref().unwrap().signal, Some(9));
+        assert!(node.cancel.unwrap().forced);
+    }
+
+    /// **A process that ended on its own before the cancel reached it**: the named node is
+    /// refused with nothing journaled or signalled, and a descendant in that state is passed over
+    /// — its thread records its own end — while the rest of the tree is cancelled.
+    #[test]
+    fn a_process_that_ended_before_the_cancel_is_its_threads_to_record() {
+        let fx = Fx::new("cancel-ended-first");
+        fx.running("root", None, Harness::Pi, 101, true);
+        fx.running("child", Some(("root", 1)), Harness::Pi, 102, true);
+        assert!(!fx.handle.process_ended(&id("root")));
+        let e = fx
+            .cancel("root", None)
+            .expect_err("its thread is recording its end");
+        assert_eq!(e.kind(), Some(FailureKind::Conflict), "{e}");
+        assert!(fx.trail().is_empty());
+        assert!(lock(&fx.runtime.killed).is_empty());
+        assert!(!fx.handle.cancelling(&id("root")));
+
+        let fx = Fx::new("cancel-child-ended-first");
+        fx.running("root", None, Harness::Pi, 101, true);
+        fx.running("child", Some(("root", 1)), Harness::Pi, 102, true);
+        fx.honours("root", Duration::from_millis(20));
+        assert!(!fx.handle.process_ended(&id("child")));
+        let r = fx.cancel("root", None).expect("cancelled");
+        assert_eq!(ended(&r), [("root".to_string(), false)]);
+        assert_eq!(
+            fx.trail(),
+            [
+                ("CancelRequested", "root".to_string()),
+                ("KillConfirmed", "root".to_string())
+            ]
+        );
+        assert!(!fx.handle.cancelling(&id("child")));
+        assert!(lock(&fx.runtime.killed).is_empty());
+    }
+
     /// **A cancelling node spawns nothing**: the one check `agent/spawn` makes for a child and for
     /// a race's seats refuses it for as long as the cancel runs.
     #[test]
