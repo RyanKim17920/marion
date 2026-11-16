@@ -107,6 +107,9 @@ struct Args {
     /// `--base <ref>`: the branch, tag or commit its worktree is cut from instead of `HEAD`.
     /// Implies `--worktree`: a root is cut from nothing.
     base: Option<String>,
+    /// `--report-schema <file>`: the JSON Schema its report's `data` must match, read and checked
+    /// here so a mistake names the file. Implies `--worktree`: a root has no contract to carry it.
+    report_schema: Option<serde_json::Value>,
 }
 
 /// `marion attach|cancel <id> [--repo <path>] [--state-dir <path>]`: one agent, and which project.
@@ -1237,6 +1240,7 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
         budget_tokens: None,
         run: None,
         base: None,
+        report_schema: None,
     };
     while let Some(word) = words.next()? {
         match word {
@@ -1266,8 +1270,8 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
         ] {
             if stated {
                 return Err(Exit::Usage(format!(
-                    "{flag} is for an agent in your checkout; --worktree, --verify, --run and \
-                     --base run it in a worktree of its own"
+                    "{flag} is for an agent in your checkout; --worktree, --verify, --run, \
+                     --base and --report-schema run it in a worktree of its own"
                 )));
             }
         }
@@ -1277,11 +1281,16 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
 
 impl Args {
     /// **A contracted node rather than a root**: the operator asked for a worktree, for checks,
-    /// which only a contract carries, or for a run or a base, which only a worktree node takes. The
+    /// which only a contract carries, or for a run, a base or a typed report, which only a worktree
+    /// node takes. The
     /// supervisor makes it the operator's own child — a worktree on a `marion/` branch,
     /// verification, a contract — at the top of the tree.
     fn contracted(&self) -> bool {
-        self.worktree || !self.verify.is_empty() || self.run.is_some() || self.base.is_some()
+        self.worktree
+            || !self.verify.is_empty()
+            || self.run.is_some()
+            || self.base.is_some()
+            || self.report_schema.is_some()
     }
 }
 
@@ -1307,6 +1316,9 @@ fn apply_run_flag(
         "--profile" => args.profile = Some(words.value(flag, inline)?),
         "--run" => args.run = Some(words.value(flag, inline)?),
         "--base" => args.base = Some(words.value(flag, inline)?),
+        "--report-schema" => {
+            args.report_schema = Some(read_report_schema(&words.value(flag, inline)?)?);
+        }
         "--timeout" => {
             let secs = words.value(flag, inline)?;
             args.timeout_secs = Some(secs.parse().map_err(|_| {
@@ -1324,6 +1336,18 @@ fn apply_run_flag(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// **`--report-schema <file>`'s schema**, read and checked as the supervisor will check it, so a
+/// schema it would refuse is refused here naming the file, before any agent starts.
+fn read_report_schema(path: &str) -> Result<serde_json::Value, Exit> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| Exit::Usage(format!("--report-schema: cannot read `{path}`: {e}")))?;
+    let schema: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Exit::Usage(format!("--report-schema: `{path}` is not JSON: {e}")))?;
+    marion_core::report_schema::ReportSchema::new(schema.clone())
+        .map_err(|why| Exit::Usage(format!("--report-schema: `{path}`: {why}")))?;
+    Ok(schema)
 }
 
 /// §9: "`marion run --timeout`, else its agent type's `timeout_secs`, else the same 900 s".
@@ -3413,6 +3437,9 @@ fn contract_verdict(
             contract.verification.len()
         );
     }
+    if let Some(data) = &completion.data {
+        err!("marion: it reported {data}");
+    }
     err!("marion: it ended {}", completion.status.word());
     if completion.status == ExitStatus::Ok {
         ExitCode::SUCCESS
@@ -3639,7 +3666,7 @@ fn spawn_root(
 ) -> Result<marion_core::proto::result::AgentSpawnResult, String> {
     let id = supervisor.send(marion_core::proto::Call::AgentSpawn(
         marion_core::proto::params::AgentSpawnParams {
-            report_schema: None,
+            report_schema: args.report_schema.clone(),
             // The operator's own flag, and the only way it reaches the supervisor: no MCP tool and
             // no agent type sets it.
             wider_children: args.wider_children.then_some(true),
@@ -5385,9 +5412,14 @@ mod tests {
     #[test]
     fn the_run_flag_table_is_marion_runs_own() {
         use marion_supervisor::run::RUN_FLAGS;
+        let schema =
+            std::env::temp_dir().join(format!("marion-flag-table-{}.json", std::process::id()));
+        std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+        let schema = schema.display().to_string();
         for (flag, takes_value) in RUN_FLAGS {
             let value = match *flag {
                 "--timeout" | "--budget-tokens" => "5",
+                "--report-schema" => schema.as_str(),
                 _ => "v",
             };
             let mut words = vec!["run", "codex", "--prompt", "p", flag];
@@ -5414,6 +5446,7 @@ mod tests {
                 _ => assert!(takes_value, "{flag} takes no value but accepted one"),
             }
         }
+        let _ = std::fs::remove_file(&schema);
         let help = cli::verb("run").map(|v| (v.help)()).unwrap();
         for word in help.split_whitespace() {
             let flag = word.trim_matches(['(', ')', ',', '.', ';', '`']);
@@ -5703,6 +5736,70 @@ mod tests {
         }
         let plain = parse_args(&argv(&["run", "claude", "--prompt", "p"])).unwrap();
         assert!(plain.run.is_none() && plain.base.is_none());
+    }
+
+    /// **`--report-schema <file>` is read and checked before anything starts**: a schema marion
+    /// can check rides the spawn and makes the run a worktree node (a root has no contract to
+    /// carry it); one it cannot, a file that is not JSON, and a missing file are each refused
+    /// naming the file, and the keyword where one is the reason.
+    #[test]
+    fn report_schema_reads_a_checked_schema_from_a_file_and_refuses_naming_it() {
+        let dir = std::env::temp_dir().join(format!("marion-report-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            path.display().to_string()
+        };
+        let run = |path: &str| {
+            parse_args(&argv(&[
+                "run",
+                "claude",
+                "--prompt",
+                "p",
+                "--report-schema",
+                path,
+            ]))
+        };
+
+        let good = file("good.json", r#"{"type":"object","required":["n"]}"#);
+        let a = run(&good).unwrap();
+        assert_eq!(
+            a.report_schema,
+            Some(serde_json::json!({"type": "object", "required": ["n"]}))
+        );
+        assert!(a.contracted(), "a typed report implies the worktree");
+
+        let pattern = file("pattern.json", r#"{"type":"string","pattern":"x"}"#);
+        let not_json = file("not.json", "{type");
+        let missing = dir.join("missing.json").display().to_string();
+        for (path, says) in [
+            (&pattern, "pattern"),
+            (&not_json, "not JSON"),
+            (&missing, "cannot read"),
+        ] {
+            assert!(
+                matches!(&run(path), Err(Exit::Usage(m)) if m.contains(path.as_str()) && m.contains(says)),
+                "{path} is refused naming the file and {says}"
+            );
+        }
+        let pane = parse_args(&argv(&[
+            "run",
+            "claude",
+            "--prompt",
+            "p",
+            "--report-schema",
+            &good,
+            "--pane",
+        ]));
+        assert!(matches!(&pane, Err(Exit::Usage(m)) if m.contains("--pane")));
+        assert!(
+            parse_args(&argv(&["run", "claude", "--prompt", "p"]))
+                .unwrap()
+                .report_schema
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The canned provider is a **fixture**, so reaching it is the thing that must be typed. A
