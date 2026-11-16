@@ -10570,8 +10570,9 @@ mod tests {
 
     /// **What a message written mid-turn does is row data, refined per ACP agent** (S31): Claude
     /// Code's stream-json folds it, the protocol-generic ACP row queues it, and an ACP binding
-    /// takes its refinement row's measurement — opencode and claude-agent-acp fold, codex-acp and
-    /// copilot queue — while a command no row names keeps the generic queue.
+    /// takes its refinement row's measurement — claude-agent-acp folds; opencode (whose 2.x refuses
+    /// a second prompt), codex-acp and copilot queue — while a command no row names keeps the
+    /// generic queue.
     #[test]
     fn a_typed_turns_mid_turn_behaviour_is_the_rows_and_an_acp_agent_refines_it() {
         use crate::spec::{MidTurn, NodeShape, TurnDelivery};
@@ -10585,7 +10586,7 @@ mod tests {
         );
         assert_eq!(mid(&AcpAdapter::unbound()), MidTurn::Queue);
         for (id, want) in [
-            ("opencode", MidTurn::Fold),
+            ("opencode", MidTurn::Queue),
             ("claude-acp", MidTurn::Fold),
             ("codex-acp", MidTurn::Queue),
             ("copilot", MidTurn::Queue),
