@@ -410,7 +410,10 @@ mode = "branch"
 The step kinds:
 
 - **`agent`** runs one agent (`on = "codex"`, or `"claude:haiku"` for a model). `read_only = true`
-  keeps it from changing files; `verify = [...]` are the checks its work must pass.
+  keeps it from changing files; `verify = [...]` are the checks its work must pass. `report = {
+  type = "object", required = ["tasks"] }` asks for a typed report, checked when the workflow is
+  read and held as a spawn's `report_schema` is: the step fails as `Unreported` unless the agent
+  reports data that matches.
 - **`parallel`** runs the same read-only task on several agents (`on = ["claude", "codex"]`), and
   its report is all of theirs.
 - **`race`** races its candidates like `marion race` (`verify` is required; optionally `first` and
