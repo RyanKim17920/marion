@@ -357,6 +357,19 @@ pub enum HarnessError {
     /// quotes what was actually written.
     #[error("{harness}: no mapping for marion tool `{tool}`; this harness's adapter provides none")]
     UnsupportedTool { harness: Harness, tool: String },
+    /// A node that must only read (a type whose tools are `read` alone, or a read-only workflow
+    /// step) on a harness with no measured switch that refuses a write. **Refused rather than run
+    /// with more than it was given**: its write would land in its worktree before marion could
+    /// record it.
+    #[error(
+        "{harness}: `{agent_type}` must only read, and this harness has no switch that refuses a \
+         write ({note}); name a type on a harness that can be made read-only"
+    )]
+    CannotBeReadOnly {
+        harness: Harness,
+        agent_type: String,
+        note: &'static str,
+    },
     /// A run asked for a pane and this harness has no interactive shape marion can drive.
     ///
     /// **Refused, never silently downgraded to the headless shape.** A caller that asked for a
@@ -994,6 +1007,15 @@ pub trait HarnessAdapter {
     fn native_tools(&self, spec: &LaunchSpec) -> Result<Vec<String>, HarnessError> {
         let mut out: Vec<String> = Vec::new();
         for t in &spec.tools {
+            // A read-only launch's `read`, on a row with no read tool whose read-only switch
+            // refuses every write: the switch is what grants it, and argv carries nothing more.
+            if spec.extra.read_only
+                && t == marion_core::agent_type::TOOL_READ
+                && self.spec().read_only.satisfies_read()
+                && !self.spec().tool_names.iter().any(|(verb, _)| verb == t)
+            {
+                continue;
+            }
             // Two verbs can map to one native tool (copilot's and pi's `edit` answers both `write`
             // and `edit`); the harness is offered it once.
             for native in self.tool_names(t)? {
@@ -3001,6 +3023,69 @@ mod tests {
                 .compiled_permissions(&reading(codex_spec()))
                 .is_err()
         );
+    }
+
+    /// **A read-only codex node may read**: its reading is the shell, and under the row's
+    /// `sandbox_mode = "read-only"` switch the shell refuses every write (s38), so `read` is that
+    /// switch — the launch compiles, and carries it.
+    #[test]
+    fn a_read_only_codex_launch_satisfies_read_with_its_sandbox() {
+        let spec = LaunchSpec {
+            extra: Extras {
+                read_only: true,
+                ..codex_spec().extra
+            },
+            ..reading(codex_spec())
+        };
+        let inv = CodexAdapter
+            .compile(&spec, &ctx())
+            .expect("a read-only codex launch may read");
+        let pair = format!(
+            "{}={}",
+            crate::codex::SANDBOX_KEY,
+            crate::codex::READ_ONLY_SANDBOX
+        );
+        assert!(inv.args.contains(&pair), "{:?}", inv.args);
+    }
+
+    /// **Every row answers every one of marion's tool words, read-only or not: mapped, or refused by
+    /// name.** And `read` is answered without a mapping only on a read-only launch whose row's
+    /// switch refuses every write — never on a launch that could write.
+    #[test]
+    fn every_row_maps_or_refuses_each_tool_word_by_name() {
+        for h in Harness::ALL {
+            let row = harness_spec(h);
+            let a = launch_adapter(h).unwrap();
+            for verb in agent_type::TOOL_VOCABULARY {
+                let mapped = row.tool_names.iter().any(|(v, _)| *v == verb);
+                for read_only in [false, true] {
+                    let base = spec_for(h);
+                    let spec = LaunchSpec {
+                        tools: vec![verb.to_string()],
+                        extra: Extras {
+                            read_only,
+                            ..base.extra.clone()
+                        },
+                        ..base
+                    };
+                    match a.native_tools(&spec) {
+                        Ok(_) => assert!(
+                            mapped
+                                || (read_only
+                                    && verb == agent_type::TOOL_READ
+                                    && row.read_only.satisfies_read()
+                                    && row.read_only.blocks_writes()),
+                            "{h}: `{verb}` (read-only {read_only}) answered with no mapping"
+                        ),
+                        Err(HarnessError::UnsupportedTool { harness, tool }) => {
+                            assert!(!mapped, "{h}: `{verb}` is mapped yet refused");
+                            assert_eq!((harness, tool.as_str()), (h, verb));
+                        }
+                        Err(e) => panic!("{h}: `{verb}` refused other than by name: {e}"),
+                    }
+                }
+            }
+        }
     }
 
     /// **Every built-in's declaration is satisfiable by its own harness's adapter.**

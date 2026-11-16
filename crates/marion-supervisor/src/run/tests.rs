@@ -4094,3 +4094,53 @@ fn only_the_operators_request_takes_a_fresh_trust_record() {
         resumed
     );
 }
+
+/// **A read-only node is declared no verb that changes anything**: a reviewer or read-only step of
+/// an implementer type keeps `read` and drops `write`, `edit` and `bash` alike, each of which
+/// changes files on a tools-axis row. A writing node keeps its type's whole list.
+#[test]
+fn a_read_only_node_keeps_only_read_of_its_types_tools() {
+    let ty = marion_core::agent_type::builtin("claude").unwrap();
+    assert!(ty.tools.len() > 1, "an implementer type: {:?}", ty.tools);
+    let writer = request("claude", None);
+    assert_eq!(launch_tools(&writer, &ty), ty.tools);
+    let step = SpawnRequest {
+        read_only: true,
+        ..writer
+    };
+    assert_eq!(launch_tools(&step, &ty), vec!["read".to_string()]);
+}
+
+/// **A read-only node is refused on a row that cannot refuse a write, and run on one that can.**
+/// The reviewer keeps its explicit, recorded exception.
+#[test]
+fn a_read_only_node_on_a_row_that_cannot_refuse_a_write_is_refused() {
+    use marion_harness::adapter::harness_spec;
+    for h in Harness::ALL {
+        let Some(name) = marion_core::agent_type::builtin_names()
+            .into_iter()
+            .find(|n| marion_core::agent_type::builtin(n).is_some_and(|t| t.harness == h))
+        else {
+            continue;
+        };
+        let ty = marion_core::agent_type::builtin(name).unwrap();
+        let step = SpawnRequest {
+            read_only: true,
+            ..request(name, None)
+        };
+        let refused = refuse_unguarded_read_only(&step, &ty);
+        assert_eq!(
+            refused.is_err(),
+            !harness_spec(h).read_only.blocks_writes(),
+            "{h}: {refused:?}"
+        );
+        if let Err(e) = refused {
+            let msg = e.to_string();
+            assert!(
+                msg.contains("must only read") && msg.contains(name),
+                "{msg}"
+            );
+        }
+        assert!(refuse_unguarded_read_only(&request(name, None), &ty).is_ok());
+    }
+}
