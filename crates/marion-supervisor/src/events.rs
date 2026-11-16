@@ -2349,6 +2349,12 @@ mod tests {
                 Some("gpt-5-mini"),
             ),
             (
+                Harness::Cline,
+                "conformance/cline-3.0.66/p-activity.jsonl",
+                Some(("marion-canned", "anthropic/claude-fable-5.1")),
+                Some("anthropic/claude-fable-5.1"),
+            ),
+            (
                 Harness::OpenCode,
                 "conformance/opencode-1.19.3/p-activity.jsonl",
                 None,
