@@ -2596,3 +2596,46 @@ fn a_new_listing_selects_the_login_just_added_and_keeps_the_cursor_on_a_real_row
     assert!(h.selected_item().is_some());
     assert!(h.setup.cursor < h.setup_items().len());
 }
+
+/// **Typing on a line reads nothing**: the session reads `node/get` again only where a key leaves
+/// [`Home::previewed`] on another agent, and no character typed on the `n` or `:` line does. A
+/// key that does move the selection, or comes back to the agents, does.
+#[test]
+fn typing_on_a_line_leaves_the_preview_and_moving_changes_it() {
+    let mut h = home();
+    let first = h.previewed().cloned();
+    assert!(first.is_some());
+    for open in [Key::Char('n'), Key::Char(':')] {
+        h.key(open);
+        for c in "steer use the shared limiter".chars() {
+            h.key(Key::Char(c));
+            assert_eq!(h.previewed(), first.as_ref(), "typing `{c}` moved the preview");
+        }
+        h.key(Key::Backspace);
+        h.key(Key::Paste("more text".into()));
+        assert_eq!(h.previewed(), first.as_ref());
+        h.key(Key::Esc);
+        assert_eq!(h.previewed(), first.as_ref());
+    }
+    h.key(Key::Char('j'));
+    assert_ne!(h.previewed(), first.as_ref(), "a move is a new preview");
+    h.key(Key::Char(','));
+    assert_eq!(h.previewed(), None, "Setup previews nothing");
+    h.key(Key::Esc);
+    assert!(h.previewed().is_some(), "back on the agents, the preview is read");
+}
+
+/// **A tick re-reads only a running preview**: with one agent still running the screen ticks,
+/// but an ended agent under the cursor has nothing new for the clock to fetch.
+#[test]
+fn a_tick_rereads_the_preview_only_while_its_agent_runs() {
+    let mut h = home();
+    h.select("root");
+    assert!(h.animating() && h.previewed_running());
+    h.select("child");
+    assert!(h.animating(), "root still runs, so the screen still ticks");
+    assert!(!h.previewed_running(), "an ended agent is not read again on a tick");
+    h.page = Page::Setup;
+    h.select("root");
+    assert!(!h.previewed_running(), "nothing is previewed off the agents page");
+}
