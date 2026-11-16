@@ -600,6 +600,14 @@ pub enum RootError {
         crate::duplex::last_words(.stderr)
     )]
     DiedBeforeInitialize { stderr: String },
+    #[error(
+        "the root {status} before fetching marion's tool list; {}",
+        crate::duplex::last_words(.stderr)
+    )]
+    DiedBeforeReady {
+        status: crate::duplex::ExitWords,
+        stderr: String,
+    },
     #[error("compiling the root's launch: {0}")]
     Harness(#[from] marion_harness::HarnessError),
     #[error("unknown agent type {0}")]
@@ -3472,6 +3480,9 @@ fn root_error(e: DuplexError, mcp_ready_timeout: StdDuration) -> RootError {
         DuplexError::Io(e) => RootError::Io(e),
         DuplexError::McpNeverReady(_, path) => RootError::McpNeverReady(mcp_ready_timeout, path),
         DuplexError::DiedBeforeInitialize { stderr } => RootError::DiedBeforeInitialize { stderr },
+        DuplexError::DiedBeforeReady { status, stderr } => {
+            RootError::DiedBeforeReady { status, stderr }
+        }
     }
 }
 
