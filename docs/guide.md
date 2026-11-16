@@ -180,6 +180,26 @@ codex mcp add marion -- marion mcp --repo "$PWD"    # Codex
 
 Any other client takes `command: "marion", args: ["mcp", "--repo", "/path/to/repo"]`.
 
+## Driving marion from your own code
+
+`sdk/python` is a Python package (3.10 or newer, standard library only) that speaks the
+supervisor's socket protocol directly, so a script can decide what to spawn, wait for, review,
+steer or cancel. The supervisor enforces the same depth, budget, scope and authority rules as for
+any other client. Run from your terminal, the script speaks for you and each spawn gets a worktree
+and a contract; run inside a node, its spawns are that node's children. `sdk/python/README.md` has
+the details and an example.
+
+The protocol has a number, sent both ways in `session/hello`. A supervisor refuses a client that
+states a different one, and the SDK refuses a supervisor that answers with one. Within a number,
+what is frozen is: method names, the fields of each method's params and result, event names,
+the contract's fields, and the error kinds. Changes are additive only (a new optional field, a new
+method, a new event); anything else takes a new number. Note that an added param is still refused
+by a supervisor older than it, so a client using a new field needs a supervisor that knows it.
+
+`sdk/protocol.json` describes all of this and `sdk/fixtures/frames.json` holds example frames for
+each method. The Rust tests generate both from the protocol types and fail when they are stale;
+regenerate them with `MARION_UPDATE_SDK=1 cargo test -p marion-core --lib sdk_schema`.
+
 ## What an agent can start
 
 An agent can never start another with more authority than its own. marion compares the two on
