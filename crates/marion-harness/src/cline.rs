@@ -50,7 +50,7 @@ use crate::adapter::{
 };
 use crate::env_filter::LoginEnv;
 use crate::grammar::{
-    ActivityRule, CallShape, Cond, ErrorRule, Failure, Name, OnRefusedReport, Pairing,
+    ActivityRule, CallShape, Cond, ErrorRule, Failure, ModelName, Name, OnRefusedReport, Pairing,
     StreamGrammar, TextUnit, ToolUnit, UsageFold, UsageRule, Verdict, Where,
 };
 pub use crate::mcp_bridge::BridgeEnv;
@@ -382,8 +382,17 @@ pub const STREAM: StreamGrammar = StreamGrammar {
     file_changes: None,
     // No frame carries the session id (s27 item 7): `hook_event.taskId` is a conversation id, and
     // the session id is a directory name.
-    // No stream frame was measured naming the model (`s27`).
-    model: None,
+    // The terminal `run_result` names the model the run used, the configured default included, as
+    // `model.id` beside its provider (`s27/*.stdout.jsonl`: `anthropic/claude-fable-5.1` from a
+    // stored login's settings; conformance 3.0.66: `marion-canned`).
+    model: Some(ModelName {
+        at: Where {
+            frame: &[Cond::Eq("/type", "run_result")],
+            each: None,
+            unit: &[],
+        },
+        path: "/model/id",
+    }),
     session: None,
     // The terminal `run_result` frame (`s27/*.stdout.jsonl`): `aggregateUsage` is the whole run,
     // where `usage` beside it is only the last request's. Its `inputTokens` is the provider's prompt

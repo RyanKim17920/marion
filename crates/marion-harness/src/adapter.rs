@@ -11116,7 +11116,10 @@ mod tests {
                 Harness::Goose => json!({"type": "message", "message": {"role": "assistant",
                     "metadata": {"inference": {"provider": "openai",
                         "requestedModel": "claude-haiku-4-5-20251001"}}}}),
-                Harness::OpenCode | Harness::Cline | Harness::Acp => {
+                // s27, conformance cline-3.0.66: the terminal `run_result`
+                Harness::Cline => json!({"type": "run_result",
+                    "model": {"id": "claude-haiku-4-5-20251001", "provider": "anthropic"}}),
+                Harness::OpenCode | Harness::Acp => {
                     assert!(
                         a.model_rule().is_none(),
                         "{h}: no frame was measured naming it"
