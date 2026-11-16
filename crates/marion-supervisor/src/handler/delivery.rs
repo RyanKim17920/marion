@@ -6,7 +6,7 @@ use marion_core::proto::notify::Event;
 use marion_core::secret::Secret;
 
 use super::panes::PaneEntry;
-use super::{Ending, NodeHandle, RegistryHandle, lock, mint_token};
+use super::{Ending, NodeHandle, Proc, RegistryHandle, lock, mint_token};
 use crate::serve::{ConnId, Outbound};
 
 /// What one pane-directed [`marion_core::proto::Input`] asks of its pane, once the variant that
@@ -233,10 +233,7 @@ impl RegistryHandle {
                 repo,
                 branch: None,
                 trust: None,
-                pid: None,
-                tree_root: None,
-                pgid: None,
-                started_at: None,
+                process: Proc::Claimed,
                 join: None,
                 outcome: None,
                 ending: Ending::Running,
