@@ -573,17 +573,10 @@ impl RegistryHandle {
         let (mut summary, state, reap_state, project) = self.live.read(|r| {
             // A node outside what `scope` may read takes the unknown id's branch.
             let Some(node) = scope.node(r.tree(), id) else {
-                return Err(RpcError::not_found(
-                    &id.0,
-                    format!(
-                        "this project's journal records no node `{}`, so there is no stream to \
-                         attach to. The registry is current as of {} records read; a node spawned \
-                         by another process appears here once its `SpawnIntent` is on disk \
-                         (§6.1 step 7).",
-                        id.0,
-                        r.read_point().records
-                    ),
-                    "§3.2",
+                return Err(scope.unknown(
+                    id,
+                    r.read_point().records,
+                    ", so there is no stream to attach to",
                 ));
             };
             let summary = summarize(node, false).map_err(|e| e.as_error(id))?;

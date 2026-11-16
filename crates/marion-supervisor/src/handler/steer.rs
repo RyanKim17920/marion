@@ -11,7 +11,8 @@
 //!   authenticate`], the check `agent/spawn` uses, token first and decoy-timed), and it may steer
 //!   only a **strict descendant**: the target's `parent_id` chain must reach the caller. Itself, a
 //!   sibling, an ancestor, an unknown target, an unknown caller and a wrong token are all refused
-//!   with one error, so the refusal says nothing about which it was.
+//!   with one error, so the refusal says nothing about which it was. On a node's own connection
+//!   the session gate answers first (`session.rs`): a target outside its subtree is an unknown id.
 //!
 //! # What "accepted" means in this build
 //!

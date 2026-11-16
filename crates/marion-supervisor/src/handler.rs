@@ -1203,46 +1203,37 @@ impl RegistryHandle {
         task: Option<&marion_core::contract::TaskId>,
     ) -> Result<NodeGetResult, RpcError> {
         let pane = lock(&self.panes).has_live(id);
-        self.live.read(|r| match scope.node(r.tree(), id) {
-            None => Err(RpcError::not_found(
-                &id.0,
-                format!(
-                    "this project's journal records no node `{}`. The registry is current as of \
-                     {} records read; a node spawned by another process appears here once its \
-                     `SpawnIntent` is on disk (§6.1 step 7).",
-                    id.0,
-                    r.read_point().records
-                ),
-                "§3.2",
-            )),
-            Some(node) => summarize(node, pane)
-                .map(|summary| (summary, crate::node_detail::inputs(node), r.project()))
-                .map_err(|e| e.as_error(id)),
-        })
-        .and_then(|(node, inputs, project)| {
-            // The detail's file reads happen here, after the registry lock is released: a long
-            // stream or a slow disk must never hold up the tree for everyone else.
-            let contract = match task {
-                None => None,
-                Some(task) => Some(Box::new(task_contract(project.as_ref(), id, task)?)),
-            };
-            let mut detail: marion_core::proto::result::NodeDetail = match (inputs, project) {
-                (Some(i), Some(p)) => {
-                    crate::node_detail::read(&p, id, &i, cursor, self.spending.get(id).as_ref())
-                }
-                _ => Default::default(),
-            };
-            let mut node = node;
-            node.tokens = detail.usage.map(|u| u.total());
-            if detail.task.is_none() {
-                detail.task = lock(&self.sent).get(id).cloned();
-            }
-            Ok(NodeGetResult {
-                node,
-                detail,
-                contract,
+        self.live
+            .read(|r| match scope.node(r.tree(), id) {
+                None => Err(scope.unknown(id, r.read_point().records, "")),
+                Some(node) => summarize(node, pane)
+                    .map(|summary| (summary, crate::node_detail::inputs(node), r.project()))
+                    .map_err(|e| e.as_error(id)),
             })
-        })
+            .and_then(|(node, inputs, project)| {
+                // The detail's file reads happen here, after the registry lock is released: a long
+                // stream or a slow disk must never hold up the tree for everyone else.
+                let contract = match task {
+                    None => None,
+                    Some(task) => Some(Box::new(task_contract(project.as_ref(), id, task)?)),
+                };
+                let mut detail: marion_core::proto::result::NodeDetail = match (inputs, project) {
+                    (Some(i), Some(p)) => {
+                        crate::node_detail::read(&p, id, &i, cursor, self.spending.get(id).as_ref())
+                    }
+                    _ => Default::default(),
+                };
+                let mut node = node;
+                node.tokens = detail.usage.map(|u| u.total());
+                if detail.task.is_none() {
+                    detail.task = lock(&self.sent).get(id).cloned();
+                }
+                Ok(NodeGetResult {
+                    node,
+                    detail,
+                    contract,
+                })
+            })
     }
 
     // ----------------------------------------------------------------------------------------

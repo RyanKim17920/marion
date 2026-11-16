@@ -2643,8 +2643,8 @@ fn a_child_that_never_reports_is_asked_once_and_its_last_words_are_marions_synth
 }
 
 /// **A node may steer only below itself.** A child's bridge — started from the declaration marion
-/// wrote for the child — steering its parent or its sibling gets the supervisor's §5.4 refusal,
-/// verbatim, and queues nothing.
+/// wrote for the child — steering its parent or its sibling gets the supervisor's answer for an
+/// id outside its subtree, verbatim — the one an unknown id gets — and queues nothing.
 #[test]
 fn a_child_steering_its_parent_or_sibling_is_refused_verbatim() {
     let fx = fixture("bg-steer-upward");
@@ -2662,9 +2662,10 @@ fn a_child_steering_its_parent_or_sibling_is_refused_verbatim() {
         assert!(is_error(&reply), "{reply}");
         let text = text_of(&reply);
         assert!(
-            text.starts_with(
-                "marion: a node may steer or cancel only a node below it in the tree (§5.4)"
-            ),
+            text.contains(&format!(
+                "there is no node `{}` in this node's subtree, so there is nothing to steer.",
+                target.0
+            )),
             "the supervisor's sentence, verbatim: {text}"
         );
     }
