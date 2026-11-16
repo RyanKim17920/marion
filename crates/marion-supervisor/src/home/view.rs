@@ -189,6 +189,19 @@ fn agents(home: &Home, shown: &[(usize, bool)], now: std::time::SystemTime) -> A
         cursor,
         preview: highlighted.then(|| preview(home, now)).flatten(),
         full: w.full && home.selected().is_some(),
+        empty: empty_agents(home).to_string(),
+    }
+}
+
+/// What the agents page says with no row to show: that a search hides them all, or how to start
+/// the first agent, which with no supervisor here yet starts that too.
+fn empty_agents(home: &Home) -> &'static str {
+    if !home.watch.tree.is_empty() {
+        "no agent matches the search"
+    } else if home.watch.supervisor {
+        "no agents yet; `n` starts one"
+    } else {
+        "no supervisor for this project yet; `n` starts an agent and its supervisor"
     }
 }
 

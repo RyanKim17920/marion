@@ -491,6 +491,7 @@ fn agents_view(cursor: usize, preview: Preview) -> AgentsView {
         cursor,
         preview: Some(preview),
         full: false,
+        empty: String::new(),
     }
 }
 
@@ -581,7 +582,10 @@ fn agents_a_landed_agent_selected() {
 
 #[test]
 fn agents_none_yet() {
-    let v = AgentsView::default();
+    let v = AgentsView {
+        empty: s("no agents yet; `n` starts one"),
+        ..AgentsView::default()
+    };
     let footer = keys(&[
         ("n", "new"),
         (":", "command"),

@@ -5,7 +5,7 @@
 
 use super::text::{clip, clip_left, fit, pad, rpad, tokens, width};
 use super::theme::{Theme, bad, bold, dim, good, warn};
-use super::widgets::{centred, row_bar, span};
+use super::widgets::{centred, code_spans, row_bar, span};
 use crate::tree::Tone;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -109,6 +109,9 @@ pub struct AgentsView {
     pub preview: Option<Preview>,
     /// The selected agent's output fills the body: `enter` on a headless agent.
     pub full: bool,
+    /// What the body says while there are no rows, `` `code` `` in the accent: how to start one,
+    /// or why none shows. Empty says only `no agents`.
+    pub empty: String,
 }
 
 /// From this width the preview sits beside the list; below it, under the list.
@@ -134,11 +137,16 @@ pub fn render(v: &AgentsView, theme: Theme, area: Rect, buf: &mut Buffer) {
         return;
     }
     if v.rows.is_empty() {
+        let say = if v.empty.is_empty() {
+            "no agents"
+        } else {
+            &v.empty
+        };
         centred(
             buf,
             area,
             area.y + area.height / 3,
-            Line::from(span("no agents", dim())),
+            Line::from(code_spans(say, dim(), theme)),
         );
         return;
     }
