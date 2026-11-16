@@ -2321,8 +2321,8 @@ mod tests {
             (
                 Harness::Codex,
                 "conformance/codex-0.163.0/p-activity.jsonl",
-                Some(("gpt-6.1-sol", "gpt-5.1-codex")),
-                Some("gpt-5.1-codex"),
+                None,
+                Some("gpt-6.1-sol"),
             ),
             (
                 Harness::Copilot,
