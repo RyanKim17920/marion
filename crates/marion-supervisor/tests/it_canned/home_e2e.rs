@@ -429,9 +429,9 @@ fn n_runs_a_task_and_the_list_shows_it_steers_it_and_cancels_it() {
     store_fake_key(&bed.dir, "openrouter:work");
     let op = Operator::start(&bed.dir, &bed.repo, &bed.state, &bed.path);
 
-    // The agents page, empty, offering a new task.
+    // The agents page, empty, with no supervisor yet, saying how to start the first agent.
     op.wait_for("the empty agents page", |s| {
-        s.contains("no agents") && s.contains("n new")
+        s.contains("no supervisor for this project yet; n starts an agent") && s.contains("n new")
     });
     // `n`, then `tab` to the codex type, once doctor has found the shim ready.
     op.type_in(b"n");
@@ -519,13 +519,15 @@ fn n_runs_a_task_and_the_list_shows_it_steers_it_and_cancels_it() {
     op.type_in(b"x");
     op.wait_for("the confirm", |s| {
         s.contains(&format!("cancel codex {root_short} and the 1 below it?"))
-            && s.contains("y / any key")
+            && s.contains("y yes  any other key no")
     });
     op.dump("real-agents-confirm");
     op.type_in(b"n");
     op.wait_for("the refusal to cancel", |s| s.contains("not cancelled"));
     op.type_in(b"x");
-    op.wait_for("the confirm again", |s| s.contains("y / any key"));
+    op.wait_for("the confirm again", |s| {
+        s.contains("y yes  any other key no")
+    });
     op.type_in(b"y");
     op.wait_for("nothing running", |s| {
         !status_line(s).contains("running") && !s.contains("cancelling")
