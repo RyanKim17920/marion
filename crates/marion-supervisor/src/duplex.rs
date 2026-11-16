@@ -2402,6 +2402,220 @@ exit 0"#
         assert_eq!(results(&out), ["one"]);
     }
 
+    // --- the between-turns phases, pinned over the event sequences that move them ---------------
+
+    /// **A turn that had a mid-turn write settles for the whole [`FOLD_SETTLE`] window**, and a
+    /// frame that is not a turn's start does not end the window early: the driver records it and
+    /// keeps watching, then seals.
+    #[test]
+    fn a_folded_turn_settles_its_whole_window_through_other_output_then_seals() {
+        let dir = scratch("duplex-settle-window");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (held, extra) = (dir.join("held"), dir.join("extra"));
+        let fx = fed(MidTurn::Fold);
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+: > '{held}'
+read -r mid
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+sleep 0.3
+printf '{{"type":"assistant","message":{{"content":[]}}}}\n'
+read -r more && printf '%s\n' "$more" > '{extra}'
+exit 0"#,
+            held = held.display(),
+            extra = extra.display()
+        );
+        let started = Instant::now();
+        let (out, id) = std::thread::scope(|s| {
+            let steer = s.spawn(|| {
+                wait_for_file(&held);
+                fx.steer("fold this")
+            });
+            let out = run_duplex(
+                SysCommand::new("sh").args(["-c", &script]),
+                &fed_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+            )
+            .expect("the run returns");
+            (out, steer.join().unwrap().0)
+        });
+        assert!(
+            started.elapsed() >= FOLD_SETTLE,
+            "the settle window was cut short"
+        );
+        assert_eq!(results(&out), ["one"]);
+        let last = out.transcript.last().expect("frames");
+        assert_eq!(last["type"], "assistant", "recorded during the settle");
+        assert_eq!(fx.delivered(), [(id, "stream-json:mid-turn".to_string())]);
+        assert!(!extra.exists(), "nothing was written after the settle");
+        assert!(fx.sealed());
+    }
+
+    /// **No mid-turn write, no settle**: on a folding row a turn that took nothing mid-turn goes
+    /// straight to its boundary, so the timer exists only after a write that could become a turn.
+    #[test]
+    fn a_turn_with_no_mid_turn_write_goes_to_its_boundary_without_settling() {
+        let dir = scratch("duplex-no-settle");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let fx = fed(MidTurn::Fold);
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+read -r more
+exit 0"#
+        );
+        let started = Instant::now();
+        let out = run_duplex(
+            SysCommand::new("sh").args(["-c", &script]),
+            &fed_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+        )
+        .expect("the run returns");
+        assert!(started.elapsed() < FOLD_SETTLE, "a settle was armed");
+        assert_eq!(results(&out), ["one"]);
+        assert!(fx.sealed());
+    }
+
+    /// **A wake with nothing queued is a boundary like any other**: a held node whose debt is
+    /// settled with no message (`release`) is woken, finds the inbox empty and owed nothing, and
+    /// seals — it is neither held to its bound nor given a turn.
+    #[test]
+    fn a_held_node_whose_debt_is_released_with_no_message_seals_at_once() {
+        let dir = scratch("duplex-held-released");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let done = dir.join("done");
+        let fx = fed(MidTurn::Queue);
+        assert!(fx.inboxes.owe(&fx.agent));
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+: > '{done}'
+read -r next
+exit 0"#,
+            done = done.display()
+        );
+        let started = Instant::now();
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                wait_for_file(&done);
+                // Well past the boundary: the driver has found nothing and is holding.
+                std::thread::sleep(StdDuration::from_millis(300));
+                fx.inboxes.release(&fx.agent);
+            });
+            run_duplex(
+                SysCommand::new("sh").args(["-c", &script]),
+                &fed_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+            )
+            .expect("the run returns")
+        });
+        assert!(!out.timed_out, "held past a settled debt");
+        assert!(started.elapsed() < StdDuration::from_secs(10));
+        assert_eq!(results(&out), ["one"]);
+        assert!(fx.delivered().is_empty());
+        assert!(fx.sealed());
+    }
+
+    /// **A child's turn that ends without a report is asked for one once, as its next turn** —
+    /// and a second unreported turn is not asked again: the inbox then seals.
+    #[test]
+    fn an_unreported_turn_is_asked_once_for_its_report_and_then_sealed() {
+        let dir = scratch("duplex-ask-report");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (turn2, extra) = (dir.join("turn2"), dir.join("extra"));
+        let fx = fed(MidTurn::Queue);
+        let feed = fx
+            .feed
+            .clone()
+            .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")));
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+read -r next
+printf '%s\n' "$next" > '{turn2}'
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"two"}}\n'
+read -r more && printf '%s\n' "$more" > '{extra}'
+exit 0"#,
+            turn2 = turn2.display(),
+            extra = extra.display()
+        );
+        let out = run_duplex(
+            SysCommand::new("sh").args(["-c", &script]),
+            &fed_spec(&marker, &feed, StdDuration::from_secs(20)),
+        )
+        .expect("the run returns");
+        assert_eq!(
+            user_text(&turn2),
+            fx.rendered(Source::ReportRequested, crate::inbox::REPORT_REQUEST)
+        );
+        assert_eq!(results(&out), ["one", "two"]);
+        let vias: Vec<String> = fx.delivered().into_iter().map(|(_, via)| via).collect();
+        assert_eq!(vias, ["stream-json:next-turn"], "asked exactly once");
+        assert!(!extra.exists(), "asked a second time");
+        assert!(fx.sealed());
+    }
+
+    /// **A node whose stdout ends mid-turn ends the drive there**: a message queued on a queueing
+    /// row during that turn (its wake does nothing mid-turn) is never written, and the driver
+    /// leaves the inbox unsealed for the node's close to resolve.
+    #[test]
+    fn a_node_whose_stdout_ends_mid_turn_leaves_its_queued_message_to_the_close() {
+        let dir = scratch("duplex-eof-mid-turn");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (held, go) = (dir.join("held"), dir.join("go"));
+        let fx = fed(MidTurn::Queue);
+        // The watchdog's subshell must not hold stdout open, or the node's exit is no end of it.
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) >/dev/null 2>&1 &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+: > '{held}'
+while [ ! -e '{go}' ]; do sleep 0.05; done
+exit 0"#,
+            held = held.display(),
+            go = go.display()
+        );
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                wait_for_file(&held);
+                fx.steer("too late");
+                std::fs::write(&go, b"").unwrap();
+            });
+            run_duplex(
+                SysCommand::new("sh").args(["-c", &script]),
+                &fed_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+            )
+            .expect("the run returns")
+        });
+        assert!(results(&out).is_empty());
+        assert!(fx.delivered().is_empty(), "written after the stream ended");
+        assert!(
+            !fx.sealed(),
+            "the driver sealed an inbox it never reached a boundary of"
+        );
+        assert!(!out.timed_out);
+    }
+
     // --- a row's JSONL command channel ([`Dialect::Jsonl`]) -------------------------------------
 
     use marion_harness::grammar::Cond;
@@ -2739,6 +2953,58 @@ exit 0"#,
         assert_eq!(ends(&out), ["aborted"]);
         assert!(fx.sealed());
         assert!(started.elapsed() < StdDuration::from_secs(10));
+    }
+
+    /// **A cancel during the fold settle writes no abort**: there is no turn to end, so the driver
+    /// closes stdin at once rather than finish the settle window.
+    #[test]
+    fn a_cancel_during_the_fold_settle_ends_the_session_without_an_abort() {
+        let dir = scratch("duplex-jsonl-settle-cancel");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (held, ended, after) = (dir.join("held"), dir.join("ended"), dir.join("after"));
+        let fx = fed(MidTurn::Fold);
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r hs
+printf '%s\n' '{JSONL_REPLY}'
+read -r first
+printf '%s\n' '{AGENT_START}'
+: > '{held}'
+read -r mid
+printf '%s\n' '{end}'
+: > '{ended}'
+while read -r rest; do printf '%s\n' "$rest" >> '{after}'; done
+exit 0"#,
+            held = held.display(),
+            ended = ended.display(),
+            after = after.display(),
+            end = agent_end("one"),
+        );
+        let (out, cut) = std::thread::scope(|s| {
+            let fx = &fx;
+            let run = s.spawn(|| {
+                run_duplex(
+                    SysCommand::new("sh").args(["-c", &script]),
+                    &jsonl_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+                )
+            });
+            wait_for_file(&held);
+            fx.steer("fold this");
+            wait_for_file(&ended);
+            // Past the turn's end: the driver is in its settle window.
+            std::thread::sleep(StdDuration::from_millis(300));
+            let cut = Instant::now();
+            fx.inboxes.cancel(&fx.agent);
+            assert!(fx.inboxes.abort(&fx.agent), "the driver takes the abort");
+            let out = run.join().unwrap().expect("the run returns");
+            (out, cut.elapsed())
+        });
+        assert!(!after.exists(), "a frame was written after the turn ended");
+        assert!(cut < FOLD_SETTLE, "the settle ran on after the cancel");
+        assert_eq!(ends(&out), ["one"]);
+        assert!(!out.timed_out, "a cancel is not a timeout");
+        assert_eq!(out.signal, None, "ended by its own exit, not marion's kill");
     }
 
     /// A row whose dialect cannot abort answers a cancel with `false`, so the canceller kills it:
