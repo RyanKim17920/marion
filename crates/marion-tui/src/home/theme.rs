@@ -22,9 +22,6 @@ pub const ACCENT_RGB: Color = Color::Rgb(193, 95, 60);
 /// The accent's nearest 256-colour cube entry, for terminals that do not advertise truecolour.
 pub const ACCENT_256: Color = Color::Indexed(173);
 
-/// Braille spinner frames, the ones cargo and most CLIs use. Text glyphs, one column, never emoji.
-pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 /// Which accent the terminal can show, and whether to show colour at all. Everything else in the
 /// palette is the same either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,14 +148,15 @@ pub enum Ready {
 }
 
 impl Ready {
-    /// One column, distinct per kind. [`Ready::Checking`] is a spinner frame, see [`spinner`].
-    pub fn glyph(self, frame: usize) -> &'static str {
+    /// One column, distinct per kind, and still: nothing on the home screen animates, so a screen
+    /// waiting on a probe keeps no clock.
+    pub fn glyph(self) -> &'static str {
         match self {
             Ready::Ready => "●",
             Ready::Attention => "◐",
             Ready::Broken => "✗",
             Ready::Absent => "○",
-            Ready::Checking => spinner(frame),
+            Ready::Checking => "◌",
         }
     }
 
@@ -183,11 +181,6 @@ impl Ready {
     }
 }
 
-/// The spinner frame for animation tick `frame`.
-pub fn spinner(frame: usize) -> &'static str {
-    SPINNER[frame % SPINNER.len()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,8 +201,9 @@ mod tests {
     #[test]
     fn readiness_glyphs_are_distinct_and_colours_are_ansi_16() {
         let kinds = [Ready::Ready, Ready::Attention, Ready::Broken, Ready::Absent];
-        let glyphs: std::collections::BTreeSet<_> = kinds.iter().map(|k| k.glyph(0)).collect();
+        let mut glyphs: std::collections::BTreeSet<_> = kinds.iter().map(|k| k.glyph()).collect();
         assert_eq!(glyphs.len(), kinds.len());
+        assert!(glyphs.insert(Ready::Checking.glyph()), "checking has a glyph of its own");
         for k in kinds {
             assert!(
                 !matches!(
@@ -219,7 +213,6 @@ mod tests {
                 "{k:?} is not an ANSI-16 colour"
             );
         }
-        assert_ne!(Ready::Checking.glyph(0), Ready::Checking.glyph(1));
     }
 
     /// The accent's truecolour value clears 3:1 against both a white and a near-black ground.

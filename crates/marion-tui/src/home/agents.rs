@@ -4,7 +4,7 @@
 //! gives its output the whole body ([`AgentsView::full`]).
 
 use super::text::{clip, clip_left, fit, pad, rpad, tokens, width};
-use super::theme::{Theme, bad, bold, dim, good, spinner, warn};
+use super::theme::{Theme, bad, bold, dim, good, warn};
 use super::widgets::{centred, row_bar, span};
 use crate::tree::Tone;
 use ratatui::buffer::Buffer;
@@ -129,7 +129,7 @@ const TOKENS_MIN: usize = 56;
 /// Below this list width the `harness model` column goes too.
 const WHO_MIN: usize = 40;
 
-pub fn render(v: &AgentsView, theme: Theme, frame: usize, area: Rect, buf: &mut Buffer) {
+pub fn render(v: &AgentsView, theme: Theme, area: Rect, buf: &mut Buffer) {
     if area.height == 0 || area.width < 8 {
         return;
     }
@@ -155,7 +155,7 @@ pub fn render(v: &AgentsView, theme: Theme, frame: usize, area: Rect, buf: &mut 
         return;
     }
     let (list, pane) = split(area, v.rows.len());
-    list_rows(v, theme, frame, list, buf);
+    list_rows(v, theme, list, buf);
     match pane {
         Pane::Beside(r) => {
             for y in r.top()..r.bottom() {
@@ -219,14 +219,14 @@ fn share(n: u16, pct: u16) -> u16 {
 }
 
 /// The list: a window over the rows that keeps the cursor in view, the selected row in reverse.
-fn list_rows(v: &AgentsView, theme: Theme, frame: usize, area: Rect, buf: &mut Buffer) {
+fn list_rows(v: &AgentsView, theme: Theme, area: Rect, buf: &mut Buffer) {
     let rows = area.height as usize;
     let skip = window(v.rows.len(), v.cursor, rows);
     // One column of margin on the left, the bar starting there; one before the `│` on the right.
     let w = area.width.saturating_sub(2) as usize;
     for (y, (i, r)) in (area.y..area.bottom()).zip(v.rows.iter().enumerate().skip(skip)) {
         let sel = i == v.cursor;
-        let line = row(r, sel, i, frame, w, theme);
+        let line = row(r, sel, w, theme);
         buf.set_line(area.x + 1, y, &line, w as u16);
     }
     let below = v.rows.len().saturating_sub(skip + rows);
@@ -248,9 +248,10 @@ fn window(total: usize, cursor: usize, rows: usize) -> usize {
 
 /// `<tree> <glyph> <title>  <harness model>  <time>  <tokens>`, the numbers right-aligned, in `w`
 /// columns. The title gives way first, then the tokens column, then the `harness model` one.
-fn row<'a>(r: &AgentRow, sel: bool, i: usize, frame: usize, w: usize, theme: Theme) -> Line<'a> {
+fn row<'a>(r: &AgentRow, sel: bool, w: usize, theme: Theme) -> Line<'a> {
+    // A running agent's glyph is still: a spinner needs a frame clock, and the screen keeps no
+    // clock faster than its run times need.
     let glyph = match r.tone {
-        Tone::Live => spinner(frame + i * 3),
         Tone::Unknown => "○",
         t => t.glyph(),
     };

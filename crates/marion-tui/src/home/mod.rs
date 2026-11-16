@@ -101,8 +101,6 @@ pub struct Screen<'a> {
     pub footer: Footer,
     /// Shown on the footer in place of its keys: what the last key did, or why it did nothing.
     pub notice: Option<String>,
-    /// Animation tick: spinners advance one frame per tick.
-    pub frame: usize,
 }
 
 /// The rectangles a [`Screen`] is drawn into, for the tests and for a caller placing a cursor.
@@ -144,8 +142,8 @@ impl Widget for &Screen<'_> {
         }
         .render(layout.status, buf);
         match self.body {
-            Body::Agents(v) => agents::render(v, self.theme, self.frame, layout.body, buf),
-            Body::Setup(v) => setup::render(v, self.theme, self.frame, layout.body, buf),
+            Body::Agents(v) => agents::render(v, self.theme, layout.body, buf),
+            Body::Setup(v) => setup::render(v, self.theme, layout.body, buf),
             Body::Help(v) => help::render(v, self.theme, layout.body, buf),
         }
         FooterLine {

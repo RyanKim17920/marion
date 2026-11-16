@@ -145,12 +145,12 @@ pub fn readiness(rows: &[HarnessRow], checking: bool) -> String {
     s
 }
 
-pub fn render(v: &SetupView, theme: Theme, frame: usize, area: Rect, buf: &mut Buffer) {
+pub fn render(v: &SetupView, theme: Theme, area: Rect, buf: &mut Buffer) {
     if area.height == 0 || area.width <= GUTTER * 2 {
         return;
     }
     let w = (area.width - GUTTER) as usize;
-    let (lines, selected) = body_lines(v, theme, frame, w);
+    let (lines, selected) = body_lines(v, theme, w);
     // A window over the lines that keeps the selected row (and what it shows under it) in view.
     let rows = area.height as usize;
     let skip = if lines.len() <= rows {
@@ -167,7 +167,6 @@ pub fn render(v: &SetupView, theme: Theme, frame: usize, area: Rect, buf: &mut B
 fn body_lines<'a>(
     v: &SetupView,
     theme: Theme,
-    frame: usize,
     w: usize,
 ) -> (Vec<Line<'a>>, (usize, usize)) {
     let mut out: Vec<Line> = Vec::new();
@@ -176,7 +175,6 @@ fn body_lines<'a>(
     for (i, line) in v.lines.iter().enumerate() {
         let sel = v.cursor == Some(i);
         let start = out.len();
-        let f = frame + i;
         let cells: Vec<Span> = match line {
             SetupLine::Group(g) => {
                 if !out.is_empty() {
@@ -186,7 +184,7 @@ fn body_lines<'a>(
                 continue;
             }
             SetupLine::Harness(h) => vec![
-                span(h.ready.glyph(f), h.ready.style(theme)),
+                span(h.ready.glyph(), h.ready.style(theme)),
                 Span::raw(" "),
                 span(pad(&h.name, name_w), Style::default()),
                 span(pad(h.version.as_deref().unwrap_or("—"), VERSION_W), dim()),
@@ -196,7 +194,7 @@ fn body_lines<'a>(
             SetupLine::Profile(p) => {
                 let mut c = vec![
                     Span::raw("  "),
-                    span(p.ready.glyph(f), p.ready.style(theme)),
+                    span(p.ready.glyph(), p.ready.style(theme)),
                     Span::raw(" "),
                     span(pad(&p.name, name_w.saturating_sub(2)), Style::default()),
                 ];
@@ -210,7 +208,7 @@ fn body_lines<'a>(
                 c
             }
             SetupLine::Absent(names) => vec![
-                span(Ready::Absent.glyph(f), Ready::Absent.style(theme)),
+                span(Ready::Absent.glyph(), Ready::Absent.style(theme)),
                 span(format!(" {} not installed  ", names.len()), dim()),
                 span(names.join(" · "), dim()),
             ],

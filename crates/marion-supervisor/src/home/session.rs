@@ -52,8 +52,9 @@ impl Reporter {
 /// supervisor binding its socket there is the entry change that wakes the screen to dial.
 const REDIAL: Duration = Duration::from_secs(1);
 /// How often the screen redraws while something on it moves with time — a running node's
-/// elapsed time and spinner, a harness still being checked — and how often a running selected
-/// node's detail and stream are read again. Nothing ticks while nothing moves.
+/// elapsed time, counted in seconds under a minute — and how often a running selected node's
+/// detail and stream are read again. Nothing ticks while nothing moves, and nothing on the screen
+/// animates: a running node's glyph is still, so no faster clock is ever needed.
 const TICK: Duration = Duration::from_secs(1);
 
 /// Where the home screen is looking.
@@ -175,8 +176,6 @@ struct Session {
     reports: Receiver<Report>,
     reporter: Reporter,
     wake: Wake,
-    /// Seconds of animation: spinners advance one frame per tick.
-    tick: usize,
     next_tick: Instant,
     /// Something changed since the last paint.
     dirty: bool,
@@ -235,7 +234,6 @@ impl Session {
             reports,
             reporter,
             wake,
-            tick: 0,
             next_tick: Instant::now(),
             dirty: true,
             profiles_asked: false,
@@ -359,7 +357,6 @@ impl Session {
         if now >= self.next_tick {
             self.next_tick = now + TICK;
             if self.home.animating() {
-                self.tick = self.tick.wrapping_add(1);
                 self.dirty = true;
                 // A running selected node's output moves with it; an ended one's does not.
                 self.detail_stale |= self.home.previewed_running();
@@ -629,7 +626,6 @@ impl Session {
             body: frame.body(self.home.page),
             footer: frame.footer.clone(),
             notice: self.home.notice.clone(),
-            frame: self.tick,
         };
         let _ = terminal.draw(|f| f.render_widget(&screen, f.area()));
     }
