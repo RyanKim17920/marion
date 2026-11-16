@@ -562,6 +562,21 @@ pub enum UsageFold {
     /// on 0.155.1 by `continuation.rs`: a resumed generation's turn reported both generations'
     /// responses).
     Session,
+    /// [`Self::Session`], for a stream that carries **several sessions' running totals
+    /// interleaved**, each unit naming its session at this pointer: the run is the sum of each
+    /// session's latest unit, so one session's frame never stands in for another's. codex 0.169.0's
+    /// app-server starts a thread of its own mid-turn and reports both threads' totals on one
+    /// stream (`tests/fixtures/codex-0.169.0/`). A resumed run subtracts what earlier runs
+    /// recorded from the sum, as [`Self::Session`] does; a session of an earlier run that does not
+    /// report again is then under-counted by what it spent, never over-counted.
+    SessionPer(&'static str),
+}
+
+impl UsageFold {
+    /// Whether each unit is a running total of a session rather than a spend of its own.
+    fn is_session(self) -> bool {
+        matches!(self, UsageFold::Session | UsageFold::SessionPer(_))
+    }
 }
 
 /// A counter at `ptr` as an unsigned integer, zero when absent or not one.
@@ -645,8 +660,12 @@ pub struct UsageMeter<'r> {
     rule: &'r UsageRule,
     /// Every generation already ended, added (`Last` and `Sum`).
     ended: Option<TokenUsage>,
-    /// The running generation folded under the rule — for a `Session` row, the latest total.
+    /// The running generation folded under the rule — for a `Session` row, the latest total; for a
+    /// `SessionPer` row, the sum of `sessions`.
     current: Option<TokenUsage>,
+    /// A `SessionPer` row's latest total of each session its stream named, in the order first
+    /// seen. Bounded by the sessions one run opens.
+    sessions: Vec<(String, TokenUsage)>,
     /// What the session had spent before this run began: the node's earlier runs, on a resume.
     baseline: Option<TokenUsage>,
     /// Each turn's total spend, oldest first, the latest [`MAX_RECORDED_TURNS`].
@@ -664,6 +683,7 @@ impl<'r> UsageMeter<'r> {
             rule,
             ended: None,
             current: None,
+            sessions: Vec::new(),
             baseline: None,
             turns: std::collections::VecDeque::new(),
             in_flight: (None, None),
@@ -690,12 +710,34 @@ impl<'r> UsageMeter<'r> {
         }
         // The turn's total has arrived, and it counts the requests the meter held for it.
         self.in_flight = (None, None);
-        for &unit in &units {
+        let keys: Vec<String> = match self.rule.fold {
+            UsageFold::SessionPer(ptr) => self::units(std::slice::from_ref(frame), &self.rule.at)
+                .into_iter()
+                .map(|u| text(u, ptr).unwrap_or_default())
+                .collect(),
+            UsageFold::Last | UsageFold::Sum | UsageFold::Session => Vec::new(),
+        };
+        for (i, &unit) in units.iter().enumerate() {
+            let before = self.current.or(self.baseline).map_or(0, |u| u.total());
+            let now = match (self.rule.fold, self.current) {
+                (UsageFold::Sum, Some(so_far)) => so_far + unit,
+                (UsageFold::SessionPer(_), _) => {
+                    let key = keys.get(i).cloned().unwrap_or_default();
+                    match self.sessions.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, latest)) => *latest = unit,
+                        None => self.sessions.push((key, unit)),
+                    }
+                    self.sessions
+                        .iter()
+                        .map(|(_, u)| *u)
+                        .fold(TokenUsage::default(), |a, b| a + b)
+                }
+                _ => unit,
+            };
             let turn = match self.rule.fold {
                 UsageFold::Sum => Some(unit.total()),
-                UsageFold::Session => {
-                    let before = self.current.or(self.baseline).map_or(0, |u| u.total());
-                    Some(unit.total().saturating_sub(before))
+                UsageFold::Session | UsageFold::SessionPer(_) => {
+                    Some(now.total().saturating_sub(before))
                 }
                 UsageFold::Last => None,
             };
@@ -705,10 +747,7 @@ impl<'r> UsageMeter<'r> {
                 }
                 self.turns.push_back(t);
             }
-            self.current = Some(match (self.rule.fold, self.current) {
-                (UsageFold::Sum, Some(so_far)) => so_far + unit,
-                _ => unit,
-            });
+            self.current = Some(now);
         }
         !units.is_empty()
     }
@@ -751,7 +790,7 @@ impl<'r> UsageMeter<'r> {
     /// belongs to the next generation. A `Session` row's next total continues this one's, so it
     /// keeps its latest.
     pub fn end_generation(&mut self) {
-        if self.rule.fold != UsageFold::Session {
+        if !self.rule.fold.is_session() {
             self.ended = add_usage_claims(self.ended, self.current.take());
         }
         self.stranded = add_usage_claims(self.stranded, self.in_flight_total());
@@ -762,7 +801,7 @@ impl<'r> UsageMeter<'r> {
     /// claim, which is not a claim of zero.
     pub fn usage(&self) -> Option<TokenUsage> {
         let totalled = match (self.rule.fold, self.baseline) {
-            (UsageFold::Session, Some(before)) => self.current.map(|now| now.since(before)),
+            (fold, Some(before)) if fold.is_session() => self.current.map(|now| now.since(before)),
             _ => add_usage_claims(self.ended, self.current),
         };
         add_usage_claims(

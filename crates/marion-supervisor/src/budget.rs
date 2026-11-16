@@ -242,10 +242,12 @@ mod tests {
         assert_eq!((stop[0].level, stop[0].spent), (BudgetLevel::Stop, 1_050));
     }
 
-    /// **The budget counts what the journal records, frame by frame**: codex 0.169.0's figures
-    /// from a live run whose stream interleaves two threads' running totals, so the run's figure
-    /// fell twice before reaching what its `UsageRecorded` carried. Counted by its rises, the tree
-    /// stood at 575,762 against a recorded 289,902; set from the figure, it stands at the figure.
+    /// **The budget counts what the journal records, frame by frame**: codex 0.169.0's frames from
+    /// a live run whose stream interleaves two threads' running totals. Read the way that run's
+    /// meter read them (the latest frame's total as the run's figure) the figure fell twice, and
+    /// counted by its rises the run was stopped at 575,762 against its 400,000 limit while it
+    /// recorded 289,902. Set from the figure, the count is the figure; and through today's meter,
+    /// the count is the meter's figure at every frame.
     #[test]
     fn the_budget_count_is_the_runs_figure_even_when_that_figure_falls() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -255,26 +257,34 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
+
+        let book = BudgetBook::default();
+        book.register(&id("root"), None, tokens(None, Some(400_000)), 0);
+        let mut crossed = Vec::new();
+        for frame in &frames {
+            let latest = frame
+                .pointer("/params/tokenUsage/total/totalTokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap();
+            crossed.extend(book.observe(&id("root"), latest));
+        }
+        assert!(
+            crossed.iter().all(|c| c.level != BudgetLevel::Stop),
+            "{crossed:?}"
+        );
+        assert_eq!(book.remaining_tree(&id("root")), Some(400_000 - 289_902));
+
         let rule = marion_harness::codex::APP_STREAM.usage.as_ref().unwrap();
         let mut meter = marion_harness::grammar::UsageMeter::new(rule);
         let limit = 10_000_000;
         let book = BudgetBook::default();
         book.register(&id("root"), None, tokens(None, Some(limit)), 0);
-        let mut fell = false;
-        let mut last = 0;
         for frame in &frames {
             meter.observe(frame);
             let figure = meter.usage().map_or(0, |u| u.total());
-            fell |= figure < last;
-            last = figure;
             book.observe(&id("root"), figure);
             assert_eq!(book.remaining_tree(&id("root")), Some(limit - figure));
         }
-        assert!(
-            fell,
-            "the fixture's figure falls, which is what this guards"
-        );
-        assert_eq!(limit - book.remaining_tree(&id("root")).unwrap(), last);
     }
 
     /// A falling figure lowers the count, and a resume still counts on from what was recorded.
