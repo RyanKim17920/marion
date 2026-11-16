@@ -28,6 +28,15 @@ merged) goes here. Do not put a screen tour here. -->
 - If the supervisor dies (even `kill -9`), `marion resume <id>` continues the root under the same
   id and the same harness session.
 
+## How it differs
+
+- Agents delegate to other harnesses over MCP, and a child can delegate in turn, up to depth 3 by
+  default.
+- Each child works in its own worktree and returns a contract gated on its checks: the commit,
+  the verification output and any write outside its scope.
+- A child never gets more authority than its parent. The supervisor enforces that, not the prompt.
+- It runs on the logins you already have for each harness.
+
 ## Install
 
 marion runs on macOS and Linux. On Windows, use WSL 2 and follow the Linux steps. You also need
