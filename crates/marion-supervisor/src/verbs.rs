@@ -100,7 +100,7 @@ pub const SPECS: &[Spec] = &[
     .asking(Asks::Sub(&[sub::CANCEL])),
     verb(
         "runs",
-        "open, show or cancel a run: one budget and clock for the agents in it",
+        "open, list, show or cancel a run: one budget and clock for the agents in it",
         false,
     )
     .asking(Asks::Sub(&[sub::CANCEL])),

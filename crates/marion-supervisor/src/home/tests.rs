@@ -1038,6 +1038,7 @@ fn colon_asks_first_where_the_commands_table_says() {
         ("ls", words(&["ls", "root"])),
         ("key ls", words(&["key", "ls"])),
         ("runs get r-1", words(&["runs", "get", "r-1"])),
+        ("runs list", words(&["runs", "list"])),
         ("runs open", words(&["runs", "open"])),
     ] {
         assert_eq!(colon(&mut h, text), run, "{text} runs at once");

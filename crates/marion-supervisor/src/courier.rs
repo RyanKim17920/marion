@@ -861,6 +861,26 @@ pub fn run_get(
     }
 }
 
+/// **Every run, its state and spend** — `run/list`.
+pub fn run_list(
+    sock: &SocketPaths,
+) -> Result<marion_core::proto::result::RunListResult, SpawnError> {
+    match Conn::dial(sock)?.ask(
+        Call::RunList(marion_core::proto::params::RunListParams {}),
+        READ_ANSWER_BOUND,
+        &format!(
+            "it did not answer `run/list` within {} s",
+            READ_ANSWER_BOUND.as_secs()
+        ),
+    )? {
+        MethodResult::RunList(r) => Ok(r),
+        _ => Err(unreachable(
+            sock.socket(),
+            "it answered `run/list` with a result marion cannot read",
+        )),
+    }
+}
+
 /// **End a run** — `run/cancel`. Answers once each live member has ended (or, with `force`, been
 /// killed); a refusal is the supervisor's sentence, carried verbatim.
 pub fn run_cancel(
