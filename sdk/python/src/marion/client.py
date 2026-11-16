@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Iterable, Mapping, Optional, Sequence, Union
 
 from . import _paths
+from ._output import output_schema
 from ._wire import ConnectionState, Wire
 from .types import (
     Cancelled,
@@ -221,6 +222,7 @@ class Client:
         isolation: Optional[str] = None,
         base: Optional[str] = None,
         run: Optional[Union[str, "Run"]] = None,
+        output: Any = None,
     ) -> Handle:
         """Start a node and return as soon as its process exists.
 
@@ -235,6 +237,12 @@ class Client:
         of the checkout's ``HEAD``. ``run`` makes it a member of a run (see :meth:`run`); a node's
         children are in its run already. Either raises :class:`SupervisorTooOld` against a
         supervisor that predates it.
+
+        ``output`` asks for a typed report: a JSON Schema ``dict``, a dataclass, a ``TypedDict`` or
+        a pydantic model. The child is shown the schema and must pass matching ``data`` to its
+        ``report``; the supervisor refuses a report that does not match and the child corrects it.
+        The contract's :attr:`Contract.data` is then that value, read back as the type asked for. A
+        schema marion cannot check in full is refused at the spawn.
         """
         if self._place.identity.caller() is None:
             # A spawn with no caller is a root unless it asks for a worktree, and the supervisor
@@ -263,9 +271,12 @@ class Client:
             params["base"] = base
         if run is not None:
             params["run"] = _run_id(run)
-        return await self._spawn(agent_type, params)
+        return await self._spawn(agent_type, params, output)
 
-    async def _spawn(self, agent_type: str, params: dict[str, Any]) -> Handle:
+    async def _spawn(self, agent_type: str, params: dict[str, Any], output: Any = None) -> Handle:
+        read = None
+        if output is not None:
+            params["report_schema"], read = output_schema(output)
         if self._place.identity.caller() is None:
             params["repo"] = str(self._place.repo)
         result = await self.wire.call("agent/spawn", self._with_caller(params))
@@ -275,6 +286,7 @@ class Client:
             task_id=result.get("task_id"),
             state=str(result.get("state")),
             note=result.get("note"),
+            output=read,
         )
 
     async def agent(self, agent_type: str, task: str, **spawn_args: Any) -> Ended:
@@ -289,12 +301,14 @@ class Client:
         model: Optional[str] = None,
         timeout_secs: Optional[int] = None,
         run: Optional[Union[str, "Run"]] = None,
+        output: Any = None,
     ) -> Ended:
         """Start a read-only reviewer of an ended node's work and wait for its findings.
 
         marion places the reviewer under the node it reviews, shows it that node's task, report,
         verification and diff, and writes its own prompt; the reviewer's ``findings`` are in its
-        contract. A reviewer is in the run of the node it reviews.
+        contract. A reviewer is in the run of the node it reviews. ``output`` asks the reviewer
+        for typed ``data`` beside its findings, as on :meth:`spawn`.
         """
         params: dict[str, Any] = {"agent_type": agent_type, "prompt": "", "review_of": _agent_id(target)}
         if model is not None:
@@ -303,7 +317,7 @@ class Client:
             params["timeout_secs"] = timeout_secs
         if run is not None:
             params["run"] = _run_id(run)
-        return await self.wait(await self._spawn(agent_type, params))
+        return await self.wait(await self._spawn(agent_type, params, output))
 
     # -----------------------------------------------------------------------------------------
     # Runs, and landing.
@@ -402,7 +416,7 @@ class Client:
         result = await self.wire.call(
             "node/get", {"agent_id": handle.agent_id, "contract": handle.task_id}
         )
-        return Contract.from_wire(handle.agent_id, result["contract"])
+        return Contract.from_wire(handle.agent_id, result["contract"], handle.output)
 
     async def wait(self, handle: Handle, *, timeout: Optional[float] = None) -> Ended:
         """Wait for ``handle``'s node to end, and return its contract (a root's end for a root).

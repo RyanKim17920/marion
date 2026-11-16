@@ -17,6 +17,7 @@ Skipped unless a built supervisor is found: ``MARION_SUPERVISOR_BIN``, else
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import shutil
@@ -41,6 +42,14 @@ CHILD_MARK = "SDK-IT-CHILD-41d9"
 FANOUT_MARK = "SDK-IT-FANOUT-REPORT-41d9"
 
 
+@dataclasses.dataclass
+class Plan:
+    """What the typed tests ask a child for."""
+
+    tasks: list[str]
+    note: Optional[str] = None
+
+
 def supervisor_binary() -> Optional[Path]:
     named = os.environ.get("MARION_SUPERVISOR_BIN")
     candidate = Path(named) if named else WORKSPACE / "target" / "debug" / "marion-supervisor"
@@ -57,6 +66,38 @@ def out(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 thread = "shim-thread-%d" % os.getpid()
 turn = 0
+
+def bridge_reports(text):
+    """A typed node's turn: call marion's own MCP bridge, as this node's harness would, with the
+    report this task's marker asks for. First data that does not match the schema, then (unless
+    the marker says not to) data that does. Writes what the bridge answered to the `out=` path in
+    the task, and returns each report's arguments for the stream."""
+    import re
+    conf = open(os.path.join(os.environ["CODEX_HOME"], "config.toml")).read()
+    section = conf[conf.index("[mcp_servers.marion]"):]
+    command = re.search(r'command = "([^"]+)"', section).group(1)
+    args = json.loads(re.search(r"args = (\[[^\]]*\])", section).group(1))
+    env = dict(os.environ, **dict(re.findall(r'(MARION_[A-Z_]+) = "([^"]*)"', section)))
+    calls = [{"narrative": "typed first try", "data": {"tasks": "a"}}]
+    if "TYPED-OK" in text:
+        calls.append({"narrative": "typed second try", "data": {"tasks": ["a", "b"]}})
+    proc = subprocess.Popen([command] + args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def rpc(i, method, params):
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+        proc.stdin.flush()
+        while True:
+            reply = json.loads(proc.stdout.readline())
+            if reply.get("id") == i:
+                return reply
+    rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "shim", "version": "0"}})
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+    tools = rpc(2, "tools/list", {})["result"]["tools"]
+    answers = [rpc(3 + n, "tools/call", {"name": "report", "arguments": c})["result"] for n, c in enumerate(calls)]
+    proc.stdin.close()
+    proc.wait()
+    seen = {"report": next(t for t in tools if t["name"] == "report"), "answers": answers, "text": text}
+    open(re.search(r"out=([^\s:]+)", text).group(1), "w").write(json.dumps(seen))
+    return calls
 for line in sys.stdin:
     try:
         m = json.loads(line)
@@ -78,6 +119,9 @@ for line in sys.stdin:
         if not failed and "REPORT-41d9" in text:
             # marion's `report` tool, called as codex reports a call to it.
             out({"method": "item/completed", "params": {"threadId": thread, "turnId": u, "item": {"type": "mcpToolCall", "id": "r-%d" % turn, "server": "marion", "tool": "report", "status": "completed", "arguments": {"narrative": "did the work"}}}})
+        if not failed and "TYPED-41d9" in text:
+            for n, arguments in enumerate(bridge_reports(text)):
+                out({"method": "item/completed", "params": {"threadId": thread, "turnId": u, "item": {"type": "mcpToolCall", "id": "t-%d-%d" % (turn, n), "server": "marion", "tool": "report", "status": "completed", "arguments": arguments}}})
         out({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": u, "status": "failed" if failed else "completed", "items": [], "error": {"message": "the hook failed"} if failed else None}}})
     elif meth == "turn/interrupt":
         out({"id": i, "result": {}})
@@ -237,6 +281,55 @@ class AgainstARealSupervisor(unittest.TestCase):
         self.assertEqual(contract.changed_paths, ["src/child.txt"])
         self.assertEqual([v.passed for v in contract.verification], [True])
         self.assertFalse((self.repo / "src" / "child.txt").exists(), "the operator's checkout is untouched")
+
+    def typed(self, marker: str) -> tuple[marion.Contract, dict]:
+        """A contracted node asked for a `Plan`, whose stand-in reports through marion's own
+        bridge as its marker says; its contract and what the bridge answered it."""
+        seen = self.dir / "bridge.json"
+
+        async def run() -> marion.Contract:
+            async with marion.connect(self.repo, state_dir=self.state) as m:
+                ended = await m.agent("codex", f"TYPED-41d9 {marker} out={seen}: plan it",
+                                      output=Plan, timeout_secs=90)
+                assert isinstance(ended, marion.Contract), ended
+                return ended
+
+        contract = asyncio.run(run())
+        self.assertTrue(seen.exists(), "the stand-in never reached the bridge")
+        return contract, json.loads(seen.read_text())
+
+    def test_a_typed_report_is_refused_until_its_data_matches(self) -> None:
+        contract, seen = self.typed("TYPED-OK")
+        report = seen["report"]["inputSchema"]
+        self.assertIn("data", report["required"])
+        self.assertEqual(report["properties"]["data"]["title"], "Plan")
+        self.assertIn('"title":"Plan"', seen["text"], "the child is shown the schema")
+        first, second = seen["answers"]
+        self.assertFalse(first["isError"], "a refused report is not an error the run fails on")
+        self.assertIn("report NOT recorded", first["content"][0]["text"])
+        self.assertIn("/tasks: expected array, found string", first["content"][0]["text"])
+        self.assertEqual(second["content"][0]["text"], "report recorded")
+        self.assertEqual(contract.status, "Ok", contract.raw)
+        self.assertEqual(contract.narrative, "typed second try")
+        self.assertEqual(contract.data, Plan(tasks=["a", "b"]))
+        self.assertEqual(contract.raw["completion"]["data"], {"tasks": ["a", "b"]})
+
+    def test_a_child_that_never_reports_matching_data_ends_unreported(self) -> None:
+        contract, seen = self.typed("TYPED-BAD")
+        (only,) = seen["answers"]
+        self.assertIn("report NOT recorded", only["content"][0]["text"])
+        self.assertEqual(contract.status, "Unreported", contract.raw)
+        self.assertIsNone(contract.data)
+
+    def test_a_schema_marion_cannot_check_is_refused_at_the_spawn(self) -> None:
+        async def run() -> None:
+            async with marion.connect(self.repo, state_dir=self.state) as m:
+                await m.spawn("codex", "never runs", output={"type": "string", "pattern": "^a"})
+
+        with self.assertRaises(marion.Refused) as refused:
+            asyncio.run(run())
+        self.assertEqual(refused.exception.subject, "report_schema")
+        self.assertIn("`pattern`", refused.exception.message)
 
     def git(self, *args: str) -> str:
         return subprocess.run(
