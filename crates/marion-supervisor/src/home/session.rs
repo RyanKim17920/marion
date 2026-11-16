@@ -102,7 +102,8 @@ enum Report {
     /// A node whose `node/get` failed: nothing is known of its task, so it is asked again.
     TitleUnread(AgentId),
     /// The previewed node's detail and the next page of its output; `None` where the read failed.
-    Detail(AgentId, Option<marion_core::proto::result::NodeDetail>),
+    /// Boxed: it is ten times the size of every other report.
+    Detail(AgentId, Option<Box<marion_core::proto::result::NodeDetail>>),
 }
 
 /// Run the home screen until the operator quits.
@@ -618,7 +619,7 @@ impl Session {
         std::thread::spawn(move || {
             let detail = crate::courier::node_get_with(&sock, &id, Some(cursor))
                 .ok()
-                .map(|r| r.detail);
+                .map(|r| Box::new(r.detail));
             tx.send(Report::Detail(id, detail));
         });
     }
@@ -1010,7 +1011,7 @@ impl Session {
                     if let Some(d) = detail
                         && self.sub.is_some()
                     {
-                        self.home.absorb_detail(id, d);
+                        self.home.absorb_detail(id, *d);
                     }
                 }
                 Report::Ran { ok, line, root } => {
