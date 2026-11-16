@@ -592,7 +592,7 @@ fn workflow_help() -> String {
 fn runs_help() -> String {
     format!(
         "usage: marion runs open [--budget-tokens <n>] [--timeout <secs>] [--label <text>] |\n\
-         \x20                  get <run id> | cancel <run id> [--force]\n\
+         \x20                  list | get <run id> | cancel <run id> [--force]\n\
          \n\
          A run is one token budget and one wall clock shared by every agent started into it with\n\
          `marion run --run <id>`, and by everything those agents start. Each gets no more than\n\
@@ -602,12 +602,12 @@ fn runs_help() -> String {
          \x20 open          open a run and print its id; --budget-tokens caps what its agents\n\
          \x20               spend together, --timeout is its wall clock in seconds, --label a\n\
          \x20               name for your own reading\n\
+         \x20 list          every run this project has opened, oldest first: its id, state, tokens\n\
+         \x20               spent against its budget, how many agents are in it, and its label\n\
          \x20 get <id>      its state (open, cancelling, closed), label, tokens spent against its\n\
          \x20               budget, deadline, and every agent in it\n\
          \x20 cancel <id>   cancel its running agents, keeping their work, and close it; --force\n\
          \x20               kills them now\n\
-         \n\
-         There is no list of every run: keep the id `open` prints.\n\
          \n\
          {PLACE_HELP}"
     )

@@ -1,15 +1,12 @@
 //! **`marion runs`**: a run is one token budget and one wall clock shared by every agent started
-//! into it (`marion run --run <id>`) and everything below those agents — `open` one, `get` one's
-//! state, spend and members, `cancel` one.
-//!
-//! There is no `list`: the supervisor has no method that lists every run, so `open` prints the id
-//! a later `get` or `cancel` names.
+//! into it (`marion run --run <id>`) and everything below those agents — `open` one, `list` them
+//! all, `get` one's state, spend and members, `cancel` one.
 
 use marion_supervisor::{err, out};
 use std::path::Path;
 use std::process::ExitCode;
 
-use marion_core::proto::result::RunGetResult;
+use marion_core::proto::result::{RunGetResult, RunSummary};
 use marion_core::runs::RunId;
 use marion_supervisor::verbs::sub;
 
@@ -83,20 +80,22 @@ pub fn parse(argv: &[String]) -> Result<RunsArgs, Exit> {
         "open" => {
             "usage: marion runs open [--budget-tokens <n>] [--timeout <secs>] [--label <text>]"
         }
+        "list" => "usage: marion runs list",
         "get" => "usage: marion runs get <run id>",
         sub::CANCEL => "usage: marion runs cancel <run id> [--force]",
         "" => {
             return Err(Exit::Usage(
-                "say open, get <run id> or cancel <run id>".into(),
+                "say open, list, get <run id> or cancel <run id>".into(),
             ));
         }
         other => {
             return Err(Exit::Usage(format!(
-                "`{other}` is not a runs verb; try open, get or cancel"
+                "`{other}` is not a runs verb; try open, list, get or cancel"
             )));
         }
     };
-    if (args.verb == "open") == args.run_id.is_some() {
+    let names_a_run = matches!(args.verb.as_str(), "get" | sub::CANCEL);
+    if names_a_run != args.run_id.is_some() {
         return Err(Exit::Usage(usage.into()));
     }
     if let Some((flag, verb)) = given.iter().find(|(_, verb)| *verb != args.verb) {
@@ -143,6 +142,20 @@ fn runs(args: &RunsArgs, repo: &Path, state: &Path) -> Result<ExitCode, ExitCode
                 opened.run_id.0
             );
         }
+        "list" => {
+            let listed = courier::run_list(&sock).map_err(refused)?;
+            if listed.runs.is_empty() {
+                err!(
+                    "marion: no run has been opened in this project; `marion runs open` opens one"
+                );
+            }
+            for run in &listed.runs {
+                out!(
+                    "{}",
+                    marion_supervisor::printable::printable(&list_line(run))
+                );
+            }
+        }
         "get" => {
             let run = courier::run_get(&sock, &run_id).map_err(refused)?;
             for line in describe(&run) {
@@ -171,28 +184,48 @@ fn runs(args: &RunsArgs, repo: &Path, state: &Path) -> Result<ExitCode, ExitCode
     Ok(ExitCode::SUCCESS)
 }
 
+/// A wire word (a state, a timestamp) as the protocol spells it.
+fn word<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Tokens spent against a budget, or against none.
+fn spend(spent: u64, budget: Option<u64>) -> String {
+    match budget {
+        Some(budget) => format!("{spent} of {budget}"),
+        None => format!("{spent} (no budget)"),
+    }
+}
+
+/// `runs list`'s line for one run: id, state, spend against its budget, members, label.
+pub fn list_line(run: &RunSummary) -> String {
+    let mut line = format!(
+        "{}  {}  tokens {}  {} {}",
+        run.run_id.0,
+        word(&run.state),
+        spend(run.spent_tokens, run.budget_tokens),
+        run.nodes,
+        if run.nodes == 1 { "agent" } else { "agents" }
+    );
+    if let Some(label) = &run.label {
+        line.push_str(&format!("  {label}"));
+    }
+    line
+}
+
 /// `runs get`'s lines: the run, its spend against its budget, its deadline, then one line per
 /// member as `marion ls` prints it in a pipe.
 pub fn describe(run: &RunGetResult) -> Vec<String> {
-    let word = |v: serde_json::Result<serde_json::Value>| {
-        v.ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default()
-    };
-    let mut head = format!(
-        "run {}  {}",
-        run.run_id.0,
-        word(serde_json::to_value(run.state))
-    );
+    let mut head = format!("run {}  {}", run.run_id.0, word(&run.state));
     if let Some(label) = &run.label {
         head.push_str(&format!("  {label}"));
     }
-    let tokens = match run.budget_tokens {
-        Some(budget) => format!("tokens    {} of {budget}", run.spent_tokens),
-        None => format!("tokens    {} (no budget)", run.spent_tokens),
-    };
+    let tokens = format!("tokens    {}", spend(run.spent_tokens, run.budget_tokens));
     let deadline = match &run.deadline {
-        Some(d) => format!("deadline  {}", word(serde_json::to_value(d))),
+        Some(d) => format!("deadline  {}", word(d)),
         None => "deadline  none".to_string(),
     };
     let members = match run.nodes.len() {
@@ -249,6 +282,37 @@ mod tests {
         assert!(usage(&["open", "--timeout", "soon"]).contains("whole seconds"));
     }
 
+    /// `list` names no run, and prints one line per run: id, state, spend, members, label.
+    #[test]
+    fn list_names_no_run_and_prints_one_line_per_run() {
+        assert_eq!(parse(&argv(&["list"])).unwrap().verb, "list");
+        assert!(usage(&["list", "r-1"]).contains("usage: marion runs list"));
+        let run = RunSummary {
+            run_id: RunId("r-1".into()),
+            state: marion_core::runs::RunState::Open,
+            label: Some("dag build".into()),
+            budget_tokens: Some(50000),
+            spent_tokens: 1200,
+            deadline: None,
+            nodes: 2,
+        };
+        assert_eq!(
+            list_line(&run),
+            "r-1  open  tokens 1200 of 50000  2 agents  dag build"
+        );
+        let bare = RunSummary {
+            label: None,
+            budget_tokens: None,
+            nodes: 1,
+            state: marion_core::runs::RunState::Closed,
+            ..run
+        };
+        assert_eq!(
+            list_line(&bare),
+            "r-1  closed  tokens 1200 (no budget)  1 agent"
+        );
+    }
+
     #[test]
     fn get_and_cancel_name_one_run() {
         let g = parse(&argv(&["get", "r-1"])).unwrap();
@@ -269,7 +333,8 @@ mod tests {
         assert!(usage(&["open", "--force"]).contains("is for `marion runs cancel`"));
         assert!(usage(&["get", "r-1", "--frobnicate"]).contains("unknown option"));
         assert!(usage(&[]).contains("say open"));
-        assert!(usage(&["list"]).contains("not a runs verb"));
+        assert!(usage(&["lst"]).contains("not a runs verb"));
+        assert!(usage(&["list", "--force"]).contains("is for `marion runs cancel`"));
         assert!(matches!(parse(&argv(&["--help"])), Err(Exit::Help)));
     }
 
