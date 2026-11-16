@@ -905,7 +905,9 @@ pub const APP_STREAM: StreamGrammar = StreamGrammar {
             "/params/tokenUsage/total/reasoningOutputTokens",
         )),
         input_includes_cache: true,
-        fold: UsageFold::Session,
+        // Each frame is its thread's running total, and a turn can run a second thread whose
+        // totals arrive interleaved with the first's (0.169.0): each thread is its own session.
+        fold: UsageFold::SessionPer("/params/threadId"),
         // The thread's running total follows every response, so a turn cut short has already
         // been counted up to its last one.
         in_flight: None,
