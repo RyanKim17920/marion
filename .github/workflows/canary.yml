@@ -16,8 +16,9 @@
 #   4. runs the whole workspace suite STRICT: the gate passes a listed release, and an unlisted one
 #      only on its admitting conformance record, so a release whose basics fail fails every test
 #      that drives it, naming the harness, the version and the probes. MARION_CI_NO_HARNESSES stays
-#      unset: a missing harness is a failure here, not a skip. The `--ignored` suites
-#      (restart_resume, acp_child) spend real tokens and stay out;
+#      unset: a missing harness is a failure here, not a skip. cross_product's ignored full
+#      square runs too ($0, canned); the other `--ignored` suites (restart_resume, acp_child,
+#      agy_live, os_sandbox_escape) stay out;
 #   5. after a run whose only red is the gate refusing releases the battery did not admit (a green
 #      run included), `admit` adds every admitted release to its row's `verified` list
 #      (`scripts/admit-harness.sh`) in one pull request — each release only once it is
@@ -182,13 +183,14 @@ jobs:
       # Strict: a listed release passes the gate, an unlisted one only on its conformance record,
       # and one whose basics failed fails every test that drives it, naming the probes.
       - name: Matrix against the installed releases
-        env:
-          # The whole root×child square in cross_product, which a default run trims.
-          MARION_FULL_MATRIX: "1"
         run: |
           set -o pipefail
           status=0
           cargo test --workspace --no-fail-fast 2>&1 | tee matrix.log || status=$?
+          # The rest of the root×child square in cross_product, `#[ignore]`d in a default run so it
+          # is not counted as passing there. Only that module: the other ignored suites spend tokens.
+          cargo test -p marion-supervisor --test it_live --no-fail-fast -- --ignored cross_product:: \
+            2>&1 | tee -a matrix.log || status=$?
           # The line scripts/canary-refusals.sh reads as "the log is whole": a log without it was
           # cut short, and nothing is listed on it.
           echo "canary: cargo test exited $status" >> matrix.log

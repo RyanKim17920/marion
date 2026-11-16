@@ -26,9 +26,10 @@
 //! harnesses), plus pairs that cross wires: claude→claude, claude→codex, claude→opencode (the
 //! verifying cell), codex→codex, opencode→copilot, copilot→goose, goose→cline, cline→opencode,
 //! pi→pi, qwen→claude, codex→acp-opencode and acp-opencode→codex. Each runs a harness about as
-//! often as a stub on the other side would. The rest of the square is [`full_matrix_cell`]:
-//! skipped by name unless `MARION_FULL_MATRIX=1`, which the nightly canary sets, so every pair
-//! still runs every night.
+//! often as a stub on the other side would. The rest of the square is `#[ignore]`d with its
+//! reason, so a default run counts those cells as ignored rather than as passes, and
+//! `cargo test -p marion-supervisor --test it_live -- --ignored cross_product::` runs them; the
+//! nightly canary does, so every pair still runs every night.
 //!
 //! # One `#[test]` per cell, and never a loop
 //!
@@ -127,8 +128,9 @@
 //! ```
 //!
 //! It needs real `claude` (2.1.220), `codex` (0.146.0) and `opencode` (1.17.3), and the other rows'
-//! binaries for their cells, on `PATH`. Like every other end-to-end file here it is **not** `#[ignore]`d and it does **not**
-//! skip when a binary is missing: §9's standing rule is that *a criterion that quietly passes on a
+//! binaries for their cells, on `PATH`. Its default cells are **not** `#[ignore]`d, the full
+//! square's are ignored only so a default run does not count them as passes, and no cell skips
+//! when a binary is missing: §9's standing rule is that *a criterion that quietly passes on a
 //! machine that cannot run it is worth less than no criterion.*
 
 use std::path::{Path, PathBuf};
@@ -1390,24 +1392,6 @@ fn assert_cell_with(root: &Node, child: &Node, ev: &Evidence, violations: &[&str
 
 /// One cell, start to finish. The binaries are asserted first and by name: a missing one is a
 /// failure that says which, never a skip.
-/// The environment switch that runs the whole square (the nightly canary sets it).
-const FULL_MATRIX_ENV: &str = "MARION_FULL_MATRIX";
-
-/// A cell of the full square beyond the default set: run under `MARION_FULL_MATRIX=1`, and skipped
-/// **loudly, by name** otherwise — the default set already runs each harness as a root, each as a
-/// child and one pair per wire class (see the module docs).
-fn full_matrix_cell(root: &Node, child: &Node) {
-    if std::env::var(FULL_MATRIX_ENV).as_deref() != Ok("1") {
-        eprintln!(
-            "cross_product: {} root × {} child is in the full square; skipped without \
-             {FULL_MATRIX_ENV}=1 (the nightly canary runs it)",
-            root.program, child.program
-        );
-        return;
-    }
-    cell(root, child);
-}
-
 fn cell(root: &Node, child: &Node) {
     for n in [root, child] {
         assert!(
@@ -1425,7 +1409,7 @@ fn cell(root: &Node, child: &Node) {
 // One `#[test]` each, named for its own pair. Never a loop: a loop reports the first failure and
 // hides the rest. Sixteen cells over the first four harnesses, then each later harness's column
 // and row; every count of "sixteen" in the prose above predates the fifth harness and describes
-// the original square. A cell that calls `cell` runs by default; `full_matrix_cell` is the rest of
+// the original square. A cell without `#[ignore]` runs by default; the ignored ones are the rest of
 // the square (see "What runs by default").
 
 #[test]
@@ -1535,8 +1519,9 @@ fn verifies_lands_and_journals_its_session(child_node: &Node, session_shape: fn(
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn e_codex_root_spawns_a_claude_child_and_receives_its_contract() {
-    full_matrix_cell(&CODEX, &CLAUDE);
+    cell(&CODEX, &CLAUDE);
 }
 
 /// **Without the operator's opt-in, a codex root cannot start a cline child**: codex runs
@@ -1573,23 +1558,27 @@ fn f_codex_root_spawns_a_codex_child_and_receives_its_contract() {
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn h_codex_root_spawns_an_opencode_child_and_receives_its_contract() {
-    full_matrix_cell(&CODEX, &OPENCODE);
+    cell(&CODEX, &OPENCODE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn m_opencode_root_spawns_a_claude_child_and_receives_its_contract() {
-    full_matrix_cell(&OPENCODE, &CLAUDE);
+    cell(&OPENCODE, &CLAUDE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn n_opencode_root_spawns_a_codex_child_and_receives_its_contract() {
-    full_matrix_cell(&OPENCODE, &CODEX);
+    cell(&OPENCODE, &CODEX);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn p_opencode_root_spawns_an_opencode_child_and_receives_its_contract() {
-    full_matrix_cell(&OPENCODE, &OPENCODE);
+    cell(&OPENCODE, &OPENCODE);
 }
 
 // The copilot column and row: the fifth harness as a child of each of the four, and as a root
@@ -1597,13 +1586,15 @@ fn p_opencode_root_spawns_an_opencode_child_and_receives_its_contract() {
 // marion's verbs on both of copilot's axes, driven by a real binary in both roles.
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn q_claude_root_spawns_a_copilot_child_and_receives_its_contract() {
-    full_matrix_cell(&CLAUDE, &COPILOT);
+    cell(&CLAUDE, &COPILOT);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn r_codex_root_spawns_a_copilot_child_and_receives_its_contract() {
-    full_matrix_cell(&CODEX, &COPILOT);
+    cell(&CODEX, &COPILOT);
 }
 
 #[test]
@@ -1612,23 +1603,27 @@ fn t_opencode_root_spawns_a_copilot_child_and_receives_its_contract() {
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn u_copilot_root_spawns_a_claude_child_and_receives_its_contract() {
-    full_matrix_cell(&COPILOT, &CLAUDE);
+    cell(&COPILOT, &CLAUDE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn v_copilot_root_spawns_a_codex_child_and_receives_its_contract() {
-    full_matrix_cell(&COPILOT, &CODEX);
+    cell(&COPILOT, &CODEX);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn x_copilot_root_spawns_an_opencode_child_and_receives_its_contract() {
-    full_matrix_cell(&COPILOT, &OPENCODE);
+    cell(&COPILOT, &OPENCODE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn y_copilot_root_spawns_a_copilot_child_and_receives_its_contract() {
-    full_matrix_cell(&COPILOT, &COPILOT);
+    cell(&COPILOT, &COPILOT);
 }
 
 // The goose column and row: the sixth harness as a child of each of the five, and as a root over
@@ -1637,18 +1632,21 @@ fn y_copilot_root_spawns_a_copilot_child_and_receives_its_contract() {
 // else, and a child whose only route to a file is the extension its grant loads.
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn za_claude_root_spawns_a_goose_child_and_receives_its_contract() {
-    full_matrix_cell(&CLAUDE, &GOOSE);
+    cell(&CLAUDE, &GOOSE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zb_codex_root_spawns_a_goose_child_and_receives_its_contract() {
-    full_matrix_cell(&CODEX, &GOOSE);
+    cell(&CODEX, &GOOSE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zd_opencode_root_spawns_a_goose_child_and_receives_its_contract() {
-    full_matrix_cell(&OPENCODE, &GOOSE);
+    cell(&OPENCODE, &GOOSE);
 }
 
 #[test]
@@ -1657,28 +1655,33 @@ fn ze_copilot_root_spawns_a_goose_child_and_receives_its_contract() {
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zf_goose_root_spawns_a_claude_child_and_receives_its_contract() {
-    full_matrix_cell(&GOOSE, &CLAUDE);
+    cell(&GOOSE, &CLAUDE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zg_goose_root_spawns_a_codex_child_and_receives_its_contract() {
-    full_matrix_cell(&GOOSE, &CODEX);
+    cell(&GOOSE, &CODEX);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zi_goose_root_spawns_an_opencode_child_and_receives_its_contract() {
-    full_matrix_cell(&GOOSE, &OPENCODE);
+    cell(&GOOSE, &OPENCODE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zj_goose_root_spawns_a_copilot_child_and_receives_its_contract() {
-    full_matrix_cell(&GOOSE, &COPILOT);
+    cell(&GOOSE, &COPILOT);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zk_goose_root_spawns_a_goose_child_and_receives_its_contract() {
-    full_matrix_cell(&GOOSE, &GOOSE);
+    cell(&GOOSE, &GOOSE);
 }
 
 // The cline column and row: the seventh harness as a child of each of the six, and as a root over
@@ -1686,23 +1689,27 @@ fn zk_goose_root_spawns_a_goose_child_and_receives_its_contract() {
 // marion does not narrow at all, reading marion's verbs under the `marion__` spelling.
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zl_claude_root_spawns_a_cline_child_and_receives_its_contract() {
-    full_matrix_cell(&CLAUDE, &CLINE);
+    cell(&CLAUDE, &CLINE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zm_codex_root_spawns_a_cline_child_and_receives_its_contract() {
-    full_matrix_cell(&CODEX, &CLINE);
+    cell(&CODEX, &CLINE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zo_opencode_root_spawns_a_cline_child_and_receives_its_contract() {
-    full_matrix_cell(&OPENCODE, &CLINE);
+    cell(&OPENCODE, &CLINE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zp_copilot_root_spawns_a_cline_child_and_receives_its_contract() {
-    full_matrix_cell(&COPILOT, &CLINE);
+    cell(&COPILOT, &CLINE);
 }
 
 #[test]
@@ -1711,13 +1718,15 @@ fn zq_goose_root_spawns_a_cline_child_and_receives_its_contract() {
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zr_cline_root_spawns_a_claude_child_and_receives_its_contract() {
-    full_matrix_cell(&CLINE, &CLAUDE);
+    cell(&CLINE, &CLAUDE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zs_cline_root_spawns_a_codex_child_and_receives_its_contract() {
-    full_matrix_cell(&CLINE, &CODEX);
+    cell(&CLINE, &CODEX);
 }
 
 #[test]
@@ -1726,18 +1735,21 @@ fn zu_cline_root_spawns_an_opencode_child_and_receives_its_contract() {
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zv_cline_root_spawns_a_copilot_child_and_receives_its_contract() {
-    full_matrix_cell(&CLINE, &COPILOT);
+    cell(&CLINE, &COPILOT);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zw_cline_root_spawns_a_goose_child_and_receives_its_contract() {
-    full_matrix_cell(&CLINE, &GOOSE);
+    cell(&CLINE, &GOOSE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zx_cline_root_spawns_a_cline_child_and_receives_its_contract() {
-    full_matrix_cell(&CLINE, &CLINE);
+    cell(&CLINE, &CLINE);
 }
 
 // The qwen **row**: the eighth harness as a root over each of the other seven. What these add is Claude
@@ -1754,28 +1766,33 @@ fn zzf_qwen_root_spawns_a_claude_child_and_receives_its_contract() {
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzg_qwen_root_spawns_a_codex_child_and_receives_its_contract() {
-    full_matrix_cell(&QWEN, &CODEX);
+    cell(&QWEN, &CODEX);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzi_qwen_root_spawns_an_opencode_child_and_receives_its_contract() {
-    full_matrix_cell(&QWEN, &OPENCODE);
+    cell(&QWEN, &OPENCODE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzj_qwen_root_spawns_a_copilot_child_and_receives_its_contract() {
-    full_matrix_cell(&QWEN, &COPILOT);
+    cell(&QWEN, &COPILOT);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzk_qwen_root_spawns_a_goose_child_and_receives_its_contract() {
-    full_matrix_cell(&QWEN, &GOOSE);
+    cell(&QWEN, &GOOSE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzl_qwen_root_spawns_a_cline_child_and_receives_its_contract() {
-    full_matrix_cell(&QWEN, &CLINE);
+    cell(&QWEN, &CLINE);
 }
 
 // The pi **row and column**: the ninth harness, the first with no MCP client of its own, reached
@@ -1783,33 +1800,39 @@ fn zzl_qwen_root_spawns_a_cline_child_and_receives_its_contract() {
 // it spawns through the same extension, whose `tools/call` blocks until marion answers.
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzm_claude_root_spawns_a_pi_child_and_receives_its_contract() {
-    full_matrix_cell(&CLAUDE, &PI);
+    cell(&CLAUDE, &PI);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzn_codex_root_spawns_a_pi_child_and_receives_its_contract() {
-    full_matrix_cell(&CODEX, &PI);
+    cell(&CODEX, &PI);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzo_opencode_root_spawns_a_pi_child_and_receives_its_contract() {
-    full_matrix_cell(&OPENCODE, &PI);
+    cell(&OPENCODE, &PI);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzp_pi_root_spawns_a_claude_child_and_receives_its_contract() {
-    full_matrix_cell(&PI, &CLAUDE);
+    cell(&PI, &CLAUDE);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzq_pi_root_spawns_a_codex_child_and_receives_its_contract() {
-    full_matrix_cell(&PI, &CODEX);
+    cell(&PI, &CODEX);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzr_pi_root_spawns_an_opencode_child_and_receives_its_contract() {
-    full_matrix_cell(&PI, &OPENCODE);
+    cell(&PI, &OPENCODE);
 }
 
 #[test]
@@ -1821,13 +1844,15 @@ fn zzs_pi_root_spawns_a_pi_child_and_receives_its_contract() {
 // a goose root over a pi child.
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzu_pi_root_spawns_a_copilot_child_and_receives_its_contract() {
-    full_matrix_cell(&PI, &COPILOT);
+    cell(&PI, &COPILOT);
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzv_goose_root_spawns_a_pi_child_and_receives_its_contract() {
-    full_matrix_cell(&GOOSE, &PI);
+    cell(&GOOSE, &PI);
 }
 
 // The ACP **row and column**: `opencode acp` under marion's own ACP client, as the child of a
@@ -1845,6 +1870,7 @@ fn zzy_acp_opencode_root_spawns_a_codex_child_and_receives_its_contract() {
 }
 
 #[test]
+#[ignore = "full square: `--ignored cross_product::` runs it; the nightly canary does"]
 fn zzz_acp_opencode_root_spawns_an_acp_opencode_child_and_receives_its_contract() {
-    full_matrix_cell(&ACP_OPENCODE, &ACP_OPENCODE);
+    cell(&ACP_OPENCODE, &ACP_OPENCODE);
 }
