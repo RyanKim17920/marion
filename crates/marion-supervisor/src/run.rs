@@ -2019,6 +2019,8 @@ pub const RUN_FLAGS: &[(&str, bool)] = &[
     ("--budget-tokens", true),
     ("--worktree", false),
     ("--verify", true),
+    ("--run", true),
+    ("--base", true),
     ("--pane", false),
     ("--detach", false),
     ("--no-change-record", false),

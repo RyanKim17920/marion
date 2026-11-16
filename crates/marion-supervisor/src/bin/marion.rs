@@ -98,6 +98,12 @@ struct Args {
     /// `--budget-tokens <n>`: the root's tree token budget — what it and everything it spawns may
     /// spend together before marion cancels the tree ([`marion_core::budget`]).
     budget_tokens: Option<u64>,
+    /// `--run <id>`: the run the node joins, sharing its budget and clock (`marion runs open`).
+    /// Implies `--worktree`: a root joins no run.
+    run: Option<String>,
+    /// `--base <ref>`: the branch, tag or commit its worktree is cut from instead of `HEAD`.
+    /// Implies `--worktree`: a root is cut from nothing.
+    base: Option<String>,
 }
 
 /// `marion attach|cancel <id> [--repo <path>] [--state-dir <path>]`: one agent, and which project.
@@ -1150,6 +1156,8 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
         wider_children: false,
         profile: None,
         budget_tokens: None,
+        run: None,
+        base: None,
     };
     while let Some(word) = words.next()? {
         match word {
@@ -1179,8 +1187,8 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
         ] {
             if stated {
                 return Err(Exit::Usage(format!(
-                    "{flag} is for an agent in your checkout; --worktree and --verify run it in \
-                     a worktree of its own"
+                    "{flag} is for an agent in your checkout; --worktree, --verify, --run and \
+                     --base run it in a worktree of its own"
                 )));
             }
         }
@@ -1189,11 +1197,12 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
 }
 
 impl Args {
-    /// **A contracted node rather than a root**: the operator asked for a worktree, or for checks,
-    /// which only a contract carries. The supervisor makes it the operator's own child — a
-    /// worktree on a `marion/` branch, verification, a contract — at the top of the tree.
+    /// **A contracted node rather than a root**: the operator asked for a worktree, for checks,
+    /// which only a contract carries, or for a run or a base, which only a worktree node takes. The
+    /// supervisor makes it the operator's own child — a worktree on a `marion/` branch,
+    /// verification, a contract — at the top of the tree.
     fn contracted(&self) -> bool {
-        self.worktree || !self.verify.is_empty()
+        self.worktree || !self.verify.is_empty() || self.run.is_some() || self.base.is_some()
     }
 }
 
@@ -1217,6 +1226,8 @@ fn apply_run_flag(
         "--prompt" => args.prompt = words.value(flag, inline)?,
         "--model" => args.model = Some(words.value(flag, inline)?),
         "--profile" => args.profile = Some(words.value(flag, inline)?),
+        "--run" => args.run = Some(words.value(flag, inline)?),
+        "--base" => args.base = Some(words.value(flag, inline)?),
         "--timeout" => {
             let secs = words.value(flag, inline)?;
             args.timeout_secs = Some(secs.parse().map_err(|_| {
@@ -3554,8 +3565,8 @@ fn spawn_root(
             wider_children: args.wider_children.then_some(true),
             budget_tokens: args.budget_tokens,
             review_of: None,
-            run: None,
-            base: None,
+            run: args.run.clone().map(marion_core::runs::RunId),
+            base: args.base.clone(),
             notify_parent: false,
             agent_type: args.agent_type.clone(),
             prompt: args.prompt.clone(),
@@ -5530,6 +5541,42 @@ mod tests {
                 "a root's {flag} beside a worktree is refused by name"
             );
         }
+    }
+
+    /// **`--run` and `--base` make the run a contracted node too**: the supervisor takes either
+    /// only for a worktree node, so the CLI asks for one rather than sending a root it refuses.
+    #[test]
+    fn run_and_base_join_a_run_and_cut_from_a_base_in_a_worktree() {
+        let a = parse_args(&argv(&[
+            "run",
+            "claude",
+            "--prompt",
+            "p",
+            "--run",
+            "r-1",
+            "--base=feature/x",
+        ]))
+        .unwrap();
+        assert_eq!(a.run.as_deref(), Some("r-1"));
+        assert_eq!(a.base.as_deref(), Some("feature/x"));
+        assert!(
+            a.contracted(),
+            "a run's member and a based node are worktree nodes"
+        );
+        for flag in ["--run", "--base"] {
+            let only = parse_args(&argv(&["run", "claude", "--prompt", "p", flag, "v"])).unwrap();
+            assert!(only.contracted(), "{flag} alone implies the worktree");
+            let pane = parse_args(&argv(&[
+                "run", "claude", "--prompt", "p", flag, "v", "--pane",
+            ]));
+            assert!(
+                matches!(&pane, Err(Exit::Usage(m)) if m.contains("--pane")),
+                "{flag} beside --pane is refused by name"
+            );
+            assert!(parse_args(&argv(&["run", "claude", "--prompt", "p", flag])).is_err());
+        }
+        let plain = parse_args(&argv(&["run", "claude", "--prompt", "p"])).unwrap();
+        assert!(plain.run.is_none() && plain.base.is_none());
     }
 
     /// The canned provider is a **fixture**, so reaching it is the thing that must be typed. A
