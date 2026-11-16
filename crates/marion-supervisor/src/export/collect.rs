@@ -219,7 +219,10 @@ impl Walk<'_> {
             harness: harness.cli_name(),
             agent_type,
             model: node.model.clone(),
-            status: crate::node_label::state_label(node.state, node.reap_state),
+            status: super::model::NodeStatus {
+                state: node.state,
+                reap: node.reap_state,
+            },
             task,
             task_withheld,
             steers: self

@@ -2,10 +2,13 @@
 //! [`Report::scrub`], drawn by the renderers.
 //!
 //! Every field is text or a number a renderer prints as it is, so the renderers decide layout and
-//! nothing else. Tokens only, never a price (see `home::mod`).
+//! nothing else, except a node's [`NodeStatus`], which stays the journal's state so a renderer
+//! that colours it matches the state rather than parsing its word. Tokens only, never a price
+//! (see `home::mod`).
 
 use marion_core::contract::TokenUsage;
 use marion_core::encoding::SystemTime;
+use marion_core::node::{NodeState, ReapState};
 use marion_core::proto::result::{ActionLine, DiffStat, MessageLine, TaskSent};
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +88,20 @@ pub struct Report {
     pub totals: Totals,
 }
 
+/// A node's state as the journal last recorded it. It displays as
+/// [`crate::node_label::state_label`]'s word, which is the only place it becomes text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatus {
+    pub state: NodeState,
+    pub reap: ReapState,
+}
+
+impl std::fmt::Display for NodeStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::node_label::state_label(self.state, self.reap))
+    }
+}
+
 /// One node of the tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeReport {
@@ -100,8 +117,7 @@ pub struct NodeReport {
     pub harness: String,
     pub agent_type: String,
     pub model: Option<String>,
-    /// [`crate::node_label::state_label`]'s word, as the journal last recorded it.
-    pub status: String,
+    pub status: NodeStatus,
     /// What it was asked, as it received it.
     pub task: Option<TaskSent>,
     /// A root's prompt that was left out because `--include-prompt` was not given.
