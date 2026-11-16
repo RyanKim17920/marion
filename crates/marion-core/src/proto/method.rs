@@ -1,4 +1,4 @@
-//! The fifteen methods, and the two enums that keep a method's name, its params and its result from
+//! The methods, and the two enums that keep a method's name, its params and its result from
 //! drifting apart.
 //!
 //! [`Call`] is the request side: a method **and** its parameters, in one value. There is no way to
@@ -31,9 +31,9 @@ use crate::proto::result::{
 
 /// §2's client↔supervisor method list.
 ///
-/// **Fifteen.** §10's prose says fourteen and is stale: §2 lines 87–89 enumerate fifteen, and line
-/// 91 documents `session/quit` immediately below the list as the addition. [`Method::ALL`] is
-/// pinned to fifteen by test so the count cannot drift back.
+/// **Twenty-two**: §2's fifteen (lines 87–89, with `session/quit` documented below the list) and
+/// the seven added since. [`Method::ALL`] is pinned to the count by test, so a method cannot be
+/// added or dropped without the change saying so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Method {
     TreeSubscribe,
@@ -135,7 +135,7 @@ impl Method {
     ///
     /// The `Err` cases are the two honest ones: a `policy/set` result that cannot exist, and a body
     /// that did not parse — reported as a sentence naming the method, because "invalid type:
-    /// string" with no context is unactionable in a client that has fifteen of these.
+    /// string" with no context is unactionable in a client that has twenty-two of these.
     pub fn decode_result(self, body: &serde_json::Value) -> Result<MethodResult, RpcError> {
         fn take<T: serde::de::DeserializeOwned>(
             m: Method,
@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn the_method_list_is_fifteen() {
+    fn the_method_list_is_pinned() {
         assert_eq!(
             Method::ALL.len(),
             22,
@@ -814,7 +814,7 @@ mod tests {
     #[test]
     fn a_result_body_for_the_wrong_method_is_refused_with_the_method_named() {
         // The client's pending-request map is what supplies the method; if it supplies the wrong
-        // one, the error has to say which one failed or a client with fifteen in flight cannot act
+        // one, the error has to say which one failed or a client with many in flight cannot act
         // on it.
         let body = MethodResult::NodeGet(NodeGetResult {
             node: node(),

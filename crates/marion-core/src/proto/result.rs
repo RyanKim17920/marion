@@ -1,4 +1,4 @@
-//! The fifteen methods' results.
+//! The methods' results.
 //!
 //! Tolerant of unknown fields, unlike [`crate::proto::params`] — the module doc argues why the asymmetry is
 //! deliberate rather than an oversight. The short form: an ignored parameter changes what runs, an
