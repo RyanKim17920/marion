@@ -252,7 +252,9 @@ pub struct SessionId {
 /// element states its id, its title and the directory the session was created in at the pointers.
 #[derive(Debug)]
 pub struct TitleLookup {
-    pub argv: &'static [&'static str],
+    /// Rendered as a launch's argv is ([`crate::spec::render_argv`]), so a token only some
+    /// releases take rides the listing exactly as it rides the node.
+    pub argv: &'static [crate::spec::Arg],
     pub id: &'static str,
     pub title: &'static str,
     pub directory: &'static str,

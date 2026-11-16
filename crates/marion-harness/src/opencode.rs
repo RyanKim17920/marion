@@ -64,6 +64,18 @@ pub const BOOT: Boot = Boot::Measured {
            was logged, over 18 nodes: 4.11 s (mean 3.0 s).",
 };
 
+/// **2.x only: a private server, never the operator's background service.** 2.x's `run` attaches
+/// to a running `opencode serve --service` wherever its registration
+/// (`$XDG_STATE_HOME/opencode/service.json`) names one, and the server, not this process, reads
+/// the config, `OPENCODE_CONFIG_CONTENT` and every variable [`SPEC`] sets: on the operator's own
+/// state a node ran inside their service with none of marion's tools ("NO MARION TOOLS", e2e
+/// 2026-11-16 on 2.2.6). `--standalone` spawns `opencode serve --stdio --port 0` as this process's
+/// child, its environment extended from this one (2.2.6 `cli.standalone.endpoint`). 1.x has no
+/// service, and its strict parser refuses the flag as an unknown argument (1.19.5), hence the
+/// floor. Every opencode command marion runs on a node's behalf carries it: the launch and the
+/// session listing.
+const STANDALONE: Arg = Arg::FromRelease("--standalone", (2, 0, 0));
+
 /// opencode's row. Measured against 1.17.3 (`tests/fixtures/s13/`). `LaunchOnly`: `run --pure
 /// --format json` is a full agent turn as NDJSON over pipes, binding no port.
 ///
@@ -100,16 +112,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     verified: &["1.17.3", "1.18.29", "1.18.30", "1.18.32", "1.18.33"],
     argv: &[
         Arg::Lit("run"),
-        // **2.x only: a private server, never the operator's background service.** 2.x's `run`
-        // attaches to a running `opencode serve --service` wherever its registration
-        // (`$XDG_STATE_HOME/opencode/service.json`) names one, and the server, not this process,
-        // reads the config, `OPENCODE_CONFIG_CONTENT` and every variable below: on the operator's
-        // own state a node ran inside their service with none of marion's tools ("NO MARION
-        // TOOLS", e2e 2026-11-16 on 2.2.6). `--standalone` spawns `opencode serve --stdio --port 0`
-        // as this process's child, its environment extended from this one (2.2.6
-        // `cli.standalone.endpoint`). 1.x has no service, and its strict parser refuses the flag
-        // as an unknown argument (1.19.5), hence the floor.
-        Arg::FromRelease("--standalone", (2, 0, 0)),
+        STANDALONE,
         // `-s, --session  session id to continue` (1.17.3 `run --help`; 2.2.6 alike).
         Arg::Resume,
         Arg::Lit("--format"),
@@ -521,9 +524,18 @@ pub const STREAM: StreamGrammar = StreamGrammar {
         // `--title` while its first request is still in flight, with the directory it was created
         // in (`s36-opencode-parity/held-first/session-list.json`). The listing is per project, so
         // it runs from the project's tree, under the row's env: a canned listing loads none of the
-        // operator's plugins (`OPENCODE_PURE`).
+        // operator's plugins (`OPENCODE_PURE`). On 2.x the listing would attach to the operator's
+        // background service like `run` ([`STANDALONE`]): `--standalone` is a global flag there
+        // (2.2.6 `session list --help`: `Run with a private server instead of the background
+        // service`), so the listing reads the node's own store, not the service's.
         by_title: Some(TitleLookup {
-            argv: &["session", "list", "--format", "json"],
+            argv: &[
+                STANDALONE,
+                Arg::Lit("session"),
+                Arg::Lit("list"),
+                Arg::Lit("--format"),
+                Arg::Lit("json"),
+            ],
             id: "/id",
             title: "/title",
             directory: "/directory",
@@ -1727,6 +1739,34 @@ mod tests {
     /// `opencode session list --format json` already lists the session under the `--title` marion
     /// gave it, with the directory it was created in (`session-list.json`, captured from a child
     /// parked on its first request). Only the node's own title matches, and only once.
+    /// **The session listing runs on a private server on 2.x, as the node did**: 2.x attaches
+    /// `session list` to the operator's background service otherwise, which lists their sessions,
+    /// not the node's store. Never on 1.x, which refuses the flag, and not at all for a release
+    /// nobody read.
+    #[test]
+    fn the_session_listing_runs_standalone_on_2x_like_the_node() {
+        let lookup = STREAM.session.as_ref().unwrap().by_title.as_ref().unwrap();
+        let listing = |release: Option<&str>| {
+            crate::spec::render_argv(
+                &SPEC,
+                lookup.argv,
+                &Fields {
+                    release: release.map(str::to_string),
+                    ..spec()
+                },
+            )
+        };
+        assert_eq!(
+            listing(Some("2.2.6")).unwrap(),
+            ["--standalone", "session", "list", "--format", "json"]
+        );
+        assert_eq!(
+            listing(Some("1.19.5")).unwrap(),
+            ["session", "list", "--format", "json"]
+        );
+        assert_eq!(listing(None), Err(crate::spec::Refusal::UnreadRelease));
+    }
+
     #[test]
     fn a_node_that_named_no_session_is_found_by_its_title_in_the_listing() {
         let listing = include_str!(concat!(

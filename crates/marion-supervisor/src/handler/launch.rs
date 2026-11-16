@@ -2573,9 +2573,8 @@ impl RegistryHandle {
         env: &crate::run::Env,
     ) -> Option<marion_harness::grammar::TitledSession> {
         let harness = node.intent.as_ref()?.harness;
-        let lookup = marion_harness::adapter::adapter_for(harness)
-            .ok()?
-            .session_lookup()?;
+        let adapter = marion_harness::adapter::adapter_for(harness).ok()?;
+        let lookup = adapter.session_lookup()?;
         let spec = marion_harness::adapter::harness_spec(harness);
         let (vars, args) = marion_harness::probe::ProbeSwitch::bare(spec).ok()?;
         let cwd = resumable_root_cwd(&env.project_root);
@@ -2583,8 +2582,12 @@ impl RegistryHandle {
             cwd: cwd.clone(),
             config_dir: env.project_dir.agent(&node.agent_id).config_dir(),
             auth: env.auth,
+            // The listing is the installed release's, as the node's launch was: a release nobody
+            // read lists nothing rather than reaching the operator's own service.
+            release: crate::run::launch_release(adapter.as_ref()),
             ..Default::default()
         };
+        let listing_args = marion_harness::spec::render_argv(spec, lookup.argv, &fields).ok()?;
         let set: Vec<(String, String)> = marion_harness::spec::render_env(spec.env, &fields)
             .into_iter()
             .chain(vars)
@@ -2597,7 +2600,7 @@ impl RegistryHandle {
         let mut listing = std::process::Command::new(spec.program?);
         listing
             .args(args)
-            .args(lookup.argv)
+            .args(listing_args)
             .envs(set.iter().cloned())
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null());

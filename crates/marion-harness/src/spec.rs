@@ -2037,6 +2037,21 @@ fn prompt_refusal(spec: &HarnessSpec, argv: &[Arg], prompt: &str) -> Option<Refu
     (first == '-' && !guarded).then_some(Refusal::FlagLikePrompt)
 }
 
+/// [`Refusal::UnreadRelease`] where `argv` depends on the release and `f` carries none.
+fn refuse_unread_release(argv: &[Arg], f: &Fields) -> Result<(), Refusal> {
+    if f.release.is_none() && argv.iter().any(|a| matches!(a, Arg::FromRelease(..))) {
+        return Err(Refusal::UnreadRelease);
+    }
+    Ok(())
+}
+
+/// A row's auxiliary command line (a session listing, say) rendered as a launch's is, and refused
+/// as one is where it depends on a release `f` does not carry.
+pub fn render_argv(spec: &HarnessSpec, argv: &[Arg], f: &Fields) -> Result<Vec<String>, Refusal> {
+    refuse_unread_release(argv, f)?;
+    Ok(argv.iter().flat_map(|a| render_arg(*a, spec, f)).collect())
+}
+
 /// argv + env for one shape of one row, or the [`Refusal`] the row states.
 pub fn render(spec: &HarnessSpec, shape: Shape, f: &Fields) -> Result<Invocation, Refusal> {
     let argv = match shape {
@@ -2047,9 +2062,7 @@ pub fn render(spec: &HarnessSpec, shape: Shape, f: &Fields) -> Result<Invocation
         Some(p) => p.to_string(),
         None => f.program.clone().ok_or(Refusal::NoProgram)?,
     };
-    if f.release.is_none() && argv.iter().any(|a| matches!(a, Arg::FromRelease(..))) {
-        return Err(Refusal::UnreadRelease);
-    }
+    refuse_unread_release(argv, f)?;
     // A thread channel resumes over the protocol, so its argv carries no resume and needs none.
     let resumes_on_argv = spec.resume.is_some() && argv.contains(&Arg::Resume);
     let resumes_on_channel = shape == Shape::Headless && spec.surfaces.rpc().is_some();
