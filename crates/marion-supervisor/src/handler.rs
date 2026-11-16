@@ -212,12 +212,8 @@ pub struct NodeHandle {
     trust: Option<marion_core::journal::TrustRecord>,
     /// The node's process, as far as this supervisor knows it — see [`Proc`].
     process: Proc,
-    /// The node's thread. Kept for §5.7's exit, which needs the *thread* joined and not merely its
-    /// answer read — `background.rs` argues the same distinction for the same reason.
-    join: Option<std::thread::JoinHandle<()>>,
-    /// What the node's own thread produced. `None` means **still running**, and that is the reading
-    /// §5.7's exit predicate takes as a second guard beside the journal's.
-    outcome: Option<NodeOutcome>,
+    /// The node's thread, and what it produced — see [`Thread`].
+    thread: Thread,
     /// Who records how this node's process ended — see [`Ending`].
     ending: Ending,
     /// The node's thread has seen its process end ([`RegistryHandle::process_ended`]). What a
@@ -284,6 +280,29 @@ enum Proc {
     /// and quit paths would signal — they have always read a native root as having no pid.
     NativeRoot {
         root: Option<crate::peer_tree::Root>,
+    },
+}
+
+/// **A node's thread**: running, or finished with what it produced. `Running` is the reading
+/// §5.7's exit predicate takes as a second guard beside the journal's.
+///
+/// The join handle is in both arms because it is filed independently of the finish: a launch
+/// files it once it learns the node's id ([`NodeHandle::file_join`]), which a fast thread may
+/// already have outlived; a native root has no thread to file at all; and the exit takes it from
+/// a finished node to join ([`NodeHandle::take_finished_join`]). It is kept for §5.7's exit,
+/// which needs the *thread* joined and not merely its answer read — `background.rs` argues the
+/// same distinction for the same reason.
+///
+/// Written under [`RegistryHandle::nodes`]'s lock by those two methods and
+/// [`NodeHandle::finish`] only.
+#[derive(Debug)]
+enum Thread {
+    Running {
+        join: Option<std::thread::JoinHandle<()>>,
+    },
+    Finished {
+        outcome: NodeOutcome,
+        join: Option<std::thread::JoinHandle<()>>,
     },
 }
 
@@ -359,7 +378,42 @@ impl NodeHandle {
     /// terminal journal write failed is exactly the case a journal-only predicate would let the
     /// supervisor exit through, and it is the case that leaves a live process behind.
     fn running(&self) -> bool {
-        self.outcome.is_none()
+        match self.thread {
+            Thread::Running { .. } => true,
+            Thread::Finished { .. } => false,
+        }
+    }
+
+    /// What the node's thread produced; `None` while it runs.
+    fn outcome(&self) -> Option<&NodeOutcome> {
+        match &self.thread {
+            Thread::Running { .. } => None,
+            Thread::Finished { outcome, .. } => Some(outcome),
+        }
+    }
+
+    /// **The thread has returned** with `outcome`. A second finish replaces the first's outcome;
+    /// the filed join handle is kept either way.
+    fn finish(&mut self, outcome: NodeOutcome) {
+        let join = match &mut self.thread {
+            Thread::Running { join } | Thread::Finished { join, .. } => join.take(),
+        };
+        self.thread = Thread::Finished { outcome, join };
+    }
+
+    /// File the launch thread's handle, whether or not the thread has finished yet.
+    fn file_join(&mut self, handle: std::thread::JoinHandle<()>) {
+        match &mut self.thread {
+            Thread::Running { join } | Thread::Finished { join, .. } => *join = Some(handle),
+        }
+    }
+
+    /// Take a *finished* thread's handle to join; never a running one's, which would block.
+    fn take_finished_join(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        match &mut self.thread {
+            Thread::Running { .. } => None,
+            Thread::Finished { join, .. } => join.take(),
+        }
     }
 
     /// **A process exists**: its pid, group, tree root and start time, recorded together. A
