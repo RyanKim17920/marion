@@ -236,6 +236,12 @@ pub struct SpawnRequest {
     pub base: Option<marion_core::contract::Oid>,
     /// The spawn's `base` as the caller named it, for the intent and the contract's `base_ref`.
     pub base_ref: Option<String>,
+    /// **The schema the child's report must carry `data` for**: the spawn's `report_schema`,
+    /// checked. Shown to the child in its prompt, written where its bridge reads it
+    /// ([`marion_core::paths::AgentDir::report_schema`]), and held against its reports when its
+    /// contract is built ([`crate::spawn::ChildOutcome::from_stream`]). `None` on every other
+    /// launch.
+    pub report_schema: Option<marion_core::report_schema::ReportSchema>,
 }
 
 /// **A workflow step's node, as launched**: its seat (journaled on its intent) and the commit its
@@ -2156,9 +2162,19 @@ pub fn prefixed_prompt(ty: &AgentType, prompt: &str) -> String {
 /// A child and not a root: §9 gives a root no contract and no `report`, so `root::prepare_watched`
 /// keeps [`prefixed_prompt`] alone. Applied once, where the child's type resolves, so the launch,
 /// the frame and the contract all read the text the node actually saw.
-pub fn child_prompt(ty: &AgentType, prompt: &str) -> String {
+///
+/// A child asked for a typed report is also told the schema its `data` must match
+/// ([`crate::bridge::typed_report_instruction`]), after the report instruction.
+pub fn child_prompt(
+    ty: &AgentType,
+    prompt: &str,
+    schema: Option<&marion_core::report_schema::ReportSchema>,
+) -> String {
+    let typed = schema
+        .map(|s| format!(" {}", crate::bridge::typed_report_instruction(s)))
+        .unwrap_or_default();
     format!(
-        "{}\n\n{}",
+        "{}\n\n{}{typed}",
         prefixed_prompt(ty, prompt),
         crate::bridge::REPORT_INSTRUCTION
     )
@@ -2312,7 +2328,7 @@ pub fn run_spawn_watched(
     // one value.
     let task: &str = &req.prompt;
     let req = &SpawnRequest {
-        prompt: child_prompt(&agent_type, &req.prompt),
+        prompt: child_prompt(&agent_type, &req.prompt, req.report_schema.as_ref()),
         // A type that may only read runs read-only, so its row's switch holds it to that.
         read_only: req.read_only || agent_type.reads_only(),
         ..req.clone()
@@ -2473,6 +2489,12 @@ pub fn run_spawn_watched(
     // task and leaves it alone.
     if req.resume.is_none() {
         crate::node_detail::persist_prompt(&agent_dir, task);
+    }
+    // The node's bridge states the schema in `report`'s own and refuses data that does not match,
+    // so the child can correct a report within its turn. Before the process exists, so the first
+    // `tools/list` sees it.
+    if let Some(schema) = &req.report_schema {
+        crate::private_fs::write_atomic(&agent_dir.report_schema(), schema.to_json().as_bytes())?;
     }
     // The child's children resolve through the same table, and are held inside the scope this
     // child was granted: handed down before the child exists.
@@ -3042,7 +3064,12 @@ pub fn run_spawn_watched(
         parsed.failure = Some(why);
     }
     let row = marion_harness::adapter::harness_spec(adapter.harness());
-    let mut outcome = ChildOutcome::from_stream(parsed, run.exit, row.quiet_stderr(&run.stderr));
+    let mut outcome = ChildOutcome::from_stream(
+        parsed,
+        run.exit,
+        row.quiet_stderr(&run.stderr),
+        req.report_schema.as_ref(),
+    );
     outcome.unreported_tail = unreported_tail(adapter.as_ref(), run.last_turn());
     note_stopped(&mut outcome, &run);
     // **The process has ended; nothing terminal is written yet.** The one instant at which "did
@@ -3172,6 +3199,7 @@ pub fn run_spawn_watched(
                 adapter.parse_stream(&next.stdout, next.exit),
                 next.exit,
                 row.quiet_stderr(&next.stderr),
+                req.report_schema.as_ref(),
             );
             note_stopped(&mut later, &next);
             later.unreported_tail = unreported_tail(adapter.as_ref(), next.last_turn());

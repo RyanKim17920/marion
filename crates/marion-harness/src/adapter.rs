@@ -8400,6 +8400,15 @@ mod tests {
     #[test]
     fn every_committed_fixture_reads_the_same_through_the_grammar() {
         use crate::grammar;
+        // The report calls a typed report is chosen from are the reports the narrative was read
+        // from: the last one carries that narrative. Checked here, then left out of the comparison.
+        fn calls_checked(mut s: StreamOutcome) -> StreamOutcome {
+            if let Some(last) = s.reports.last() {
+                assert_eq!(last["narrative"].as_str(), s.narrative.as_deref(), "{s:?}");
+            }
+            s.reports.clear();
+            s
+        }
         macro_rules! fixture {
             ($p:literal) => {
                 include_str!(concat!(
@@ -8452,7 +8461,7 @@ mod tests {
         let exec_grammar = codex::EXEC.stream.expect("the exec row reads its JSONL");
         for (name, stdout, expected_outcome, expected_calls) in exec_cases {
             assert_eq!(
-                grammar::parse_stream(exec_grammar, stdout, ""),
+                calls_checked(grammar::parse_stream(exec_grammar, stdout, "")),
                 expected_outcome,
                 "codex exec {name}"
             );
@@ -8685,7 +8694,7 @@ mod tests {
         for (h, name, stdout, expected_outcome, expected_calls) in cases {
             let a = adapter_for(h).unwrap();
             assert_eq!(
-                a.parse_stream(stdout, ChildExit::default()),
+                calls_checked(a.parse_stream(stdout, ChildExit::default())),
                 expected_outcome,
                 "{h} {name}: the adapter's reading"
             );
@@ -8699,7 +8708,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{h}: no stream grammar on its row"));
             let prefix = a.marion_tool_name("");
             assert_eq!(
-                grammar::parse_stream(g, stdout, &prefix),
+                calls_checked(grammar::parse_stream(g, stdout, &prefix)),
                 expected_outcome,
                 "{h} {name}: the grammar's reading"
             );

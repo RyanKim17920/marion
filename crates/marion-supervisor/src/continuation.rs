@@ -214,6 +214,8 @@ fn take_or_seal(turns: &Turns, deadline: Instant) -> Option<Message> {
 pub(crate) fn fold(earlier: ChildOutcome, later: ChildOutcome) -> ChildOutcome {
     let reported = later.narrative.is_some();
     ChildOutcome {
+        // A typed report's data is the report's, so it is kept or replaced with its narrative.
+        data: if reported { later.data } else { earlier.data },
         narrative: if reported {
             later.narrative
         } else {

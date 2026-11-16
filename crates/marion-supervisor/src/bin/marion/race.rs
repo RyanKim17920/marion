@@ -110,6 +110,7 @@ pub fn params(
     repo: &std::path::Path,
 ) -> marion_core::proto::params::AgentSpawnParams {
     marion_core::proto::params::AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         budget_tokens: None,
         review_of: None,

@@ -196,6 +196,7 @@ pub fn request(
     let spawned = crate::courier::spawn(
         sock,
         marion_core::proto::params::AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: Some(target.clone()),

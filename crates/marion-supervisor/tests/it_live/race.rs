@@ -79,6 +79,7 @@ fn script() -> Script {
 
 fn race_params(caller: SpawnCaller) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         review_of: None,
         run: None,

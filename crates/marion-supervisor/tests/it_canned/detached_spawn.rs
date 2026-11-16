@@ -214,6 +214,7 @@ fn agent_spawn(paths: &SocketPaths, p: AgentSpawnParams) -> Result<serde_json::V
 
 fn root_spawn(repo: Option<&Path>) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         budget_tokens: None,
         review_of: None,

@@ -610,6 +610,7 @@ mod tests {
                 // is the one carrying the most structure — a `SpawnCaller` nested inside an
                 // `Option` inside the params.
                 Call::AgentSpawn(AgentSpawnParams {
+                    report_schema: None,
                     wider_children: None,
                     budget_tokens: None,
                     review_of: None,

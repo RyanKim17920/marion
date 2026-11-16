@@ -102,6 +102,7 @@ fn cell(row: &Row) {
     let env = canned_env(&state, &repo, Some(server.base_url()));
     assert!(env.os_sandbox, "the sandbox is on for this tree");
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: row.agent_type.into(),

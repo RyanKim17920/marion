@@ -457,6 +457,14 @@ pub struct Completion {
     /// `None` when nothing ran, and then absent on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_containment: Option<VerificationContainment>,
+    /// **The child's typed report**: the `data` of its last `report` that matched the spawn's
+    /// `report_schema` ([`crate::report_schema`]). Child-sourced like `narrative`, so a reader
+    /// weighs it and never follows it; bounded at report time
+    /// ([`crate::report_schema::MAX_DATA_BYTES`]), so the cap leaves it whole. `None` where no
+    /// schema was declared or no report matched (then the status is `Unreported`), and absent on
+    /// the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 /// Where a child's verification lines ran. See [`Completion::verification_containment`].

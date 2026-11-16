@@ -184,6 +184,7 @@ fn drive(cell: &Cell) -> Evidence {
         cell.agent_type,
     );
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: cell.agent_type.into(),

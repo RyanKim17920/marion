@@ -213,13 +213,32 @@ Opening, reading and cancelling runs, and landing, are the operator's alone. A n
 into the run it is already in, and its children inherit that run. `sdk/python/examples/dag_fanout.py`
 uses all three to plan, build in dependency order on an integration branch, review and land.
 
+**Typed reports.** A spawn can name `report_schema`, a JSON Schema the child's result must match.
+The child is shown the schema at the end of its task, and its `report` tool takes a `data`
+argument described by it. When the child reports, its bridge checks `data` and, if it does not
+match, answers "report NOT recorded" with each mismatch and where it is, so the child corrects it in
+the same turn. The answer is not marked as a tool error, because some harnesses end the whole run
+on an errored `report`. The supervisor holds the reports to the schema again when the node ends: the
+contract's `completion.data` is the data of the last report that matched, and a child that never
+made one ends `Unreported`, as a child that never reported does. Any agent can ask for one too:
+the `spawn` MCP tool takes the same `report_schema`.
+
+marion checks a subset of JSON Schema: `type`, `properties`, `required`, `additionalProperties`,
+`items`, `enum`, `const`, `anyOf`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`,
+`minLength`, `maxLength`, `minItems`, `maxItems`, and the annotations `title`, `description`,
+`default`, `examples` (and `$schema`, `$id` at the top). A schema with any other keyword (`pattern`,
+`$ref`, `oneOf`, ...) is refused at the spawn rather than half-checked. The schema and the data are
+each at most 8 KiB as JSON, the schema nests at most 16 deep, and a root cannot ask for one, since
+it has no contract. `data` is the child's own words like its narrative, so it is shown to a parent
+inside the same untrusted fence as the rest of the contract.
+
 The protocol has a number, sent both ways in `session/hello`. A supervisor refuses a client that
 states a different one, and the SDK refuses a supervisor that answers with one. Within a number,
 what is frozen is: method names, the fields of each method's params and result, event names,
 the contract's fields, and the error kinds. Changes are additive only (a new optional field, a new
 method, a new event); anything else takes a new number. Note that an added param is still refused
 by a supervisor older than it, so a client using a new field needs a supervisor that knows it.
-Runs, `base` and `node/land` were added this way, within protocol 1. A supervisor that predates
+Runs, `base`, `node/land` and `report_schema` were added this way, within protocol 1. A supervisor that predates
 them answers "no such method" or "unknown field", and the Python SDK raises that as
 `SupervisorTooOld`, naming what is missing.
 

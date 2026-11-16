@@ -159,6 +159,7 @@ impl Bed {
 
     fn spawn_root(&self, marker: &str) -> AgentId {
         self.spawn(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,
@@ -188,6 +189,7 @@ impl Bed {
     fn spawn_child(&self, parent: &AgentId, marker: &str) -> AgentId {
         let token = common::node_token_of(&common::declaration_of(&self.state, parent));
         self.spawn(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,

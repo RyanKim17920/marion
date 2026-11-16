@@ -89,6 +89,7 @@ fn script() -> Script {
 
 fn review_params(target: &str, repo: &std::path::Path) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         budget_tokens: None,
         review_of: Some(AgentId(target.into())),

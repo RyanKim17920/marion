@@ -47,6 +47,7 @@ fn env_for(state: &Path, repo: &Path) -> Env {
 
 fn request(repo: &Path) -> SpawnRequest {
     SpawnRequest {
+        report_schema: None,
         review: None,
         race: None,
         agent_type: "pwn".into(),

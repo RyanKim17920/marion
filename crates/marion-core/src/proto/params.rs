@@ -589,6 +589,14 @@ pub struct AgentSpawnParams {
     /// Skipped on the wire when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// **A typed report**: the JSON Schema the child's `report` must carry `data` for
+    /// ([`crate::report_schema`]). The child is shown it; a report whose `data` does not match is
+    /// refused with the reasons, and a child that never makes one that matches ends `Unreported`.
+    /// The matching value is the contract's `completion.data`. Refused at the spawn when it uses a
+    /// keyword marion does not check, and on a root, which has no contract. Skipped on the wire
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_schema: Option<serde_json::Value>,
 }
 
 /// `run/open` — **open a run**: a group of nodes sharing `budget_tokens` (what its members and
@@ -805,6 +813,7 @@ mod tests {
             response: ElicitationResponse::Provided(serde_json::json!({"branch": "main"}))
         });
         rt!(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,
@@ -830,6 +839,7 @@ mod tests {
             race: None,
         });
         rt!(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
             budget_tokens: None,
             review_of: None,
@@ -951,6 +961,7 @@ mod tests {
         // makes the legacy shape one thing.
         assert_eq!(
             serde_json::to_string(&AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,
@@ -980,6 +991,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,

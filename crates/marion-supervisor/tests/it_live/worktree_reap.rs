@@ -101,6 +101,7 @@ fn spawn_in(
     isolation: Isolation,
 ) -> Result<TaskContract, String> {
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: "codex-impl".into(),

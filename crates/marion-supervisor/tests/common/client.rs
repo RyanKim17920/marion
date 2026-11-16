@@ -187,6 +187,7 @@ impl Client {
     pub fn spawn_root(&mut self, repo: &Path, prompt: &str, timeout_secs: u64) -> AgentId {
         let id = self.send(Call::AgentSpawn(
             marion_core::proto::params::AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,
