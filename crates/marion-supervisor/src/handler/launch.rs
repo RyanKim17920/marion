@@ -539,6 +539,35 @@ fn spawn_report_schema(
         .map_err(|why| RpcError::refused("report_schema", why, "spawn"))
 }
 
+/// **The prompt a relaunch is given.** A resumed session already holds the task, so only the
+/// message goes; a node starting again (no session to hand back) is given its task first, as its
+/// first life was, then the message. The task is read from where marion keeps it and the node
+/// cannot write it ([`marion_core::paths::ProjectDir::prompt`]), so it is the task the node was
+/// given, never one it rewrote. A node with none kept is refused by name, with what to do.
+fn relaunch_prompt(
+    project: &marion_core::paths::ProjectDir,
+    id: &AgentId,
+    session: Option<&str>,
+    message: &str,
+) -> Result<String, RpcError> {
+    if session.is_some() {
+        return Ok(message.to_string());
+    }
+    let task = crate::node_detail::kept_prompt(project, id).ok_or_else(|| {
+        RpcError::refused(
+            "agent_id",
+            format!(
+                "`{}` was lost before its harness wrote a session, so it can only start again, \
+                 and its task was not kept (it ran under an older marion). Nothing was started; \
+                 start the task again as a new node (`marion run` for a root).",
+                id.0
+            ),
+            "§8",
+        )
+    })?;
+    Ok(format!("{task}\n\n{message}"))
+}
+
 /// **The schema a resumed node's reports are held to**: the one its spawn journaled, checked
 /// again — never the copy in its agent dir, which the node may write. One this build cannot check
 /// is refused by name, since dropping it would let any report through.
@@ -2629,22 +2658,18 @@ impl RegistryHandle {
         // hands a child its caller's, so one tree runs the whole fleet. A resumed node at any depth
         // therefore hands its own children what it would have handed them in its first life.
         let repo = resumable_root_cwd(&env.project_root);
+        // A root and a child alike: a node with no session to hand back starts again with its
+        // kept task, then the message.
+        let prompt = relaunch_prompt(
+            &env.project_dir,
+            &node.agent_id,
+            session.as_deref(),
+            &p.prompt,
+        )?;
         let (agent_id, state) = if depth == 0 {
-            let Some(session) = session else {
-                return Err(RpcError::refused(
-                    "agent_id",
-                    format!(
-                        "`{}` is a root whose harness writes its session only once the model has \
-                         replied, and it was lost before its first reply, so there is no session \
-                         to resume. Start it again with `marion run`.",
-                        p.agent_id.0
-                    ),
-                    "§8",
-                ));
-            };
-            self.relaunch_root(me, &node, &env, &p.prompt, repo, session)?
+            self.relaunch_root(me, &node, &env, &prompt, repo, session)?
         } else {
-            self.relaunch_child(me, &node, &env, &p.prompt, repo, session)?
+            self.relaunch_child(me, &node, &env, &prompt, repo, session)?
         };
         Ok(marion_core::proto::result::NodeResumeResult {
             agent_id,
@@ -2721,7 +2746,7 @@ impl RegistryHandle {
         env: &crate::run::Env,
         prompt: &str,
         repo: PathBuf,
-        session: String,
+        session: Option<String>,
     ) -> Result<(AgentId, NodeState), RpcError> {
         // §6.1 step 5's type resolution, for the wall clock the relaunch runs under — the same
         // number `marion run` and `agent/spawn` resolve, from the node's own recorded type.
@@ -2992,28 +3017,6 @@ impl RegistryHandle {
             .and_then(|i| i.review_of.as_ref())
             .map(|target| self.reviewed(env, target).map(|r| r.review))
             .transpose()?;
-        // A resumed session already holds the task, so only the message goes; a node starting
-        // again is given its task first, as its first life was, then the message.
-        let prompt = match &session {
-            Some(_) => prompt.to_string(),
-            None => {
-                // Kept where the node cannot write it: the task it was given, not one it rewrote.
-                let task = crate::node_detail::kept_prompt(&env.project_dir, &node.agent_id)
-                    .ok_or_else(|| {
-                    RpcError::refused(
-                        "agent_id",
-                        format!(
-                            "`{}` was lost before its harness wrote a session, so it can only start \
-                             again, and its task was not kept (it ran under an older marion). \
-                             Nothing was started.",
-                            node.agent_id.0
-                        ),
-                        "§8",
-                    )
-                })?;
-                format!("{task}\n\n{prompt}")
-            }
-        };
         let req = crate::run::SpawnRequest {
             // The schema its spawn journaled, never its agent dir's copy, which it may write.
             report_schema: resumed_report_schema(node)?,
@@ -3021,7 +3024,7 @@ impl RegistryHandle {
             budget: node.intent.as_ref().and_then(|i| i.budget),
             review,
             agent_type: agent_type.name.clone(),
-            prompt,
+            prompt: prompt.to_string(),
             repo: repo.clone(),
             // Not journaled; see this function's doc for why it is empty rather than invented.
             acceptance_criteria: vec![],
@@ -3207,6 +3210,27 @@ mod resume_bound_tests {
             .get(&AgentId("c".into()))
             .cloned()
             .expect("the child replays")
+    }
+
+    /// **A relaunch with no session starts from the kept task, root or child alike**: the task the
+    /// node was given and then the message; with a session, the message alone; with no task kept,
+    /// a refusal that says what to do instead.
+    #[test]
+    fn a_relaunch_without_a_session_starts_from_the_kept_task() {
+        let dir = marion_testsupport::scratch("relaunch-prompt");
+        let project = marion_core::paths::ProjectDir::from_hash(&dir, "p");
+        let id = AgentId("root".into());
+        let e = super::relaunch_prompt(&project, &id, None, "carry on").unwrap_err();
+        assert!(e.message.contains("marion run"), "{}", e.message);
+        crate::node_detail::persist_prompt(&project, &id, "list the limiter files");
+        assert_eq!(
+            super::relaunch_prompt(&project, &id, None, "carry on").unwrap(),
+            "list the limiter files\n\ncarry on"
+        );
+        assert_eq!(
+            super::relaunch_prompt(&project, &id, Some("s1"), "carry on").unwrap(),
+            "carry on"
+        );
     }
 
     /// **A resumed child is held to the schema it was spawned with, read off the journal**, never

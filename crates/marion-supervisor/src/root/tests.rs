@@ -2633,7 +2633,7 @@ fn a_resumed_root_keeps_its_first_launchs_trust_record() {
         state: dir.join("state"),
         resume: Some(RootResume {
             agent_id: first.agent_id.clone(),
-            session: "s1".into(),
+            session: Some("s1".into()),
             usage: None,
             trust: recorded.clone(),
         }),
@@ -2650,6 +2650,40 @@ fn a_resumed_root_keeps_its_first_launchs_trust_record() {
         !resumed.trust.now().own,
         "the config the root planted is not the operator's on its resume"
     );
+}
+
+/// **A root with no session to hand back starts again in place**, as a child does: under its own
+/// id, with no resume flag, and with its task kept as the operator asked it (never the type's
+/// prefixed text, which the start-again's launch prefixes once more) and left alone by the
+/// relaunch.
+#[test]
+fn a_root_lost_before_its_first_reply_starts_again_under_its_own_id() {
+    let (dir, repo) = temp_repo("root-start-again");
+    let first = prepare(&RootSpec {
+        repo: repo.clone(),
+        state: dir.join("state"),
+        prompt: "list the limiter files".into(),
+        ..root_spec(&dir, "claude-orchestrator")
+    })
+    .expect("the root compiles");
+    let kept = || crate::node_detail::kept_prompt(&first.project, &first.agent_id);
+    assert_eq!(kept().as_deref(), Some("list the limiter files"));
+    let again = prepare(&RootSpec {
+        repo: repo.clone(),
+        state: dir.join("state"),
+        prompt: "list the limiter files\n\ncarry on".into(),
+        resume: Some(RootResume {
+            agent_id: first.agent_id.clone(),
+            session: None,
+            usage: None,
+            trust: Default::default(),
+        }),
+        ..root_spec(&dir, "claude-orchestrator")
+    })
+    .expect("the start-again compiles");
+    assert_eq!(again.agent_id, first.agent_id, "the node keeps its own id");
+    assert_eq!(again.resumed, None, "no session is handed to the harness");
+    assert_eq!(kept().as_deref(), Some("list the limiter files"));
 }
 
 /// **A key rotation's relaunch asks the root's trust again**, wired: a config the root planted in
@@ -2776,7 +2810,7 @@ fn a_continuation_and_a_resume_launch_ask_the_roots_trust_again() {
         assert_eq!(next.resume.as_deref(), Some("s1"));
         let resumed = prepare(&spec(Some(RootResume {
             agent_id: first.agent_id.clone(),
-            session: "s1".into(),
+            session: Some("s1".into()),
             usage: None,
             trust: first.trust.record.clone(),
         })))
