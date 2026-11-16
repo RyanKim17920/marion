@@ -3081,6 +3081,8 @@ mod resume_bound_tests {
                 race: None,
                 review_of: None,
                 workflow: None,
+                run: None,
+                base: None,
                 trust: Default::default(),
             }),
         })
