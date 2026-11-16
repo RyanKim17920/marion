@@ -2176,9 +2176,15 @@ impl RegistryHandle {
                 // `SpawnObserver` are visibly the same trait here as on the child path.
                 use crate::run::SpawnObserver as _;
                 let started = |pid: i32| observer.started(&node.agent_id, pid);
-                // The same attribution the child path asks through the trait: did a `node/kill`
-                // (or KillTree) end this root, so its terminal record is the kill's?
-                let ended_by_kill = || observer.process_ended(&node.agent_id);
+                // The same attribution the child path asks through the trait: did marion end
+                // this root (a kill, a cancel, a budget), so its terminal record is the kill's —
+                // and for whom, which its ending names.
+                let ended_by = || {
+                    observer
+                        .process_ended(&node.agent_id)
+                        .then(|| observer.ended_by(&node.agent_id))
+                        .flatten()
+                };
                 // And the ask between a failed attempt and a key rotation's next, which settles
                 // nothing: a kill asked for then ends the root rather than its next credential.
                 let kill_requested = || observer.ended_by(&node.agent_id).is_some();
@@ -2195,7 +2201,7 @@ impl RegistryHandle {
                     // because it is the same ownership — this supervisor answers `node/attach`,
                     // so it is the only process for which a registered pane means anything.
                     Some(&observer),
-                    Some(&ended_by_kill),
+                    Some(&ended_by),
                     Some(&kill_requested),
                 )
                 .map(|_| ())

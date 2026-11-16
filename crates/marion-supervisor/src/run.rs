@@ -3445,13 +3445,26 @@ fn record_cancelled(contract: &mut TaskContract, by: Option<&marion_core::journa
                 limit: *limit,
             });
         }
-        let who = by.map_or_else(|| "the operator".to_string(), |b| b.describe());
-        completion.exit.description = format!(
-            "marion ended this node on a cancel by {who} (node/cancel, node/kill or session/quit \
-             KillTree); {}",
-            completion.exit.description
-        );
+        let by = by
+            .cloned()
+            .unwrap_or(marion_core::journal::CancelBy::Operator);
+        completion.exit.description = ended_on_cancel("node", &by, &completion.exit.description);
     }
+}
+
+/// **The words for a `what` (a node, a root) marion ended for `by`**, then what marion observed of
+/// its process: the one sentence both paths write, so a budget's stop is never told as the
+/// operator's kill.
+pub(crate) fn ended_on_cancel(
+    what: &str,
+    by: &marion_core::journal::CancelBy,
+    observed: &str,
+) -> String {
+    format!(
+        "marion ended this {what} on a cancel by {} (node/cancel, node/kill or session/quit \
+         KillTree); {observed}",
+        by.describe()
+    )
 }
 
 /// The scope a child asked for, in §5.4's vocabulary: an empty `writable_scope` is the whole
