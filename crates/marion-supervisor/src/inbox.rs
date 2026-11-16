@@ -738,7 +738,8 @@ impl Inboxes {
 
     /// **Queue marion's request that `agent` report** ([`REPORT_REQUEST`]), journaled like any
     /// message and taken at the node's boundary like one. **At most once per node**: `false`,
-    /// and nothing queued, when it was asked before, or its inbox is sealed or absent — **or a
+    /// and nothing queued, when it was asked before, or its inbox is sealed, cancelled (a cancel
+    /// or a spent budget asked the node to stop, not to say more) or absent — **or a
     /// backgrounded child's end is still owed to it**: that end is its next turn, and asking now
     /// would press it to report before its children are done (§7.6 holds first, then asks).
     pub fn request_report(&self, agent: &AgentId) -> bool {
@@ -746,7 +747,7 @@ impl Inboxes {
             let mut boxes = self.lock();
             let Some(inbox) = boxes
                 .get_mut(agent)
-                .filter(|b| !b.sealed && !b.asked_for_report && b.owed == 0)
+                .filter(|b| !b.sealed && !b.cancelled && !b.asked_for_report && b.owed == 0)
             else {
                 return false;
             };
@@ -1683,6 +1684,20 @@ pub(crate) mod tests {
         ));
         assert_eq!(inboxes.take_or_seal(&a), None);
         assert!(!inboxes.request_report(&a), "sealed: nothing more is asked");
+    }
+
+    /// **A cancelled node is not asked for its report**: a cancel (or a spent budget, which
+    /// cancels the subtree) stops the node, and its boundary before the seal must not queue — and
+    /// journal — a request no turn will carry.
+    #[test]
+    fn a_cancelled_node_is_not_asked_for_its_report() {
+        let (inboxes, log) = recording();
+        let a = id("a");
+        inboxes.open(&a);
+        inboxes.cancel(&a);
+        assert!(!inboxes.request_report(&a));
+        assert!(records(&log).is_empty(), "nothing queued, nothing journaled");
+        assert_eq!(inboxes.take_or_seal(&a), None);
     }
 
     /// **The feed asks only where it can and should**: a node whose last turn holds no report,
