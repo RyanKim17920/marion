@@ -372,6 +372,7 @@ describe("against a real supervisor", { skip: skipReason(), timeout: 10 * 60_000
       status = await fan.status();
     }
     const closed = await m.runStatus(runId);
+    const listed = (await m.listRuns()).filter((r) => r.runId === runId);
 
     for (const contract of [a, first, second]) {
       assert.ok(contract.passed, JSON.stringify(contract.raw.completion?.status));
@@ -391,7 +392,13 @@ describe("against a real supervisor", { skip: skipReason(), timeout: 10 * 60_000
     assert.equal(status.state, "open");
     assert.equal(status.budgetTokens, 1_000_000);
     assert.deepEqual(new Set(status.nodes.map((n) => n.agentId)), new Set([a.agentId, first.agentId, second.agentId]));
+    assert.ok(status.nodes.every((n) => n.run === runId), "each member's row names its run");
     assert.equal(closed.state, "closed", "leaving the block closes the run");
+    assert.deepEqual(
+      listed.map((r) => [r.state, r.label, r.budgetTokens, r.spentTokens, r.nodes]),
+      [["closed", "sdk-it", 1_000_000, closed.spentTokens, closed.nodes.length]],
+      "run/list reads the run as run/get does",
+    );
     assert.equal(bed.git("rev-parse", "HEAD"), start, "the operator's checkout is untouched");
   });
 });
