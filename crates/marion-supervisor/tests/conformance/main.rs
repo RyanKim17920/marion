@@ -133,6 +133,7 @@ fn battery() {
             verified: verified
                 .and_then(|row| row["fixtures"].as_str())
                 .map(|d| default_out().join(d)),
+            listed: false,
         };
         let (version, mut outcomes) = probes::run_all(&mut ctx);
         let scrub = report::Scrub::new(&scratch);

@@ -1088,6 +1088,7 @@
     "P-lifecycle",
     "P-errors",
     "P-tui",
-    "P-untrusted-mcp"
+    "P-untrusted-mcp",
+    "P-flags"
   ]
 }

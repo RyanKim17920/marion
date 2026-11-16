@@ -58,6 +58,7 @@ fn a_p_tui_run_leaves_the_operators_config_byte_identical() {
                 ],
             }),
             verified: None,
+            listed: false,
         };
         let o = probes::p_tui(&mut c);
         // The stand-in took P-tui's whole path, dialog answered, so the comparison below is about

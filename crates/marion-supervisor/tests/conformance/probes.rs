@@ -37,6 +37,7 @@ pub const PROBES: &[&str] = &[
     "P-errors",
     "P-tui",
     "P-untrusted-mcp",
+    "P-flags",
 ];
 
 /// A healthy scripted turn on any harness is seconds; this bounds a wedged one.
@@ -59,6 +60,9 @@ pub struct Ctx<'a> {
     /// The committed transcripts of the row's newest verified release, where the matrix has them:
     /// the wire an unlisted release is held to ([`ask_shape_drift`]). Cleared for a listed one.
     pub verified: Option<PathBuf>,
+    /// Whether the version P-version read is one the row lists: such a release is the bar itself
+    /// ([`run_all`] sets it, after P-version).
+    pub listed: bool,
 }
 
 /// A program launched in place of the row's, with everything the row compiled plus `env` and
@@ -157,7 +161,8 @@ pub fn run_all(c: &mut Ctx<'_>) -> (String, Vec<Outcome>) {
     let (version, v) = p_version(c);
     // A listed release is the bar itself: a person listed it having read its wire, so its own run
     // re-records that wire rather than being held to the release before it.
-    if c.t.spec.verified.contains(&version.as_str()) {
+    c.listed = c.t.spec.verified.contains(&version.as_str());
+    if c.listed {
         c.verified = None;
     }
     eprintln!(
@@ -168,7 +173,7 @@ pub fn run_all(c: &mut Ctx<'_>) -> (String, Vec<Outcome>) {
         v.observed
     );
     let mut outcomes = vec![v];
-    let probes: [fn(&mut Ctx<'_>) -> Outcome; 11] = [
+    let probes: [fn(&mut Ctx<'_>) -> Outcome; 12] = [
         p_launch,
         p_tools,
         p_activity,
@@ -180,6 +185,7 @@ pub fn run_all(c: &mut Ctx<'_>) -> (String, Vec<Outcome>) {
         p_errors,
         p_tui,
         p_untrusted_mcp,
+        p_flags,
     ];
     // `MARION_CONFORMANCE_PROBES=P-tui,P-errors` runs only those; the rest are not run, and the
     // matrix and the row's directory keep their last results for the same version.
@@ -2059,6 +2065,174 @@ fn tail(screen: &[String], n: usize) -> Vec<&str> {
     lines[lines.len().saturating_sub(n)..].to_vec()
 }
 
+// --- P-flags ------------------------------------------------------------------------------------
+
+/// **Every literal flag the row renders on a launch is still named by the harness's help**, read
+/// with no model turn: `<program> <command…> --help` for each command the row's argv and pane open
+/// with (`marion_harness::probe::flag_surfaces`), under the row's no-self-update switch and the
+/// canned launch's scratch homes. A release that removed or renamed a flag fails here rather than
+/// at its first launch. A flag can work and still be absent from help (a hidden option), so an
+/// absence is judged against what the row's newest verified release already left out
+/// ([`judge_flags`]).
+pub fn p_flags(c: &mut Ctx<'_>) -> Outcome {
+    const P: &str = "P-flags";
+    if c.t.acp_agent().is_some() {
+        return Outcome::unsupported(
+            P,
+            "an ACP agent's command is a recipe of words whose program may be a runner (`npx`), so \
+             the row does not say which of them are the harness's command and its flags",
+        );
+    }
+    let surfaces = match marion_harness::probe::flag_surfaces(c.t.spec) {
+        Ok(s) if s.is_empty() => {
+            return Outcome::unsupported(P, "the row's argv renders no literal flag");
+        }
+        Ok(s) => s,
+        Err(why) => return Outcome::unsupported(P, why),
+    };
+    let s = c.session(P, "");
+    let launch = match c.compile(&s, &prompt("CONFFLAGS"), &Knobs::default()) {
+        Ok(l) => l,
+        Err(e) => {
+            return Outcome::unsupported(
+                P,
+                format!("marion will not compile a canned launch: {e}"),
+            );
+        }
+    };
+    let mut absent = Vec::new();
+    for surface in &surfaces {
+        let shown = std::iter::once(launch.inv.program.as_str())
+            .chain(surface.command.iter().copied())
+            .chain(["--help"])
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut probe = match marion_harness::probe::help_probe(
+            c.t.spec,
+            &launch.inv.program,
+            &surface.command,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Outcome::unsupported(P, format!("`{shown}` is not run: {e}")),
+        };
+        // The canned launch's environment, scratch homes included, so the help reads none of the
+        // operator's configuration.
+        probe
+            .command
+            .envs(launch.inv.env.iter().cloned())
+            .current_dir(&launch.inv.cwd);
+        let text = match probe.command.output() {
+            Ok(out) => format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) => {
+                return Outcome::judged(
+                    P,
+                    false,
+                    "the help of every command the row's launches run under",
+                    format!("`{shown}` did not run: {e}"),
+                );
+            }
+        };
+        let gone = marion_harness::probe::absent_flags(&text, &surface.flags);
+        s.log.w(
+            "note",
+            &json!({"help": shown, "command": surface.command, "flags": surface.flags, "absent": gone}),
+        );
+        absent.extend(gone.iter().map(|f| flag_key(&surface.command, f)));
+    }
+    let bar = c.verified.as_deref().and_then(recorded_absent_flags);
+    judge_flags(&absent, c.listed, bar.as_ref())
+}
+
+/// A flag as P-flags records it: its command's words, then the flag (`run --pure`, `--tools`).
+fn flag_key(command: &[&str], flag: &str) -> String {
+    command
+        .iter()
+        .copied()
+        .chain([flag])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The flags the verified release's committed P-flags transcript under `dir` found absent, or
+/// `None` where it has none (it predates the probe).
+fn recorded_absent_flags(dir: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let text = std::fs::read_to_string(dir.join("p-flags.jsonl")).ok()?;
+    let mut out = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let Ok(l) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let (Some(command), Some(absent)) = (
+            l["msg"]["command"].as_array(),
+            l["msg"]["absent"].as_array(),
+        ) else {
+            continue;
+        };
+        let words: Vec<&str> = command.iter().filter_map(Value::as_str).collect();
+        out.extend(
+            absent
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|f| flag_key(&words, f)),
+        );
+    }
+    Some(out)
+}
+
+/// **P-flags' verdict.** Nothing absent passes. A listed release passes whatever its help leaves
+/// out: a person listed it having run its launches, so what it leaves out is hidden, not gone, and
+/// its transcript is the bar. Any other release fails on a flag absent from its help that the
+/// bar's help named; with no bar to read, an absence cannot be told from a removal and the cell
+/// is unsupported, naming the flags.
+fn judge_flags(
+    absent: &[String],
+    listed: bool,
+    bar: Option<&std::collections::BTreeSet<String>>,
+) -> Outcome {
+    const P: &str = "P-flags";
+    let expected = "every literal flag the row renders is named by its command's `--help`, or was \
+                    already absent from a listed release's";
+    if absent.is_empty() {
+        return Outcome::judged(P, true, expected, "every flag is named by its help");
+    }
+    let list = absent.join(", ");
+    if listed {
+        return Outcome::judged(
+            P,
+            true,
+            expected,
+            format!("absent from a listed release's help, so hidden and the bar: {list}"),
+        );
+    }
+    let Some(bar) = bar else {
+        return Outcome::unsupported(
+            P,
+            format!(
+                "absent from help: {list}; no listed release's P-flags transcript to tell a flag \
+                 hidden from help from one removed"
+            ),
+        );
+    };
+    let new: Vec<&str> = absent
+        .iter()
+        .filter(|f| !bar.contains(*f))
+        .map(String::as_str)
+        .collect();
+    let observed = if new.is_empty() {
+        format!("absent from help as on the verified release: {list}")
+    } else {
+        format!(
+            "absent from help, and named on the verified release: {}",
+            new.join(", ")
+        )
+    };
+    Outcome::judged(P, new.is_empty(), expected, observed)
+}
+
 /// Where a harness's fixtures go: `<out>/<selector>-<version>/`, selector made path-safe.
 pub fn fixture_dir(out: &Path, selector: &str, version: &str) -> PathBuf {
     // An ACP agent's version is its handshake's `<name> <version>`; the directory takes the number.
@@ -2069,6 +2243,114 @@ pub fn fixture_dir(out: &Path, selector: &str, version: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P-flags passes with nothing absent; on a listed release whatever is absent is the bar; on
+    /// any other, only a flag the bar's help named fails it; with no bar, it cannot say.
+    #[test]
+    fn a_flag_absent_from_help_fails_only_against_a_bar_that_named_it() {
+        let words = |o: &Outcome| o.status.word();
+        let hidden = vec!["--permission-prompt-tool".to_string()];
+        let gone = vec!["run --pure".to_string(), "--permission-prompt-tool".into()];
+        let bar: std::collections::BTreeSet<String> = hidden.iter().cloned().collect();
+        assert_eq!(words(&judge_flags(&[], false, None)), "PASS");
+        assert_eq!(words(&judge_flags(&gone, true, None)), "PASS");
+        assert_eq!(words(&judge_flags(&hidden, false, Some(&bar))), "PASS");
+        let o = judge_flags(&gone, false, Some(&bar));
+        assert_eq!(words(&o), "FAIL");
+        assert!(o.observed.contains("run --pure"), "{}", o.observed);
+        assert!(
+            !o.observed.contains("--permission-prompt-tool"),
+            "{}",
+            o.observed
+        );
+        let o = judge_flags(&gone, false, None);
+        assert_eq!(words(&o), "UNSUPPORTED");
+        assert!(o.observed.contains("run --pure"), "{}", o.observed);
+    }
+
+    /// P-flags end to end against a stand-in for every row it applies to: asked for each command's
+    /// help, it passes on a help naming every flag, and with no flag named and no bar it says it
+    /// cannot tell. No real harness runs.
+    #[test]
+    fn p_flags_reads_each_rows_help_through_its_canned_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = marion_testsupport::scratch("conformance-p-flags");
+        let mut ran = 0;
+        for (selector, built) in target::all() {
+            let Ok(t) = built else { continue };
+            let Ok(surfaces) = marion_harness::probe::flag_surfaces(t.spec) else {
+                continue;
+            };
+            if t.acp_agent().is_some() || surfaces.is_empty() {
+                continue;
+            }
+            let row = scratch.join(selector.replace(':', "-"));
+            std::fs::create_dir_all(&row).unwrap();
+            let all: Vec<&str> = surfaces.iter().flat_map(|s| s.flags.clone()).collect();
+            for (help, want) in [(all.join("\n"), "PASS"), (String::new(), "UNSUPPORTED")] {
+                std::fs::write(row.join("help.txt"), &help).unwrap();
+                let program = row.join("stand-in");
+                std::fs::write(
+                    &program,
+                    format!(
+                        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncat '{}'\n",
+                        row.join("args").display(),
+                        row.join("help.txt").display()
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let mut c = Ctx {
+                    t: &t,
+                    out: row.join("out"),
+                    scratch: row.join("worlds"),
+                    report_answered: None,
+                    stand_in: Some(StandIn {
+                        program,
+                        env: Vec::new(),
+                    }),
+                    verified: None,
+                    listed: false,
+                };
+                let o = p_flags(&mut c);
+                if o.observed
+                    .starts_with("marion will not compile a canned launch")
+                {
+                    // No scratch home to read the help under: P-version's n/a too.
+                    break;
+                }
+                assert_eq!(o.status.word(), want, "{selector}: {}", o.observed);
+            }
+            let Ok(args) = std::fs::read_to_string(row.join("args")) else {
+                continue;
+            };
+            assert!(args.lines().any(|l| l == "--help"), "{selector}: {args}");
+            ran += 1;
+        }
+        assert!(ran > 0, "no row has a flag to probe");
+    }
+
+    /// The bar is read back from the transcript P-flags writes: each note's command and absences.
+    #[test]
+    fn the_bar_is_the_verified_transcripts_absent_flags() {
+        let dir = marion_testsupport::scratch("p-flags-bar");
+        assert_eq!(recorded_absent_flags(&dir), None, "no transcript, no bar");
+        let log = Log::create(&dir.join("p-flags.jsonl"), crate::report::Scrub::default());
+        log.w(
+            "note",
+            &json!({"help": "h run --help", "command": ["run"], "flags": ["--pure", "-m"], "absent": ["--pure"]}),
+        );
+        log.w(
+            "note",
+            &json!({"help": "h --help", "command": [], "flags": ["-m"], "absent": []}),
+        );
+        log.note("not a help note");
+        drop(log);
+        assert_eq!(
+            recorded_absent_flags(&dir).map(|s| s.into_iter().collect::<Vec<_>>()),
+            Some(vec!["run --pure".to_string()])
+        );
+    }
 
     /// P-activity's expected figure: every counted request, or — for a row that says its figure
     /// leaves the rest out — only those that offered tools, wherever they fall in the run.
