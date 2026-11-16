@@ -64,7 +64,9 @@ use marion_core::contract::{
 };
 use marion_core::harness::Harness;
 use marion_core::ids::uuid_v7;
-use marion_core::journal::{Exited, RecordKind, SpawnAborted, SpawnIntent, Spawned, TrustRecord};
+use marion_core::journal::{
+    CancelBy, Exited, RecordKind, SpawnAborted, SpawnIntent, Spawned, TrustRecord,
+};
 use marion_core::paths::{AgentDir, ProjectDir};
 use marion_core::proto::NativeLaunchContext;
 use marion_core::root_change::{
@@ -1487,9 +1489,10 @@ pub trait PaneOwner: Send + Sync {
 /// as it would have, with nobody able to attach: the recording at `AgentDir::pty_cast()` is written
 /// either way, because what marion observed is not a function of who was watching.
 ///
-/// `ended_by_kill` is the owner's [`crate::run::SpawnObserver::process_ended`] for this root, asked
-/// once when the process has ended and before anything terminal is written. `None` is a caller that
-/// holds the root for its whole turn and so can never have been asked to kill it from outside.
+/// `ended_by` is the owner's [`crate::run::SpawnObserver::process_ended`] for this root, asked
+/// once when the process has ended and before anything terminal is written, answered with who the
+/// owner ended it for ([`crate::run::SpawnObserver::ended_by`]) where it did. `None` is a caller
+/// that holds the root for its whole turn and so can never have been asked to end it from outside.
 /// `kill_requested` is its `crate::run::SpawnObserver::kill_requested`: the check between one
 /// attempt and a key rotation's next, which settles nothing.
 #[allow(clippy::too_many_arguments)]
@@ -1500,7 +1503,7 @@ pub fn launch_owned(
     watcher: Option<duplex::StreamSink<'_>>,
     on_started: Option<&dyn Fn(i32)>,
     pane: Option<&dyn PaneOwner>,
-    ended_by_kill: Option<&dyn Fn() -> bool>,
+    ended_by: Option<&dyn Fn() -> Option<CancelBy>>,
     kill_requested: Option<&dyn Fn() -> bool>,
 ) -> Result<RootOutcome, RootError> {
     launch_inner(
@@ -1510,7 +1513,7 @@ pub fn launch_owned(
         watcher,
         on_started,
         pane,
-        ended_by_kill,
+        ended_by,
         kill_requested,
     )
 }
@@ -1523,7 +1526,7 @@ fn launch_inner(
     watcher: Option<duplex::StreamSink<'_>>,
     on_started: Option<&dyn Fn(i32)>,
     pane: Option<&dyn PaneOwner>,
-    ended_by_kill: Option<&dyn Fn() -> bool>,
+    ended_by: Option<&dyn Fn() -> Option<CancelBy>>,
     kill_requested: Option<&dyn Fn() -> bool>,
 ) -> Result<RootOutcome, RootError> {
     // **§6.1 step 7's confirmation, at the instant the process exists** — §11 item 28 step 1's rule,
@@ -1717,7 +1720,7 @@ fn launch_inner(
     let node: &RootNode = &current;
     // **The process has ended; nothing terminal is written yet** — the one instant the owner's
     // attribution can be asked and settled (`SpawnObserver::process_ended`).
-    let ended_by_kill = ended_by_kill.is_some_and(|asked| asked());
+    let ended_by = ended_by.and_then(|asked| asked());
     // A root has no contract (§9), so the journal's record is the one place its spend is kept.
     crate::journal::record_usage(
         &node.project,
@@ -1729,10 +1732,10 @@ fn launch_inner(
         &result,
         spawned.get(),
         &harness_version,
-        ended_by_kill,
+        ended_by.is_some(),
     );
     // The closing bookend, from the same reading the journal's `Exited` record is written from.
-    let terminal = roots_terminal_lifecycle(&result, spawned.get(), ended_by_kill);
+    let terminal = roots_terminal_lifecycle(&result, spawned.get(), ended_by.as_ref());
     // The run's search line, from that reading too: a root that never started has no run to find.
     if let marion_core::event::Lifecycle::Exited { status, .. } = &terminal {
         let mut keys: Vec<Secret> = node.held_keys().map(Secret::new).collect();
@@ -2059,22 +2062,18 @@ fn refused_after_running(e: &RootError, spawned: bool) -> bool {
         )
 }
 
-/// **§6.7's reading of a root marion ended on an operator's kill**: `Cancelled`, whatever the run
-/// would otherwise have been read as — the precedence a timeout has in [`roots_exit`], because both
-/// are marion's own attributed act. The description keeps what marion observed of the process and
-/// names marion as the sender first.
+/// **§6.7's reading of a root marion ended for `by`** — an operator's kill or cancel, a budget, a
+/// workflow's cancel: `Cancelled`, whatever the run would otherwise have been read as — the
+/// precedence a timeout has in [`roots_exit`], because both are marion's own attributed act. The
+/// description names who it was ended for, then keeps what marion observed of the process.
 ///
 /// Only the stream's bookend is written from this: the journal's terminal record for such a root
 /// is the killer's `KillConfirmed`, which folds to the same `Exited(Cancelled)`.
-fn cancelled_exit(exit: ProcessExit) -> (ExitStatus, ProcessExit) {
+fn cancelled_exit(exit: ProcessExit, by: &CancelBy) -> (ExitStatus, ProcessExit) {
     (
         ExitStatus::Cancelled,
         ProcessExit {
-            description: format!(
-                "marion ended this root on the operator's kill (node/kill or session/quit \
-                 KillTree); {}",
-                exit.description
-            ),
+            description: crate::run::ended_on_cancel("root", by, &exit.description),
             ..exit
         },
     )
@@ -2085,14 +2084,13 @@ fn cancelled_exit(exit: ProcessExit) -> (ExitStatus, ProcessExit) {
 fn roots_terminal_lifecycle(
     result: &Result<RootOutcome, RootError>,
     spawned: bool,
-    ended_by_kill: bool,
+    ended_by: Option<&CancelBy>,
 ) -> marion_core::event::Lifecycle {
     use marion_core::event::Lifecycle;
     let exited = |status: ExitStatus, exit: ProcessExit| {
-        let (status, exit) = if ended_by_kill {
-            cancelled_exit(exit)
-        } else {
-            (status, exit)
+        let (status, exit) = match ended_by {
+            Some(by) => cancelled_exit(exit, by),
+            None => (status, exit),
         };
         Lifecycle::Exited { status, exit }
     };

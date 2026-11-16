@@ -1043,7 +1043,7 @@ fn a_refused_root_that_ran_is_journalled_exited_and_one_that_never_ran_aborted()
     );
     assert_eq!(n.spawn_aborted, None, "{n:?}");
     assert!(matches!(
-        roots_terminal_lifecycle(&Err(refusal()), true, false),
+        roots_terminal_lifecycle(&Err(refusal()), true, None),
         marion_core::event::Lifecycle::Exited {
             status: ExitStatus::Failed,
             ..
@@ -2788,4 +2788,39 @@ fn a_continuation_and_a_resume_launch_ask_the_roots_trust_again() {
         );
     }
     assert!(continuing > 0, "some built-in root continues headless");
+}
+
+/// **A root marion ended names who it was ended for**: a budget's stop is told as the budget's,
+/// never as the operator's kill, and the operator's is told as the operator's.
+#[test]
+fn a_cancelled_roots_ending_names_the_cancel_it_was_ended_for() {
+    let ending = |by: &CancelBy| match roots_terminal_lifecycle(
+        &Ok(ran(&[], 0, Some(0), "")),
+        true,
+        Some(by),
+    ) {
+        marion_core::event::Lifecycle::Exited { status, exit } => {
+            assert_eq!(status, ExitStatus::Cancelled);
+            exit.description
+        }
+        other => panic!("{other:?}"),
+    };
+    let budget = ending(&CancelBy::Budget {
+        owner: marion_core::contract::AgentId("root".into()),
+        scope: marion_core::budget::BudgetScope::Tree,
+        spent: 70_843,
+        limit: 60_000,
+    });
+    assert!(
+        budget
+            .contains("the tree token budget of root: 70843 tokens spent against a limit of 60000"),
+        "{budget}"
+    );
+    assert!(!budget.contains("operator"), "{budget}");
+    assert!(budget.ends_with("root exited with code 0"), "{budget}");
+    let operator = ending(&CancelBy::Operator);
+    assert!(
+        operator.contains("on a cancel by the operator"),
+        "{operator}"
+    );
 }
