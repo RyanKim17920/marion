@@ -625,10 +625,12 @@ mod tests {
             ..Default::default()
         };
         let recorded = Spent {
+            model: None,
             usage: Some(tokens(90)),
             turns: vec![90],
         };
         let live = Spent {
+            model: None,
             usage: Some(tokens(5)),
             turns: vec![5],
         };
@@ -696,6 +698,7 @@ mod tests {
         record_codex_stream(&p, &id);
         write_contract(&p, &id, &task, true);
         let recorded = Spent {
+            model: None,
             usage: Some(marion_core::contract::TokenUsage {
                 input: 30,
                 output: 7,

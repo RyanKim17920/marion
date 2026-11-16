@@ -89,10 +89,14 @@ pub struct NodeSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<crate::encoding::SystemTime>,
     /// Every token its stream says it has spent so far (`TokenUsage::total`), kept current as usage
-    /// frames arrive. `None` when the harness has stated none — which is not zero. Tokens only:
-    /// marion never prices a run.
+    /// frames arrive. `None` when the harness has stated none — which is not zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// What those tokens cost in US dollars, each class at its rate for the model that ran
+    /// ([`crate::price`]) — what a budget counts. An API-equivalent estimate on a subscription
+    /// login. `None` exactly where [`Self::tokens`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_usd: Option<crate::price::Usd>,
     /// What the operator is asked to do about a `Blocked` state, in marion's words, where the state
     /// alone does not say — a held boot dialog names its harness, repository and the one action.
     /// `None` otherwise, and from a supervisor that predates the field.
@@ -830,6 +834,7 @@ mod tests {
     #[test]
     fn a_node_summary_round_trips_and_encodes_its_bound_in_seconds() {
         let n = NodeSummary {
+            spent_usd: None,
             run: None,
             widened: vec![],
             budget: None,

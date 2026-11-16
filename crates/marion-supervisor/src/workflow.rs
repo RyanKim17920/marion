@@ -723,6 +723,7 @@ pub(crate) mod tests {
 
         pub fn usage(&mut self, agent: &str, output: u64) {
             self.records.push(RecordKind::UsageRecorded(UsageRecorded {
+                model: None,
                 agent_id: id(agent),
                 usage: TokenUsage {
                     input: 0,

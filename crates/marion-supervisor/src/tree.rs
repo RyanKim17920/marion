@@ -1133,6 +1133,7 @@ mod tests {
 
     fn summary(id: &str, harness: Harness, pane: bool, version: Option<&str>) -> NodeSummary {
         NodeSummary {
+            spent_usd: None,
             run: None,
             widened: vec![],
             budget: None,

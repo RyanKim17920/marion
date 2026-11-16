@@ -121,6 +121,8 @@ export interface NodeStatus {
   /** `"Ok"` for `{ Exited: "Ok" }`; `null` for a state that is not an exit. */
   readonly exitStatus: string | null;
   readonly tokens: number | null;
+  /** US dollars those tokens cost, or `null` where none were reported. */
+  readonly spentUsd: number | null;
   /** The run this node is a member of, or `null`. Absent from an older supervisor's rows. */
   readonly run: string | null;
   readonly raw: wire.NodeSummary;
@@ -304,6 +306,7 @@ export function nodeStatusFromWire(v: wire.NodeSummary): NodeStatus {
     state: stateWord(v.state),
     exitStatus: exitStatus(v.state),
     tokens: v.tokens ?? null,
+    spentUsd: v.spent_usd ?? null,
     run: v.run ?? null,
     raw: v,
   };

@@ -218,6 +218,9 @@ pub struct EventSink {
         Option<&'static marion_harness::grammar::ModelName>,
         RefCell<Option<String>>,
     ),
+    /// The model the launch asked for, as its compiled invocation carries it — what the run's
+    /// spend is priced at where the stream names no model ([`Self::asked_for`]).
+    asked: RefCell<Option<String>>,
     /// Where the run's figure is published as it moves ([`Self::publishing_to`]).
     publish: Option<(AgentId, std::sync::Arc<crate::spending::Spending>)>,
 }
@@ -268,6 +271,7 @@ impl EventSink {
             scrub: RefCell::new(Vec::new()),
             usage: RefCell::new(usage),
             model: (model_rule, RefCell::new(None)),
+            asked: RefCell::new(None),
             publish: None,
         }
     }
@@ -307,6 +311,12 @@ impl EventSink {
         *usage = usage.take().map(|m| m.resumed_from(prior));
     }
 
+    /// The launch asked for `model` (its compiled invocation's): the run's spend is priced at it
+    /// where the stream names none ([`Self::spent`]).
+    pub fn asked_for(&self, model: Option<&str>) {
+        *self.asked.borrow_mut() = model.map(str::to_string);
+    }
+
     /// Publish the run's figure to `spending` each time a frame moves it, under `agent_id` — the
     /// live half of the one path from a usage frame to a figure (see [`crate::spending`]). `None`
     /// for an owner that keeps no live figures.
@@ -328,7 +338,8 @@ impl EventSink {
     }
 
     /// Everything the recorded stream says this run spent so far, across its generations, and each
-    /// turn's spend. A `None` usage when it stated nothing, which is not zero.
+    /// turn's spend, and the model it is priced at: the one the stream named, else the one the
+    /// launch asked for. A `None` usage when it stated nothing, which is not zero.
     pub fn spent(&self) -> crate::spending::Spent {
         self.usage
             .borrow()
@@ -336,6 +347,7 @@ impl EventSink {
             .map(|m| crate::spending::Spent {
                 usage: m.usage(),
                 turns: m.turns(),
+                model: self.model().or_else(|| self.asked.borrow().clone()),
             })
             .unwrap_or_default()
     }

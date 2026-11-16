@@ -2860,6 +2860,7 @@ pub fn run_spawn_watched(
             for key in inv.credential_values() {
                 es.scrub_key(&key);
             }
+            es.asked_for(inv.model.as_deref());
         }
         profiles.used(at);
         // **§6.1 step 3's position, and it is a move rather than a new call.** The version used to be

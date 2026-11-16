@@ -221,6 +221,7 @@ mod tests {
         vec![
             Event::NodeAdded {
                 node: Box::new(NodeSummary {
+                    spent_usd: None,
                     run: None,
                     widened: vec![],
                     budget: None,

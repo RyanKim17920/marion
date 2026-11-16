@@ -2308,6 +2308,7 @@ mod tests {
         use marion_core::proto::model::{NodeSummary, RaceBadge};
         let race = marion_core::race::RaceId("r-1".into());
         let node = |id: &str, badge: Option<RaceBadge>| NodeSummary {
+            spent_usd: None,
             run: None,
             widened: vec![],
             review_of: None,
@@ -3272,6 +3273,7 @@ mod tests {
 
         fn node(id: &str, parent: Option<&str>) -> NodeSummary {
             NodeSummary {
+                spent_usd: None,
                 run: None,
                 widened: vec![],
                 budget: None,
@@ -3342,6 +3344,7 @@ mod tests {
         use marion_core::proto::model::NodeSummary;
 
         let cyclic = |id: &str, parent: &str| NodeSummary {
+            spent_usd: None,
             run: None,
             widened: vec![],
             budget: None,

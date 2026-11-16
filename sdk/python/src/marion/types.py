@@ -374,6 +374,8 @@ class NodeStatus:
     exit_status: Optional[str]
     tokens: Optional[int]
     raw: Mapping[str, Any] = field(repr=False)
+    #: US dollars those tokens cost at the model's rates, or ``None`` where none were reported.
+    spent_usd: Optional[float] = None
     #: The run this node is a member of, or ``None``. Absent from an older supervisor's rows.
     run: Optional[str] = None
 
@@ -390,6 +392,7 @@ class NodeStatus:
             exit_status=exit_status(v.get("state")),
             tokens=v.get("tokens"),
             raw=v,
+            spent_usd=v.get("spent_usd"),
             run=v.get("run"),
         )
 
