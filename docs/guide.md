@@ -342,6 +342,7 @@ run's `wall`.
 
 ```sh
 marion workflow list                      # every workflow, and whether it may run
+marion workflow show ship                 # what it runs (a built-in's text too, to copy)
 marion workflow check .marion/workflows/ship.toml   # what it would run
 marion workflow run ship --task "add rate limiting"  # watch it; exits 1 unless it succeeds
 marion workflow run ship --task "…" --detach         # return once it has started
@@ -362,6 +363,49 @@ gated on that failure runs.
 
 A repository's workflow runs only after `marion trust allow <file>`, which shows every step, agent
 and verification command first; any edit revokes it.
+
+#### The built-in `swe` workflow
+
+marion ships one workflow, `swe`: a planner writes a plan, a coder builds it, a reviewer reviews
+it (up to 3 rounds), and a clean review lands the work on its branch. If that review still blocks,
+the planner gets the findings and writes one revised plan, the coder rebuilds from the first
+attempt's commit, and a second review (up to 2 rounds) decides. A second block fails the run.
+
+It runs on three agent types you define, each on any harness:
+
+```toml
+# .marion/agents.toml
+[[agent]]
+name = "planner"
+harness = "claude"
+description = "plans a change"
+tools = ["read"]
+
+[[agent]]
+name = "coder"
+harness = "codex"
+description = "writes the change"
+tools = ["read", "write", "edit", "bash"]
+
+[[agent]]
+name = "reviewer"
+harness = "opencode"
+description = "reviews the change"
+tools = ["read"]
+```
+
+```sh
+marion trust allow .marion/agents.toml
+marion workflow run swe --task "add rate limiting to the upload endpoint"
+```
+
+It sets no `verify` command, since marion cannot know your project's; the coder is told to run
+the project's checks. To add one or change anything else, copy it and edit the copy, which then
+wins over the built-in:
+
+```sh
+marion workflow show swe > ~/.config/marion/workflows/swe.toml
+```
 
 ## Sharing a run
 
