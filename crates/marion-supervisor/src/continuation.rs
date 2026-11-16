@@ -485,6 +485,37 @@ mod tests {
         );
     }
 
+    /// **The wait a death's gate is handed never wakes**, so a gate that answers `Woken` there is
+    /// out of contract: today the message it names is discarded and the verdict is the default
+    /// (nothing gated), silently. Pinned so a change to that arm is a visible decision.
+    #[test]
+    fn a_gate_that_claims_a_wake_after_a_death_settles_as_nothing_gated() {
+        let fx = fx();
+        let turns = fx.turns();
+        let died = ChildOutcome {
+            signal: Some(9),
+            ..ChildOutcome::default()
+        };
+        let mut woke = |_: &ChildOutcome, pause: &mut Pause<'_, Message>| {
+            assert!(
+                pause(Instant::now(), None).is_none(),
+                "the wait never wakes"
+            );
+            Waited::Woken(Message {
+                id: "m-x".into(),
+                source: Source::Operator,
+                text: "x".into(),
+                queued_at: std::time::SystemTime::now(),
+            })
+        };
+        let t = boundary(Some(&turns), &died, false, Some("s"), later(), &mut woke);
+        let Turn::Last(gated) = t else {
+            panic!("a death is the last turn: {t:?}")
+        };
+        assert!(!gated.died_before_gate && !gated.reported_early && !gated.held_to_timeout);
+        assert!(gated.live_descendants_at_report.is_empty() && gated.note.is_none());
+    }
+
     /// **The gate's hold waits on the inbox**: a steer queued while the node is held wakes the
     /// wait the gate was handed, and is the next turn.
     #[test]
