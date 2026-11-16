@@ -4123,3 +4123,85 @@ fn tiocsctty_and_not_setsid_is_what_claims_the_terminal() {
     drop(child);
     assert!(until(|| !alive(pid)), "pid {pid} outlived its handle");
 }
+
+// ---------------------------------------------------------------------------------------------
+// the durable recorder's lifecycle
+// ---------------------------------------------------------------------------------------------
+
+fn clean_outcome() -> stream::TerminalOutcome {
+    stream::TerminalOutcome {
+        exit_code: Some(0),
+        signal: None,
+        timed_out: false,
+        reader: stream::ReaderDisposition::CleanEof,
+        cast_complete: true,
+        stream_complete: true,
+    }
+}
+
+fn recording(tag: &str) -> DurableRecorder {
+    let dir = marion_testsupport::scratch(tag);
+    let writer = stream::SessionWriter::create(
+        &dir.join("pty.cast"),
+        &AgentId("durable-recorder".into()),
+        WinSize { rows: 24, cols: 80 },
+    )
+    .expect("a stream writer opens in a scratch dir");
+    DurableRecorder::available(writer)
+}
+
+/// Catches a recorder that keeps appending past its seal, or that re-seals with another outcome:
+/// sealing consumes the writer, the same outcome again is idempotent, and anything else refuses.
+#[test]
+fn a_sealed_durable_stream_refuses_appends_and_a_different_seal() {
+    let mut durable = recording("durable-sealed");
+    durable.append_output(b"hello").expect("recording appends");
+    durable
+        .append_resize(WinSize { rows: 30, cols: 90 })
+        .expect("and records a resize");
+    durable.seal(clean_outcome()).expect("the stream seals");
+    assert_eq!(
+        durable.seal(clean_outcome()),
+        Ok(()),
+        "the same seal again is no change"
+    );
+    let other = stream::TerminalOutcome {
+        exit_code: Some(1),
+        ..clean_outcome()
+    };
+    assert!(durable.seal(other).unwrap_err().contains("another outcome"));
+    let refused = durable
+        .append_resize(WinSize { rows: 24, cols: 80 })
+        .unwrap_err();
+    assert!(refused.contains("already sealed"), "{refused}");
+    let refused = durable.append_output(b"late").unwrap_err();
+    assert!(refused.contains("already sealed"), "{refused}");
+}
+
+/// Catches a recorder whose first failure is overwritten by a later one, or that recovers from it.
+#[test]
+fn a_failed_durable_stream_keeps_reporting_its_first_failure() {
+    let mut durable = recording("durable-failed");
+    let first = durable.fail("disk full".into());
+    assert!(first.contains("durability failed: disk full"), "{first}");
+    assert_eq!(durable.fail("later".into()), first);
+    assert_eq!(durable.append_input_evidence(3), Err(first.clone()));
+    assert_eq!(durable.append_output(b"x"), Err(first.clone()));
+    assert_eq!(durable.seal(clean_outcome()), Err(first));
+}
+
+/// An unavailable stream never recorded output, so output is not its failure to report; every
+/// other append and the seal report why it is unavailable.
+#[test]
+fn an_unavailable_durable_stream_reports_why_on_everything_but_output() {
+    let mut durable = DurableRecorder::unavailable(stream::StreamError::Storage("no space".into()));
+    assert_eq!(durable.append_output(b"x"), Ok(()));
+    let refused = durable
+        .append_resize(WinSize { rows: 24, cols: 80 })
+        .unwrap_err();
+    assert!(
+        refused.contains("unavailable") && refused.contains("no space"),
+        "{refused}"
+    );
+    assert_eq!(durable.seal(clean_outcome()), Err(refused));
+}
