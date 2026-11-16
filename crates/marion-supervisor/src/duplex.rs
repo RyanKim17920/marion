@@ -397,16 +397,59 @@ pub fn deny_response(request_id: &str, reason: &str) -> String {
 /// is silent. The wait is a [`crate::wake::Watch`] on the marker (its directory, until it exists),
 /// armed before the first look, so the marker's creation ends it at once and nothing polls.
 pub fn wait_for_ready(path: &Path, timeout: StdDuration) -> bool {
+    matches!(watch_for_ready(path, None, timeout), Ok(Readiness::Ready))
+}
+
+/// How a wait for the bridge's marker ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    /// The marker appeared.
+    Ready,
+    /// The node exited first: no marker can follow, so waiting out the bound would only hide why.
+    Exited,
+    /// The bound passed with the node still alive and no marker.
+    TimedOut,
+}
+
+/// [`wait_for_ready`], ended as well by `child`'s exit. The exit is a [`crate::wake::ProcExit`]
+/// beside the marker's watch in the one `poll`, so a node that dies during startup ends the wait
+/// at once and nothing polls; a node that stays alive is still held to `timeout`.
+pub fn wait_for_ready_or_exit(
+    path: &Path,
+    child: &std::process::Child,
+    timeout: StdDuration,
+) -> std::io::Result<Readiness> {
+    watch_for_ready(path, Some(child), timeout)
+}
+
+fn watch_for_ready(
+    path: &Path,
+    child: Option<&std::process::Child>,
+    timeout: StdDuration,
+) -> std::io::Result<Readiness> {
     let deadline = Instant::now() + timeout;
     let mut watch = crate::wake::Watch::new(path);
-    while Instant::now() < deadline {
+    // Registered before the first look, as the marker's watch is: an exit between the two shows on
+    // the look, and one after it on the descriptor.
+    let exit = child.map(|c| crate::wake::ProcExit::new(c.id() as i32));
+    loop {
         if path.exists() {
-            return true;
+            return Ok(Readiness::Ready);
         }
-        crate::wake::wait_until(&[watch.fd()], Some(deadline));
+        if let Some(child) = child
+            && crate::wake::has_exited(child)?
+        {
+            return Ok(Readiness::Exited);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Readiness::TimedOut);
+        }
+        match &exit {
+            Some(exit) => crate::wake::wait_until(&[watch.fd(), exit.fd()], Some(deadline)),
+            None => crate::wake::wait_until(&[watch.fd()], Some(deadline)),
+        };
         watch.rearm();
     }
-    path.exists()
 }
 
 /// Everything the driver observes on a node's stdout, handed to a [`DuplexSpec::sink`] **as it is
@@ -573,6 +616,41 @@ pub enum DuplexError {
     /// and exited, and the parent was told only that it had exited.
     #[error("the node exited before answering marion's opening handshake; {}", last_words(.stderr))]
     DiedBeforeInitialize { stderr: String },
+    /// The node exited before the bridge's marker appeared. Its exit and its stderr's last lines
+    /// are the reason, said at once rather than after the readiness bound as "never fetched".
+    #[error(
+        "the node {status} before fetching marion's tool list; {}",
+        last_words(.stderr)
+    )]
+    DiedBeforeReady { status: ExitWords, stderr: String },
+}
+
+/// A process's exit, as a refusal says it: its code, or the signal that ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitWords {
+    Code(i32),
+    Signal(i32),
+    Unknown,
+}
+
+impl ExitWords {
+    pub fn of(status: std::process::ExitStatus) -> Self {
+        match (status.code(), status.signal()) {
+            (Some(code), _) => Self::Code(code),
+            (None, Some(signal)) => Self::Signal(signal),
+            (None, None) => Self::Unknown,
+        }
+    }
+}
+
+impl std::fmt::Display for ExitWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Code(code) => write!(f, "exited with code {code}"),
+            Self::Signal(signal) => write!(f, "was killed by signal {signal}"),
+            Self::Unknown => write!(f, "exited with an unreadable status"),
+        }
+    }
 }
 
 /// The last few non-empty lines of a node's stderr, printable, for a refusal that quotes why the
@@ -681,12 +759,25 @@ pub fn run_duplex(
 
     let mut outcome = DuplexOutcome::default();
 
-    if !wait_for_ready(spec.ready_file, spec.mcp_ready_timeout) {
-        guard.stop(true, &mut child);
-        return Err(DuplexError::McpNeverReady(
-            spec.mcp_ready_timeout,
-            spec.ready_file.to_path_buf(),
-        ));
+    match wait_for_ready_or_exit(spec.ready_file, &child, spec.mcp_ready_timeout)? {
+        Readiness::Ready => {}
+        Readiness::TimedOut => {
+            guard.stop(true, &mut child);
+            return Err(DuplexError::McpNeverReady(
+                spec.mcp_ready_timeout,
+                spec.ready_file.to_path_buf(),
+            ));
+        }
+        Readiness::Exited => {
+            // The leader is gone; what it left in its session is swept and its status read, as
+            // on a run's normal end, and only then is stderr drained to its end.
+            let status = crate::kill::end_node(&mut child)?;
+            let (stderr, _) = guard.stop(false, &mut child);
+            return Err(DuplexError::DiedBeforeReady {
+                status: ExitWords::of(status),
+                stderr,
+            });
+        }
     }
 
     // One round trip through the harness's event loop, after the tool list was flushed to it.
@@ -1874,6 +1965,61 @@ printf '{{"type":"result","subtype":"success","result":"{SENTINEL}"}}\n'"#
         // Joined before the guard drops, so the writing thread cannot still be holding a path
         // inside a directory this test has already removed.
         h.join().unwrap();
+    }
+
+    /// **A node that dies during startup ends the readiness wait at once**, with its exit and its
+    /// last words, instead of the whole bound and a "never fetched" that hides why (live, codex: a
+    /// child that exited at launch was held 30 s and recorded as never ready, its stderr dropped).
+    #[test]
+    fn a_node_that_exits_before_its_marker_is_refused_at_once_with_its_exit_and_stderr() {
+        let dir = scratch("duplex-died-before-ready");
+        let marker = dir.join("mcp-ready");
+        let started = Instant::now();
+        let err = run_duplex(
+            SysCommand::new("sh").args(["-c", "echo 'error: no such model' >&2; exit 3"]),
+            &DuplexSpec {
+                ready_file: &marker,
+                prompt: "do the task",
+                init_id: "marion-init-test".into(),
+                mcp_ready_timeout: StdDuration::from_secs(30),
+                depth: crate::depth::ROOT_DEPTH + 1,
+                wall_clock: Some(StdDuration::from_secs(60)),
+                sink: None,
+                on_started: None,
+                turns: None,
+                stop_on: None,
+                dialect: Dialect::StreamJson,
+                abort: AbortVerb::None { note: "test" },
+            },
+        )
+        .expect_err("a node that died during startup is refused");
+        assert!(
+            started.elapsed() < StdDuration::from_secs(10),
+            "the wait ended at the exit, not the bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                err,
+                DuplexError::DiedBeforeReady {
+                    status: ExitWords::Code(3),
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        let said = err.to_string();
+        assert!(
+            said.contains("exited with code 3") && said.contains("error: no such model"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_signalled_exit_is_said_as_its_signal() {
+        let status = std::process::ExitStatus::from_raw(9);
+        assert_eq!(ExitWords::of(status), ExitWords::Signal(9));
+        assert_eq!(ExitWords::Signal(9).to_string(), "was killed by signal 9");
     }
 
     /// The gate refuses **before** anything is written to the node's stdin: a marker that never
