@@ -1332,10 +1332,10 @@ fn cancelled_text(
 
 /// **§5.4's `list`: discovery, filtered to what §5.4 authorizes this caller to see.**
 ///
-/// `tree/subscribe` is the only method of §2's fifteen that enumerates nodes and it answers with
-/// the whole project — every root, every unrelated subtree. The filter below is therefore not a
-/// convenience: an unfiltered answer would hand a child node the entire fleet, which is wider than
-/// §5.4's *"descendants or parent"* by everything else running.
+/// `tree/subscribe` is the only method of §2's fifteen that enumerates nodes. The supervisor
+/// already answers a node's connection with that node and its subtree alone (`handler::session`'s
+/// `ReadScope`); the filter below is what turns that into *"who did I delegate to"*, leaving the
+/// caller itself out.
 fn tool_list(
     who: &Principal,
     id: &serde_json::Value,
@@ -1387,11 +1387,10 @@ fn list_scope(
 /// answers a subtree, and adding one to save this loop would be a sixteenth method for an
 /// arithmetic that fits in a dozen lines.
 ///
-/// **The caller itself is excluded and its descendants are not.** §5.4's row reads *"descendants or
-/// parent"*; a caller asking what it delegated is not asking about itself, and including the node
-/// doing the asking is how a model comes to `wait` on its own handle. The parent is likewise
-/// omitted: §5.4 permits reading it, but `list` answers *"who did I delegate to"*, and a parent in
-/// that list is an invitation to address upward that §5.4's `wait` row explicitly refuses.
+/// **The caller itself is excluded and its descendants are not.** A caller asking what it delegated
+/// is not asking about itself, and including the node doing the asking is how a model comes to
+/// `wait` on its own handle. Nothing above the caller can appear: a node reads only its own
+/// subtree.
 ///
 /// Pure and separate from the dispatch arm so the filter is testable as a filter — the same split
 /// [`unimplemented_parameter`] keeps, and for the same reason: this is the whole of the

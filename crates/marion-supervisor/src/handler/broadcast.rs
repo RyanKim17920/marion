@@ -61,16 +61,21 @@ pub(super) fn notify_claimer(
     }
 }
 
-pub(super) fn deliver(g: &mut Shared, events: &[Event]) {
+/// Each subscriber is sent only the events its scope may read ([`super::ReadScope::sees_event`]),
+/// judged against `tree`, the one the events were collected from.
+pub(super) fn deliver(g: &mut Shared, events: &[Event], tree: &marion_core::registry::Replay) {
     if events.is_empty() {
         return;
     }
-    g.subs.retain(|s| {
-        events.iter().all(|e| {
-            s.send(&marion_core::proto::Frame::Notification(
-                marion_core::proto::Notification::new(e.clone()),
-            ))
-        })
+    g.subs.retain(|(s, scope)| {
+        events
+            .iter()
+            .filter(|e| scope.sees_event(tree, e))
+            .all(|e| {
+                s.send(&marion_core::proto::Frame::Notification(
+                    marion_core::proto::Notification::new(e.clone()),
+                ))
+            })
     });
 }
 

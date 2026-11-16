@@ -534,7 +534,8 @@ export class Client implements AsyncDisposable {
     return new Run(this, String(result.run_id), result.deadline ?? null);
   }
 
-  /** A run's state, its spend against its budget, and its members. */
+  /** A run's state, its spend against its budget, and its members. A node reads only the run it
+   * is in, and of its members only itself and the nodes below it. */
   async runStatus(run: string | Run): Promise<RunStatus> {
     return runStatusFromWire(await this.call("run/get", { run_id: runIdOf(run) }));
   }
@@ -653,13 +654,14 @@ export class Client implements AsyncDisposable {
     return cancelledFromWire(result.nodes);
   }
 
-  /** One node's current row. */
+  /** One node's current row. A node reads itself and the nodes below it; any other id is refused
+   * as unknown. */
   async status(target: Target): Promise<NodeStatus> {
     return nodeStatusFromWire((await this.call("node/get", { agent_id: agentIdOf(target) })).node);
   }
 
-  /** Every node the supervisor knows, now. Asked on a connection of its own, so this one's
-   * {@link events} stream is not subscribed twice. */
+  /** Every node the supervisor knows, now — for a node, itself and the nodes below it. Asked on a
+   * connection of its own, so this one's {@link events} stream is not subscribed twice. */
   async list(): Promise<NodeStatus[]> {
     const w = await openWire(this.#place, () => undefined, () => undefined);
     let result: wire.TreeSubscribeResult;
@@ -675,7 +677,7 @@ export class Client implements AsyncDisposable {
   /**
    * Every notification this connection receives from now on: the tree's changes
    * (`tree/node-added`, `node/state`) and the streams of the nodes it waits on (`node/event`).
-   * Ends when the connection closes or `signal` aborts. Narrow each with {@link eventIs}.
+   * A node is told only of itself and the nodes below it. Ends when the connection closes or `signal` aborts. Narrow each with {@link eventIs}.
    */
   async *events(options: { signal?: AbortSignal } = {}): AsyncGenerator<Event, void, undefined> {
     const { signal } = options;

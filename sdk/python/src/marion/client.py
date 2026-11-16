@@ -365,11 +365,13 @@ class Client:
                     pass  # It ended already: its budget or its clock ran out.
 
     async def run_status(self, run: Union[str, "Run"]) -> RunStatus:
-        """A run's state, its spend against its budget, and its members."""
+        """A run's state, its spend against its budget, and its members. A node reads only the
+        run it is in, and of its members only itself and the nodes below it."""
         return RunStatus.from_wire(await self.wire.call("run/get", {"run_id": _run_id(run)}))
 
     async def list_runs(self) -> builtins.list[RunSummary]:
-        """Every run this project has opened, oldest first, each with its state and spend."""
+        """Every run this project has opened, oldest first, each with its state and spend. The
+        operator's alone."""
         result = await self.wire.call("run/list", {})
         return [RunSummary.from_wire(r) for r in result.get("runs", [])]
 
@@ -471,13 +473,15 @@ class Client:
         return [Cancelled(str(n["agent_id"]), bool(n.get("forced"))) for n in result.get("nodes", [])]
 
     async def status(self, target: Target) -> NodeStatus:
-        """One node's current row."""
+        """One node's current row. A node reads itself and the nodes below it; any other id is
+        refused as unknown."""
         result = await self.wire.call("node/get", {"agent_id": _agent_id(target)})
         return NodeStatus.from_wire(result["node"])
 
     async def list(self) -> builtins.list[NodeStatus]:
-        """Every node the supervisor knows, now. Asked on a connection of its own, so this one's
-        :meth:`events` stream is not subscribed twice."""
+        """Every node the supervisor knows, now — for a node, itself and the nodes below it.
+        Asked on a connection of its own, so this one's :meth:`events` stream is not subscribed
+        twice."""
         wire = await _open_wire(self._place, lambda _m, _p: None, lambda _w: None)
         try:
             await _hello(wire, self._place.identity)
@@ -490,7 +494,8 @@ class Client:
     async def events(self) -> AsyncIterator[Event]:
         """Every notification this connection receives from now on: the tree's changes
         (``tree/node-added``, ``node/state``) and the streams of the nodes it waits on
-        (``node/event``). Ends when the connection closes."""
+        (``node/event``). A node is told only of itself and the nodes below it. Ends when the
+        connection closes."""
         queue: asyncio.Queue[Optional[Event]] = asyncio.Queue()
         self._queues.add(queue)
         try:

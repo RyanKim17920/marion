@@ -288,22 +288,24 @@ impl Extra {
     }
 }
 
-/// The tree, as summaries, counting what could not be described.
+/// The tree as `scope` may read it, as summaries, counting what could not be described.
 ///
 /// `panes` is the set of nodes this supervisor holds a pty for, read **before** the shared lock was
 /// taken — see [`RegistryHandle::pane_ids`](super::RegistryHandle::pane_ids) for why it is a snapshot passed in rather than a map
-/// consulted here.
+/// consulted here. The count is the supervisor's own diagnostic and stays the whole tree's.
 pub(super) fn project(
     tree: &Replay,
     g: &mut Shared,
     panes: &HashSet<AgentId>,
     spending: &crate::spending::Spending,
+    scope: &super::ReadScope,
 ) -> Vec<NodeSummary> {
     let mut out = Vec::new();
     let mut lost = 0usize;
     for n in tree.nodes() {
         match summarize_spent(n, panes.contains(&n.agent_id), spending) {
-            Ok(s) => out.push(s),
+            Ok(s) if scope.sees(tree, &n.agent_id) => out.push(s),
+            Ok(_) => {}
             Err(_) => lost += 1,
         }
     }

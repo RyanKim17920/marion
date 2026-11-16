@@ -92,6 +92,7 @@ use lifecycle::{
     journal_failure_before_signal_in,
 };
 use panes::{Attachment, Panes};
+use session::ReadScope;
 use summary::{Told, collect, project};
 
 pub use broadcast::read_point;
@@ -130,7 +131,9 @@ use summary::Extra;
 
 #[derive(Default)]
 struct Shared {
-    subs: Vec<Outbound>,
+    /// Each `tree/subscribe` connection, with what its principal may read: every event sent to it
+    /// is about a node in that scope ([`ReadScope::sees_event`]).
+    subs: Vec<(Outbound, ReadScope)>,
     /// Connections that asked to show desktop notices in their terminal (`notify/claim`), oldest
     /// first: only the first is sent them, and its departure hands them to the next.
     claimers: Vec<Outbound>,
@@ -1072,11 +1075,13 @@ impl RegistryHandle {
             g.collected_at = Some((generation, self.spending.version()));
             g.collected_when = Some(std::time::Instant::now());
             let events = collect(r, &mut g, &panes, &self.spending);
+            // Against the tree the events came from, so each subscriber's scope is judged by the
+            // parentage they describe.
+            deliver(&mut g, &events, r.tree());
             // Told first, then forgotten: an ended node's row is the journal's from here on.
             self.spending.forget_ended(r.tree());
             events
         });
-        deliver(&mut g, &events);
         events.len()
     }
 
@@ -1166,34 +1171,39 @@ impl RegistryHandle {
         Ok(marion_core::proto::result::NotifyConfigureResult { enabled })
     }
 
-    fn subscribe(&self, out: &Outbound) -> TreeSubscribeResult {
+    /// `scope` is what the subscriber may read: its snapshot holds those nodes alone, and so does
+    /// every event it is sent after.
+    fn subscribe(&self, out: &Outbound, scope: &ReadScope) -> TreeSubscribeResult {
         let panes = self.pane_ids();
         let mut g = lock(&self.shared);
         // **One read, three uses.** See the module doc: catching up existing subscribers, building
         // this one's snapshot, and recording what it has been told all happen against the same view,
         // under one lock, so there is no instant at which a notification could slip between the
         // snapshot and the subscription.
-        let (events, nodes, read_point) = self.live.read(|r| {
+        let (nodes, read_point) = self.live.read(|r| {
             self.spending.announced();
             g.collected_at = Some((r.generation(), self.spending.version()));
             g.collected_when = Some(std::time::Instant::now());
             let events = collect(r, &mut g, &panes, &self.spending);
-            let nodes = project(r.tree(), &mut g, &panes, &self.spending);
-            (events, nodes, r.read_point())
+            deliver(&mut g, &events, r.tree());
+            let nodes = project(r.tree(), &mut g, &panes, &self.spending, scope);
+            (nodes, r.read_point())
         });
-        deliver(&mut g, &events);
-        g.subs.push(out.clone());
+        g.subs.push((out.clone(), scope.clone()));
         TreeSubscribeResult { nodes, read_point }
     }
 
+    /// `node/get` of `id`, as `scope` may read it: a node outside it is answered exactly as one
+    /// the journal never recorded.
     fn node_get(
         &self,
+        scope: &ReadScope,
         id: &AgentId,
         cursor: Option<marion_core::proto::params::ActivityCursor>,
         task: Option<&marion_core::contract::TaskId>,
     ) -> Result<NodeGetResult, RpcError> {
         let pane = lock(&self.panes).has_live(id);
-        self.live.read(|r| match r.tree().get(id) {
+        self.live.read(|r| match scope.node(r.tree(), id) {
             None => Err(RpcError::not_found(
                 &id.0,
                 format!(
@@ -1352,14 +1362,14 @@ impl Handle for RegistryHandle {
                 .session_hello(conn, p, out)
                 .map(MethodResult::SessionHello);
         }
-        self.authorize(conn, call)?;
+        let scope = self.authorize(conn, call)?;
         match call {
             Call::NodeGet(p) => self
-                .node_get(&p.agent_id, p.activity, p.contract.as_ref())
+                .node_get(&scope, &p.agent_id, p.activity, p.contract.as_ref())
                 .map(MethodResult::NodeGet),
-            Call::TreeSubscribe(_) => Ok(MethodResult::TreeSubscribe(self.subscribe(out))),
+            Call::TreeSubscribe(_) => Ok(MethodResult::TreeSubscribe(self.subscribe(out, &scope))),
             Call::NodeAttach(p) => self
-                .node_attach(&p.agent_id, p.pane_stream.is_some(), out)
+                .node_attach(&scope, &p.agent_id, p.pane_stream.is_some(), out)
                 .map(MethodResult::NodeAttach),
             // **Not keyed by the connection**, and that is §7.3.1 restated on the way *in*
             // rather than defended on the way out: a node this supervisor owns is not a resource
@@ -1380,7 +1390,7 @@ impl Handle for RegistryHandle {
                 .workflow_cancel(p, out.peer())
                 .map(MethodResult::WorkflowCancel),
             Call::RunOpen(p) => self.run_open(p, out.peer()).map(MethodResult::RunOpen),
-            Call::RunGet(p) => self.run_get(p).map(MethodResult::RunGet),
+            Call::RunGet(p) => self.run_get(&scope, p).map(MethodResult::RunGet),
             Call::RunList(_) => Ok(MethodResult::RunList(self.run_list())),
             Call::RunCancel(p) => self.run_cancel(p, out.peer()).map(MethodResult::RunCancel),
             Call::NodeLand(p) => self.node_land(p, out.peer()).map(MethodResult::NodeLand),
@@ -1452,7 +1462,7 @@ impl Handle for RegistryHandle {
             "§7.3.1 admits exactly two readings and both are handled"
         );
         let mut g = lock(&self.shared);
-        g.subs.retain(|s| s.conn() != conn);
+        g.subs.retain(|(s, _)| s.conn() != conn);
         // The next claimer in line, if any, is the head now.
         g.claimers.retain(|c| c.conn() != conn);
         // A node stream this connection was following. Dropping the cursor is the whole of it:
