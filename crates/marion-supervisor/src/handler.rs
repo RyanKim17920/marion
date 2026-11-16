@@ -214,14 +214,8 @@ pub struct NodeHandle {
     process: Proc,
     /// The node's thread, and what it produced — see [`Thread`].
     thread: Thread,
-    /// Who records how this node's process ended — see [`Ending`].
+    /// Who records how this node's process ended, and whether it has — see [`Ending`].
     ending: Ending,
-    /// The node's thread has seen its process end ([`RegistryHandle::process_ended`]). What a
-    /// cancel waits on before it moves up a level, and why it never signals a reaped pid.
-    process_gone: bool,
-    /// A `node/kill` asked for this node while it was being cancelled: the cancel stops waiting
-    /// out its grace and kills what is left.
-    escalated: bool,
 }
 
 /// **Who writes a node's terminal record**, decided once, under [`RegistryHandle::nodes`]'s lock.
@@ -233,19 +227,131 @@ pub struct NodeHandle {
 /// would rewrite a deliberate cancellation as a failure. The thread already has this answer for its
 /// own timeout kill (`timed_out`); this is the same attribution for a kill marion made from outside
 /// the thread, and whichever side gets here first settles it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// **Whether the thread has seen the process end** is carried inside the claimed arms rather than
+/// beside the enum: `Running` is a process nobody has seen end and `ProcessEnded` one that has, so
+/// only a claimed node can be either. `gone` is what a cancel waits on before it moves up a level,
+/// and why it never signals a reaped pid.
+///
+/// Every transition is a method below, called under that lock; every match is exhaustive.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Ending {
     /// Neither has happened yet.
-    #[default]
     Running,
     /// A kill claimed the node first: its thread records the cancellation and no `Exited`.
-    KillRequested,
+    KillRequested { gone: bool },
     /// A graceful cancel claimed the node first, on behalf of `by`: its running turn is being
     /// ended by the row's abort. Its thread records the cancellation and no `Exited`, as for a
     /// kill; the cancel writes the `KillConfirmed` once the process is gone.
-    CancelRequested(marion_core::journal::CancelBy),
+    CancelRequested {
+        by: marion_core::journal::CancelBy,
+        /// A `node/kill` asked for this node while it was being cancelled: the cancel stops
+        /// waiting out its grace and kills what is left.
+        escalated: bool,
+        gone: bool,
+    },
     /// The thread saw its process end first and records the exit it observed.
     ProcessEnded,
+}
+
+impl Ending {
+    /// **A kill's claim** on a node whose thread is still running. `false` where the thread saw
+    /// its process end first. A kill of a node already cancelling is the cancel's escalation: the
+    /// cancel keeps its attribution, and the kill signals now rather than after the grace.
+    fn claim_kill(&mut self) -> bool {
+        match self {
+            Ending::Running => {
+                *self = Ending::KillRequested { gone: false };
+                true
+            }
+            Ending::KillRequested { .. } | Ending::CancelRequested { .. } => true,
+            Ending::ProcessEnded => false,
+        }
+    }
+
+    /// **A cancel's claim** on a node whose thread is still running: only one nobody claimed yet.
+    fn claim_cancel(&mut self, by: &marion_core::journal::CancelBy) -> bool {
+        match self {
+            Ending::Running => {
+                *self = Ending::CancelRequested {
+                    by: by.clone(),
+                    escalated: false,
+                    gone: false,
+                };
+                true
+            }
+            Ending::KillRequested { .. }
+            | Ending::CancelRequested { .. }
+            | Ending::ProcessEnded => false,
+        }
+    }
+
+    /// **Hand a cancel's claim back**, unless its process has already ended: the thread was told
+    /// then that the cancel ended it, so the end stays the cancel's.
+    fn unclaim_cancel(&mut self) {
+        match self {
+            Ending::CancelRequested { gone: false, .. } => *self = Ending::Running,
+            Ending::CancelRequested { gone: true, .. }
+            | Ending::Running
+            | Ending::KillRequested { .. }
+            | Ending::ProcessEnded => {}
+        }
+    }
+
+    /// **`node/kill` on a node being cancelled.** Its caller has just read the node cancelling,
+    /// under the same `quit` lock every hand-back is made under, so only a cancel is escalated.
+    fn escalate(&mut self) {
+        match self {
+            Ending::CancelRequested { escalated, .. } => *escalated = true,
+            Ending::Running | Ending::KillRequested { .. } | Ending::ProcessEnded => {}
+        }
+    }
+
+    /// **The thread saw its process end.** `true` means marion ended it on request, so the thread
+    /// records the cancellation; `false` settles it as the thread's own to record.
+    fn process_ended(&mut self) -> bool {
+        match self {
+            Ending::KillRequested { gone } | Ending::CancelRequested { gone, .. } => {
+                *gone = true;
+                true
+            }
+            Ending::Running | Ending::ProcessEnded => {
+                *self = Ending::ProcessEnded;
+                false
+            }
+        }
+    }
+
+    fn process_gone(&self) -> bool {
+        match self {
+            Ending::Running => false,
+            Ending::KillRequested { gone } | Ending::CancelRequested { gone, .. } => *gone,
+            Ending::ProcessEnded => true,
+        }
+    }
+
+    fn escalated(&self) -> bool {
+        match self {
+            Ending::CancelRequested { escalated, .. } => *escalated,
+            Ending::Running | Ending::KillRequested { .. } | Ending::ProcessEnded => false,
+        }
+    }
+
+    fn cancelling(&self) -> bool {
+        match self {
+            Ending::CancelRequested { .. } => true,
+            Ending::Running | Ending::KillRequested { .. } | Ending::ProcessEnded => false,
+        }
+    }
+
+    /// Who ended the node, if marion did. A kill is always the operator's.
+    fn ended_by(&self) -> Option<marion_core::journal::CancelBy> {
+        match self {
+            Ending::KillRequested { .. } => Some(marion_core::journal::CancelBy::Operator),
+            Ending::CancelRequested { by, .. } => Some(by.clone()),
+            Ending::Running | Ending::ProcessEnded => None,
+        }
+    }
 }
 
 /// **A node's process**, as this supervisor recorded it, in one value rather than four optional

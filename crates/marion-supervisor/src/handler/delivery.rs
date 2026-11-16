@@ -236,8 +236,6 @@ impl RegistryHandle {
                 process: Proc::Claimed,
                 thread: Thread::Running { join: None },
                 ending: Ending::Running,
-                process_gone: false,
-                escalated: false,
             },
         );
         self.inboxes.open(agent_id);
