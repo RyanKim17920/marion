@@ -291,11 +291,20 @@ mod tests {
     fn the_built_in_table_parses_and_every_row_has_a_pattern() {
         let t = PriceTable::parse(BUILTIN).unwrap();
         assert!(t.rows.iter().all(|r| !r.patterns.is_empty()));
-        let dearest = t.rows.iter().map(|r| r.rate.output).fold(0.0_f64, f64::max);
-        assert!(
-            t.fallback.output >= dearest && t.fallback.input >= 0.0,
-            "the fallback is never cheaper than a listed model"
-        );
+        let dearest =
+            |class: fn(&Rate) -> f64| t.rows.iter().map(|r| class(&r.rate)).fold(0.0, f64::max);
+        let fallback = t.fallback;
+        for (name, class) in [
+            ("input", (|r: &Rate| r.input) as fn(&Rate) -> f64),
+            ("output", |r| r.output),
+            ("cache_read", |r| r.cache_read),
+            ("cache_write", |r| r.cache_write),
+        ] {
+            assert!(
+                class(&fallback) >= dearest(class),
+                "the fallback {name} rate is never cheaper than a listed model's"
+            );
+        }
     }
 
     /// **Each token class is charged at its own rate**: a million of each, alone, costs that
@@ -353,7 +362,7 @@ mod tests {
         for model in [Some("marion-canned"), None] {
             let c = t.cost(model, &u);
             assert_eq!(c.basis, Some(Basis::Fallback), "{model:?}");
-            assert_eq!(c.usd, Usd::from_micros(15_000_000));
+            assert_eq!(c.usd, Usd::from_micros(30_000_000));
         }
         assert_eq!(cost(None, None), Cost::default(), "no usage, no spend");
     }
@@ -370,6 +379,29 @@ mod tests {
         assert_eq!(input("OPUS"), 4.0);
         assert_eq!(input("gpt-5-codex"), 1.25);
         assert_eq!(input("openai/gpt-5-mini"), 0.25);
+        assert_eq!(input("gpt-5.4-mini"), 0.75);
+        assert_eq!(input("gpt-5.4"), 2.5);
+        assert_eq!(input("gpt-5.6-sol[xhigh]"), 4.0);
+        assert_eq!(
+            input("gpt-5.5-pro"),
+            30.0,
+            "a -pro model is never its base's rate"
+        );
+        assert_eq!(input("gpt-5.2-pro"), 21.0);
+        assert_eq!(input("gpt-6-cyber"), 20.0);
+        assert_eq!(input("o3-pro"), 20.0);
+        assert_eq!(input("o3"), 2.0);
+        assert_eq!(input("gemini-3.1-flash-lite"), 0.25);
+        assert_eq!(input("gemini-3.5-flash-lite"), 0.3);
+        assert_eq!(input("gemini-3-flash-preview"), 0.5);
+        assert_eq!(input("deepseek-v4-pro"), 1.32);
+        assert_eq!(input("mimo-v2.6-pro-ultraspeed"), 4.35);
+        assert_eq!(input("mimo-v2.6-pro"), 0.435);
+        let cache_read = |m: &str| t.rate(Some(m)).0.cache_read;
+        assert_eq!(cache_read("gpt-6.1-sol"), 0.1);
+        assert_eq!(cache_read("gpt-6-sol"), 0.2);
+        assert_eq!(cache_read("claude-fable-5-1"), 0.25);
+        assert_eq!(cache_read("claude-fable-5"), 1.0);
         assert_eq!(t.rate(Some("goopus")).1, Basis::Fallback);
     }
 
@@ -386,48 +418,113 @@ mod tests {
             ("claude-sonnet-5-5", "claude-sonnet-5.5"),
             ("claude-haiku-5-5", "claude-haiku-5.5"),
             ("claude-haiku-4-5", "claude-haiku-4.5"),
-            ("claude-3-5-haiku-20241022", "anthropic/claude-3.5-haiku"),
-            ("claude-sonnet-4-5", "claude-3-7-sonnet-20250219"),
+            ("claude-fable-5-1", "anthropic/claude-fable-5.1"),
+            ("claude-mythos-5-1", "claude-mythos-5.1"),
         ] {
             assert_eq!(t.rate(Some(dashed)), t.rate(Some(dotted)), "{dotted}");
             assert_eq!(t.rate(Some(dotted)).1, Basis::Listed, "{dotted}");
         }
     }
 
-    /// **The models the committed captures name**, each priced as its family's row, or left to the
-    /// fallback by name: a family whose list price is not certain is not guessed. A new minor
-    /// version of a listed family (`gpt-5.6-sol`, `claude-fable-5.1`) matches its family's row.
+    /// Real models the committed captures name that no vendor page prices: `mimo-v2.5` was retired
+    /// on 2026-10-21 with no price left listed, and `Qwen/Qwen3.6-27B` is an open-weights model
+    /// served by whoever hosts it.
+    const UNPRICED: &[&str] = &["mimo-v2.5", "Qwen/Qwen3.6-27B"];
+
+    /// Stand-in names the captures use for marion's own canned server and test doubles.
+    const PLACEHOLDERS: &[&str] = &[
+        "canned",
+        "canned-1",
+        "canned-2",
+        "canned-model",
+        "canned/canned-1",
+        "marion-canned",
+        "fake/fake-1",
+        "inherit",
+        "m",
+        "<REDACTED-machine-specific>",
+        "******-model",
+    ];
+
+    /// Every `"model": "<id>"` value in the files under `dir`, recursively.
+    fn models_named_under(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                models_named_under(&path, found);
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let mut rest: &str = &text;
+            while let Some(at) = rest.find("\"model\"") {
+                rest = &rest[at + "\"model\"".len()..];
+                let value = rest.trim_start().strip_prefix(':').map(str::trim_start);
+                if let Some(id) = value
+                    .and_then(|v| v.strip_prefix('"'))
+                    .and_then(|v| v.split_once('"'))
+                    .map(|(id, _)| id)
+                {
+                    found.insert(id.to_string());
+                }
+            }
+        }
+    }
+
+    /// **Every model a committed capture names is priced by a row, or is named here as unpriced**:
+    /// a capture that starts naming a new model fails this test until the table prices it or the
+    /// model joins [`UNPRICED`] with a reason. A name on either list that gains a row fails too.
     #[test]
-    fn the_models_the_fixtures_name_are_listed_or_knowingly_left_to_the_fallback() {
+    fn every_model_the_fixtures_name_is_listed_or_named_as_unpriced() {
+        let t = PriceTable::builtin();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut found = std::collections::BTreeSet::new();
+        models_named_under(&root.join("tests/fixtures"), &mut found);
+        models_named_under(&root.join("sdk/fixtures"), &mut found);
+        for krate in std::fs::read_dir(root.join("crates")).unwrap().flatten() {
+            models_named_under(&krate.path().join("tests/fixtures"), &mut found);
+        }
+        assert!(
+            found.contains("gpt-6.1-sol"),
+            "the fixtures were read: {found:?}"
+        );
+        for model in &found {
+            let named =
+                UNPRICED.contains(&model.as_str()) || PLACEHOLDERS.contains(&model.as_str());
+            let basis = t.rate(Some(model)).1;
+            assert_eq!(
+                basis == Basis::Listed,
+                !named,
+                "{model}: listed, or named as unpriced, never both"
+            );
+        }
+    }
+
+    /// **The default models of the harnesses marion launches have rows of their own**, so the
+    /// commonest child is priced at its list rate rather than the fallback.
+    #[test]
+    fn the_harnesses_default_models_are_listed() {
         let t = PriceTable::builtin();
         for listed in [
-            "claude-opus-5-5",
             "claude-opus-5-5[1m]",
             "opus[1m]",
-            "claude-sonnet-5-5",
-            "claude-haiku-5-5",
-            "claude-fable-5-1",
-            "anthropic/claude-fable-5.1",
-            "claude-haiku-4-5-20251001",
-            "sonnet",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
             "gpt-5.6-sol",
-            "gemini-2.5-flash",
-            "google/gemini-2.5-flash",
+            "google/gemini-3.5-flash",
+            "gemini-3.6-flash-low",
+            "github-copilot/gemini-3.1-pro-preview",
+            "deepseek-v4-flash",
+            "anthropic/claude-fable-5.1",
         ] {
             assert_eq!(t.rate(Some(listed)).1, Basis::Listed, "{listed}");
         }
-        for unpriced in [
-            "gpt-6.1-sol",
-            "gpt-6-astra",
-            "gemini-3.1-flash-lite",
-            "google/gemini-3.5-flash",
-            "github-copilot/gemini-3.1-pro-preview",
-            "deepseek-v4-flash",
-            "mimo-v2.5",
-            "opencode/nemotron-3-ultra-free",
-            "marion-canned",
-            "canned-1",
-        ] {
+        for unpriced in ["opencode/nemotron-3-ultra-free", "marion-canned"] {
             assert_eq!(t.rate(Some(unpriced)).1, Basis::Fallback, "{unpriced}");
         }
     }
