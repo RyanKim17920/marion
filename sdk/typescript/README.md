@@ -63,6 +63,7 @@ the operator with the key in `<state>/operator.key`. The state directory follows
 | `events({ signal })` | The supervisor's notifications as an async iterator; narrow with `eventIs` |
 | `run({ budgetTokens, timeoutSecs, label })` | Open a run (operator only); `await using` cancels it on leaving the block |
 | `runStatus(run)` / `cancelRun(run)` | A run's state, spend and members; cancel all of it |
+| `listRuns()` | Every run the project has opened, oldest first, with its state, spend and member count (operator only) |
 | `land(target, onto, { mode })` | Land an ended node's branch onto a branch (operator only) |
 | `call(method, params)` | Any method the protocol names, typed by `wire.Methods` |
 | `state` | `{ state: "open" }`, `{ state: "ready", principal, protocol }` or `{ state: "closed", reason }` |
