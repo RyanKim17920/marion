@@ -1,4 +1,4 @@
-//! **Runs, served** ([`marion_core::runs`]): `run/open`, `run/get` and `run/cancel`, a spawn's
+//! **Runs, served** ([`marion_core::runs`]): `run/open`, `run/get`, `run/list` and `run/cancel`, a spawn's
 //! admission to a run, and a run's budget acted on.
 //!
 //! A run is one more entry in the budget book, above its members ([`RunId::budget_key`]): a member
@@ -12,7 +12,9 @@ use marion_core::budget::Budget;
 use marion_core::contract::AgentId;
 use marion_core::journal::{CancelBy, RecordKind, RunCancelRequested, RunClosed, RunOpened};
 use marion_core::proto::params::{NodeKillParams, RunCancelParams, RunGetParams, RunOpenParams};
-use marion_core::proto::result::{CancelledNode, RunCancelResult, RunGetResult, RunOpenResult};
+use marion_core::proto::result::{
+    CancelledNode, RunCancelResult, RunGetResult, RunListResult, RunOpenResult, RunSummary,
+};
 use marion_core::registry::ReplayedRun;
 use marion_core::runs::{RunEvent, RunId, RunState};
 
@@ -114,6 +116,43 @@ impl RegistryHandle {
     /// from the journal and the live figures, as `tree/subscribe` reads them.
     pub(super) fn run_get(&self, p: &RunGetParams) -> Result<RunGetResult, RpcError> {
         let run = self.opened_run(&p.run_id)?;
+        Ok(self.run_read(run))
+    }
+
+    /// `run/list`: every run the journal has opened, oldest first, each as `run/get` reads it with
+    /// its members counted. The operator's alone, as `run/get` is (`session::node_may`).
+    pub(super) fn run_list(&self) -> RunListResult {
+        self.live.refresh();
+        let runs = self.live.read(|r| {
+            r.tree()
+                .runs()
+                .iter()
+                .filter(|run| run.opened.is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        RunListResult {
+            runs: runs
+                .into_iter()
+                .map(|run| {
+                    let r = self.run_read(run);
+                    RunSummary {
+                        nodes: u32::try_from(r.nodes.len()).unwrap_or(u32::MAX),
+                        run_id: r.run_id,
+                        state: r.state,
+                        label: r.label,
+                        budget_tokens: r.budget_tokens,
+                        spent_tokens: r.spent_tokens,
+                        deadline: r.deadline,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// One opened run, read: its record, every member's row and what they have spent, from the
+    /// journal and the live figures, as `tree/subscribe` reads them.
+    fn run_read(&self, run: ReplayedRun) -> RunGetResult {
         let opened = run.opened.clone().unwrap_or_else(|| RunOpened {
             run_id: run.run_id.clone(),
             label: None,
@@ -131,7 +170,7 @@ impl RegistryHandle {
                 .collect::<Vec<_>>()
         });
         let spent_tokens = nodes.iter().filter_map(|n| n.tokens).sum();
-        Ok(RunGetResult {
+        RunGetResult {
             run_id: run.run_id,
             state: run.state,
             label: opened.label,
@@ -139,7 +178,7 @@ impl RegistryHandle {
             spent_tokens,
             deadline: opened.deadline,
             nodes,
-        })
+        }
     }
 
     /// `run/cancel`: end the run. The operator's alone.

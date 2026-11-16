@@ -8362,6 +8362,10 @@ mod owns_nodes {
                 }),
             ),
             (
+                "run/list",
+                Call::RunList(marion_core::proto::params::RunListParams {}),
+            ),
+            (
                 "run/cancel",
                 Call::RunCancel(marion_core::proto::params::RunCancelParams {
                     run_id: run.clone(),

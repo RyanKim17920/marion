@@ -1381,6 +1381,7 @@ impl Handle for RegistryHandle {
                 .map(MethodResult::WorkflowCancel),
             Call::RunOpen(p) => self.run_open(p, out.peer()).map(MethodResult::RunOpen),
             Call::RunGet(p) => self.run_get(p).map(MethodResult::RunGet),
+            Call::RunList(_) => Ok(MethodResult::RunList(self.run_list())),
             Call::RunCancel(p) => self.run_cancel(p, out.peer()).map(MethodResult::RunCancel),
             Call::NodeLand(p) => self.node_land(p, out.peer()).map(MethodResult::NodeLand),
             Call::SessionQuit(p) => self

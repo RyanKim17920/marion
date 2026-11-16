@@ -20,15 +20,15 @@ use crate::proto::params::{
     NodeCollectedParams, NodeDetachParams, NodeGetParams, NodeKillParams, NodeLandParams,
     NodePromptParams, NodeRenameParams, NodeResumeParams, NodeSteerParams, NotifyClaimParams,
     NotifyConfigureParams, POLICY_SET_UNSPECIFIED, PermissionReplyParams, RunCancelParams,
-    RunGetParams, RunOpenParams, SessionHelloParams, SessionQuitParams, TreeSubscribeParams,
-    UnspecifiedPolicy, WorkflowCancelParams, WorkflowRunParams,
+    RunGetParams, RunListParams, RunOpenParams, SessionHelloParams, SessionQuitParams,
+    TreeSubscribeParams, UnspecifiedPolicy, WorkflowCancelParams, WorkflowRunParams,
 };
 use crate::proto::result::{
     AgentSpawnResult, DeliveryResult, DoctorRunResult, NodeAttachResult, NodeCancelResult,
     NodeCollectedResult, NodeDetachResult, NodeGetResult, NodeKillResult, NodeLandResult,
     NodeRenameResult, NodeResumeResult, NotifyClaimResult, NotifyConfigureResult, ReplyResult,
-    RunCancelResult, RunGetResult, RunOpenResult, SessionHelloResult, SessionQuitResult,
-    TreeSubscribeResult, WorkflowCancelResult, WorkflowRunResult,
+    RunCancelResult, RunGetResult, RunListResult, RunOpenResult, SessionHelloResult,
+    SessionQuitResult, TreeSubscribeResult, WorkflowCancelResult, WorkflowRunResult,
 };
 
 /// §2's client↔supervisor method list.
@@ -76,6 +76,8 @@ pub enum Method {
     RunOpen,
     /// A run's state, members and spend.
     RunGet,
+    /// Every run, its state and spend.
+    RunList,
     /// End a run, cancelling its live members.
     RunCancel,
     /// Land a finished node's branch onto a branch of the operator's.
@@ -111,12 +113,13 @@ impl Method {
             Method::WorkflowCancel => "workflow/cancel",
             Method::RunOpen => "run/open",
             Method::RunGet => "run/get",
+            Method::RunList => "run/list",
             Method::RunCancel => "run/cancel",
             Method::NodeLand => "node/land",
         }
     }
 
-    pub const ALL: [Method; 26] = [
+    pub const ALL: [Method; 27] = [
         Method::TreeSubscribe,
         Method::NodeGet,
         Method::NodeAttach,
@@ -141,6 +144,7 @@ impl Method {
         Method::WorkflowCancel,
         Method::RunOpen,
         Method::RunGet,
+        Method::RunList,
         Method::RunCancel,
         Method::NodeLand,
     ];
@@ -194,6 +198,7 @@ impl Method {
             Method::WorkflowCancel => MethodResult::WorkflowCancel(take(self, body)?),
             Method::RunOpen => MethodResult::RunOpen(take(self, body)?),
             Method::RunGet => MethodResult::RunGet(take(self, body)?),
+            Method::RunList => MethodResult::RunList(take(self, body)?),
             Method::RunCancel => MethodResult::RunCancel(take(self, body)?),
             Method::NodeLand => MethodResult::NodeLand(take(self, body)?),
         })
@@ -263,6 +268,8 @@ pub enum Call {
     RunOpen(RunOpenParams),
     #[serde(rename = "run/get")]
     RunGet(RunGetParams),
+    #[serde(rename = "run/list")]
+    RunList(RunListParams),
     #[serde(rename = "run/cancel")]
     RunCancel(RunCancelParams),
     #[serde(rename = "node/land")]
@@ -296,6 +303,7 @@ impl Call {
             Call::WorkflowCancel(_) => Method::WorkflowCancel,
             Call::RunOpen(_) => Method::RunOpen,
             Call::RunGet(_) => Method::RunGet,
+            Call::RunList(_) => Method::RunList,
             Call::RunCancel(_) => Method::RunCancel,
             Call::NodeLand(_) => Method::NodeLand,
         }
@@ -334,6 +342,7 @@ pub enum MethodResult {
     WorkflowCancel(WorkflowCancelResult),
     RunOpen(RunOpenResult),
     RunGet(RunGetResult),
+    RunList(RunListResult),
     RunCancel(RunCancelResult),
     NodeLand(NodeLandResult),
 }
@@ -365,6 +374,7 @@ impl MethodResult {
             MethodResult::WorkflowCancel(_) => Method::WorkflowCancel,
             MethodResult::RunOpen(_) => Method::RunOpen,
             MethodResult::RunGet(_) => Method::RunGet,
+            MethodResult::RunList(_) => Method::RunList,
             MethodResult::RunCancel(_) => Method::RunCancel,
             MethodResult::NodeLand(_) => Method::NodeLand,
         }
@@ -399,6 +409,7 @@ impl MethodResult {
             MethodResult::WorkflowCancel(r) => v(r),
             MethodResult::RunOpen(r) => v(r),
             MethodResult::RunGet(r) => v(r),
+            MethodResult::RunList(r) => v(r),
             MethodResult::RunCancel(r) => v(r),
             MethodResult::NodeLand(r) => v(r),
         }
@@ -422,6 +433,7 @@ mod tests {
 
     fn node() -> NodeSummary {
         NodeSummary {
+            run: None,
             widened: vec![],
             budget: None,
             changed: None,
@@ -757,6 +769,20 @@ mod tests {
                 }),
             ),
             (
+                Call::RunList(RunListParams {}),
+                MethodResult::RunList(RunListResult {
+                    runs: vec![crate::proto::result::RunSummary {
+                        run_id: crate::runs::RunId("r-1".into()),
+                        state: crate::runs::RunState::Open,
+                        label: Some("fan-out".into()),
+                        budget_tokens: Some(1_000_000),
+                        spent_tokens: 1_234,
+                        deadline: None,
+                        nodes: 1,
+                    }],
+                }),
+            ),
+            (
                 Call::RunCancel(RunCancelParams {
                     run_id: crate::runs::RunId("r-1".into()),
                     force: false,
@@ -789,10 +815,10 @@ mod tests {
     fn the_method_list_is_pinned() {
         assert_eq!(
             Method::ALL.len(),
-            26,
+            27,
             "§2's fifteen plus node/resume (plan step 6), node/collected, notify/claim, \
              session/hello, notify/configure, workflow/run, workflow/cancel, run/open, run/get, \
-             run/cancel and node/land"
+             run/list, run/cancel and node/land"
         );
         let mut names: Vec<&str> = Method::ALL.iter().map(|m| m.as_str()).collect();
         assert_eq!(
@@ -822,6 +848,7 @@ mod tests {
                 "workflow/cancel",
                 "run/open",
                 "run/get",
+                "run/list",
                 "run/cancel",
                 "node/land",
             ],

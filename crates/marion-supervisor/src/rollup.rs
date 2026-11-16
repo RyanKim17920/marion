@@ -327,6 +327,7 @@ mod tests {
 
         fn node(id: &str, parent: Option<&str>, tokens: Option<u64>, changed: u32) -> NodeSummary {
             NodeSummary {
+                run: None,
                 agent_id: AgentId(id.into()),
                 parent_id: parent.map(|p| AgentId(p.into())),
                 name: None,

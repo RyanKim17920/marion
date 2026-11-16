@@ -2078,6 +2078,7 @@ fn summary(
     state: marion_core::node::NodeState,
 ) -> marion_core::proto::NodeSummary {
     marion_core::proto::NodeSummary {
+        run: None,
         widened: vec![],
         budget: None,
         changed: None,
@@ -2282,6 +2283,7 @@ fn attach_response_for(pane: marion_core::proto::result::PaneAttach) -> Frame {
         RequestId::Number(1),
         &MethodResult::NodeAttach(marion_core::proto::result::NodeAttachResult {
             node: NodeSummary {
+                run: None,
                 widened: vec![],
                 budget: None,
                 changed: None,

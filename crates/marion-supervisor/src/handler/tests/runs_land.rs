@@ -200,6 +200,58 @@ fn a_run_cancel_closes_the_run_and_admits_no_member() {
     );
 }
 
+/// **`run/list` lists every opened run, oldest first**, each as `run/get` reads it with its
+/// members counted, and a member's row names its run (its child's too, inherited).
+#[test]
+fn run_list_lists_every_run_with_its_state_and_spend() {
+    let fx = owning("runs-list", vec![]);
+    operator(&fx);
+    let list = |fx: &Owning| match call_on(
+        fx,
+        OPERATOR,
+        Call::RunList(marion_core::proto::params::RunListParams {}),
+    ) {
+        Ok(MethodResult::RunList(r)) => r.runs,
+        other => panic!("{other:?}"),
+    };
+    assert!(list(&fx).is_empty(), "no run opened, none listed");
+    let first = open(&fx, Some(1_000), None);
+    let second = open(&fx, None, None);
+    journal(&fx, member("a", None, &first));
+    journal(&fx, member("a-child", Some("a"), &first));
+    journal(&fx, spent("a", 300));
+    cancel(&fx, &second).expect("closed");
+    let runs = list(&fx);
+    assert_eq!(
+        runs.iter().map(|r| &r.run_id).collect::<Vec<_>>(),
+        [&first, &second],
+        "oldest first"
+    );
+    let got = get(&fx, &first);
+    assert_eq!(
+        (
+            runs[0].state,
+            runs[0].label.as_deref(),
+            runs[0].budget_tokens,
+            runs[0].spent_tokens,
+            runs[0].nodes
+        ),
+        (
+            RunState::Open,
+            Some("fan-out"),
+            Some(1_000),
+            got.spent_tokens,
+            2
+        )
+    );
+    assert_eq!(runs[1].state, RunState::Closed);
+    assert!(
+        got.nodes.iter().all(|n| n.run.as_ref() == Some(&first)),
+        "each member's row names its run: {:?}",
+        got.nodes
+    );
+}
+
 /// **A restart keeps the run and what it has left**: an open run's budget goes back in the book
 /// with its members' recorded spend under it, and a run left stopping is ended.
 #[test]

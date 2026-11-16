@@ -374,6 +374,8 @@ class NodeStatus:
     exit_status: Optional[str]
     tokens: Optional[int]
     raw: Mapping[str, Any] = field(repr=False)
+    #: The run this node is a member of, or ``None``. Absent from an older supervisor's rows.
+    run: Optional[str] = None
 
     @classmethod
     def from_wire(cls, v: Mapping[str, Any]) -> "NodeStatus":
@@ -388,6 +390,7 @@ class NodeStatus:
             exit_status=exit_status(v.get("state")),
             tokens=v.get("tokens"),
             raw=v,
+            run=v.get("run"),
         )
 
 
@@ -449,6 +452,40 @@ class RunStatus:
             spent_tokens=int(v.get("spent_tokens", 0)),
             deadline=v.get("deadline"),
             nodes=[NodeStatus.from_wire(n) for n in v.get("nodes", [])],
+            raw=v,
+        )
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    """One run as ``run/list`` reports it: what ``run/get`` says of it, with ``nodes`` the number of
+    its members (their descendants included) rather than their rows."""
+
+    run_id: str
+    state: str
+    label: Optional[str]
+    budget_tokens: Optional[int]
+    spent_tokens: int
+    deadline: Optional[str]
+    nodes: int
+    raw: Mapping[str, Any] = field(repr=False)
+
+    @property
+    def remaining_tokens(self) -> Optional[int]:
+        if self.budget_tokens is None:
+            return None
+        return max(self.budget_tokens - self.spent_tokens, 0)
+
+    @classmethod
+    def from_wire(cls, v: Mapping[str, Any]) -> "RunSummary":
+        return cls(
+            run_id=str(v.get("run_id", "")),
+            state=str(v.get("state", "")),
+            label=v.get("label"),
+            budget_tokens=v.get("budget_tokens"),
+            spent_tokens=int(v.get("spent_tokens", 0)),
+            deadline=v.get("deadline"),
+            nodes=int(v.get("nodes", 0)),
             raw=v,
         )
 

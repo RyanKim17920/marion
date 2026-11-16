@@ -137,6 +137,10 @@ pub struct NodeSummary {
     /// node no workflow started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowBadge>,
+    /// **The run this node is a member of** ([`crate::runs`]), as its intent recorded it: `run/get`
+    /// reads the run's state and spend. Absent for a node in no run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::runs::RunId>,
 }
 
 impl NodeSummary {
@@ -826,6 +830,7 @@ mod tests {
     #[test]
     fn a_node_summary_round_trips_and_encodes_its_bound_in_seconds() {
         let n = NodeSummary {
+            run: None,
             widened: vec![],
             budget: None,
             changed: None,

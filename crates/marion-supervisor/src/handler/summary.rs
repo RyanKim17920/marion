@@ -108,6 +108,8 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
     let depth =
         u8::try_from(intent.depth).map_err(|_| Unprojectable::DepthOutOfRange(intent.depth))?;
     Ok(NodeSummary {
+        // The run its intent recorded: its spawn's, or its parent's, inherited.
+        run: intent.run.clone(),
         widened: node.widened.clone(),
         agent_id: node.agent_id.clone(),
         parent_id: intent.parent_id.clone(),

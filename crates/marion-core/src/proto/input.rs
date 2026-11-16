@@ -273,15 +273,15 @@ mod tests {
     /// when a genuine request method lands (`node/resume` took it to sixteen, `node/collected` to
     /// seventeen, `notify/claim` to eighteen, `session/hello` to nineteen, `notify/configure`
     /// to twenty, `workflow/run` to twenty-one,
-    /// `workflow/cancel` to twenty-two, and `run/open`, `run/get`, `run/cancel` and `node/land`
-    /// to twenty-six), never because an `Input` name leaked in — which the loop below is what
-    /// proves.
+    /// `workflow/cancel` to twenty-two, `run/open`, `run/get`, `run/cancel` and `node/land` to
+    /// twenty-six, and `run/list` to twenty-seven), never because an `Input` name leaked in —
+    /// which the loop below is what proves.
     #[test]
     fn the_inbound_table_is_not_part_of_the_request_surface() {
         assert_eq!(
             Method::ALL.len(),
-            26,
-            "§2's fifteen plus node/resume, node/collected, notify/claim, session/hello, notify/configure, workflow/run, workflow/cancel, run/open, run/get, run/cancel and node/land"
+            27,
+            "§2's fifteen plus node/resume, node/collected, notify/claim, session/hello, notify/configure, workflow/run, workflow/cancel, run/open, run/get, run/list, run/cancel and node/land"
         );
         for n in Input::METHODS {
             assert_eq!(
