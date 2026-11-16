@@ -222,6 +222,15 @@ pub fn install_harness_rows() {
     }
 }
 
+/// **Load the operator's own price rows** ([`user_config::install_prices`]) — and say on stderr,
+/// naming the file and line, why a `prices.toml` that cannot be used was not, so pricing never
+/// silently ignores it.
+pub fn install_operator_prices() {
+    if let Err(e) = user_config::install_prices() {
+        eprintln!("marion: prices not loaded, the built-in table is used: {e}");
+    }
+}
+
 /// The repository this process works in: `$MARION_REPO` where it is a node's bridge, else the
 /// nearest directory at or above the current one holding a `.git`.
 pub fn current_repo() -> Option<std::path::PathBuf> {

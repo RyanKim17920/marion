@@ -618,7 +618,8 @@ fn runs_help() -> String {
          than the run has left. When the budget or the clock is spent, its running agents are\n\
          cancelled, keeping their work, and the run closes. A budget counts input, output,\n\
          cache-read and cache-write tokens, each at its model's rate; a model with no price row\n\
-         is counted at the dearest listed rate, and says so. On a subscription login the\n\
+         is counted at the dearest listed rate, and says so; a row in prices.toml in your\n\
+         marion config directory prices it (see the guide). On a subscription login the\n\
          figure is an API-equivalent estimate, not a bill.\n\
          \n\
          \x20 open          open a run and print its id; --budget-usd caps the US dollars its\n\

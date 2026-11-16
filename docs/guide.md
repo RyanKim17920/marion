@@ -108,13 +108,32 @@ cache read costs a fraction of an input token and cache-heavy harnesses no longe
 cheap reads. marion prices tokens itself rather than trusting a harness's own cost figure, so
 every harness is measured by one rule. A model with no row in the table is priced at the dearest
 listed rate, never as free, and a stop or warning that rests on such a guess says so, as does a
-dollar figure in `marion ls` or a preview (`$4.20 (estimate)`). The model priced is the one the
-harness's stream names, its configured default included, else the one the launch asked for; a
+dollar figure in `marion ls` or a preview (`$4.20 (estimate)`); a row of your own prices it
+(below). The model priced is the one the harness's stream names, its configured default included, else the one the launch asked for; a
 harness whose stream never names it (`opencode run`, `codex exec`) is priced at the launch's
 `--model`, and without one at the fallback rate. On a
 subscription login the figure is an API-equivalent estimate, not what you are billed. Budgets are
 refused on a harness whose stream reports no usage. A stop says what it counted, and an ended
 agent's preview and `marion ls <id>` show the tokens and what they cost.
+
+To price a model the built-in table lacks (one newer than your marion, a self-hosted model, a
+custom endpoint's `--model <provider>:<model>`), add a row to `prices.toml` in your marion config
+directory (`$XDG_CONFIG_HOME/marion/`, else `~/.config/marion/`), in US dollars per million tokens:
+
+```toml
+[[model]]
+patterns = ["acme/house-*"]   # matched like the built-in rows: case-insensitive, `*` is any run
+input = 0.5
+output = 1.0
+cache_read = 0.05
+cache_write = 0.5
+```
+
+Your rows are matched before the built-in ones, so one also replaces a built-in price, and a model
+your row prices is no longer an estimate. Every rate is required and none may be negative; a
+file that breaks a rule is reported on stderr with its line, and the built-in table is used.
+marion reads the file once when it starts. A repository's `.marion/` cannot set prices: a
+project could otherwise make its own work look free.
 
 **Desktop notifications** are off until you run `marion notify on`. Then the supervisor tells
 you when a node needs you, fails, hits a limit or a root finishes, through `osascript` on macOS or
