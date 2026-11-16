@@ -126,6 +126,22 @@ fn everything_the_node_is_told(
     adapter: &dyn HarnessAdapter,
     spec: &LaunchSpec,
 ) -> (Invocation, String) {
+    // Compiled as a real launch is, against a release it read: the row's newest listed one, so a
+    // token only some releases take is in what is searched.
+    let release = adapter
+        .spec()
+        .verified
+        .last()
+        .map_or(marion_harness::spec::Release::Unread, |v| {
+            marion_harness::spec::Release::Known(v.to_string())
+        });
+    let spec = &LaunchSpec {
+        extra: Extras {
+            release,
+            ..spec.extra.clone()
+        },
+        ..spec.clone()
+    };
     let inv = adapter.compile(spec, &ctx()).expect("the spec compiles");
     let files: Vec<(PathBuf, String)> = adapter
         .config_files(spec, &ctx())
