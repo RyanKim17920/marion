@@ -635,6 +635,11 @@ const REVIEWED_FILE: &str = "src/feature.txt";
 
 /// A reviewer's report as JSON: `block` with one high finding on the reviewed file, or `allow`.
 fn reviewer(marker: &str, block: bool) -> NodeScript {
+    reviewer_claiming(marker, block, "the feature line is wrong")
+}
+
+/// [`reviewer`], its blocking finding claiming `claim`.
+fn reviewer_claiming(marker: &str, block: bool, claim: &str) -> NodeScript {
     let report = if block {
         json!({
             "verdict": "block",
@@ -643,7 +648,7 @@ fn reviewer(marker: &str, block: bool) -> NodeScript {
                 "severity": "high",
                 "file": REVIEWED_FILE,
                 "line": 1,
-                "claim": "the feature line is wrong",
+                "claim": claim,
                 "evidence": "line 1",
                 "recommendation": "write the right line"
             }]
@@ -778,12 +783,25 @@ fn swe_script() -> Script {
     Script {
         nodes: vec![
             reviewer("its report: REBUILT-3z", false),
-            reviewer("its report: FIXED-9x", true),
+            reviewer("its report: FIXED-2y", true),
+            // The second round claims something new, so the second fixer's prompt carries a
+            // marker of its own and the fixer writes the file anew: a fix that rewrote the same
+            // bytes would change nothing, and marion refuses to review a change of nothing.
+            reviewer_claiming(
+                "its report: FIXED-9x",
+                true,
+                "the fixed line is still wrong",
+            ),
             reviewer("its report: WORK-1a", true),
             node(
                 "A first attempt at this task was blocked in review",
                 &[REVIEWED_FILE],
                 "REBUILT-3z",
+            ),
+            node(
+                "the fixed line is still wrong",
+                &[REVIEWED_FILE],
+                "FIXED-2y",
             ),
             node("found blocking problems", &[REVIEWED_FILE], "FIXED-9x"),
             node("You are the planner. A first attempt", &[], "PLAN-2"),
