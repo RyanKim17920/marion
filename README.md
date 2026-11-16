@@ -58,11 +58,12 @@ together: `marion` starts the supervisor next to it. marion never updates itself
 run the same command again. (`--no-default-features` would install only `marion-supervisor`:
 `marion` needs the crate's default `client` feature.)
 
-**Prebuilt binaries: available from the first release.** No packaged release has been cut yet,
-so none of these works today. Once one is, each installs the same archive (macOS and Linux,
-glibc and static musl, arm64 and x86_64) with no Rust toolchain:
+**Prebuilt binaries: available from the first packaged release.** The one release published so far
+(v0.1.0) carries a demo video and no binaries, so none of these works today. Once a packaged
+release is out, each installs the same archive (macOS and Linux, glibc and static musl, arm64 and
+x86_64) with no Rust toolchain:
 
-| channel (available from the first release) | command |
+| channel (available from the first packaged release) | command |
 |---|---|
 | shell installer | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/RyanKim17920/marion/releases/latest/download/marion-supervisor-installer.sh \| sh` |
 | Homebrew | `brew install RyanKim17920/tap/marion` |
