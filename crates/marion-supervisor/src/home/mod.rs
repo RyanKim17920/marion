@@ -1141,6 +1141,10 @@ impl Home {
         if let Some((_, why)) = OFF_LINE.iter().find(|(off, _)| off == name) {
             return Err(why.to_string());
         }
+        // `marion <harness>` takes the terminal as the other commands do, and no agent id.
+        if crate::verbs::native_commands().contains(&name.as_str()) {
+            return Ok(words);
+        }
         let Some(spec) = crate::verbs::spec(name) else {
             return Err(format!("no command named `{name}`; tab completes one"));
         };
@@ -1191,13 +1195,13 @@ impl Home {
         let found = completions(word);
         match found.as_slice() {
             [] => self.notice = Some(format!("no command starts `{word}`")),
-            [one] => *text = format!("{} ", one.name),
+            [one] => *text = format!("{} ", one.0),
             [first, rest @ ..] => {
                 // Command words are ASCII: a byte count is a char boundary.
-                let common = rest.iter().fold(first.name, |common, s| {
+                let common = rest.iter().fold(first.0, |common, s| {
                     let agree = common
                         .bytes()
-                        .zip(s.name.bytes())
+                        .zip(s.0.bytes())
                         .take_while(|(a, b)| a == b)
                         .count();
                     &common[..agree]
@@ -1456,13 +1460,20 @@ pub const OFF_LINE: &[(&str, &str)] = &[(
     "marion mcp serves an MCP client over stdio; the client's own config runs it",
 )];
 
-/// The commands the `:` line completes `prefix` to: every command `marion --help` lists that
-/// starts with it, in that order, less [`OFF_LINE`].
-pub fn completions(prefix: &str) -> Vec<&'static crate::verbs::Spec> {
-    crate::verbs::SPECS
+/// The commands the `:` line completes `prefix` to, each with what it does: every command
+/// `marion --help` lists that starts with it, in that order, less [`OFF_LINE`], then the
+/// `marion <harness>` ones.
+pub fn completions(prefix: &str) -> Vec<(&'static str, &'static str)> {
+    let commands = crate::verbs::SPECS
         .iter()
-        .filter(|s| s.summary.is_some() && s.name.starts_with(prefix))
         .filter(|s| !OFF_LINE.iter().any(|(off, _)| *off == s.name))
+        .filter_map(|s| Some((s.name, s.summary?)));
+    let native = crate::verbs::native_commands()
+        .into_iter()
+        .map(|n| (n, crate::verbs::NATIVE_SUMMARY));
+    commands
+        .chain(native)
+        .filter(|(name, _)| name.starts_with(prefix))
         .collect()
 }
 

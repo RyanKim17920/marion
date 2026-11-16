@@ -1111,7 +1111,49 @@ fn tab_completes_the_command_word() {
     assert_eq!(tab(&mut h, "steer x"), "steer x");
     assert_eq!(tab(&mut h, "z"), "z");
     assert_eq!(h.notice.as_deref(), Some("no command starts `z`"));
-    assert_eq!(completions("").len(), crate::verbs::SPECS.len() - 3);
+    assert_eq!(
+        completions("").len(),
+        crate::verbs::SPECS.len() - 3 + crate::verbs::native_commands().len()
+    );
+}
+
+/// **`marion <harness>` has a `:` path**: every native command the facade registry turns on runs
+/// from the `:` line as typed, with no agent id put in, its note saying what it does, and `tab`
+/// completes it, the same as from a shell. No harness is named here: the registry is the list.
+#[test]
+fn the_colon_line_runs_every_native_command() {
+    let natives = crate::verbs::native_commands();
+    assert!(!natives.is_empty(), "the registry turns at least one on");
+    let mut h = home();
+    for native in natives {
+        assert_eq!(
+            h.command_line(&format!("{native} --resume")),
+            Ok(vec![native.to_string(), "--resume".to_string()]),
+            "the selected agent's id is not put in"
+        );
+        h.mode = Mode::Normal;
+        h.key(Key::Char(':'));
+        h.key(Key::Paste(format!("{native} ")));
+        assert!(
+            matches!(frame(&h).footer, Footer::Input { note, .. } if note == crate::verbs::NATIVE_SUMMARY)
+        );
+        h.key(Key::Esc);
+        h.key(Key::Char(':'));
+        h.key(Key::Paste(native.to_string()));
+        h.key(Key::Tab);
+        let completed = completions(native).len() == 1;
+        if completed {
+            assert!(
+                matches!(&h.mode, Mode::Typing { text, .. } if *text == format!("{native} "))
+            );
+        }
+        assert_eq!(
+            h.key(Key::Enter),
+            Effect::Command(vec![native.to_string()]),
+            "it runs as `marion {native}` does, with the terminal"
+        );
+        assert!(!Effect::Command(vec![native.to_string()]).destructive());
+    }
 }
 
 /// **The `:` line's note teaches it**: the commands the word typed could be, then — once it is a

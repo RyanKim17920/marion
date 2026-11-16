@@ -153,3 +153,12 @@ pub const SPECS: &[Spec] = &[
 pub fn spec(name: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|s| s.name == name)
 }
+
+/// What `marion <harness>` does, in `marion --help`'s words.
+pub const NATIVE_SUMMARY: &str = "run that harness's own TUI with marion connected";
+
+/// The `marion <harness>` commands: every harness whose native lane is on, as the facade registry
+/// lists them. No harness is named here.
+pub fn native_commands() -> Vec<&'static str> {
+    marion_core::production_native_facades().enabled_native_commands()
+}

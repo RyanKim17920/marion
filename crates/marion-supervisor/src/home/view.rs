@@ -848,13 +848,19 @@ const COMMAND_ROW: usize = 26;
 /// `:` — `marion --help` says what each does, and the `:` line's note says it as one is typed.
 fn commands() -> Vec<KeyRow> {
     let mut lines: Vec<String> = Vec::new();
-    for s in super::completions("") {
+    // The `marion <harness>` commands are left to `tab` and the line's note, as `marion --help`
+    // leaves them to its usage line: listed here they push Setup's keys off an 80x24 page.
+    let native = crate::verbs::native_commands();
+    for (name, _) in super::completions("") {
+        if native.contains(&name) {
+            continue;
+        }
         match lines.last_mut() {
-            Some(l) if l.len() + 1 + s.name.len() <= COMMAND_ROW => {
+            Some(l) if l.len() + 1 + name.len() <= COMMAND_ROW => {
                 l.push(' ');
-                l.push_str(s.name);
+                l.push_str(name);
             }
-            _ => lines.push(s.name.to_string()),
+            _ => lines.push(name.to_string()),
         }
     }
     lines
@@ -974,8 +980,8 @@ fn command_note(home: &Home, text: &str) -> String {
         let found = super::completions(word);
         return match found.as_slice() {
             [] => "no such command".to_string(),
-            [one] if one.name == word => one.summary.unwrap_or_default().to_string(),
-            many => many.iter().map(|s| s.name).collect::<Vec<_>>().join(" "),
+            [(name, summary)] if *name == word => summary.to_string(),
+            many => many.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" "),
         };
     }
     let words = super::options::words(text).unwrap_or_default();
@@ -983,6 +989,9 @@ fn command_note(home: &Home, text: &str) -> String {
     match (crate::verbs::spec(name), home.command_agent(&words)) {
         (Some(s), Some((id, _))) if s.on_agent => format!("on {}", who_short(home, &id)),
         (Some(s), _) => s.summary.unwrap_or_default().to_string(),
+        (None, _) if crate::verbs::native_commands().contains(&name) => {
+            crate::verbs::NATIVE_SUMMARY.to_string()
+        }
         (None, _) => "no such command".to_string(),
     }
 }

@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use marion_core::agent_type::builtin_names;
-use marion_core::production_native_facades;
 
 /// One command of `marion`.
 pub struct Verb {
@@ -408,9 +407,8 @@ const ID_HELP: &str =
 
 /// `marion --help`: what marion is, and one line per command.
 pub fn top_help() -> String {
-    let native = production_native_facades()
-        .enabled_native_commands()
-        .join(", ");
+    let native = marion_supervisor::verbs::native_commands().join(", ");
+    let summary = marion_supervisor::verbs::NATIVE_SUMMARY;
     let commands: String = VERBS
         .iter()
         .filter_map(|v| v.summary().map(|s| format!("  {:<9}{s}\n", v.name)))
@@ -419,7 +417,7 @@ pub fn top_help() -> String {
         "marion runs coding agents as subagents of one another, and shows you the tree.\n\
          \n\
          usage: marion                      open the home screen: start, watch and steer agents\n\
-         \x20      marion <harness> [<flags>]  run that harness's own TUI with marion connected\n\
+         \x20      marion <harness> [<flags>]  {summary}\n\
          \x20                                  ({native})\n\
          \x20      marion <command> [<args>]\n\
          \n\
