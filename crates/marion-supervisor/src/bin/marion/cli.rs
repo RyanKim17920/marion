@@ -668,11 +668,18 @@ fn diff_help() -> String {
 fn merge_help() -> String {
     format!(
         "usage: marion merge <id> [--at <commit>] [--repo <path>]\n\
+         \x20      marion merge <id> --onto <branch> [--mode ff|branch] [--at <commit>]\n\
          \n\
          Merge an agent's branch into your checkout with `git merge --no-ff`: the one commit it\n\
          is at, never whatever the name points to later. No hook, editor or signing program\n\
          runs, and it refuses when the repository's own config names a filter or merge driver, a\n\
          program a merge would run. Only a branch marion made for a task is merged.\n\
+         \n\
+         With --onto, the supervisor lands it on <branch> instead, as a workflow's land step\n\
+         does, and only for an agent that passed its --verify checks and whose branch is still\n\
+         at the commit its contract records. --mode ff (the default) fast-forwards <branch> to\n\
+         it and is refused where that would need a merge; --mode branch moves nothing and prints\n\
+         the command that merges it. It never makes a merge commit and never forces.\n\
          \n\
          --at <commit>   merge only if the branch is still at <commit>, the one `marion diff`\n\
                          showed; refused, naming both, if the agent moved it since\n\

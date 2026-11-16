@@ -32,6 +32,7 @@ marion ls <id> --follow                   # its output as it comes, until it end
 marion ls --attention                     # only the nodes that need you
 marion diff <id>                          # what its branch changed, raw, no pager
 marion merge <id>                         # merge its branch into your checkout (--no-ff)
+marion merge <id> --onto <branch>         # fast-forward <branch> to its checked work (node/land)
 marion shell <id>                         # your $SHELL where it worked
 marion attach <id>                        # a pane node's terminal; ^] d comes back
 marion resume <id> [--prompt <text>]
@@ -60,6 +61,7 @@ marion runs open --budget-tokens 500000 --timeout 3600 --label "dag build"   # p
 marion run codex --run <run id> --base integration --prompt "…"   # an agent in the run
 marion runs get <run id>          # state, label, tokens spent of the budget, deadline, members
 marion runs cancel <run id>       # cancel its agents, keeping their work, and close it; --force kills
+marion merge <id> --onto integration     # land a member that passed its checks on a branch
 ```
 
 There is no command that lists every run, since the supervisor has no such method: keep the id
@@ -217,10 +219,12 @@ For a fan-out that your code drives, the supervisor has three more primitives:
   repository instead of `HEAD`. Only a plain name that resolves to a commit here is accepted. git
   runs with hooks off, and the contract records the name as `base_ref`.
 - **`node/land` `{agent_id, onto, mode}`** lands an ended node's branch, using the same two modes as
-  a workflow's `land` step. `ff` fast-forwards `onto` and nothing else. `branch` moves nothing and
-  names the command that merges. It is refused for a node that did not pass its verification, for a
-  node whose branch moved off its contract's commit, where landing would need a merge, and for a
-  branch checked out in another worktree. marion never makes a merge commit and never forces.
+  a workflow's `land` step; `marion merge <id> --onto <branch> [--mode ff|branch]` sends it from a
+  shell or the home screen's `:` line. `ff` fast-forwards `onto` and nothing else. `branch` moves
+  nothing and names the command that merges. It is refused for a node that did not pass its
+  verification, for a node whose branch moved off its contract's commit, where landing would need a
+  merge, and for a branch checked out in another worktree. marion never makes a merge commit and
+  never forces.
 
 Opening, reading and cancelling runs, and landing, are the operator's alone. A node can spawn only
 into the run it is already in, and its children inherit that run. `sdk/python/examples/dag_fanout.py`

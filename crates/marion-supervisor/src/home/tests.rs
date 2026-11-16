@@ -997,6 +997,11 @@ fn colon_asks_first_where_the_commands_table_says() {
     for (text, run, shown) in [
         ("merge", words(&["merge", "root"]), "marion merge root"),
         (
+            "merge --onto main",
+            words(&["merge", "root", "--onto", "main"]),
+            "marion merge root --onto main",
+        ),
+        (
             "cancel --force",
             words(&["cancel", "root", "--force"]),
             "marion cancel root --force",
