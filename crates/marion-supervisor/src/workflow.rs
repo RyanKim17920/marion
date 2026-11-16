@@ -431,6 +431,23 @@ impl RunValues<'_> {
             .fold(0, u64::saturating_add)
     }
 
+    /// **Why step `step` did not pass**, in the words of its first node that did not succeed: its
+    /// contract's exit, else why its launch was abandoned, else its process's exit, else that it
+    /// was lost. `None` where every node succeeded.
+    pub fn failure_note(&self, step: usize) -> Option<String> {
+        let node = self
+            .step_nodes(step)
+            .into_iter()
+            .find(|n| !succeeded(self.project, n))?;
+        let why = contract_of(self.project, node)
+            .and_then(|c| c.completion)
+            .map(|c| c.exit.description)
+            .or_else(|| node.spawn_aborted.clone())
+            .or_else(|| node.exit.as_ref().map(|e| e.description.clone()))
+            .unwrap_or_else(|| "it ended with no record of why".into());
+        Some(format!("{}: {why}", node.agent_id.0))
+    }
+
     /// **The commit a step builds on**: the work of the latest earlier step that left a branch and
     /// passed, or `None` for the repository's `HEAD`.
     pub fn base_for(&self, step: usize) -> Option<marion_core::contract::Oid> {
@@ -921,6 +938,34 @@ prompt = "impl"
             "Decided(Skipped)",
             "the journal's decision wins"
         );
+    }
+
+    /// **A failed step says why, in its failed node's own record**: a launch marion abandoned
+    /// gives its reason, and a node whose contract failed gives its contract's exit. A step whose
+    /// nodes all passed has nothing to say.
+    #[test]
+    fn a_failed_step_is_noted_with_its_failed_nodes_recorded_reason() {
+        let mut fx = Fx::new("wf-note", PLAN_IMPL);
+        fx.node("p", 0);
+        let why = "compiling the child's launch: codex: no mapping for marion tool `read`";
+        fx.records.push(RecordKind::SpawnAborted(
+            marion_core::journal::SpawnAborted {
+                agent_id: id("p"),
+                reason: why.into(),
+            },
+        ));
+        assert_eq!(fx.observed(0), "earned Failed");
+        assert_eq!(fx.read(|v| v.failure_note(0)), Some(format!("p: {why}")));
+
+        fx.contract("p", ExitStatus::Failed, None, None);
+        let note = fx.read(|v| v.failure_note(0)).unwrap();
+        assert!(
+            note.starts_with("p: ") && note != format!("p: {why}"),
+            "{note}"
+        );
+
+        fx.contract("p", ExitStatus::Ok, None, None);
+        assert_eq!(fx.read(|v| v.failure_note(0)), None);
     }
 
     /// **A parallel step waits for every node it starts**, and passes only if each passed.

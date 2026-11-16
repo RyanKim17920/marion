@@ -17,6 +17,11 @@ use marion_core::workflow::{Next, StepKind, StepVerdict, WorkflowId, WorkflowSea
 use super::{DEFAULT_SPAWN_TIMEOUT_SECS, RegistryHandle, RpcError, lock, mint_task_id};
 use crate::serve::Peer;
 
+/// A step that started nothing because its run is being cancelled.
+const CANCELLED: &str = "its run was cancelled before it started";
+/// A step that started nothing because the supervisor is leaving.
+const SUPERVISOR_LEAVING: &str = "the supervisor was leaving, so nothing started";
+
 impl RegistryHandle {
     /// `workflow/run`: find the workflow, check it, require a repository's to be trusted, snapshot
     /// it into the run, journal the open, and start its first step. Everything that can refuse
@@ -276,19 +281,24 @@ impl RegistryHandle {
                         .into_iter()
                         .map(|n| n.agent_id.clone())
                         .collect();
-                    self.decide_step(wf_id, step, verdict, ids, None);
+                    // A step that failed says why, in its failed node's own record.
+                    let why = verdict
+                        .is_failure()
+                        .then(|| values.failure_note(step))
+                        .flatten();
+                    self.decide_step(wf_id, step, verdict, ids, why);
                 }
                 continue;
             }
             if !acts.is_empty() {
                 for (step, act) in acts {
-                    if !self.review_act(wf_id, &env, &values, step, &act) {
+                    if let Err(why) = self.review_act(wf_id, &env, &values, step, &act) {
                         let ids = values
                             .step_nodes(step)
                             .into_iter()
                             .map(|n| n.agent_id.clone())
                             .collect();
-                        self.decide_step(wf_id, step, self.unstarted(wf_id), ids, None);
+                        self.decide_step(wf_id, step, self.unstarted(wf_id), ids, Some(why));
                     }
                 }
                 continue;
@@ -304,9 +314,9 @@ impl RegistryHandle {
                     self.decide_step(wf_id, step, verdict, Vec::new(), Some(note));
                 }
                 Next::Launch { step } => {
-                    if !self.launch_step(wf_id, &env, &values, step) {
-                        // Nothing started: the step failed where it stood.
-                        self.decide_step(wf_id, step, self.unstarted(wf_id), Vec::new(), None);
+                    if let Err(why) = self.launch_step(wf_id, &env, &values, step) {
+                        // Nothing started: the step failed where it stood, and says why.
+                        self.decide_step(wf_id, step, self.unstarted(wf_id), Vec::new(), Some(why));
                         continue;
                     }
                     return;
@@ -399,7 +409,7 @@ impl RegistryHandle {
         }
     }
 
-    /// Start step `step`'s nodes; `false` when none started. Each is the operator's contracted
+    /// Start step `step`'s nodes; why not when none started, which is the failed step's note. Each is the operator's contracted
     /// node, in its own worktree, carrying its seat on its intent.
     fn launch_step(
         &self,
@@ -407,9 +417,9 @@ impl RegistryHandle {
         env: &crate::run::Env,
         values: &crate::workflow::RunValues<'_>,
         step: usize,
-    ) -> bool {
+    ) -> Result<(), String> {
         let Some(me) = self.me.upgrade() else {
-            return false;
+            return Err(SUPERVISOR_LEAVING.into());
         };
         let spec = values.spec;
         let def = &spec.workflow.steps[step];
@@ -426,7 +436,10 @@ impl RegistryHandle {
                         &crate::workflow::Act::Review { round: 0, target },
                     )
                 }
-                None => false,
+                None => Err(format!(
+                    "step `{}` has no work to review",
+                    spec.workflow.steps[*of].id
+                )),
             };
         }
         let base = values.base_for(step);
@@ -451,7 +464,7 @@ impl RegistryHandle {
                     "marion: workflow {}'s step `{}` did not start: {why}",
                     wf_id.0, def.id
                 );
-                return false;
+                return Err(why.to_string());
             }
         };
         if let StepKind::Race {
@@ -463,7 +476,7 @@ impl RegistryHandle {
         } = &def.kind
         {
             if self.cancel_requested(wf_id) {
-                return false;
+                return Err(CANCELLED.into());
             }
             let p = marion_core::proto::params::AgentSpawnParams {
                 wider_children: None,
@@ -501,13 +514,13 @@ impl RegistryHandle {
                 spec.repo.clone(),
                 Some(&first_seat),
             ) {
-                Ok(_) => true,
+                Ok(_) => Ok(()),
                 Err(e) => {
                     eprintln!(
                         "marion: workflow {}'s race step `{}` could not start: {}",
                         wf_id.0, def.id, e.message
                     );
-                    false
+                    Err(e.message)
                 }
             };
         }
@@ -519,10 +532,11 @@ impl RegistryHandle {
                 verify,
             } => (vec![on.clone()], prompt, *read_only, verify.clone()),
             StepKind::Parallel { on, prompt } => (on.clone(), prompt, true, Vec::new()),
-            _ => return false,
+            _ => return Err(format!("step `{}` is not an agent step", def.id)),
         };
         let text = prompt.render(values);
         let mut started = 0;
+        let mut refused = Vec::new();
         for (part, agent) in agents.iter().enumerate() {
             let req = crate::run::SpawnRequest {
                 budget: self.step_budget(&spec.repo, &agent.agent_type, limits.tokens),
@@ -563,20 +577,29 @@ impl RegistryHandle {
             });
             match launched {
                 Ok(_) => started += 1,
-                Err(e) => eprintln!(
-                    "marion: workflow {}'s step `{}` could not start {}: {}",
-                    wf_id.0,
-                    def.id,
-                    agent.label(),
-                    e.message
-                ),
+                Err(e) => {
+                    eprintln!(
+                        "marion: workflow {}'s step `{}` could not start {}: {}",
+                        wf_id.0,
+                        def.id,
+                        agent.label(),
+                        e.message
+                    );
+                    refused.push(format!("{}: {}", agent.label(), e.message));
+                }
             }
         }
-        started > 0
+        if started > 0 {
+            Ok(())
+        } else if refused.is_empty() {
+            Err(CANCELLED.into())
+        } else {
+            Err(refused.join("; "))
+        }
     }
 
     /// **Start a review step's next node**: the reviewer of a round, or the fixer after a blocking
-    /// review. `false` when it could not start, which fails the step.
+    /// review. Why not, when it could not start, which fails the step and is its note.
     pub(super) fn review_act(
         &self,
         wf_id: &WorkflowId,
@@ -584,14 +607,14 @@ impl RegistryHandle {
         values: &crate::workflow::RunValues<'_>,
         step: usize,
         act: &crate::workflow::Act,
-    ) -> bool {
+    ) -> Result<(), String> {
         let Some(me) = self.me.upgrade() else {
-            return false;
+            return Err(SUPERVISOR_LEAVING.into());
         };
         let spec = values.spec;
         let def = &spec.workflow.steps[step];
         let StepKind::Review { on, .. } = &def.kind else {
-            return false;
+            return Err(format!("step `{}` is not a review step", def.id));
         };
         let seat = |round: u8, part: u8, base: Option<marion_core::contract::Oid>| {
             crate::run::StepLaunch {
@@ -611,7 +634,7 @@ impl RegistryHandle {
                     "marion: workflow {}'s review `{}` did not start its next node: {why}",
                     wf_id.0, def.id
                 );
-                return false;
+                return Err(why.to_string());
             }
         };
         let timeout_secs = limits.timeout_secs;
@@ -624,7 +647,7 @@ impl RegistryHandle {
                             "marion: workflow {}'s review `{}` cannot review {}: {}",
                             wf_id.0, def.id, target.0, e.message
                         );
-                        return false;
+                        return Err(e.message);
                     }
                 };
                 let (agent_type, model) = match on {
@@ -665,7 +688,7 @@ impl RegistryHandle {
             } => {
                 let node = |id: &AgentId| values.nodes.iter().find(|n| &n.agent_id == id);
                 let (Some(work), Some(rev)) = (node(target), node(reviewer)) else {
-                    return false;
+                    return Err(format!("the reviewed node {} is not on record", target.0));
                 };
                 let contract = |n: &marion_core::registry::ReplayedNode| {
                     let task = n.intent.as_ref()?.task_id.as_ref()?;
@@ -677,7 +700,10 @@ impl RegistryHandle {
                 let (Some(work_contract), Some(rev_contract), Some(intent)) =
                     (contract(work), contract(rev), work.intent.as_ref())
                 else {
-                    return false;
+                    return Err(format!(
+                        "the contracts of {} and its reviewer {} are not readable",
+                        target.0, reviewer.0
+                    ));
                 };
                 let findings = crate::workflow::findings_text(&rev_contract).unwrap_or_default();
                 crate::run::SpawnRequest {
@@ -711,7 +737,7 @@ impl RegistryHandle {
         };
         let decision = lock(&self.spawn_decision);
         if self.cancel_requested(wf_id) {
-            return false;
+            return Err(CANCELLED.into());
         }
         let launched = mint_task_id().and_then(|task_id| {
             self.launch_child(
@@ -728,13 +754,13 @@ impl RegistryHandle {
             )
         });
         match launched {
-            Ok(_) => true,
+            Ok(_) => Ok(()),
             Err(e) => {
                 eprintln!(
                     "marion: workflow {}'s review `{}` could not start its next node: {}",
                     wf_id.0, def.id, e.message
                 );
-                false
+                Err(e.message)
             }
         }
     }
