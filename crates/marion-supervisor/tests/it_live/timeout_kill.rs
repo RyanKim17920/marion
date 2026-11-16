@@ -413,6 +413,9 @@ fn expire_one_child(
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let started = Instant::now();
     // A root caller (§6.1 step 2): depth 0, the same top-level `spawn` `marion run` produces.

@@ -1062,6 +1062,8 @@ mod tests {
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: "codex-impl".into(),
                 prompt: "nothing may be started by this call".into(),

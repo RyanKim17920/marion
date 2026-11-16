@@ -82,6 +82,9 @@ fn a_live_agy_child_writes_a_file_in_its_worktree_reports_and_passes_verificatio
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let caller = Caller::root(
         "root",

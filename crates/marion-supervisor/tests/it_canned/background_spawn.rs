@@ -556,6 +556,8 @@ fn fixture(tag: &str) -> Fixture {
             wider_children: None,
             budget_tokens: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: CALLER_TYPE.into(),
             prompt: format!("{ROOT_MARKER}: hold until this fixture is torn down"),

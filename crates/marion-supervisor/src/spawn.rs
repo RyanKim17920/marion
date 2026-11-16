@@ -2024,6 +2024,7 @@ pub fn build_contract(
         },
         repo,
         base_commit: base,
+        base_ref: None,
         workspace,
         instructions: Capped::whole(instructions),
         acceptance_criteria: criteria.iter().map(Capped::whole).collect(),

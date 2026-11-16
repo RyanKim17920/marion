@@ -81,6 +81,8 @@ fn race_params(caller: SpawnCaller) -> AgentSpawnParams {
     AgentSpawnParams {
         wider_children: None,
         review_of: None,
+        run: None,
+        base: None,
         notify_parent: false,
         agent_type: String::new(),
         prompt: "Create the file the task needs at the repository root, then report.".into(),

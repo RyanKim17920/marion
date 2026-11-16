@@ -484,6 +484,78 @@ fn child_request(
         profile: None,
         read_only: false,
         workflow: None,
+        // The run it asked for; its launch decides the run it joins (`run_to_join`).
+        run: p.run.clone(),
+        base: None,
+        base_ref: None,
+    }
+}
+
+/// **A spawn's `base`, resolved**: the commit it names in the operator's repository, with the name
+/// as given, or `None` where it named none. Refused unless it is a plain branch, tag or commit id
+/// that names a commit here, read through landing's hardened git, so no hook or configured program
+/// runs.
+fn spawn_base(
+    env: &crate::run::Env,
+    p: &marion_core::proto::params::AgentSpawnParams,
+) -> Result<Option<(marion_core::contract::Oid, String)>, RpcError> {
+    let Some(name) = p.base.as_deref() else {
+        return Ok(None);
+    };
+    crate::landing::resolve_commit(&env.project_root, "base", name)
+        .map(|commit| Some((marion_core::contract::Oid(commit), name.to_string())))
+        .map_err(|why| RpcError::refused("base", why, "spawn"))
+}
+
+/// **What `run` and `base` do not combine with**: a race (its seats are cut and budgeted together
+/// by the race, which takes neither yet), a review's `base` (a reviewer is cut at the work it
+/// reads), a `shared-cwd` node's `base` (it has no worktree to cut), and a root (the operator's own
+/// session in its checkout, which joins no run and is cut from nothing). Refused by name rather
+/// than dropped.
+fn check_run_and_base(p: &marion_core::proto::params::AgentSpawnParams) -> Result<(), RpcError> {
+    let racing = !p.candidates.is_empty() || p.race.is_some();
+    let root = p.caller.is_none() && !racing && p.review_of.is_none() && !operator_contracted(p);
+    let refused = [
+        (
+            "run",
+            p.run.is_some() && racing,
+            "a race takes no `run` yet",
+        ),
+        (
+            "base",
+            p.base.is_some() && racing,
+            "a race takes no `base` yet",
+        ),
+        (
+            "base",
+            p.base.is_some() && p.review_of.is_some(),
+            "a reviewer is cut at the work it reviews",
+        ),
+        (
+            "base",
+            p.base.is_some() && p.isolation == Some(Isolation::SharedCwd),
+            "a `shared-cwd` node has no worktree to cut",
+        ),
+        (
+            "run",
+            p.run.is_some() && root,
+            "a root is the operator's own session and joins no run; spawn with \
+             `isolation: \"worktree\"` for a run's member",
+        ),
+        (
+            "base",
+            p.base.is_some() && root,
+            "a root runs in the operator's checkout and is cut from nothing; spawn with \
+             `isolation: \"worktree\"` for a node cut from a base",
+        ),
+    ];
+    match refused.into_iter().find(|(_, stated, _)| *stated) {
+        Some((field, _, why)) => Err(RpcError::refused(
+            field,
+            format!("{why}. Refused rather than dropped."),
+            "spawn",
+        )),
+        None => Ok(()),
     }
 }
 
@@ -1123,6 +1195,7 @@ impl RegistryHandle {
         Self::check_child_no_change_record(p)?;
         Self::check_child_pane(p)?;
         Self::check_child_wider(p)?;
+        check_run_and_base(p)?;
         crate::profiles::check_child_profile(p)?;
         crate::trust::check_child_spawn(p)?;
         let Some(env) = self.spawn_env.clone() else {
@@ -1190,19 +1263,22 @@ impl RegistryHandle {
         agent_type::check_spawn_gates(&caller.agent_type, caller.depth, caller.live_children)
             .map_err(gate_refusal)?;
 
+        let base = spawn_base(&env, p)?;
         let task_id = mint_task_id()?;
+        // A parent's remainder already counts the run it is in, so the run needs no second clamp.
         let budget = self.child_budget(
             &repo,
             &p.agent_type,
             p.budget_tokens,
             Some(&caller_id.agent_id),
+            None,
         );
         // Never past what is left of the clock above it: a child cannot outlive its parent.
         let wall = self.child_wall_secs(
             p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS),
             &caller_id.agent_id,
         )?;
-        let req = child_request(
+        let mut req = child_request(
             p,
             repo.clone(),
             p.agent_type.clone(),
@@ -1211,6 +1287,7 @@ impl RegistryHandle {
             budget,
             wall,
         );
+        (req.base, req.base_ref) = base.unzip();
         // A background spawn's end is owed to its caller as a message (turn delivery).
         let announce_to = p.notify_parent.then(|| caller_id.agent_id.clone());
         self.start_child(
@@ -1239,19 +1316,25 @@ impl RegistryHandle {
     ) -> Result<marion_core::proto::result::AgentSpawnResult, RpcError> {
         // Held to the intent for the same reason a child's spawn holds it: a quit or a race's
         // count must see this node once it is decided.
+        let base = spawn_base(&env, p)?;
         let decision = lock(&self.spawn_decision);
         self.live.refresh();
         let task_id = mint_task_id()?;
-        let budget = self.child_budget(&repo, &p.agent_type, p.budget_tokens, None);
-        let req = child_request(
+        // A member of a run is given no more than the run has left, and no longer than its clock:
+        // the run stands to it as a parent does.
+        let run = p.run.as_ref();
+        let budget = self.child_budget(&repo, &p.agent_type, p.budget_tokens, None, run);
+        let wall = self.run_wall_secs(p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS), run)?;
+        let mut req = child_request(
             p,
             repo.clone(),
             p.agent_type.clone(),
             p.model.clone(),
             None,
             budget,
-            p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS),
+            wall,
         );
+        (req.base, req.base_ref) = base.unzip();
         let requester = crate::run::Requester::Operator {
             allow_wider_children: p.wider_children == Some(true),
         };
@@ -1498,6 +1581,7 @@ impl RegistryHandle {
                         &candidate.agent_type,
                         p.budget_tokens,
                         caller_id.map(|c| &c.agent_id),
+                        None,
                     ),
                     wall,
                 );
@@ -1876,7 +1960,7 @@ impl RegistryHandle {
             .map(str::to_string);
         let req = crate::run::SpawnRequest {
             race: None,
-            budget: self.child_budget(&repo, &reviewer, None, Some(target)),
+            budget: self.child_budget(&repo, &reviewer, None, Some(target), None),
             agent_type: reviewer,
             prompt: crate::review::prompt(&review, &contract),
             repo: repo.clone(),
@@ -1893,6 +1977,11 @@ impl RegistryHandle {
             review: Some(review),
             read_only: false,
             workflow: None,
+            // A reviewer is in the run of the node it reviews; its launch decides
+            // (`run_to_join`), refusing a spawn that named another.
+            run: p.run.clone(),
+            base: None,
+            base_ref: None,
         };
         // A parent that asked for its child's review in the background is owed its end.
         let announce_to = p
@@ -1939,6 +2028,10 @@ impl RegistryHandle {
         decision: Decision,
         announce_to: Option<AgentId>,
     ) -> Result<(AgentId, NodeState), RpcError> {
+        // The run it joins, decided under the spawn decision the caller holds: the one it asked
+        // for, or its parent's, and only while that run takes members.
+        let mut req = req;
+        req.run = self.run_to_join(req.run.as_ref(), requester.parent_id().as_ref())?;
         let (tx, progress) = std::sync::mpsc::channel();
         let observer = NodeOwner {
             handle: me.clone(),
@@ -2843,6 +2936,11 @@ impl RegistryHandle {
                 .as_ref()
                 .and_then(|i| i.workflow.clone())
                 .map(|seat| crate::run::StepLaunch { seat, base: None }),
+            // A resumed member stays in its run, and its contract keeps the base it was cut from;
+            // its recorded tree is where it resumes, so no commit is cut again.
+            run: node.intent.as_ref().and_then(|i| i.run.clone()),
+            base: None,
+            base_ref: node.intent.as_ref().and_then(|i| i.base.clone()),
         };
         // A resumed child answers the operator's `node/resume`, not a parent's `spawn`.
         self.launch_child(

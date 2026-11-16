@@ -644,6 +644,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         })
     }
 

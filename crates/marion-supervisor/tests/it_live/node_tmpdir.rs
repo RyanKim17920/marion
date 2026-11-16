@@ -127,6 +127,9 @@ fn the_inner_run_spawns_one_opencode_child() {
         review: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let caller = Caller::root(
         "root",

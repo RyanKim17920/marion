@@ -226,13 +226,17 @@ pub enum StepKind {
     Land { of: usize, mode: LandMode },
 }
 
-/// How a `land` step lands.
+/// How a `land` step (or `node/land`) lands. Spelled as the workflow file spells it, `"branch"`
+/// and `"ff"`; a run's spec written before that reads back through the aliases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum LandMode {
     /// Name the branch the work is on, for the operator to merge.
+    #[serde(alias = "Branch")]
     Branch,
     /// Fast-forward the checkout to it — only where the checkout is clean and has not moved since
     /// the workflow opened. Never a merge commit, never a force.
+    #[serde(alias = "Ff")]
     Ff,
 }
 

@@ -35,6 +35,8 @@ fn a_tree() -> Vec<RecordKind> {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         }),
         RecordKind::Spawned(Spawned {
             repo_config_held: Default::default(),
@@ -64,6 +66,8 @@ fn a_tree() -> Vec<RecordKind> {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         }));
         kinds.push(RecordKind::Spawned(Spawned {
             repo_config_held: Default::default(),

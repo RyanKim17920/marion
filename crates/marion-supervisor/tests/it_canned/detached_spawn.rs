@@ -217,6 +217,8 @@ fn root_spawn(repo: Option<&Path>) -> AgentSpawnParams {
         wider_children: None,
         budget_tokens: None,
         review_of: None,
+        run: None,
+        base: None,
         notify_parent: false,
         agent_type: "claude-orchestrator".into(),
         prompt: "unused: every case here is refused before anything launches".into(),

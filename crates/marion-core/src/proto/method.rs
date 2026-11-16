@@ -17,22 +17,24 @@ use serde::{Deserialize, Serialize};
 use crate::proto::error::RpcError;
 use crate::proto::params::{
     AgentSpawnParams, DoctorRunParams, ElicitationReplyParams, NodeAttachParams, NodeCancelParams,
-    NodeCollectedParams, NodeDetachParams, NodeGetParams, NodeKillParams, NodePromptParams,
-    NodeRenameParams, NodeResumeParams, NodeSteerParams, NotifyClaimParams, NotifyConfigureParams,
-    POLICY_SET_UNSPECIFIED, PermissionReplyParams, SessionHelloParams, SessionQuitParams,
-    TreeSubscribeParams, UnspecifiedPolicy, WorkflowCancelParams, WorkflowRunParams,
+    NodeCollectedParams, NodeDetachParams, NodeGetParams, NodeKillParams, NodeLandParams,
+    NodePromptParams, NodeRenameParams, NodeResumeParams, NodeSteerParams, NotifyClaimParams,
+    NotifyConfigureParams, POLICY_SET_UNSPECIFIED, PermissionReplyParams, RunCancelParams,
+    RunGetParams, RunOpenParams, SessionHelloParams, SessionQuitParams, TreeSubscribeParams,
+    UnspecifiedPolicy, WorkflowCancelParams, WorkflowRunParams,
 };
 use crate::proto::result::{
     AgentSpawnResult, DeliveryResult, DoctorRunResult, NodeAttachResult, NodeCancelResult,
-    NodeCollectedResult, NodeDetachResult, NodeGetResult, NodeKillResult, NodeRenameResult,
-    NodeResumeResult, NotifyClaimResult, NotifyConfigureResult, ReplyResult, SessionHelloResult,
-    SessionQuitResult, TreeSubscribeResult, WorkflowCancelResult, WorkflowRunResult,
+    NodeCollectedResult, NodeDetachResult, NodeGetResult, NodeKillResult, NodeLandResult,
+    NodeRenameResult, NodeResumeResult, NotifyClaimResult, NotifyConfigureResult, ReplyResult,
+    RunCancelResult, RunGetResult, RunOpenResult, SessionHelloResult, SessionQuitResult,
+    TreeSubscribeResult, WorkflowCancelResult, WorkflowRunResult,
 };
 
 /// §2's client↔supervisor method list.
 ///
-/// **Twenty-two**: §2's fifteen (lines 87–89, with `session/quit` documented below the list) and
-/// the seven added since. [`Method::ALL`] is pinned to the count by test, so a method cannot be
+/// **Twenty-six**: §2's fifteen (lines 87–89, with `session/quit` documented below the list) and
+/// the eleven added since. [`Method::ALL`] is pinned to the count by test, so a method cannot be
 /// added or dropped without the change saying so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Method {
@@ -70,6 +72,14 @@ pub enum Method {
     WorkflowRun,
     /// Stop a workflow run (`marion workflow cancel`).
     WorkflowCancel,
+    /// Open a run: nodes sharing one token budget and wall clock.
+    RunOpen,
+    /// A run's state, members and spend.
+    RunGet,
+    /// End a run, cancelling its live members.
+    RunCancel,
+    /// Land a finished node's branch onto a branch of the operator's.
+    NodeLand,
 }
 
 impl Method {
@@ -99,10 +109,14 @@ impl Method {
             Method::NotifyConfigure => "notify/configure",
             Method::WorkflowRun => "workflow/run",
             Method::WorkflowCancel => "workflow/cancel",
+            Method::RunOpen => "run/open",
+            Method::RunGet => "run/get",
+            Method::RunCancel => "run/cancel",
+            Method::NodeLand => "node/land",
         }
     }
 
-    pub const ALL: [Method; 22] = [
+    pub const ALL: [Method; 26] = [
         Method::TreeSubscribe,
         Method::NodeGet,
         Method::NodeAttach,
@@ -125,6 +139,10 @@ impl Method {
         Method::NotifyConfigure,
         Method::WorkflowRun,
         Method::WorkflowCancel,
+        Method::RunOpen,
+        Method::RunGet,
+        Method::RunCancel,
+        Method::NodeLand,
     ];
 
     pub fn from_wire(s: &str) -> Option<Method> {
@@ -174,6 +192,10 @@ impl Method {
             Method::NotifyConfigure => MethodResult::NotifyConfigure(take(self, body)?),
             Method::WorkflowRun => MethodResult::WorkflowRun(take(self, body)?),
             Method::WorkflowCancel => MethodResult::WorkflowCancel(take(self, body)?),
+            Method::RunOpen => MethodResult::RunOpen(take(self, body)?),
+            Method::RunGet => MethodResult::RunGet(take(self, body)?),
+            Method::RunCancel => MethodResult::RunCancel(take(self, body)?),
+            Method::NodeLand => MethodResult::NodeLand(take(self, body)?),
         })
     }
 }
@@ -237,6 +259,14 @@ pub enum Call {
     WorkflowRun(WorkflowRunParams),
     #[serde(rename = "workflow/cancel")]
     WorkflowCancel(WorkflowCancelParams),
+    #[serde(rename = "run/open")]
+    RunOpen(RunOpenParams),
+    #[serde(rename = "run/get")]
+    RunGet(RunGetParams),
+    #[serde(rename = "run/cancel")]
+    RunCancel(RunCancelParams),
+    #[serde(rename = "node/land")]
+    NodeLand(NodeLandParams),
 }
 
 impl Call {
@@ -264,6 +294,10 @@ impl Call {
             Call::NotifyConfigure(_) => Method::NotifyConfigure,
             Call::WorkflowRun(_) => Method::WorkflowRun,
             Call::WorkflowCancel(_) => Method::WorkflowCancel,
+            Call::RunOpen(_) => Method::RunOpen,
+            Call::RunGet(_) => Method::RunGet,
+            Call::RunCancel(_) => Method::RunCancel,
+            Call::NodeLand(_) => Method::NodeLand,
         }
     }
 }
@@ -298,6 +332,10 @@ pub enum MethodResult {
     NotifyConfigure(NotifyConfigureResult),
     WorkflowRun(WorkflowRunResult),
     WorkflowCancel(WorkflowCancelResult),
+    RunOpen(RunOpenResult),
+    RunGet(RunGetResult),
+    RunCancel(RunCancelResult),
+    NodeLand(NodeLandResult),
 }
 
 impl MethodResult {
@@ -325,6 +363,10 @@ impl MethodResult {
             MethodResult::NotifyConfigure(_) => Method::NotifyConfigure,
             MethodResult::WorkflowRun(_) => Method::WorkflowRun,
             MethodResult::WorkflowCancel(_) => Method::WorkflowCancel,
+            MethodResult::RunOpen(_) => Method::RunOpen,
+            MethodResult::RunGet(_) => Method::RunGet,
+            MethodResult::RunCancel(_) => Method::RunCancel,
+            MethodResult::NodeLand(_) => Method::NodeLand,
         }
     }
 
@@ -355,6 +397,10 @@ impl MethodResult {
             MethodResult::NotifyConfigure(r) => v(r),
             MethodResult::WorkflowRun(r) => v(r),
             MethodResult::WorkflowCancel(r) => v(r),
+            MethodResult::RunOpen(r) => v(r),
+            MethodResult::RunGet(r) => v(r),
+            MethodResult::RunCancel(r) => v(r),
+            MethodResult::NodeLand(r) => v(r),
         }
     }
 }
@@ -567,6 +613,8 @@ mod tests {
                     wider_children: None,
                     budget_tokens: None,
                     review_of: None,
+                    run: None,
+                    base: None,
                     notify_parent: false,
                     no_change_record: None,
                     pane: None,
@@ -682,6 +730,57 @@ mod tests {
                     nodes: vec![],
                 }),
             ),
+            (
+                Call::RunOpen(RunOpenParams {
+                    budget_tokens: Some(1_000_000),
+                    timeout_secs: Some(3_600),
+                    label: Some("fan-out".into()),
+                }),
+                MethodResult::RunOpen(RunOpenResult {
+                    run_id: crate::runs::RunId("r-1".into()),
+                    deadline: None,
+                }),
+            ),
+            (
+                Call::RunGet(RunGetParams {
+                    run_id: crate::runs::RunId("r-1".into()),
+                }),
+                MethodResult::RunGet(RunGetResult {
+                    run_id: crate::runs::RunId("r-1".into()),
+                    state: crate::runs::RunState::Open,
+                    label: None,
+                    budget_tokens: Some(1_000_000),
+                    spent_tokens: 1_234,
+                    deadline: None,
+                    nodes: vec![node()],
+                }),
+            ),
+            (
+                Call::RunCancel(RunCancelParams {
+                    run_id: crate::runs::RunId("r-1".into()),
+                    force: false,
+                }),
+                MethodResult::RunCancel(RunCancelResult {
+                    run_id: crate::runs::RunId("r-1".into()),
+                    nodes: vec![],
+                }),
+            ),
+            (
+                Call::NodeLand(NodeLandParams {
+                    agent_id: agent("a"),
+                    onto: "integration".into(),
+                    mode: crate::workflow::LandMode::Ff,
+                }),
+                MethodResult::NodeLand(NodeLandResult {
+                    agent_id: agent("a"),
+                    branch: "marion/a-x".into(),
+                    commit: crate::contract::Oid("1".repeat(40)),
+                    onto: "integration".into(),
+                    mode: crate::workflow::LandMode::Ff,
+                    landed: true,
+                    note: "fast-forwarded integration".into(),
+                }),
+            ),
         ]
     }
 
@@ -689,9 +788,10 @@ mod tests {
     fn the_method_list_is_pinned() {
         assert_eq!(
             Method::ALL.len(),
-            22,
+            26,
             "§2's fifteen plus node/resume (plan step 6), node/collected, notify/claim, \
-             session/hello, notify/configure, workflow/run and workflow/cancel"
+             session/hello, notify/configure, workflow/run, workflow/cancel, run/open, run/get, \
+             run/cancel and node/land"
         );
         let mut names: Vec<&str> = Method::ALL.iter().map(|m| m.as_str()).collect();
         assert_eq!(
@@ -719,6 +819,10 @@ mod tests {
                 "notify/configure",
                 "workflow/run",
                 "workflow/cancel",
+                "run/open",
+                "run/get",
+                "run/cancel",
+                "node/land",
             ],
             "the list, in §2's order"
         );

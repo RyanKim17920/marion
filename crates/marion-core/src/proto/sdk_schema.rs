@@ -143,6 +143,10 @@ fn method_shapes(m: Method) -> (Value, Value) {
             shape::<WorkflowCancelParams>(),
             shape::<WorkflowCancelResult>(),
         ),
+        Method::RunOpen => (shape::<RunOpenParams>(), shape::<RunOpenResult>()),
+        Method::RunGet => (shape::<RunGetParams>(), shape::<RunGetResult>()),
+        Method::RunCancel => (shape::<RunCancelParams>(), shape::<RunCancelResult>()),
+        Method::NodeLand => (shape::<NodeLandParams>(), shape::<NodeLandResult>()),
     }
 }
 
@@ -237,6 +241,7 @@ fn types() -> Value {
         "FailureCause": shape::<FailureCause>(),
         "FailureKind": shape::<FailureKind>(),
         "Isolation": shape::<Isolation>(),
+        "LandMode": shape::<crate::workflow::LandMode>(),
         "Lifecycle": shape::<Lifecycle>(),
         "NodeDetail": shape::<NodeDetail>(),
         "NodeState": shape::<NodeState>(),
@@ -249,6 +254,7 @@ fn types() -> Value {
         "ReplayPoint": shape::<ReplayPoint>(),
         "RepoIdentity": shape::<RepoIdentity>(),
         "RpcError": shape::<RpcError>(),
+        "RunState": shape::<crate::runs::RunState>(),
         "SessionPrincipal": shape::<SessionPrincipal>(),
         "SpawnCaller": shape::<SpawnCaller>(),
         "TaskContract": shape::<TaskContract>(),
@@ -320,6 +326,7 @@ const TASK: &str = "00000000-0000-7000-8000-0000000000f1";
 const OTHER_TASK: &str = "00000000-0000-7000-8000-0000000000f2";
 const COMMIT: &str = "1111111111111111111111111111111111111111";
 const BASE: &str = "2222222222222222222222222222222222222222";
+const RUN: &str = "00000000-0000-7000-8000-0000000000e1";
 
 fn agent(s: &str) -> AgentId {
     AgentId(s.into())
@@ -370,6 +377,8 @@ fn spawn_params(agent_type: &str, prompt: &str) -> AgentSpawnParams {
         wider_children: None,
         budget_tokens: Some(200_000),
         review_of: None,
+        run: None,
+        base: None,
         notify_parent: false,
         no_change_record: None,
         pane: None,
@@ -424,6 +433,7 @@ fn contract() -> TaskContract {
             head_branch: Some("main".into()),
         },
         base_commit: Some(Oid(BASE.into())),
+        base_ref: None,
         workspace: Workspace::Worktree {
             path: PathBuf::from("/fake/worktree"),
             branch: format!("marion/{TASK}"),
@@ -550,6 +560,13 @@ fn frames() -> Vec<(&'static str, Frame)> {
     review.verification = vec![];
     review.acceptance_criteria = vec![];
     review.budget_tokens = None;
+    // The operator spawning a writable member into a run, cut from an integration branch.
+    let mut run_spawn = spawn_params("impl", "add a flag to the CLI");
+    run_spawn.caller = None;
+    run_spawn.repo = Some(PathBuf::from("/fake/repo"));
+    run_spawn.isolation = Some(Isolation::Worktree);
+    run_spawn.run = Some(crate::runs::RunId(RUN.into()));
+    run_spawn.base = Some("integration".into());
     vec![
         (
             "hello_request_operator",
@@ -801,7 +818,136 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 ),
             ),
         ),
+        (
+            "run_open_request",
+            request(
+                9,
+                Call::RunOpen(RunOpenParams {
+                    budget_tokens: Some(2_000_000),
+                    timeout_secs: Some(3_600),
+                    label: Some("fan-out".into()),
+                }),
+            ),
+        ),
+        (
+            "run_open_ok",
+            ok(
+                9,
+                MethodResult::RunOpen(RunOpenResult {
+                    run_id: crate::runs::RunId(RUN.into()),
+                    deadline: Some(ts()),
+                }),
+            ),
+        ),
+        (
+            "run_spawn_request",
+            request(10, Call::AgentSpawn(run_spawn)),
+        ),
+        (
+            "run_get_request",
+            request(
+                11,
+                Call::RunGet(RunGetParams {
+                    run_id: crate::runs::RunId(RUN.into()),
+                }),
+            ),
+        ),
+        (
+            "run_get_ok",
+            ok(
+                11,
+                MethodResult::RunGet(RunGetResult {
+                    run_id: crate::runs::RunId(RUN.into()),
+                    state: crate::runs::RunState::Open,
+                    label: Some("fan-out".into()),
+                    budget_tokens: Some(2_000_000),
+                    spent_tokens: 1_540,
+                    deadline: Some(ts()),
+                    nodes: vec![summary(CHILD, None, NodeState::Exited(ExitStatus::Ok))],
+                }),
+            ),
+        ),
+        (
+            "run_cancel_request",
+            request(
+                12,
+                Call::RunCancel(RunCancelParams {
+                    run_id: crate::runs::RunId(RUN.into()),
+                    force: false,
+                }),
+            ),
+        ),
+        (
+            "run_cancel_ok",
+            ok(
+                12,
+                MethodResult::RunCancel(RunCancelResult {
+                    run_id: crate::runs::RunId(RUN.into()),
+                    nodes: vec![CancelledNode {
+                        agent_id: agent(OTHER),
+                        forced: false,
+                    }],
+                }),
+            ),
+        ),
+        (
+            "land_request",
+            request(
+                13,
+                Call::NodeLand(NodeLandParams {
+                    agent_id: agent(CHILD),
+                    onto: "integration".into(),
+                    mode: crate::workflow::LandMode::Ff,
+                }),
+            ),
+        ),
+        (
+            "land_ok",
+            ok(
+                13,
+                MethodResult::NodeLand(NodeLandResult {
+                    agent_id: agent(CHILD),
+                    branch: format!("marion/{TASK}"),
+                    commit: Oid(COMMIT.into()),
+                    onto: "integration".into(),
+                    mode: crate::workflow::LandMode::Ff,
+                    landed: true,
+                    note: "fast-forwarded integration to 111111111111".into(),
+                }),
+            ),
+        ),
+        (
+            "land_refused_unverified",
+            err(
+                13,
+                RpcError::refused(
+                    "agent_id",
+                    "the node did not pass its verification, so marion will not land it.",
+                    "land",
+                ),
+            ),
+        ),
+        // What a supervisor older than a method or a param answers, read from these types' own
+        // refusals: the SDK turns each into a "supervisor too old" error naming what it lacks.
+        (
+            "old_supervisor_unknown_method",
+            err(14, too_old(UNKNOWN_METHOD)),
+        ),
+        (
+            "old_supervisor_unknown_param",
+            err(15, too_old(UNKNOWN_PARAM)),
+        ),
     ]
+}
+
+/// A call naming a method these types do not have.
+const UNKNOWN_METHOD: &str = r#"{"jsonrpc":"2.0","id":14,"method":"run/frobnicate","params":{}}"#;
+/// A call naming a param these types do not have.
+const UNKNOWN_PARAM: &str = r#"{"jsonrpc":"2.0","id":15,"method":"agent/spawn","params":{"agent_type":"impl","prompt":"p","future_param":1}}"#;
+
+/// The refusal these types make of `line`, as a supervisor answers it.
+fn too_old(line: &str) -> RpcError {
+    Frame::from_line(line).expect_err("refused")
 }
 
 fn sdk_dir() -> PathBuf {
@@ -858,6 +1004,10 @@ fn every_golden_frame_round_trips() {
         ("subscribe_ok", Method::TreeSubscribe),
         ("hello_ok_operator", Method::SessionHello),
         ("hello_ok_node", Method::SessionHello),
+        ("run_open_ok", Method::RunOpen),
+        ("run_get_ok", Method::RunGet),
+        ("run_cancel_ok", Method::RunCancel),
+        ("land_ok", Method::NodeLand),
     ];
     for (name, frame) in frames() {
         let line = frame.to_line();

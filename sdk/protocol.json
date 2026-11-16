@@ -107,6 +107,7 @@
           "acceptance_criteria",
           "agent_type",
           "allow_concurrent_writes",
+          "base",
           "budget_tokens",
           "caller",
           "candidates",
@@ -121,6 +122,7 @@
           "race",
           "repo",
           "review_of",
+          "run",
           "timeout_secs",
           "verification",
           "wider_children",
@@ -246,6 +248,26 @@
         ]
       }
     },
+    "node/land": {
+      "params": {
+        "fields": [
+          "agent_id",
+          "mode",
+          "onto"
+        ]
+      },
+      "result": {
+        "fields": [
+          "agent_id",
+          "branch",
+          "commit",
+          "landed",
+          "mode",
+          "note",
+          "onto"
+        ]
+      }
+    },
     "node/prompt": {
       "params": {
         "fields": [
@@ -351,6 +373,53 @@
     "policy/set": {
       "params": null,
       "result": null
+    },
+    "run/cancel": {
+      "params": {
+        "fields": [
+          "force",
+          "run_id"
+        ]
+      },
+      "result": {
+        "fields": [
+          "nodes",
+          "run_id"
+        ]
+      }
+    },
+    "run/get": {
+      "params": {
+        "fields": [
+          "run_id"
+        ]
+      },
+      "result": {
+        "fields": [
+          "budget_tokens",
+          "deadline",
+          "label",
+          "nodes",
+          "run_id",
+          "spent_tokens",
+          "state"
+        ]
+      }
+    },
+    "run/open": {
+      "params": {
+        "fields": [
+          "budget_tokens",
+          "label",
+          "timeout_secs"
+        ]
+      },
+      "result": {
+        "fields": [
+          "deadline",
+          "run_id"
+        ]
+      }
     },
     "session/hello": {
       "params": {
@@ -583,6 +652,14 @@
         "shared-cwd"
       ]
     },
+    "LandMode": {
+      "variants": [
+        "Branch",
+        "branch",
+        "Ff",
+        "ff"
+      ]
+    },
     "Lifecycle": {
       "variants": [
         "Opened",
@@ -703,6 +780,13 @@
         "message"
       ]
     },
+    "RunState": {
+      "variants": [
+        "open",
+        "cancelling",
+        "closed"
+      ]
+    },
     "SessionPrincipal": {
       "variants": [
         "operator",
@@ -720,6 +804,7 @@
         "acceptance_criteria",
         "allowed_tools",
         "base_commit",
+        "base_ref",
         "child",
         "completion",
         "instructions",

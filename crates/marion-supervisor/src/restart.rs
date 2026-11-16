@@ -382,6 +382,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }));
             self.push(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -460,6 +462,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         }));
         log.push(RecordKind::SpawnAborted(SpawnAborted {
             agent_id: id("nevergot"),

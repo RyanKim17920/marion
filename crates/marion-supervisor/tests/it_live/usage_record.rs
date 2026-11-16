@@ -94,6 +94,9 @@ fn a_childs_usage_lands_in_its_contract_and_one_journal_record_and_survives_repl
             race: None,
             read_only: false,
             workflow: None,
+            run: None,
+            base: None,
+            base_ref: None,
         },
         &task,
         &Caller::root(

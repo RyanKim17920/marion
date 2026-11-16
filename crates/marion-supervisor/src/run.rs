@@ -228,6 +228,14 @@ pub struct SpawnRequest {
     pub read_only: bool,
     /// The workflow step this node runs, journaled on its intent ([`SpawnIntent::workflow`]).
     pub workflow: Option<StepLaunch>,
+    /// **The run this node joins** ([`marion_core::runs`]), journaled on its intent. Set by the
+    /// handler's launch from the spawn's `run` or the parent's own.
+    pub run: Option<marion_core::runs::RunId>,
+    /// **The commit its worktree is cut from**, in place of `HEAD`: the spawn's `base`, resolved
+    /// (`landing::resolve_commit`). `None` on every other launch.
+    pub base: Option<marion_core::contract::Oid>,
+    /// The spawn's `base` as the caller named it, for the intent and the contract's `base_ref`.
+    pub base_ref: Option<String>,
 }
 
 /// **A workflow step's node, as launched**: its seat (journaled on its intent) and the commit its
@@ -2404,6 +2412,8 @@ pub fn run_spawn_watched(
             race: req.race.clone(),
             workflow: req.workflow.as_ref().map(|w| w.seat.clone()),
             trust: trust_record.clone(),
+            run: req.run.clone(),
+            base: req.base_ref.clone(),
         }),
     )
     .map_err(|source| SpawnError::SpawnIntentBarrier {
@@ -3243,6 +3253,7 @@ pub fn run_spawn_watched(
         verification,
         evidence,
     );
+    contract.base_ref = req.base_ref.clone();
     let held = repo_config_held.into_inner();
     contract.repo_config_held = held.paths;
     contract.repo_config_unverified = held.unverified;
@@ -3605,7 +3616,9 @@ fn select_workspace(
                 .review
                 .as_ref()
                 .and_then(|t| t.commit.as_ref())
-                .or_else(|| req.workflow.as_ref().and_then(|w| w.base.as_ref()));
+                .or_else(|| req.workflow.as_ref().and_then(|w| w.base.as_ref()))
+                // A spawn's own `base`, resolved by its handler.
+                .or(req.base.as_ref());
             // A caller in a worktree marion made (under this project's agent dirs) hands its child
             // its current state, committed onto the branch marion recorded for it; the operator's
             // own checkout is never committed to. See `make_worktree`.

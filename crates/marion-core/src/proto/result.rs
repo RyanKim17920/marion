@@ -515,6 +515,51 @@ pub struct WorkflowCancelResult {
     pub nodes: Vec<CancelledNode>,
 }
 
+/// `run/open`'s answer: the run's id, and when its clock ends where it has one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOpenResult {
+    pub run_id: crate::runs::RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<crate::encoding::SystemTime>,
+}
+
+/// `run/get`'s answer: the run as the journal has it, its spend, and every member's row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunGetResult {
+    pub run_id: crate::runs::RunId,
+    pub state: crate::runs::RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+    /// Tokens its members and everything below them have spent.
+    pub spent_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<crate::encoding::SystemTime>,
+    /// Every member, its members' descendants included, in spawn order.
+    pub nodes: Vec<crate::proto::model::NodeSummary>,
+}
+
+/// `run/cancel`'s answer: each member it ended. The run is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCancelResult {
+    pub run_id: crate::runs::RunId,
+    pub nodes: Vec<CancelledNode>,
+}
+
+/// `node/land`'s answer: what was landed where. `landed` is whether `onto` now holds the commit;
+/// `note` says where the work is, and for `mode: "branch"` the command that merges it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeLandResult {
+    pub agent_id: crate::contract::AgentId,
+    pub branch: String,
+    pub commit: crate::contract::Oid,
+    pub onto: String,
+    pub mode: crate::workflow::LandMode,
+    pub landed: bool,
+    pub note: String,
+}
+
 /// `notify/claim`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyClaimResult {

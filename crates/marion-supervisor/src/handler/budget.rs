@@ -37,13 +37,18 @@ impl RegistryHandle {
     }
 
     /// `agent_id`'s process started: count its spend against the budget its intent recorded, under
-    /// its parent, on top of what the journal recorded for its earlier runs.
+    /// its parent — or, for a run's member the operator spawned, under its run, which stands to it
+    /// as a parent does ([`marion_core::runs`]) — on top of what the journal recorded for its
+    /// earlier runs.
     pub(super) fn register_budget(&self, agent_id: &AgentId) {
         self.live.refresh();
         let facts = self.live.read(|r| {
             r.tree().get(agent_id).map(|n| {
+                let run = n.intent.as_ref().and_then(|i| i.run.as_ref());
                 (
-                    n.parent_id().cloned(),
+                    n.parent_id()
+                        .cloned()
+                        .or_else(|| run.map(marion_core::runs::RunId::budget_key)),
                     n.intent.as_ref().and_then(|i| i.budget),
                     n.usage.map_or(0, |u| u.total()),
                 )
@@ -56,14 +61,16 @@ impl RegistryHandle {
     }
 
     /// **A new child's budget**: its type's, with the tree limit its spawn asked for, narrowed to
-    /// what the nearest tree budget at or above `parent` has left. An agent type the tree cannot
-    /// resolve has no budget here; the spawn itself refuses it.
+    /// what the nearest tree budget at or above `parent` has left — or, for a node the operator
+    /// spawns into `run`, what the run has left, as a parent's would be. An agent type the tree
+    /// cannot resolve has no budget here; the spawn itself refuses it.
     pub(super) fn child_budget(
         &self,
         repo: &std::path::Path,
         agent_type: &str,
         asked: Option<u64>,
         parent: Option<&AgentId>,
+        run: Option<&marion_core::runs::RunId>,
     ) -> Option<marion_core::budget::Budget> {
         let typed = match parent {
             // The table the parent's tree started with, as the spawn itself resolves the type —
@@ -88,8 +95,12 @@ impl RegistryHandle {
                 .and_then(|t| t.resolve(agent_type))
                 .and_then(|t| t.budget),
         };
-        // The operator's own node has no tree above it to clamp to.
-        let above = parent.and_then(|p| self.budgets.remaining_tree(p));
+        // The operator's own node has no tree above it to clamp to, but its run's; a parent's
+        // remainder already counts the run above it.
+        let above = match parent {
+            Some(p) => self.budgets.remaining_tree(p),
+            None => run.and_then(|r| self.budgets.remaining_tree(&r.budget_key())),
+        };
         marion_core::budget::resolve(typed, asked, above)
     }
 
@@ -151,8 +162,14 @@ impl RegistryHandle {
         }
     }
 
-    /// One line crossed: journal it, then warn the owner or cancel its subtree.
+    /// One line crossed: journal it, then warn the owner or cancel its subtree. A run's line is
+    /// the run's to act on ([`Self::run_budget_crossed`]); a run is no node, so nothing is
+    /// journaled about one as if it were.
     pub(super) fn budget_crossed(&self, c: Crossing) {
+        if let Some(run_id) = marion_core::runs::RunId::of_budget_key(&c.owner) {
+            self.run_budget_crossed(&run_id, &c);
+            return;
+        }
         let record = RecordKind::BudgetCrossed(BudgetCrossed {
             agent_id: c.owner.clone(),
             scope: c.scope,
@@ -254,6 +271,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }),
         )
         .unwrap();
@@ -318,18 +337,24 @@ mod tests {
         h.budgets.register(&root, None, Some(tree), 0);
         h.budgets.observe(&root, 700);
         let b = h
-            .child_budget(&dir, "codex", Some(5_000), Some(&root))
+            .child_budget(&dir, "codex", Some(5_000), Some(&root), None)
             .unwrap();
         assert_eq!(b.tree_tokens, Some(300), "5000 asked, 300 left above");
         assert_eq!(
-            h.child_budget(&dir, "codex", None, Some(&root))
+            h.child_budget(&dir, "codex", None, Some(&root), None)
                 .unwrap()
                 .tree_tokens,
             Some(300),
             "an unasked child inherits the remainder"
         );
         assert_eq!(
-            h.child_budget(&dir, "codex", None, Some(&AgentId("elsewhere".into()))),
+            h.child_budget(
+                &dir,
+                "codex",
+                None,
+                Some(&AgentId("elsewhere".into())),
+                None
+            ),
             None
         );
     }

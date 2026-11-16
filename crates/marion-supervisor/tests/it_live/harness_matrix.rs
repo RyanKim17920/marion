@@ -201,6 +201,9 @@ fn drive(cell: &Cell) -> Evidence {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     // A root caller: depth 0, so §6.1 step 2's gates see a top-level `spawn` — the same thing
     // `marion run` hands the bridge. `claude` is marion's root type and its `max_depth` is the

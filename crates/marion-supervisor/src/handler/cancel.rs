@@ -502,6 +502,8 @@ mod tests {
                 review_of: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }));
             self.write(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -1005,6 +1007,8 @@ mod tests {
             review_of: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         }));
         fx.handle.live.refresh();
         let e = fx.cancel("root", None).expect_err("a node without a pid");

@@ -1070,6 +1070,8 @@ pub fn prepare_watched(
             race: None,
             workflow: None,
             trust: trust_record,
+            run: None,
+            base: None,
         }),
     )
     .map_err(|source| SpawnError::SpawnIntentBarrier {

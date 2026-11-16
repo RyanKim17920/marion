@@ -380,7 +380,7 @@ impl RegistryHandle {
         allowance: Option<u64>,
     ) -> Option<marion_core::budget::Budget> {
         marion_core::budget::resolve(
-            self.child_budget(repo, agent_type, None, None),
+            self.child_budget(repo, agent_type, None, None, None),
             None,
             allowance,
         )
@@ -482,6 +482,8 @@ impl RegistryHandle {
                 wider_children: None,
                 budget_tokens: limits.tokens,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: String::new(),
                 prompt: prompt.render(values),
@@ -556,6 +558,9 @@ impl RegistryHandle {
                 profile: None,
                 read_only,
                 workflow: Some(launch(part)),
+                run: None,
+                base: None,
+                base_ref: None,
             };
             let decision = lock(&self.spawn_decision);
             if self.cancel_requested(wf_id) {
@@ -679,6 +684,9 @@ impl RegistryHandle {
                     profile: None,
                     read_only: false,
                     workflow: Some(seat(*round, crate::workflow::REVIEWER, None)),
+                    run: None,
+                    base: None,
+                    base_ref: None,
                 }
             }
             crate::workflow::Act::Fix {
@@ -732,6 +740,9 @@ impl RegistryHandle {
                             .as_ref()
                             .and_then(|c| c.commit.clone()),
                     )),
+                    run: None,
+                    base: None,
+                    base_ref: None,
                 }
             }
         };

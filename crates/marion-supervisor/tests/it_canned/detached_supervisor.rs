@@ -835,6 +835,8 @@ fn a_running_node(path: &Path, agent: &str, pid: i32) {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         }),
     );
     seed(

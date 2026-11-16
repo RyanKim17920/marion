@@ -607,9 +607,13 @@ mod broadcast;
 /// Token budgets: register each node's, and act on a line its spend crosses.
 mod budget;
 mod delivery;
+/// Landing a finished node's branch: `node/land`.
+mod land;
 mod launch;
 mod lifecycle;
 mod panes;
+/// Runs: nodes sharing one budget and clock.
+mod runs;
 mod summary;
 mod workflow;
 
@@ -784,6 +788,7 @@ impl RegistryHandle {
         );
         handle.redrive_open_races();
         handle.redrive_open_workflows();
+        handle.reopen_runs();
         handle
     }
 
@@ -805,6 +810,7 @@ impl RegistryHandle {
         );
         handle.redrive_open_races();
         handle.redrive_open_workflows();
+        handle.reopen_runs();
         handle
     }
 
@@ -1293,6 +1299,10 @@ impl Handle for RegistryHandle {
             Call::WorkflowCancel(p) => self
                 .workflow_cancel(p, out.peer())
                 .map(MethodResult::WorkflowCancel),
+            Call::RunOpen(p) => self.run_open(p, out.peer()).map(MethodResult::RunOpen),
+            Call::RunGet(p) => self.run_get(p).map(MethodResult::RunGet),
+            Call::RunCancel(p) => self.run_cancel(p, out.peer()).map(MethodResult::RunCancel),
+            Call::NodeLand(p) => self.node_land(p, out.peer()).map(MethodResult::NodeLand),
             Call::SessionQuit(p) => self
                 .session_quit(&p.disposition)
                 .map(MethodResult::SessionQuit),

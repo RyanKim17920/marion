@@ -54,6 +54,7 @@ fn contract(comp: Completion) -> TaskContract {
             head_branch: Some("main".into()),
         },
         base_commit: Some(Oid("a".repeat(40))),
+        base_ref: None,
         workspace: Workspace::Worktree {
             path: "/tmp/wt".into(),
             branch: "marion/t1".into(),

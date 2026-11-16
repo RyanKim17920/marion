@@ -488,7 +488,10 @@ impl ReplayedNode {
             | RecordKind::WorkflowOpened(_)
             | RecordKind::WorkflowStepDecided(_)
             | RecordKind::WorkflowClosed(_)
-            | RecordKind::WorkflowCancelRequested(_) => {
+            | RecordKind::WorkflowCancelRequested(_)
+            | RecordKind::RunOpened(_)
+            | RecordKind::RunCancelRequested(_)
+            | RecordKind::RunClosed(_) => {
                 unreachable!("a record about no one node returned before selecting a node")
             }
         }
@@ -696,6 +699,8 @@ pub struct Replay {
     races: Vec<ReplayedRace>,
     /// Workflow runs in first-mention order. See [`Replay::workflows`].
     workflows: Vec<ReplayedWorkflow>,
+    /// Runs in first-mention order. See [`Replay::runs`].
+    runs: Vec<ReplayedRun>,
 }
 
 /// **Which nodes a fold touched, in touch order**, so a reader that has seen the tree up to some
@@ -786,6 +791,18 @@ impl ReplayedWorkflow {
     }
 }
 
+/// A run ([`crate::runs`]), as the journal knows it: how it opened, where it is in its life, and
+/// which nodes are its members, in intent order (its members' descendants included, since a node's
+/// run is its parent's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayedRun {
+    pub run_id: crate::runs::RunId,
+    /// `None` only where the journal's head no longer holds the opening record.
+    pub opened: Option<crate::journal::RunOpened>,
+    pub state: crate::runs::RunState,
+    pub nodes: Vec<AgentId>,
+}
+
 /// A race, as the journal knows it: that it opened, which nodes took its seats, and how it was
 /// decided. `races/<race_id>.json` is authoritative for the scoreboard; this is what the tree and a
 /// restart need.
@@ -856,6 +873,57 @@ impl Replay {
 
     pub fn workflow(&self, id: &crate::workflow::WorkflowId) -> Option<&ReplayedWorkflow> {
         self.workflows.iter().find(|w| &w.wf_id == id)
+    }
+
+    /// Every run the journal mentions, in first-mention order.
+    pub fn runs(&self) -> &[ReplayedRun] {
+        &self.runs
+    }
+
+    pub fn run(&self, id: &crate::runs::RunId) -> Option<&ReplayedRun> {
+        self.runs.iter().find(|r| &r.run_id == id)
+    }
+
+    fn run_mut(&mut self, id: &crate::runs::RunId) -> &mut ReplayedRun {
+        let i = match self.runs.iter().position(|r| &r.run_id == id) {
+            Some(i) => i,
+            None => {
+                self.runs.push(ReplayedRun {
+                    run_id: id.clone(),
+                    opened: None,
+                    state: crate::runs::RunState::Open,
+                    nodes: Vec::new(),
+                });
+                self.runs.len() - 1
+            }
+        };
+        &mut self.runs[i]
+    }
+
+    /// A run's record, or a member's intent: the run's own entry. Each record moves the run's state
+    /// through [`crate::runs::RunState::on`], and one the state refuses moves nothing.
+    fn apply_run(&mut self, kind: &RecordKind) {
+        use crate::runs::RunEvent;
+        let mut step = |id: &crate::runs::RunId, event: RunEvent| {
+            let run = self.run_mut(id);
+            if let Ok(next) = run.state.on(event) {
+                run.state = next;
+            }
+        };
+        match kind {
+            RecordKind::RunOpened(o) => self.run_mut(&o.run_id).opened = Some(o.clone()),
+            RecordKind::RunCancelRequested(c) => step(&c.run_id, RunEvent::Cancel),
+            RecordKind::RunClosed(c) => step(&c.run_id, RunEvent::Close),
+            RecordKind::SpawnIntent(i) => {
+                if let Some(id) = &i.run {
+                    let run = self.run_mut(id);
+                    if !run.nodes.contains(&i.agent_id) {
+                        run.nodes.push(i.agent_id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn workflow_mut(&mut self, id: &crate::workflow::WorkflowId) -> &mut ReplayedWorkflow {
@@ -1065,6 +1133,7 @@ impl Replay {
         }
         self.apply_race(&r.kind);
         self.apply_workflow(&r.kind);
+        self.apply_run(&r.kind);
         let Some(agent_id) = r.agent_id().cloned() else {
             debug_assert!(
                 matches!(r.kind, RecordKind::SupervisorExited(_)) || r.kind.is_group_record()
@@ -1278,6 +1347,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             })),
             next(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -1304,6 +1375,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             })),
             next(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -2025,6 +2098,8 @@ mod tests {
                     race: None,
                     workflow: None,
                     trust: Default::default(),
+                    run: None,
+                    base: None,
                 }),
             ),
             record(
@@ -2124,6 +2199,8 @@ mod tests {
                     race: None,
                     workflow: None,
                     trust: Default::default(),
+                    run: None,
+                    base: None,
                 }),
             ),
             at(
@@ -2351,6 +2428,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }),
         )];
         if let Some(observation) = change {
@@ -2650,6 +2729,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         })
     }
 
@@ -2971,6 +3052,8 @@ mod tests {
                 budget: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             })
         };
         let opened = RecordKind::RaceOpened(RaceOpened {
@@ -3054,6 +3137,8 @@ mod tests {
                     part: 0,
                 }),
                 trust: Default::default(),
+                run: None,
+                base: None,
             })
         };
         let decided = |step: u8, round: u8, verdict: StepVerdict, nodes: &[&str]| {
@@ -3153,6 +3238,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             })
         };
         let early = RecordKind::StateChanged(StateChanged {
@@ -3283,6 +3370,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             });
             let records: Vec<JournalRecord> = std::iter::once(intent)
                 .chain(kinds)
