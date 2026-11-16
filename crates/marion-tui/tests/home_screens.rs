@@ -542,6 +542,7 @@ fn screen<'a>(body: Body<'a>, footer: Footer) -> Screen<'a> {
         body,
         footer,
         notice: None,
+        notice_sticky: false,
     }
 }
 
