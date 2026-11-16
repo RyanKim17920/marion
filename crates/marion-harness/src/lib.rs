@@ -9,6 +9,7 @@
 //! their tests are the measurements.
 
 pub mod acp;
+pub mod acp_probe;
 pub mod adapter;
 pub mod antigravity;
 pub(crate) mod auth;
