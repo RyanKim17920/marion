@@ -565,6 +565,16 @@ pub enum TurnDelivery {
 }
 
 impl HarnessSpec {
+    /// **Whether a launch of this row depends on its program's release**: some shape renders an
+    /// [`Arg::FromRelease`]. Only then is the release asked for before compiling
+    /// ([`crate::adapter::Extras::release`]).
+    pub fn reads_release(&self) -> bool {
+        std::iter::once(self.argv)
+            .chain(self.pane)
+            .flatten()
+            .any(|a| matches!(a, Arg::FromRelease(..)))
+    }
+
     /// **The row's own refusal of `auth`** where it has no recipe for that mode
     /// ([`Need::NoRecipe`]) — agy's canned route, say — and `None` where it can launch under it.
     /// Asked of the row, so a test or a caller that must step over a mode never names a harness.
@@ -1387,6 +1397,13 @@ pub enum Arg {
     /// MCP server(s) found`, which no one is there to answer. marion's own server is the
     /// `--mcp-config` beside it either way.
     UnlessRepoMcpApproved(&'static str),
+    /// A literal token on a launch of a release **at or after** the floor ([`Fields::release`]),
+    /// and nothing otherwise — nothing too where the release is unknown, since a release marion
+    /// cannot read is one it has not measured ([`crate::caps::at_least`]). For a flag a major
+    /// release added and an earlier one refuses as an unknown argument: opencode 2.x's
+    /// `--standalone`, which 1.x's strict parser rejects. A behaviour every listed release shares
+    /// is spelled once, without this.
+    FromRelease(&'static str, (u64, u64, u64)),
 }
 
 /// How a harness names a session to resume on argv, as `<harness> --help` spells it.
@@ -1478,6 +1495,10 @@ pub struct Fields {
     pub key_header: Option<KeyHeader>,
     /// The program, where the row's is `None`.
     pub program: Option<String>,
+    /// **The release of the program this launch runs**, as its `--version` answered
+    /// ([`crate::adapter::Extras::release`]); `None` where it was not asked or did not answer.
+    /// What [`Arg::FromRelease`] reads.
+    pub release: Option<String>,
     pub prompt: String,
     pub model: Option<String>,
     /// The ACP session mode the driver sets ([`Invocation::session_mode`]); never on argv.
@@ -1544,6 +1565,7 @@ impl std::fmt::Debug for Fields {
             wire,
             key_header,
             program,
+            release,
             prompt,
             model,
             session_mode,
@@ -1593,6 +1615,7 @@ impl std::fmt::Debug for Fields {
             .field("wire", wire)
             .field("key_header", key_header)
             .field("program", program)
+            .field("release", release)
             .field("prompt", prompt)
             .field("model", model)
             .field("session_mode", session_mode)
@@ -1877,6 +1900,14 @@ fn render_arg(arg: Arg, spec: &HarnessSpec, f: &Fields) -> Vec<String> {
             _ => Vec::new(),
         },
         Arg::Resume => arg_resume(spec, f),
+        Arg::FromRelease(s, floor) => match f
+            .release
+            .as_deref()
+            .is_some_and(|r| crate::caps::at_least(r, floor))
+        {
+            true => vec![s.to_string()],
+            false => Vec::new(),
+        },
     }
 }
 

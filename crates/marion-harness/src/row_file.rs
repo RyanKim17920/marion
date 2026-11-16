@@ -213,6 +213,7 @@ fn security_faults(spec: &HarnessSpec) -> Vec<String> {
             | Arg::Untrusted(l)
             | Arg::Disowned(l)
             | Arg::UnlessRepoMcpApproved(l)
+            | Arg::FromRelease(l, _)
             | Arg::Trusted(l) => vec![l],
             Arg::Flag(l, _) | Arg::FlagEq(l, _) | Arg::Each(l, _) | Arg::EachEq(l, _) => vec![l],
             Arg::Pair(a, b, _) | Arg::Isolation(a, b) => vec![a, b],
@@ -860,6 +861,7 @@ pub enum ArgDto {
     RefuseUntrustedAnyAuth,
     Trusted(String),
     UnlessRepoMcpApproved(String),
+    FromRelease(String, (u64, u64, u64)),
 }
 
 impl ArgDto {
@@ -885,6 +887,7 @@ impl ArgDto {
             ArgDto::RefuseUntrustedAnyAuth => Arg::RefuseUntrustedAnyAuth,
             ArgDto::Trusted(l) => Arg::Trusted(leak(l)),
             ArgDto::UnlessRepoMcpApproved(l) => Arg::UnlessRepoMcpApproved(leak(l)),
+            ArgDto::FromRelease(l, floor) => Arg::FromRelease(leak(l), floor),
         }
     }
 }

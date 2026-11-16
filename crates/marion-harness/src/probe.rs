@@ -278,15 +278,21 @@ pub struct FlagSurface {
     pub flags: Vec<&'static str>,
 }
 
-/// **Every [`FlagSurface`] of `spec`**: its headless argv's and its pane's, one per distinct
-/// command, flags in argv order and each once. A shape that renders no literal flag adds none.
+/// **Every [`FlagSurface`] of `spec`** a launch of `release` renders: its headless argv's and its
+/// pane's, one per distinct command, flags in argv order and each once. A shape that renders no
+/// literal flag adds none, and an [`Arg::FromRelease`] flag counts only where `release` is at or
+/// after its floor — the same rule its launch is rendered by, so a release is never asked about a
+/// flag its launches leave out.
 ///
 /// The command is the run of bare literal words before anything else a fresh launch renders,
 /// what [`Resume::Subcommand`] calls the row's own subcommand. A resume renders nothing on a fresh
 /// launch and a refusal never renders, so both are passed over. `Err` where an argv opens with a
 /// word only some launches render (a conditional literal that is not a flag): the row does not
 /// say then whose help lists the flags after it.
-pub fn flag_surfaces(spec: &HarnessSpec) -> Result<Vec<FlagSurface>, String> {
+pub fn flag_surfaces(
+    spec: &HarnessSpec,
+    release: Option<&str>,
+) -> Result<Vec<FlagSurface>, String> {
     let mut out: Vec<FlagSurface> = Vec::new();
     for argv in std::iter::once(spec.argv).chain(spec.pane) {
         let mut command = Vec::new();
@@ -299,6 +305,7 @@ pub fn flag_surfaces(spec: &HarnessSpec) -> Result<Vec<FlagSurface>, String> {
                 | Arg::Disowned(word)
                 | Arg::Trusted(word)
                 | Arg::UnlessRepoMcpApproved(word)
+                | Arg::FromRelease(word, _)
                     if !word.starts_with('-') =>
                 {
                     return Err(format!(
@@ -319,7 +326,15 @@ pub fn flag_surfaces(spec: &HarnessSpec) -> Result<Vec<FlagSurface>, String> {
                 out.len() - 1
             }
         };
-        for flag in argv.iter().filter_map(|a| flag_of(a, spec.resume)) {
+        let rendered = |a: &&Arg| match **a {
+            Arg::FromRelease(_, floor) => release.is_some_and(|r| crate::caps::at_least(r, floor)),
+            _ => true,
+        };
+        for flag in argv
+            .iter()
+            .filter(rendered)
+            .filter_map(|a| flag_of(a, spec.resume))
+        {
             if !out[i].flags.contains(&flag) {
                 out[i].flags.push(flag);
             }
@@ -338,7 +353,8 @@ fn flag_of(arg: &Arg, resume: Option<Resume>) -> Option<&'static str> {
         | Arg::Untrusted(t)
         | Arg::Disowned(t)
         | Arg::Trusted(t)
-        | Arg::UnlessRepoMcpApproved(t) => t,
+        | Arg::UnlessRepoMcpApproved(t)
+        | Arg::FromRelease(t, _) => t,
         Arg::Flag(f, _)
         | Arg::FlagEq(f, _)
         | Arg::Pair(f, _, _)
@@ -554,7 +570,7 @@ mod tests {
     /// that release printed names every one of them.
     #[test]
     fn a_rows_flags_are_read_off_its_argv_and_found_in_its_measured_help() {
-        let surfaces = flag_surfaces(&crate::codex::EXEC).unwrap();
+        let surfaces = flag_surfaces(&crate::codex::EXEC, None).unwrap();
         let exec = surfaces
             .iter()
             .find(|s| s.command == ["exec"])
@@ -582,7 +598,7 @@ mod tests {
     /// A renamed flag and a removed one are both absent; the rest are still found.
     #[test]
     fn a_flag_the_help_no_longer_names_is_absent() {
-        let exec = &flag_surfaces(&crate::codex::EXEC).unwrap()[0];
+        let exec = &flag_surfaces(&crate::codex::EXEC, None).unwrap()[0];
         assert_eq!(
             absent_flags(EXEC_HELP_FLAG_GONE, &exec.flags),
             ["--json", "--skip-git-repo-check"]
@@ -612,7 +628,7 @@ mod tests {
     fn every_rows_surfaces_are_commands_and_flags() {
         for h in Harness::ALL {
             let spec = harness_spec(h);
-            let surfaces = flag_surfaces(spec).unwrap_or_else(|e| panic!("{h}: {e}"));
+            let surfaces = flag_surfaces(spec, None).unwrap_or_else(|e| panic!("{h}: {e}"));
             for s in &surfaces {
                 assert!(s.command.iter().all(|w| !w.starts_with('-')), "{h}: {s:?}");
                 assert!(
@@ -646,14 +662,17 @@ mod tests {
             resume: Some(Resume::Subcommand("resume")),
             ..crate::codex::EXEC
         };
-        let s = flag_surfaces(&row(&[
-            Arg::RefuseUntrusted,
-            Arg::Lit("run"),
-            Arg::Resume,
-            Arg::Lit("--x"),
-            Arg::Lit("value"),
-            Arg::Pos(Field::Prompt),
-        ]))
+        let s = flag_surfaces(
+            &row(&[
+                Arg::RefuseUntrusted,
+                Arg::Lit("run"),
+                Arg::Resume,
+                Arg::Lit("--x"),
+                Arg::Lit("value"),
+                Arg::Pos(Field::Prompt),
+            ]),
+            None,
+        )
         .unwrap();
         assert_eq!(
             s,
@@ -662,12 +681,33 @@ mod tests {
                 flags: vec!["--x"],
             }]
         );
-        assert!(flag_surfaces(&row(&[Arg::CannedLit("sub"), Arg::Lit("--x")])).is_err());
+        assert!(flag_surfaces(&row(&[Arg::CannedLit("sub"), Arg::Lit("--x")]), None).is_err());
         assert_eq!(
-            flag_surfaces(&row(&[Arg::Lit("run"), Arg::Pos(Field::Prompt)])).unwrap(),
+            flag_surfaces(&row(&[Arg::Lit("run"), Arg::Pos(Field::Prompt)]), None).unwrap(),
             [],
             "nothing to look for"
         );
+    }
+
+    /// **A flag only some releases take is asked of those releases alone**: below its floor, and
+    /// where the release is unknown, it is no flag of the surface — as no launch renders it.
+    #[test]
+    fn a_release_scoped_flag_is_a_surface_flag_only_from_its_floor() {
+        let row = HarnessSpec {
+            argv: &[
+                Arg::Lit("run"),
+                Arg::FromRelease("--new", (2, 0, 0)),
+                Arg::Lit("--old"),
+            ],
+            pane: None,
+            ..crate::codex::EXEC
+        };
+        let flags = |release| flag_surfaces(&row, release).unwrap()[0].flags.clone();
+        assert_eq!(flags(None), ["--old"]);
+        assert_eq!(flags(Some("1.19.5")), ["--old"]);
+        assert_eq!(flags(Some("unknown")), ["--old"]);
+        assert_eq!(flags(Some("2.0.0")), ["--new", "--old"]);
+        assert_eq!(flags(Some("2.2.6")), ["--new", "--old"]);
     }
 
     /// The help probe asks the surface's command for its help, then carries the switch.
