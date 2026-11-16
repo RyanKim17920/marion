@@ -402,6 +402,10 @@ pub struct RootNode {
     /// The per-run bearer token (§9). Never a real credential: the endpoint is the canned server.
     pub token: Secret,
     pub invocation: Invocation,
+    /// **The release [`Self::invocation`] was compiled against**, read off the launch: what the
+    /// release gate asks before the process starts ([`launch_inner`]). Preparing a root needs no
+    /// binary; starting one of a row that reads its release at an unread one is refused.
+    pub release: marion_harness::spec::Release,
     /// Which harness this root is, for the error messages that must name a cause.
     pub harness: Harness,
     /// The auth the launch compiled under — read off the launch, since an endpoint root's type or
@@ -1143,6 +1147,7 @@ pub fn prepare_watched(
         ready_file,
         token,
         harness,
+        release: launch.extra.release.clone(),
         auth: launch.auth,
         repo_trusted: launch.extra.repo_trusted,
         surfaces,
@@ -1540,6 +1545,12 @@ fn launch_inner(
     ended_by: Option<&dyn Fn() -> Option<CancelBy>>,
     kill_requested: Option<&dyn Fn() -> bool>,
 ) -> Result<RootOutcome, RootError> {
+    // **The release gate, before anything of this launch exists** — a row whose argv depends on
+    // the installed release refuses one its `--version` did not answer, by name, rather than start
+    // a process without the token that release may need. `prepare` compiled against it and needed
+    // no binary; this is the real launch.
+    let adapter = adapter_for_type(node.harness, node.acp_agent.as_deref())?;
+    marion_harness::adapter::launchable_at(adapter.spec(), &node.release)?;
     // **§6.1 step 7's confirmation, at the instant the process exists** — §11 item 28 step 1's rule,
     // applied to the node it had left out. Written here rather than after the run returns, and
     // carrying the pid rather than an absence, because both halves are what a *second* process needs

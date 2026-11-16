@@ -1128,14 +1128,25 @@ pub(crate) fn harness_version(program: &str, harness: marion_core::harness::Harn
 
 /// **The release a launch is compiled against** ([`marion_harness::adapter::Extras::release`]):
 /// the row's program's [`harness_version`], asked only of a row that renders a token some releases
-/// take and others refuse ([`marion_harness::spec::Arg::FromRelease`]), and `None` for every other
-/// row and wherever the probe did not answer — so such a launch is then refused by its row
-/// ([`marion_harness::spec::Refusal::UnreadRelease`]) rather than guessed at. The same cached
-/// probe the audit record reads, so the release compiled against is the one recorded.
-pub fn launch_release(adapter: &dyn marion_harness::HarnessAdapter) -> Option<String> {
+/// take and others refuse ([`marion_harness::spec::Arg::FromRelease`]), and
+/// [`Release::Unread`](marion_harness::spec::Release::Unread) for every other row and wherever the
+/// probe did not answer. Reading it never fails, so a launch can be prepared on a machine without
+/// the program; starting the process is what an unread release refuses, on a row that reads one
+/// ([`marion_harness::adapter::launchable_at`], asked by [`declare_and_compile`] and by a root's
+/// launch). The same cached probe the audit record reads, so the release compiled against is the
+/// one recorded.
+pub fn launch_release(
+    adapter: &dyn marion_harness::HarnessAdapter,
+) -> marion_harness::spec::Release {
+    use marion_harness::spec::Release;
     let spec = adapter.spec();
-    let program = spec.program.filter(|_| spec.reads_release())?;
-    Some(harness_version(program, adapter.harness())).filter(|v| v != "unknown")
+    match spec.program.filter(|_| spec.reads_release()) {
+        Some(program) => match harness_version(program, adapter.harness()) {
+            v if v == "unknown" => Release::Unread,
+            v => Release::Known(v),
+        },
+        None => Release::Unread,
+    }
 }
 
 /// [`harness_version`] under `bound` rather than [`HARNESS_VERSION_TIMEOUT`]. The bound is a
@@ -4101,11 +4112,15 @@ fn slug(prompt: &str) -> String {
 /// then its invocation compiled from the same spec. A node's first generation and every
 /// continuation of it (`crate::continuation`) go through this one step, so a relaunch is declared
 /// exactly as the launch it resumes was.
+///
+/// A process is started from what this returns, so it is where a child passes the release gate
+/// ([`marion_harness::adapter::launchable_at`]): before any document is written.
 fn declare_and_compile(
     adapter: &dyn marion_harness::HarnessAdapter,
     launch: &LaunchSpec,
     ctx: &SpawnCtx,
 ) -> Result<Invocation, SpawnError> {
+    marion_harness::adapter::launchable_at(adapter.spec(), &launch.extra.release)?;
     write_config_documents(&launch.config_dir, adapter.launch_documents(launch, ctx)?)?;
     Ok(adapter.compile(launch, ctx)?)
 }
