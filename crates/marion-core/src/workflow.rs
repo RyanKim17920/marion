@@ -56,6 +56,11 @@ pub const MIN_FANOUT: usize = 2;
 /// The most agents a `parallel` step fans out to.
 pub const MAX_FANOUT: usize = 8;
 
+/// **The workflows that ship with marion**, as `(name, text)`: found after the operator's own and
+/// a repository's, so either shadows one by naming a file the same. Each is ordinary workflow
+/// text, checked like any file, and runs on agent types the operator defines.
+pub const BUILTINS: &[(&str, &str)] = &[("swe", include_str!("workflows/swe.toml"))];
+
 /// A workflow run's id: a UUIDv7, like every other id marion mints, and a path component
 /// (`workflows/<id>/`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1495,6 +1500,148 @@ mode = "ff"
             Pending,
         ]);
         assert_eq!(next(&wf, &s), Next::Close(Outcome::Failed { step: 3 }));
+    }
+
+    /// **Every built-in parses**, is named by its entry, and the `swe` one has the shape its header
+    /// promises: three role types, one review per attempt, one replan gated on the first review
+    /// blocking, and a land after each review that only a clean review reaches.
+    #[test]
+    fn every_builtin_parses_and_swe_has_its_promised_shape() {
+        for (name, text) in BUILTINS {
+            let wf = parse(text).unwrap_or_else(|e| panic!("built-in {name}: {e}"));
+            assert_eq!(&wf.name, name);
+        }
+        let wf = parse(BUILTINS[0].1).unwrap();
+        let ids: Vec<&str> = wf.steps.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "plan", "build", "gate", "ship", "replan", "rebuild", "gate2", "ship2"
+            ]
+        );
+        assert_eq!(wf.inputs, ["task"]);
+        let mut types: Vec<String> = wf
+            .steps
+            .iter()
+            .flat_map(|s| s.kind.agents())
+            .map(|c| c.label())
+            .collect();
+        types.sort();
+        types.dedup();
+        assert_eq!(types, ["coder", "planner", "reviewer"]);
+        let when = |i: usize| wf.steps[i].when.map(|w| (w.step, w.verdict));
+        use StepVerdict::*;
+        assert_eq!(
+            (1..8).map(when).collect::<Vec<_>>(),
+            [
+                None,
+                None,
+                Some((2, Clean)),
+                Some((2, Blocked)),
+                Some((4, Succeeded)),
+                Some((5, Succeeded)),
+                Some((6, Clean)),
+            ]
+        );
+        assert!(matches!(
+            wf.steps[2].kind,
+            StepKind::Review {
+                of: 1,
+                max_rounds: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            wf.steps[6].kind,
+            StepKind::Review {
+                of: 5,
+                max_rounds: 2,
+                ..
+            }
+        ));
+    }
+
+    /// **The `swe` built-in walked through every way it can end**, as a table of decided states
+    /// and what [`next`] does with each: a clean first review lands and skips the replan chain; a
+    /// blocked one replans once and lands a clean second review; a second block, a failed build or
+    /// a failed rebuild fails the run at that step.
+    #[test]
+    fn swe_ends_where_its_header_says() {
+        // One letter per step: `.` pending, then each verdict by its first letter (`k` skipped).
+        let decided = |code: &str| {
+            state(
+                &code
+                    .chars()
+                    .map(|c| match c {
+                        '.' => StepState::Pending,
+                        's' => StepState::Decided(StepVerdict::Succeeded),
+                        'f' => StepState::Decided(StepVerdict::Failed),
+                        'c' => StepState::Decided(StepVerdict::Clean),
+                        'b' => StepState::Decided(StepVerdict::Blocked),
+                        'k' => StepState::Decided(StepVerdict::Skipped),
+                        other => panic!("no state is spelled {other}"),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let wf = parse(BUILTINS[0].1).unwrap();
+        let failed = |step| Next::Close(Outcome::Failed { step });
+        let table = [
+            (
+                "clean: the first review clean lands",
+                "ssc.....",
+                Next::Launch { step: 3 },
+            ),
+            (
+                "clean: landed, the replan is skipped",
+                "sscs....",
+                Next::Skip { step: 4 },
+            ),
+            (
+                "clean: a skipped replan skips the rebuild",
+                "sscsk...",
+                Next::Skip { step: 5 },
+            ),
+            (
+                "clean: the run succeeds",
+                "sscskkkk",
+                Next::Close(Outcome::Succeeded),
+            ),
+            (
+                "blocked: the first land is skipped",
+                "ssb.....",
+                Next::Skip { step: 3 },
+            ),
+            (
+                "blocked: the replan runs",
+                "ssbk....",
+                Next::Launch { step: 4 },
+            ),
+            (
+                "blocked: the rebuild runs",
+                "ssbks...",
+                Next::Launch { step: 5 },
+            ),
+            (
+                "blocked then clean: the second land runs",
+                "ssbkssc.",
+                Next::Launch { step: 7 },
+            ),
+            (
+                "blocked then clean: the run succeeds",
+                "ssbksscs",
+                Next::Close(Outcome::Succeeded),
+            ),
+            ("blocked twice: nothing handles it", "ssbkssb.", failed(6)),
+            ("the replan failed", "ssbkf...", failed(4)),
+            ("the rebuild failed", "ssbksf..", failed(5)),
+            ("the build failed", "sf......", failed(1)),
+            ("the plan failed", "f.......", failed(0)),
+        ];
+        for (case, code, want) in table {
+            assert_eq!(code.len(), wf.steps.len(), "{case}");
+            assert_eq!(next(&wf, &decided(code)), want, "{case}");
+        }
     }
 
     /// **A cancelled run launches nothing**, waits for what is running, then closes cancelled.
