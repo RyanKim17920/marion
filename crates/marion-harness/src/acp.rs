@@ -682,6 +682,12 @@ pub struct Agent {
     pub id: &'static str,
     /// The agent's own argv, verbatim as the spike launched it.
     pub argv: &'static [&'static str],
+    /// **Which word of [`Self::argv`] is the harness's own program.** The words before it are a
+    /// runner's (`npx -y`), never the harness's; the words after it are the harness's command and
+    /// flags, so a help probe asks `<argv up to it> <command…> --help` about exactly those flags.
+    pub harness_word: usize,
+    /// Where this agent's release is read, and which releases are verified.
+    pub release: Release,
     /// **Other programs the install puts on `PATH` that run this agent's binary**, by file name:
     /// a command starting with one, then the row's arguments, runs this row's binary as its
     /// `argv[0]` does (`same_program`), so it is held and refused as the row is. Empty for most.
@@ -744,6 +750,42 @@ pub struct Agent {
     /// What starting this agent costs ([`crate::spec::Boot`]) — the budget its `initialize` and
     /// `session/new` are waited on for. The same binary's harness row where there is one.
     pub boot: Boot,
+}
+
+/// **Where an ACP agent's release is read, and which releases marion verified** — what the version
+/// gate and the conformance admission records key on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    /// The built-in row running the same binary: its `--version` names the release, and its
+    /// `verified` list is this agent's too (`opencode acp` is opencode's release).
+    Row(Harness),
+    /// The adapter's own release, which it states only as `agentInfo.version` in its `initialize`
+    /// answer: it has no `--version` marion asks. `program` is the file name on `PATH` whose
+    /// digest an admission record carries; `verified` lists the releases its row was captured on
+    /// (S33), newest last, and an empty list gates nothing.
+    Handshake {
+        program: &'static str,
+        verified: &'static [&'static str],
+    },
+    /// The argv names the release itself (a runner fetching a pinned package), so no newer release
+    /// reaches a launch until the argv is edited and there is none to admit.
+    Pinned(&'static str),
+}
+
+impl Release {
+    /// The releases this agent is verified on: the twin row's list, its own, or its pin.
+    pub fn verified(self) -> Vec<&'static str> {
+        match self {
+            Self::Row(h) => crate::adapter::harness_spec(h).verified.to_vec(),
+            Self::Handshake { verified, .. } => verified.to_vec(),
+            Self::Pinned(v) => vec![v],
+        }
+    }
+
+    /// Whether the release is read off the `initialize` answer rather than a `--version`.
+    pub fn from_handshake(self) -> bool {
+        !matches!(self, Self::Row(_))
+    }
 }
 
 /// **Where an agent's no-self-update switch comes from** — linked, never copied, so a twin row's
@@ -885,6 +927,8 @@ pub const OPENCODE: Agent = Agent {
     // always runs its own private server (`opencode serve --stdio --port 0`, 2.2.6), never the
     // operator's background service, so it needs no `--standalone`.
     argv: &["opencode", "acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::OpenCode),
     aliases: &[],
     tools: Some(ToolSpelling::ServerUnderscoreTool),
     canned: Some(CannedRecipe::OpencodeConfigDocument),
@@ -928,6 +972,8 @@ pub const CLAUDE_ACP: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "claude-acp",
     argv: &["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.66.0"],
+    harness_word: 2,
+    release: Release::Pinned("0.66.0"),
     aliases: &[],
     tools: Some(ToolSpelling::McpDoubleUnderscore),
     canned: None,
@@ -973,6 +1019,11 @@ pub const CODEX_ACP: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "codex-acp",
     argv: &["codex-acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "codex-acp",
+        verified: &["1.13.1"],
+    },
     aliases: &[],
     tools: Some(ToolSpelling::McpDotted),
     canned: None,
@@ -1023,6 +1074,8 @@ pub const COPILOT: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "copilot",
     argv: &["copilot", "--acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Copilot),
     aliases: &[],
     tools: Some(ToolSpelling::ServerHyphenTool),
     canned: None,
@@ -1066,6 +1119,11 @@ pub const KILO: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "kilo",
     argv: &["kilo", "acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "kilo",
+        verified: &["7.8.1"],
+    },
     aliases: &[],
     tools: None,
     // opencode's config document is likely its shape too, and that is exactly an unmeasured claim.
@@ -1100,6 +1158,8 @@ pub const QWEN: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "qwen",
     argv: &["qwen", "--acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Qwen),
     aliases: &[],
     tools: None,
     canned: None,
@@ -1132,6 +1192,8 @@ pub const GOOSE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "goose",
     argv: &["goose", "acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Goose),
     aliases: &[],
     tools: None,
     canned: None,
@@ -1164,6 +1226,11 @@ pub const FAST_AGENT: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "fast-agent",
     argv: &["fast-agent-acp", "-x"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "fast-agent-acp",
+        verified: &["0.10.37"],
+    },
     aliases: &[],
     // S33 watched a real `tools/call` reach the bridge, titled `marion/report` — which the generic
     // reading already reads, so no spelling of its own is recorded.
@@ -1199,6 +1266,11 @@ pub const VIBE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "vibe",
     argv: &["vibe-acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "vibe-acp",
+        verified: &["2.25.8"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1230,6 +1302,11 @@ pub const VTCODE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "vtcode",
     argv: &["vtcode", "acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "vtcode",
+        verified: &["0.169.0"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1263,6 +1340,11 @@ pub const AUGGIE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "auggie",
     argv: &["auggie", "--acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "auggie",
+        verified: &["0.36.0"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1318,6 +1400,11 @@ pub const QODER: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "qoder",
     argv: &["qodercli", "--acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "qodercli",
+        verified: &["1.1.64"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1345,6 +1432,8 @@ pub const CLINE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "cline",
     argv: &["cline", "--acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Cline),
     aliases: &[],
     tools: None,
     canned: None,
@@ -1372,6 +1461,11 @@ pub const PI_ACP: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "pi-acp",
     argv: &["pi-acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "pi-acp",
+        verified: &["0.0.34"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1406,6 +1500,8 @@ pub const HERMES: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "hermes",
     argv: &["hermes", "acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Hermes),
     aliases: &[],
     tools: None,
     canned: None,
@@ -1449,6 +1545,11 @@ pub const CURSOR: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "cursor",
     argv: &["agent", "acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "agent",
+        verified: &[],
+    },
     // Unmeasured: the installer links `cursor-agent` beside `agent`, to the same binary.
     aliases: &["cursor-agent"],
     // Unmeasured: source titles an MCP call `"<server>: <tool>"`, its arguments under `args`
@@ -4278,6 +4379,52 @@ mod tests {
             })
             .unwrap_or_else(|| panic!("{p} carries no frame with id {id}"))
             .to_string()
+    }
+
+    /// **Every row's release source names its own argv's harness word**, and a release read off
+    /// the handshake is the one its S33 capture answered with: the twin row runs that word, a
+    /// handshake release's program is that word, and a pin is that word's `@<version>`.
+    #[test]
+    fn every_rows_release_is_its_harness_words_and_its_capture() {
+        for a in AGENTS {
+            let id = a.id;
+            let word = a
+                .argv
+                .get(a.harness_word)
+                .unwrap_or_else(|| panic!("`{id}`'s harness word is past its argv"));
+            let captured = || {
+                let hs = AgentHandshake::parse_as(&s33_frame(id, 0), Some(id))
+                    .unwrap_or_else(|e| panic!("`{id}`'s capture is no handshake: {e}"));
+                hs.version
+                    .as_deref()
+                    .and_then(crate::probe::version_in)
+                    .map(str::to_string)
+            };
+            match a.release {
+                Release::Row(h) => assert_eq!(
+                    crate::adapter::harness_spec(h).program,
+                    Some(*word),
+                    "`{id}`'s twin row runs another program"
+                ),
+                Release::Handshake { program, verified } => {
+                    assert_eq!(program, *word, "`{id}`'s release program");
+                    if let Some(newest) = verified.last() {
+                        assert_eq!(captured().as_deref(), Some(*newest), "`{id}`'s capture");
+                    }
+                }
+                Release::Pinned(v) => {
+                    assert!(
+                        word.ends_with(&format!("@{v}")),
+                        "`{id}` pins {word}, not {v}"
+                    );
+                    assert_eq!(captured().as_deref(), Some(v), "`{id}`'s capture");
+                }
+            }
+            assert_eq!(
+                a.release.from_handshake(),
+                !matches!(a.release, Release::Row(_))
+            );
+        }
     }
 
     /// **Every refinement row is a measurement, and this is the sweep that holds it to one.**
