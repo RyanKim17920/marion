@@ -1,4 +1,4 @@
-//! The fifteen methods' parameters.
+//! The methods' parameters.
 //!
 //! **Every params struct here declares only parameters the supervisor acts on.** That is the rule
 //! §11 item 23 (commit `77557e3`) established for the agent-facing `spawn` schema after five of its
@@ -302,7 +302,7 @@ pub struct ElicitationReplyParams {
 ///    would have to either implement to marion's guess or refuse per-variant, and a client written
 ///    against the guess is a client that must be un-taught.
 /// 3. Uninhabited. `policy/set` remains a name the protocol knows — [`crate::proto::Method::PolicySet`]
-///    exists, is counted in the fifteen, and round-trips — but no call to it can be constructed in
+///    exists, is counted in [`crate::proto::Method::ALL`], and round-trips — but no call to it can be constructed in
 ///    Rust and none can be deserialized from the wire. The refusal arrives as a sentence naming the
 ///    reason, not as a dropped field.
 ///
@@ -368,8 +368,8 @@ pub struct SpawnCaller {
 /// `agent/spawn` — a client creating a **root**, or a node spawning a **child**.
 ///
 /// The two are one method and one params type, distinguished by [`Self::caller`]: `None` is the
-/// client, `Some` is the node. There is deliberately no sixteenth method for the child case. §2
-/// enumerates fifteen, [`crate::proto::Method::ALL`] is pinned at fifteen by test, and the distinction is
+/// client, `Some` is the node. There is deliberately no second method for the child case.
+/// [`crate::proto::Method::ALL`] is pinned by test, and the distinction is
 /// an `Option` — a second method would have duplicated every field below to carry one extra one.
 ///
 /// Everything from here down is the **root** argument, and it is unchanged because it stays true
@@ -443,8 +443,8 @@ pub struct AgentSpawnParams {
     ///   type keeps `agent_type` and `depth` off [`SpawnCaller`] for exactly that reason: every
     ///   gated fact is derived from what the supervisor minted, never asserted by the frame.
     ///
-    /// A single `Option` and not a second method, for the reason the doc above already gives: §2
-    /// enumerates fifteen methods and [`crate::proto::Method::ALL`] is pinned at fifteen by test.
+    /// A single `Option` and not a second method, for the reason the doc above already gives: a
+    /// method is a change [`crate::proto::Method::ALL`]'s pinning test makes say so.
     #[serde(default)]
     pub repo: Option<PathBuf>,
     /// §9's contract terms. Empty is *"none stated"*, which is what a root has.

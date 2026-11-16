@@ -1,4 +1,4 @@
-//! The values the fifteen methods carry, as distinct from the methods themselves.
+//! The values the methods carry, as distinct from the methods themselves.
 //!
 //! Everything the registry is authoritative about is imported from `marion-core`. What is declared
 //! here is only what is *about the conversation*: how a node is projected for a tree pane, which
