@@ -386,7 +386,11 @@ pub const STREAM: StreamGrammar = StreamGrammar {
     model: None,
     session: None,
     // The terminal `run_result` frame (`s27/*.stdout.jsonl`): `aggregateUsage` is the whole run,
-    // where `usage` beside it is only the last request's.
+    // where `usage` beside it is only the last request's. Its `inputTokens` is the provider's prompt
+    // count, cache reads included (cline copies Chat Completions' `prompt_tokens`): conformance
+    // P-activity on 3.0.66 (`cline-3.0.66/p-activity.jsonl`) read 100 beside 10 cached from a
+    // chunk whose `prompt_tokens` 100 held 10 cached, and on 3.0.74 read 337 beside 15 cached for
+    // prompts of 116 and 221.
     usage: Some(UsageRule {
         at: Where {
             frame: &[Cond::Eq("/type", "run_result")],
@@ -398,7 +402,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
         cache_read: Some("/aggregateUsage/cacheReadTokens"),
         cache_write: Some("/aggregateUsage/cacheWriteTokens"),
         reasoning: None,
-        input_includes_cache: false,
+        input_includes_cache: true,
         fold: UsageFold::Last,
         in_flight: None,
         uncounted: None,
@@ -853,6 +857,25 @@ mod tests {
             "{:?}",
             out.failure
         );
+    }
+
+    /// `run_result`'s `aggregateUsage` copies the provider's prompt count, cache reads included:
+    /// 3.0.66's frame (conformance P-activity, two prompts of 100 holding 10 cached each) and
+    /// 3.0.74's figures (prompts of 116 and 221 holding 5 and 10 cached) both read back as the
+    /// uncached input the provider sent.
+    #[test]
+    fn run_results_input_is_read_without_its_cache_reads() {
+        let rule = STREAM.usage.as_ref().unwrap();
+        for (input, output, cached, uncached) in [(200, 30, 20, 180), (337, 27, 15, 322)] {
+            let frames = [serde_json::json!({"type": "run_result", "aggregateUsage": {
+                "cacheReadTokens": cached, "cacheWriteTokens": 0, "inputTokens": input,
+                "outputTokens": output, "totalCost": 0}})];
+            let u = crate::grammar::usage(rule, &frames).unwrap();
+            assert_eq!(
+                (u.input, u.output, u.cache_read, u.cache_write),
+                (uncached, output, cached, 0)
+            );
+        }
     }
 
     #[test]
