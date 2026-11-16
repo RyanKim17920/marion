@@ -182,6 +182,9 @@ class Client:
         for future in self._ends.values():
             if not future.done():
                 future.set_exception(ConnectionLost(why))
+                # A wait still on it gets the error all the same; this only keeps an end nobody
+                # waits for any more (a wait that timed out) from being logged as unretrieved.
+                future.exception()
         for queue in self._queues:
             queue.put_nowait(None)
 
