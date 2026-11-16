@@ -4,9 +4,12 @@
 //!
 //! Driven by [`crate::spending::Spending::publish`] — the moment a node's figure moves, never on a
 //! timer — so an idle supervisor does no budget work at all. A node's figure is its current run's,
-//! so each observation is folded in as the delta since the last one; a resumed node is registered
-//! again with what the journal recorded for its earlier runs, and its new run counts from zero on
-//! top of that.
+//! and the node's count is **set** from it — what the journal recorded for its earlier runs plus
+//! this figure — never accumulated from its rises: a figure is the same one the run's
+//! `UsageRecorded` will carry, so the budget counts exactly what the journal records, and a figure
+//! that falls (a reading that moved backwards) lowers the count rather than being counted again as
+//! it climbs back. A resumed node is registered again with what the journal recorded, and its new
+//! run counts from zero on top of that.
 //!
 //! Each line of each budget is crossed at most once: the book remembers what it reported.
 //! [`BudgetBook::observe`] returns the crossings for the supervisor to act on — journal them, warn
@@ -34,11 +37,8 @@ pub struct Crossing {
 struct Entry {
     parent: Option<AgentId>,
     budget: Option<Budget>,
-    /// Every token this node has spent: what the journal recorded when it was registered, plus its
-    /// current run so far.
+    /// Every token this node has spent: always `recorded` plus the current run's latest figure.
     own: u64,
-    /// The current run's figure at the last observation.
-    run_seen: u64,
     /// What the journal had recorded for the node at its last registration: a figure that grew
     /// means a run ended and a new one (a resume) counts from zero.
     recorded: u64,
@@ -77,43 +77,42 @@ impl BudgetBook {
             return;
         }
         entry.recorded = recorded;
-        entry.run_seen = 0;
-        // What the journal adds to what this book already counted, for the node and every tree
-        // above it.
-        let added = recorded.saturating_sub(entry.own);
-        entry.own += added;
-        entry.tree = entry.tree.saturating_add(added);
+        // The journal's figure is every run so far, the one that just ended included: the node's
+        // count is that, for the node and every tree above it, and a new run counts from it.
+        let was = entry.own;
+        entry.own = recorded;
+        entry.tree = moved(entry.tree, was, recorded);
         let mut up = parent.cloned();
         while let Some(a) = up {
             let Some(e) = entries.get_mut(&a) else { break };
-            e.tree = e.tree.saturating_add(added);
+            e.tree = moved(e.tree, was, recorded);
             up = e.parent.clone();
         }
     }
 
-    /// `id`'s current run now stands at `run_total` tokens: fold the change in and return every
-    /// line it newly crossed, the node's own first, then each tree from the node upwards.
+    /// `id`'s current run now stands at `run_total` tokens: set the node's count to what the
+    /// journal recorded plus that, carry the change up every tree, and return every line it newly
+    /// crossed, the node's own first, then each tree from the node upwards.
     pub fn observe(&self, id: &AgentId, run_total: u64) -> Vec<Crossing> {
         let mut entries = self.lock();
         let Some(entry) = entries.get_mut(id) else {
             return Vec::new();
         };
-        let delta = run_total.saturating_sub(entry.run_seen);
-        entry.run_seen = run_total;
-        if delta == 0 {
+        let before = entry.own;
+        let after = entry.recorded.saturating_add(run_total);
+        if after == before {
             return Vec::new();
         }
+        entry.own = after;
         let mut out = Vec::new();
-        let before = entry.own;
-        entry.own = entry.own.saturating_add(delta);
-        check(id, entry, BudgetScope::Node, before, entry.own, &mut out);
+        check(id, entry, BudgetScope::Node, before, after, &mut out);
         let mut at = Some(id.clone());
         while let Some(a) = at {
             let Some(e) = entries.get_mut(&a) else { break };
-            let before = e.tree;
-            e.tree = e.tree.saturating_add(delta);
-            let after = e.tree;
-            check(&a, e, BudgetScope::Tree, before, after, &mut out);
+            let tree_before = e.tree;
+            e.tree = moved(e.tree, before, after);
+            let tree_after = e.tree;
+            check(&a, e, BudgetScope::Tree, tree_before, tree_after, &mut out);
             at = e.parent.clone();
         }
         out
@@ -135,6 +134,12 @@ impl BudgetBook {
         }
         left
     }
+}
+
+/// A tree total that held one node's count `was`, now holding `now` in its place. A tree always
+/// holds its own nodes' counts, so the subtraction never saturates in practice.
+fn moved(tree: u64, was: u64, now: u64) -> u64 {
+    tree.saturating_sub(was).saturating_add(now)
 }
 
 /// Report `scope`'s line on `entry` if a spend from `before` to `after` newly crossed it.
@@ -235,6 +240,59 @@ mod tests {
         );
         let stop = book.observe(&id("a"), 350);
         assert_eq!((stop[0].level, stop[0].spent), (BudgetLevel::Stop, 1_050));
+    }
+
+    /// **The budget counts what the journal records, frame by frame**: codex 0.169.0's figures
+    /// from a live run whose stream interleaves two threads' running totals, so the run's figure
+    /// fell twice before reaching what its `UsageRecorded` carried. Counted by its rises, the tree
+    /// stood at 575,762 against a recorded 289,902; set from the figure, it stands at the figure.
+    #[test]
+    fn the_budget_count_is_the_runs_figure_even_when_that_figure_falls() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/codex-0.169.0/subthread-usage.jsonl");
+        let frames: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let rule = marion_harness::codex::APP_STREAM.usage.as_ref().unwrap();
+        let mut meter = marion_harness::grammar::UsageMeter::new(rule);
+        let limit = 10_000_000;
+        let book = BudgetBook::default();
+        book.register(&id("root"), None, tokens(None, Some(limit)), 0);
+        let mut fell = false;
+        let mut last = 0;
+        for frame in &frames {
+            meter.observe(frame);
+            let figure = meter.usage().map_or(0, |u| u.total());
+            fell |= figure < last;
+            last = figure;
+            book.observe(&id("root"), figure);
+            assert_eq!(book.remaining_tree(&id("root")), Some(limit - figure));
+        }
+        assert!(
+            fell,
+            "the fixture's figure falls, which is what this guards"
+        );
+        assert_eq!(limit - book.remaining_tree(&id("root")).unwrap(), last);
+    }
+
+    /// A falling figure lowers the count, and a resume still counts on from what was recorded.
+    #[test]
+    fn a_figure_that_falls_lowers_the_count_rather_than_being_counted_twice() {
+        let book = BudgetBook::default();
+        book.register(&id("root"), None, tokens(None, Some(1_000)), 0);
+        book.register(&id("a"), Some(&id("root")), tokens(Some(1_000), None), 0);
+        assert!(book.observe(&id("a"), 600).is_empty());
+        assert!(book.observe(&id("a"), 100).is_empty());
+        assert!(book.observe(&id("a"), 700).is_empty(), "700, not 1,200");
+        assert_eq!(book.remaining_tree(&id("root")), Some(300));
+        let warn = book.observe(&id("a"), 850);
+        assert_eq!(warn.len(), 2, "{warn:?}");
+        assert!(
+            warn.iter()
+                .all(|c| c.level == BudgetLevel::Warn && c.spent == 850)
+        );
     }
 
     #[test]
