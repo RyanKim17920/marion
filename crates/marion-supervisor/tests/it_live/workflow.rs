@@ -553,6 +553,7 @@ fn marion_workflow_run_prints_the_scoreboard_and_exits_with_the_outcome() {
         .arg(&bed.state)
         .env("XDG_CONFIG_HOME", &bed.config)
         .env("XDG_DATA_HOME", &bed.data)
+        .env_remove("MARION_STATE_DIR")
         .output()
         .expect("marion runs");
     let (stdout, stderr) = (
@@ -755,7 +756,8 @@ fn a_review_still_blocking_at_its_last_round_fails_the_run() {
         .arg("--repo")
         .arg(&bed.repo)
         .arg("--state-dir")
-        .arg(&bed.state);
+        .arg(&bed.state)
+        .env_remove("MARION_STATE_DIR");
     for (k, v) in [
         ("XDG_CONFIG_HOME", &bed.config),
         ("XDG_DATA_HOME", &bed.data),
@@ -1461,6 +1463,7 @@ impl McpClient {
             .arg(&bed.state)
             .env("XDG_CONFIG_HOME", &bed.config)
             .env("XDG_DATA_HOME", &bed.data)
+            .env_remove("MARION_STATE_DIR")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())

@@ -127,6 +127,7 @@ fn marion_in(
         .current_dir(cwd)
         .env("XDG_CONFIG_HOME", config)
         .env("XDG_DATA_HOME", data)
+        .env_remove("MARION_STATE_DIR")
         .output()
         .expect("marion runs");
     (
