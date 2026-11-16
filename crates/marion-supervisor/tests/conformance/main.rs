@@ -78,13 +78,15 @@ fn battery() {
     // Where the gate will look for the records this writes: the account's state, which a test's
     // `$HOME` cannot move.
     let state = marion_harness::row_file::conformance_state();
-    // Read before any row runs: a run into the default `out` rewrites this very file.
-    let verified_cells = std::env::var(BASELINE)
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_out().join("matrix.json"));
-    let verified_cells: Option<Value> = std::fs::read_to_string(verified_cells)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
+    // Read before any row runs: a run into the default `out` rewrites this very file. A named
+    // baseline that cannot be read stops the run here, not after minutes of probes.
+    let baseline =
+        named_baseline(std::env::var(BASELINE).ok().as_deref()).unwrap_or_else(|e| panic!("{e}"));
+    let verified_cells: Option<Value> = baseline.clone().or_else(|| {
+        std::fs::read_to_string(default_out().join("matrix.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    });
     load_row_files();
 
     let mut results = Vec::new();
@@ -181,10 +183,6 @@ fn battery() {
             .map(|(s, _)| s)
             .collect::<Vec<_>>()
     );
-    let baseline: Option<Value> = std::env::var(BASELINE)
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok());
     let rows: Vec<report::TargetResult> = results.iter().map(|(r, _)| r.clone()).collect();
     let matrix = report::write_matrix(&out, &rows, probes::PROBES);
     // Each row's summary is its merged matrix row, so a partial run's summary still names every
@@ -211,6 +209,52 @@ fn battery() {
             regressions.join("\n")
         );
     }
+}
+
+/// **The matrix `MARION_CONFORMANCE_BASELINE` names, read** — `None` only when it names none.
+///
+/// cargo runs this test from the crate's directory, not from where the operator typed the command,
+/// so a relative path would read another file or none: it is refused, and `scripts/conformance.sh`
+/// makes the path it passes absolute. A named baseline that cannot be read or parsed is an error,
+/// never a run without one, because a run without a baseline fails on no regression at all.
+fn named_baseline(var: Option<&str>) -> Result<Option<Value>, String> {
+    let Some(path) = var.filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    if Path::new(path).is_relative() {
+        return Err(format!(
+            "{BASELINE}={path:?} is relative, and this test does not run where it was typed; \
+             pass an absolute path (scripts/conformance.sh --baseline makes it one)"
+        ));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("{BASELINE}={path:?} cannot be read: {e}"))?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("{BASELINE}={path:?} is not a matrix.json: {e}"))
+}
+
+#[test]
+fn a_named_baseline_is_read_or_refused_and_never_silently_dropped() {
+    assert_eq!(named_baseline(None), Ok(None));
+    assert_eq!(named_baseline(Some("")), Ok(None));
+    let relative = named_baseline(Some("tests/fixtures/conformance/matrix.json")).unwrap_err();
+    assert!(relative.contains("is relative"), "{relative}");
+
+    let dir = marion_testsupport::scratch("conformance-baseline");
+    let missing = dir.join("missing.json");
+    let e = named_baseline(Some(missing.to_str().unwrap())).unwrap_err();
+    assert!(e.contains("cannot be read"), "{e}");
+    let garbled = dir.join("garbled.json");
+    std::fs::write(&garbled, "not json").unwrap();
+    let e = named_baseline(Some(garbled.to_str().unwrap())).unwrap_err();
+    assert!(e.contains("is not a matrix.json"), "{e}");
+    let good = dir.join("matrix.json");
+    std::fs::write(&good, r#"{"harnesses":{}}"#).unwrap();
+    assert_eq!(
+        named_baseline(Some(good.to_str().unwrap())),
+        Ok(Some(json!({"harnesses": {}})))
+    );
 }
 
 /// The operator's row files, then each `MARION_HARNESS_DIRS` directory's, into this process.
