@@ -155,7 +155,9 @@ pub struct WorkflowSummary {
     /// The node the run is on: the latest step's running node, else its last.
     pub current_node: Option<String>,
     pub tokens: Option<u64>,
-    pub spent: Option<marion_core::price::Usd>,
+    /// What its steps' nodes spent, and how it was priced: an estimate where any part rested on
+    /// the fallback rate, so a view showing it carries the mark ([`marion_core::price::Cost`]).
+    pub spent: Option<marion_core::price::Cost>,
     pub budget: Option<marion_core::price::Usd>,
     /// From the first step's start to now, or to the last end once closed.
     pub elapsed_secs: Option<u64>,
@@ -209,12 +211,17 @@ impl WorkflowSummary {
                 .iter()
                 .filter_map(|(n, _)| n.tokens)
                 .fold(None, |sum: Option<u64>, t| Some(sum.unwrap_or(0) + t)),
-            spent: steps.iter().filter_map(|(n, _)| n.spent_usd).fold(
-                None,
-                |sum: Option<marion_core::price::Usd>, t| {
-                    Some(sum.unwrap_or_default().saturating_add(t))
-                },
-            ),
+            spent: steps
+                .iter()
+                .filter_map(|(n, _)| {
+                    n.spent_usd.map(|usd| marion_core::price::Cost {
+                        usd,
+                        basis: n.spent_basis,
+                    })
+                })
+                .fold(None, |sum: Option<marion_core::price::Cost>, c| {
+                    Some(sum.unwrap_or_default().plus(c))
+                }),
             budget: first.and_then(|b| b.budget_usd),
             elapsed_secs: started
                 .zip(until)
@@ -240,7 +247,8 @@ impl WorkflowSummary {
             }
             (None, None) => parts.push("starting".into()),
         }
-        match (self.spent, self.budget) {
+        // The row stays compact: dollars only; the preview's budget line carries the mark.
+        match (self.spent.map(|c| c.usd), self.budget) {
             (t, Some(b)) => parts.push(format!("Σ{}/{b}", t.unwrap_or_default())),
             (Some(t), None) => parts.push(format!("Σ{t}")),
             (None, None) => {}
