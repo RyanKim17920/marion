@@ -989,7 +989,7 @@ fn colon_runs_any_command_on_the_selected_agent() {
 
 /// **A `:` line asks first where the commands table says so**, as the key for the same action
 /// does: `merge` and `cancel` wait for a `y` and show the exact line, any other key runs nothing;
-/// `diff` and `ls` run at once, and `key` asks only for `rm`.
+/// `diff` and `ls` run at once, and `key` asks only for `rm`, `runs` only for `cancel`.
 #[test]
 fn colon_asks_first_where_the_commands_table_says() {
     let mut h = home();
@@ -1005,6 +1005,11 @@ fn colon_asks_first_where_the_commands_table_says() {
             "key remove openrouter:work",
             words(&["key", "remove", "openrouter:work"]),
             "marion key remove openrouter:work",
+        ),
+        (
+            "runs cancel r-1",
+            words(&["runs", "cancel", "r-1"]),
+            "marion runs cancel r-1",
         ),
     ] {
         for no in [Key::Char('n'), Key::Esc] {
@@ -1026,6 +1031,8 @@ fn colon_asks_first_where_the_commands_table_says() {
         ("diff", words(&["diff", "root"])),
         ("ls", words(&["ls", "root"])),
         ("key ls", words(&["key", "ls"])),
+        ("runs get r-1", words(&["runs", "get", "r-1"])),
+        ("runs open", words(&["runs", "open"])),
     ] {
         assert_eq!(colon(&mut h, text), run, "{text} runs at once");
         assert_eq!(h.mode, Mode::Normal, "{text}");

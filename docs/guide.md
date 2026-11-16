@@ -50,8 +50,21 @@ A plain `marion run` works in your checkout. With `--worktree` or `--verify <com
 agent in a worktree of its own on a `marion/` branch instead, runs each check there when it ends,
 and exits with the checks' verdict; the branch it names is the one to merge.
 `--base <ref>` cuts that worktree from a branch, tag or commit instead of `HEAD`, and `--run <id>`
-makes the agent a member of a run (see [runs](#driving-marion-from-your-own-code)); either implies
-`--worktree`.
+makes the agent a member of a run; either implies `--worktree`.
+
+A run is one token budget and one wall clock shared by every agent started into it and everything
+those agents start (see [runs](#driving-marion-from-your-own-code) for the rules):
+
+```sh
+marion runs open --budget-tokens 500000 --timeout 3600 --label "dag build"   # prints the run id
+marion run codex --run <run id> --base integration --prompt "…"   # an agent in the run
+marion runs get <run id>          # state, label, tokens spent of the budget, deadline, members
+marion runs cancel <run id>       # cancel its agents, keeping their work, and close it; --force kills
+```
+
+There is no command that lists every run, since the supervisor has no such method: keep the id
+`open` prints. On the home screen, `:runs open …`, `:runs get <id>` and `:runs cancel <id>` run the
+same commands (cancel asks first), and the `n` line takes `--run` and `--base` before the task.
 
 `--repo` defaults to the enclosing git repository, else the working directory. State
 (journals, transcripts, sockets) lives under `$MARION_STATE_DIR`, else `$XDG_STATE_HOME/marion`,
