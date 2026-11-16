@@ -56,7 +56,8 @@ use crate::auth::Auth;
 use crate::caps::Capabilities;
 use crate::env_filter::{EnvGrant, LoginEnv};
 use crate::grammar::{
-    ActivityRule, Cond, Reasoning, SessionId, TextUnit, ToolUnit, UsageFold, UsageRule, Where,
+    ActivityRule, Cond, ModelName, Reasoning, SessionId, TextUnit, ToolUnit, UsageFold, UsageRule,
+    Where,
 };
 use crate::spec;
 use crate::spec::{
@@ -2071,6 +2072,21 @@ pub const SESSION: SessionId = SessionId {
     by_title: None,
 };
 
+/// Where an ACP session names its model: the `currentValue` of the [`MODEL_CATEGORY`] select among
+/// an answer's `configOptions` — `session/new` and `session/load` state the agent's default (the
+/// operator's configured one), and `session/set_config_option` answers with the value a launch
+/// chose, so the latest answer is the model the turns run on. Protocol-wide, like [`USAGE`]:
+/// `opencode acp` (conformance 1.19.3), `claude-agent-acp` and `codex-acp` (`s22`), and every s33
+/// agent that offers a model select. An agent that offers none (copilot, S28) names no model.
+pub const MODEL: ModelName = ModelName {
+    at: Where {
+        frame: &[Cond::Has("/result/configOptions")],
+        each: Some("/result/configOptions"),
+        unit: &[Cond::Eq("/category", MODEL_CATEGORY)],
+    },
+    path: "/currentValue",
+};
+
 /// How an ACP tool call ends: the protocol's own `status` on its `tool_call` or a later
 /// `tool_call_update` — `completed` or `failed`, where `pending` and `in_progress` are a call still
 /// running.
@@ -3070,6 +3086,12 @@ impl HarnessAdapter for AcpAdapter {
     /// session is named is a protocol fact, as spend is.
     fn session_id(&self, frame: &serde_json::Value) -> Option<String> {
         grammar::session_in(&SESSION, frame)
+    }
+
+    /// The protocol's model select ([`MODEL`]), whatever the agent: where a session names its
+    /// model is a protocol fact, as its id is.
+    fn model_rule(&self) -> Option<&'static grammar::ModelName> {
+        Some(&MODEL)
     }
 
     /// The protocol's `session/update` frames ([`ACTIVITY`]), whatever the agent: every

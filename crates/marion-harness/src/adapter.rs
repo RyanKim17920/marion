@@ -11119,7 +11119,12 @@ mod tests {
                 // s27, conformance cline-3.0.66: the terminal `run_result`
                 Harness::Cline => json!({"type": "run_result",
                     "model": {"id": "claude-haiku-4-5-20251001", "provider": "anthropic"}}),
-                Harness::OpenCode | Harness::Acp => {
+                // s22, conformance acp-opencode-1.19.3: a `session/new` answer's model select
+                Harness::Acp => json!({"id": 2, "result": {"sessionId": "s", "configOptions": [
+                    {"id": "mode", "category": "mode", "currentValue": "build"},
+                    {"id": "model", "category": "model",
+                        "currentValue": "claude-haiku-4-5-20251001"}]}}),
+                Harness::OpenCode => {
                     assert!(
                         a.model_rule().is_none(),
                         "{h}: no frame was measured naming it"

@@ -2354,6 +2354,26 @@ mod tests {
                 Some(("marion-canned", "anthropic/claude-fable-5.1")),
                 Some("anthropic/claude-fable-5.1"),
             ),
+            // ACP, read once for every agent: two real sessions on their operators' defaults…
+            (
+                Harness::Acp,
+                "s22/claude-agent-acp-session.jsonl",
+                None,
+                Some("opus[1m]"),
+            ),
+            (
+                Harness::Acp,
+                "s22/codex-acp-session.jsonl",
+                None,
+                Some("gpt-5.6-sol"),
+            ),
+            // …and opencode's, whose canned default is swapped for a listed one.
+            (
+                Harness::Acp,
+                "conformance/acp-opencode-1.19.3/p-activity.jsonl",
+                Some(("marion/default", "anthropic/claude-sonnet-4-5")),
+                Some("anthropic/claude-sonnet-4-5"),
+            ),
             (
                 Harness::OpenCode,
                 "conformance/opencode-1.19.3/p-activity.jsonl",
