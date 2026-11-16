@@ -101,6 +101,8 @@ pub struct Screen<'a> {
     pub footer: Footer,
     /// Shown on the footer in place of its keys: what the last key did, or why it did nothing.
     pub notice: Option<String>,
+    /// The notice is an error that stays until `esc`, and the footer says so beside it.
+    pub notice_sticky: bool,
 }
 
 /// The rectangles a [`Screen`] is drawn into, for the tests and for a caller placing a cursor.
@@ -149,6 +151,7 @@ impl Widget for &Screen<'_> {
         FooterLine {
             footer: &self.footer,
             notice: self.notice.as_deref(),
+            sticky: self.notice_sticky,
             theme: self.theme,
         }
         .render(layout.footer, buf);

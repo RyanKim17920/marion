@@ -4,7 +4,7 @@
 //! Each is a function of plain data and a [`Theme`], drawn straight into a `Buffer` or returned as
 //! `Line`s for the caller to place; none of them knows what a node or a harness is.
 
-use super::text::{clip, clip_left, fit, lr, pad, spans_width};
+use super::text::{clip, clip_left, fit, fit_groups, lr, pad, spans_width};
 use super::theme::{Theme, bold, dim, label, warn};
 use super::{Footer, Hint};
 use ratatui::buffer::Buffer;
@@ -119,6 +119,8 @@ pub struct FooterLine<'a> {
     /// What the last key did, or why it did nothing, shown in place of the keys (or of an open
     /// line's note) until the next key: a key that silently does nothing reads as broken.
     pub notice: Option<&'a str>,
+    /// The notice stays until `esc`: the footer offers `esc` beside it.
+    pub sticky: bool,
     pub theme: Theme,
 }
 
@@ -168,8 +170,18 @@ impl Widget for FooterLine<'_> {
         }
         let w = area.width as usize;
         let line = match (self.footer, self.notice) {
-            (Footer::Keys(_), Some(n)) => {
-                Line::from(fit(vec![Span::raw(" "), span(n.to_string(), bold())], w))
+            (Footer::Keys(hints), Some(n)) => {
+                // The notice on the left; on the right the way out of a sticky one and the last
+                // hint (`?`, which leads to the rest), each while it fits: the hints give way
+                // before the notice does.
+                let mut keep = Vec::new();
+                if self.sticky {
+                    keep.push(Hint::new("esc", "dismiss"));
+                }
+                keep.extend(hints.last().filter(|h| h.key != "esc").cloned());
+                let left = vec![Span::raw(" "), span(n.to_string(), bold())];
+                let room = w.saturating_sub(spans_width(&left) + 1);
+                lr(left, fit_groups(hint_groups(&keep, self.theme), room), w)
             }
             (Footer::Keys(hints), None) => {
                 let mut l = vec![Span::raw(" ")];
@@ -268,11 +280,16 @@ mod tests {
 
     /// `footer` with `notice`, drawn on one row of `w` columns: its text, and the buffer.
     fn footer_row(footer: &Footer, notice: Option<&str>, w: u16) -> (String, Buffer) {
+        sticky_row(footer, notice, false, w)
+    }
+
+    fn sticky_row(footer: &Footer, notice: Option<&str>, sticky: bool, w: u16) -> (String, Buffer) {
         let area = Rect::new(0, 0, w, 1);
         let mut buf = Buffer::empty(area);
         FooterLine {
             footer,
             notice,
+            sticky,
             theme: Theme::TRUECOLOR,
         }
         .render(area, &mut buf);
@@ -301,6 +318,29 @@ mod tests {
         assert!(!refused.contains("opus"), "{refused}");
         let at = refused.find(why).unwrap() as u16;
         assert_eq!(buf[(at, 0)].fg, warn().fg.unwrap());
+    }
+
+    /// A sticky error keeps the way out of it and the way to help beside it; as the row narrows
+    /// the hints go first, help before dismiss, and the notice is clipped only once both have.
+    #[test]
+    fn a_sticky_notice_keeps_dismiss_and_help_until_the_width_runs_out() {
+        let keys = Footer::Keys(vec![
+            Hint::new("j/k", "move"),
+            Hint::new("n", "new"),
+            Hint::new("?", "help"),
+        ]);
+        let why = "marion run: claude is not signed in";
+        let (wide, _) = sticky_row(&keys, Some(why), true, 80);
+        assert!(wide.starts_with(&format!(" {why}")), "{wide}");
+        assert!(wide.ends_with("esc dismiss  ? help"), "{wide}");
+        assert!(!wide.contains("move"), "{wide}");
+        let (plain, _) = sticky_row(&keys, Some(why), false, 80);
+        assert!(plain.ends_with(" ? help") && !plain.contains("esc"), "{plain}");
+        let (mid, _) = sticky_row(&keys, Some(why), true, 52);
+        assert!(mid.ends_with("esc dismiss") && !mid.contains("help"), "{mid}");
+        assert!(mid.contains(why), "{mid}");
+        let (narrow, _) = sticky_row(&keys, Some(why), true, 30);
+        assert!(!narrow.contains("esc") && narrow.ends_with('…'), "{narrow}");
     }
 
     /// The confirm line says what each answer does: `y` is yes, and every other key, no.

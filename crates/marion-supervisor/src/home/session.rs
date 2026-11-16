@@ -632,6 +632,7 @@ impl Session {
             body: frame.body(self.home.page),
             footer: frame.footer.clone(),
             notice: self.home.notice.clone(),
+            notice_sticky: self.home.notice_sticky,
         };
         let _ = terminal.draw(|f| f.render_widget(&screen, f.area()));
     }
@@ -1013,7 +1014,8 @@ impl Session {
                     }
                 }
                 Report::Ran { ok, line, root } => {
-                    self.home.notice = Some(if ok { line } else { format!("{line}  (esc)") });
+                    // A failure stays until esc, which the footer offers beside it.
+                    self.home.notice = Some(line);
                     self.home.notice_sticky = !ok;
                     if ok {
                         self.home.page = Page::Agents;

@@ -440,6 +440,7 @@ fn screen_of(h: &Home, page: Page, w: u16, rows: u16) -> String {
         body: f.body(page),
         footer: f.footer.clone(),
         notice: None,
+        notice_sticky: false,
     };
     let area = ratatui::layout::Rect::new(0, 0, w, rows);
     let mut buf = ratatui::buffer::Buffer::empty(area);
