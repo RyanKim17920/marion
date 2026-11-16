@@ -14,9 +14,14 @@
 //! A model no row matches is priced at the table's fallback rate — the dearest it lists — and the
 //! cost says so ([`Basis::Fallback`]), so an over-count is visible and an under-count impossible.
 //!
+//! The operator may add rows of their own — a model newer than this build, a self-hosted one — in
+//! `prices.toml` in their user-level marion config directory, matched before the built-in rows
+//! ([`PriceTable::with_operator`]) and [`install`]ed once at startup. A repository cannot: a
+//! project that priced its own work could make it look free and defeat a budget.
+//!
 //! On a subscription login there is no per-token bill: the figure is an API-equivalent estimate.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -115,9 +120,13 @@ impl<'de> Deserialize<'de> for Usd {
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rate {
+    #[serde(deserialize_with = "rate")]
     pub input: f64,
+    #[serde(deserialize_with = "rate")]
     pub output: f64,
+    #[serde(deserialize_with = "rate")]
     pub cache_read: f64,
+    #[serde(deserialize_with = "rate")]
     pub cache_write: f64,
 }
 
@@ -152,7 +161,7 @@ impl Basis {
             Basis::Listed => "",
             Basis::Fallback => {
                 "; an estimate: a model with no price row was counted at the fallback rate, the \
-                 dearest listed"
+                 dearest listed (a row in prices.toml in your marion config directory prices it)"
             }
         }
     }
@@ -188,21 +197,70 @@ impl std::fmt::Display for Cost {
     }
 }
 
-/// One row of the table.
-#[derive(Debug, Deserialize)]
+/// One row of the table: its patterns and a [`Rate`]'s fields, beside them rather than flattened
+/// in, so an error in a rate names that rate's own line.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
+    #[serde(deserialize_with = "some_patterns")]
     patterns: Vec<String>,
-    #[serde(flatten)]
-    rate: Rate,
+    #[serde(deserialize_with = "rate")]
+    input: f64,
+    #[serde(deserialize_with = "rate")]
+    output: f64,
+    #[serde(deserialize_with = "rate")]
+    cache_read: f64,
+    #[serde(deserialize_with = "rate")]
+    cache_write: f64,
+}
+
+impl Row {
+    fn rate(&self) -> Rate {
+        Rate {
+            input: self.input,
+            output: self.output,
+            cache_read: self.cache_read,
+            cache_write: self.cache_write,
+        }
+    }
+}
+
+/// A row's `patterns`, refused where it names none: such a row could never price anything.
+fn some_patterns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let patterns = Vec::<String>::deserialize(d)?;
+    if patterns.is_empty() {
+        return Err(serde::de::Error::custom("a row names at least one pattern"));
+    }
+    Ok(patterns)
+}
+
+/// A rate in dollars per million tokens, refused where it is negative or not a number: a
+/// negative rate would make spend look like income and let a budget never stop.
+fn rate<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let v = f64::deserialize(d)?;
+    if !(v.is_finite() && v >= 0.0) {
+        return Err(serde::de::Error::custom(format!(
+            "{v} is not a rate: a rate is a non-negative number of US dollars per million tokens"
+        )));
+    }
+    Ok(v)
 }
 
 /// The price table: rows in order, and the fallback rate.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceTable {
     fallback: Rate,
     #[serde(rename = "model")]
+    rows: Vec<Row>,
+}
+
+/// An operator's `prices.toml`: rows of the built-in table's shape and nothing else, so it can
+/// add or replace a model's price but never change the fallback rate.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorFile {
+    #[serde(rename = "model", default)]
     rows: Vec<Row>,
 }
 
@@ -211,6 +269,15 @@ pub const BUILTIN: &str = include_str!("prices.toml");
 
 static TABLE: LazyLock<PriceTable> =
     LazyLock::new(|| PriceTable::parse(BUILTIN).expect("prices.toml parses (tested)"));
+
+/// The table [`install`]ed for this process, where one was.
+static INSTALLED: OnceLock<PriceTable> = OnceLock::new();
+
+/// **Make `table` the one [`cost`] prices with in this process**, once, at startup: `false` where
+/// a table was already installed, which then stays.
+pub fn install(table: PriceTable) -> bool {
+    INSTALLED.set(table).is_ok()
+}
 
 impl PriceTable {
     pub fn parse(text: &str) -> Result<PriceTable, String> {
@@ -222,6 +289,26 @@ impl PriceTable {
         &TABLE
     }
 
+    /// The table this process prices with: the [`install`]ed one, else the built-in one.
+    pub fn current() -> &'static PriceTable {
+        INSTALLED.get().unwrap_or(&TABLE)
+    }
+
+    /// **This table with an operator's rows matched first**: `text` is the operator's
+    /// `prices.toml`, `[[model]]` rows of this table's shape. A row of theirs wins over a row of
+    /// this table that matches the same model, and a model only theirs names is
+    /// [`Basis::Listed`]: it is the operator's stated price. A malformed row is an error naming
+    /// its line, never a row left out.
+    pub fn with_operator(&self, text: &str) -> Result<PriceTable, String> {
+        let file: OperatorFile = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut rows = file.rows;
+        rows.extend(self.rows.iter().cloned());
+        Ok(PriceTable {
+            fallback: self.fallback,
+            rows,
+        })
+    }
+
     /// The rate for `model`, and whether a row listed it.
     pub fn rate(&self, model: Option<&str>) -> (Rate, Basis) {
         model
@@ -231,7 +318,7 @@ impl PriceTable {
                     .find(|r| r.patterns.iter().any(|p| glob(p, m)))
             })
             .map_or((self.fallback, Basis::Fallback), |r| {
-                (r.rate, Basis::Listed)
+                (r.rate(), Basis::Listed)
             })
     }
 
@@ -245,10 +332,10 @@ impl PriceTable {
     }
 }
 
-/// [`PriceTable::cost`] on the built-in table: what `usage` cost on `model`, `None` usage being no
-/// spend at all.
+/// [`PriceTable::cost`] on this process's table ([`PriceTable::current`]): what `usage` cost on
+/// `model`, `None` usage being no spend at all.
 pub fn cost(model: Option<&str>, usage: Option<&TokenUsage>) -> Cost {
-    usage.map_or(Cost::default(), |u| PriceTable::builtin().cost(model, u))
+    usage.map_or(Cost::default(), |u| PriceTable::current().cost(model, u))
 }
 
 /// Whether `text` matches `pattern`, ignoring case, where `*` in the pattern is any run of
@@ -292,7 +379,7 @@ mod tests {
         let t = PriceTable::parse(BUILTIN).unwrap();
         assert!(t.rows.iter().all(|r| !r.patterns.is_empty()));
         let dearest =
-            |class: fn(&Rate) -> f64| t.rows.iter().map(|r| class(&r.rate)).fold(0.0, f64::max);
+            |class: fn(&Rate) -> f64| t.rows.iter().map(|r| class(&r.rate())).fold(0.0, f64::max);
         let fallback = t.fallback;
         for (name, class) in [
             ("input", (|r: &Rate| r.input) as fn(&Rate) -> f64),
@@ -527,6 +614,122 @@ mod tests {
         for unpriced in ["opencode/nemotron-3-ultra-free", "marion-canned"] {
             assert_eq!(t.rate(Some(unpriced)).1, Basis::Fallback, "{unpriced}");
         }
+    }
+
+    const OPERATOR: &str = "\
+[[model]]
+patterns = [\"claude-sonnet-4-6\"]
+input = 1.0
+output = 2.0
+cache_read = 0.1
+cache_write = 1.5
+
+[[model]]
+patterns = [\"acme/house-model*\"]
+input = 0.5
+output = 1.0
+cache_read = 0.05
+cache_write = 0.5
+";
+
+    /// **An operator's row wins over a built-in row** for the model both match, and the built-in
+    /// rows still price every model the operator's do not name.
+    #[test]
+    fn an_operator_row_is_matched_before_the_built_in_rows() {
+        let t = PriceTable::builtin().with_operator(OPERATOR).unwrap();
+        assert_eq!(
+            t.rate(Some("claude-sonnet-4-6")),
+            (
+                Rate {
+                    input: 1.0,
+                    output: 2.0,
+                    cache_read: 0.1,
+                    cache_write: 1.5
+                },
+                Basis::Listed
+            )
+        );
+        assert_eq!(
+            PriceTable::builtin()
+                .rate(Some("claude-sonnet-4-6"))
+                .0
+                .input,
+            3.0,
+            "the built-in table is unchanged"
+        );
+        assert_eq!(
+            t.rate(Some("gpt-5.4")),
+            PriceTable::builtin().rate(Some("gpt-5.4"))
+        );
+        assert_eq!(t.rate(Some("goopus")).1, Basis::Fallback);
+    }
+
+    /// The guide's example operator row parses and prices the model it names.
+    #[test]
+    fn the_guides_example_operator_row_parses() {
+        let guide = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guide.md"),
+        )
+        .unwrap();
+        let example = guide
+            .split("```toml\n")
+            .map(|b| b.split("```").next().unwrap())
+            .find(|b| b.contains("acme/house-*"))
+            .expect("the guide shows an operator row");
+        let t = PriceTable::builtin().with_operator(example).unwrap();
+        assert_eq!(t.rate(Some("acme/house-7b")).1, Basis::Listed);
+    }
+
+    /// **A model only the operator prices is listed, not an estimate**: it is their stated price.
+    #[test]
+    fn an_unknown_model_with_an_operator_row_is_listed() {
+        let model = Some("acme/house-model-7b");
+        assert_eq!(
+            PriceTable::builtin().rate(model).1,
+            Basis::Fallback,
+            "no built-in row prices it"
+        );
+        let t = PriceTable::builtin().with_operator(OPERATOR).unwrap();
+        let c = t.cost(model, &usage(1_000_000, 1_000_000, 0, 0));
+        assert_eq!(c.basis, Some(Basis::Listed));
+        assert_eq!(c.usd, Usd::from_micros(1_500_000));
+        assert_eq!(c.to_string(), "$1.50", "no estimate mark");
+        assert!(
+            PriceTable::builtin().with_operator("").is_ok(),
+            "an empty file adds nothing"
+        );
+    }
+
+    /// **A malformed operator file is an error naming its line**, never a row quietly left out:
+    /// a missing rate, a negative or non-numeric one, a row with no pattern, an unknown key, and a
+    /// `fallback` (the operator adds rows, not a cheaper guess).
+    #[test]
+    fn a_malformed_operator_file_is_an_error_naming_its_line() {
+        let row = |body: &str| format!("# mine\n\n[[model]]\n{body}\n");
+        let full =
+            "patterns = [\"m\"]\ninput = 1.0\noutput = 1.0\ncache_read = 1.0\ncache_write = 1.0";
+        assert!(PriceTable::builtin().with_operator(&row(full)).is_ok());
+        for (bad, says) in [
+            (full.replace("input = 1.0\n", ""), "input"),
+            (full.replace("output = 1.0", "output = -0.5"), "-0.5"),
+            (full.replace("output = 1.0", "output = nan"), "NaN"),
+            (full.replace("output = 1.0", "output = \"cheap\""), "cheap"),
+            (full.replace("[\"m\"]", "[]"), "pattern"),
+            (format!("{full}\nnote = \"x\""), "note"),
+        ] {
+            let e = PriceTable::builtin()
+                .with_operator(&row(&bad))
+                .expect_err(&bad);
+            assert!(e.contains("line "), "{e}");
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        let e = PriceTable::builtin()
+            .with_operator(
+                "fallback = { input = 0.0, output = 0.0, cache_read = 0.0, cache_write = 0.0 }",
+            )
+            .unwrap_err();
+        assert!(e.contains("fallback"), "{e}");
+        assert!(PriceTable::builtin().with_operator("[[model]\n").is_err());
     }
 
     #[test]

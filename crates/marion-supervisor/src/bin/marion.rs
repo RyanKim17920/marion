@@ -2951,6 +2951,8 @@ fn main() -> ExitCode {
     let _ = marion_supervisor::private_fs::forbid_core_dumps();
     // Before anything parses an agent type or names a harness: the operator's own rows.
     marion_supervisor::install_harness_rows();
+    // Before anything prices a token offline (`marion ls` rebuilding cost from the journal).
+    marion_supervisor::install_operator_prices();
     let native_facades = production_native_facades();
     dispatch_native_facade_or_legacy(
         std::env::args_os().skip(1),

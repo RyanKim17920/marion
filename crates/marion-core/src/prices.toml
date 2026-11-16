@@ -7,6 +7,9 @@
 # (`*sonnet-5-5*` above `*sonnet-5*`). A model no row matches is priced at `fallback`, and the
 # figure says so: it is never counted as free.
 #
+# The operator adds rows of this shape in `prices.toml` in their marion config directory
+# (`$XDG_CONFIG_HOME/marion/`, else `~/.config/marion/`); theirs are matched before these.
+#
 # A version is spelled with a dash by the vendor's own CLI (`claude-haiku-4-5`) and with a dot by a
 # router or another vendor's CLI (cline's `anthropic/claude-fable-5.1`, copilot's `claude-haiku-4.5`),
 # so a row that singles out a version names both spellings. A family's row ends in `*`, so a new

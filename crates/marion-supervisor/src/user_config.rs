@@ -16,9 +16,12 @@
 //! max_open_files = 16384
 //! max_processes = 8192
 //! ```
+//!
+//! Beside it, `prices.toml` holds the operator's own price rows ([`prices_in`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use marion_core::price::PriceTable;
 use serde::Deserialize;
 
 /// The file's name under marion's config directory.
@@ -90,6 +93,40 @@ fn read() -> Result<File, String> {
     toml::from_str::<File>(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The operator's price rows' file name under marion's config directory.
+pub const PRICES_FILE: &str = "prices.toml";
+
+/// **The price table with the operator's own rows** from [`PRICES_FILE`] in `dir`, their config
+/// directory ([`crate::credentials::config_dir`]): `None` where there is no such file, so the
+/// built-in table stands, and an error naming the file and line where it is malformed. **Only**
+/// that directory: a repository's `.marion/` is never consulted, since a project that priced its
+/// own work could make it look free and defeat a budget.
+pub fn prices_in(dir: &Path) -> Result<Option<PriceTable>, String> {
+    let path = dir.join(PRICES_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => PriceTable::builtin()
+            .with_operator(&text)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// **Price this process's tokens with the operator's rows too** ([`prices_in`] their config
+/// directory), once, at startup: never per usage sample, and the file is not watched. A file
+/// that cannot be used is the error returned, and the built-in table stands — whose fallback
+/// over-counts the models only that file priced, never under-counts them.
+pub fn install_prices() -> Result<(), String> {
+    let Ok(dir) = crate::credentials::config_dir() else {
+        return Ok(());
+    };
+    if let Some(table) = prices_in(&dir)? {
+        marion_core::price::install(table);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn parse(text: &str) -> Result<bool, toml::de::Error> {
     toml::from_str::<File>(text).map(|f| f.delegation.allow_wider_children)
@@ -98,6 +135,64 @@ fn parse(text: &str) -> Result<bool, toml::de::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use marion_core::price::Basis;
+
+    const ROW: &str = "[[model]]\npatterns = [\"acme/house-*\"]\ninput = 0.5\noutput = 1.0\n\
+                       cache_read = 0.05\ncache_write = 0.5\n";
+
+    /// A scratch directory under /tmp, emptied: never the operator's real config directory.
+    fn scratch(name: &str) -> PathBuf {
+        let d = PathBuf::from(format!("/tmp/mpo-uc-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_operators_price_rows_are_read_from_their_config_directory() {
+        let config = scratch("prices");
+        assert!(prices_in(&config).unwrap().is_none(), "no file, no table");
+        std::fs::write(config.join(PRICES_FILE), ROW).unwrap();
+        let table = prices_in(&config).unwrap().unwrap();
+        assert_eq!(table.rate(Some("acme/house-7b")).1, Basis::Listed);
+        let _ = std::fs::remove_dir_all(config);
+    }
+
+    /// **A malformed file is an error naming it and its line**, never a silent built-in table.
+    #[test]
+    fn a_malformed_prices_file_is_an_error_naming_the_file_and_line() {
+        let config = scratch("bad-prices");
+        let path = config.join(PRICES_FILE);
+        std::fs::write(&path, ROW.replace("output = 1.0", "output = -1.0")).unwrap();
+        let e = prices_in(&config).unwrap_err();
+        assert!(e.starts_with(&path.display().to_string()), "{e}");
+        assert!(e.contains("line 4"), "{e}");
+        std::fs::write(&path, ROW.replace("cache_write = 0.5\n", "")).unwrap();
+        assert!(prices_in(&config).unwrap_err().contains("cache_write"));
+        let _ = std::fs::remove_dir_all(config);
+    }
+
+    /// **A repository cannot price its own work**: a `prices.toml` in its `.marion/` (or at its
+    /// root) is never read, so the model it names stays an estimate at the fallback rate.
+    #[test]
+    fn a_repositorys_prices_file_is_ignored() {
+        let repo = scratch("repo");
+        std::fs::create_dir_all(repo.join(".marion")).unwrap();
+        let free = ROW
+            .replace("0.5", "0.0")
+            .replace("1.0", "0.0")
+            .replace("0.05", "0.0");
+        std::fs::write(repo.join(".marion").join(PRICES_FILE), &free).unwrap();
+        std::fs::write(repo.join(PRICES_FILE), &free).unwrap();
+        let config = scratch("repo-config");
+        assert!(prices_in(&config).unwrap().is_none());
+        std::fs::write(config.join(PRICES_FILE), "").unwrap();
+        let table = prices_in(&config).unwrap().unwrap();
+        assert_eq!(table.rate(Some("acme/house-7b")).1, Basis::Fallback);
+        let _ = std::fs::remove_dir_all(repo);
+        let _ = std::fs::remove_dir_all(config);
+    }
 
     #[test]
     fn the_opt_in_is_off_unless_the_operator_states_it() {
