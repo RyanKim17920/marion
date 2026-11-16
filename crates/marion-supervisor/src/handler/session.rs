@@ -35,8 +35,8 @@ use super::{RegistryHandle, lock, unminted_token};
 use crate::serve::ConnId;
 
 /// **What a connection's principal may read** — the one read rule, used by every read path:
-/// `node/get`, `node/attach`, `tree/subscribe`'s snapshot and stream, and `run/get`. Writes are
-/// held to the nodes below the caller by their own checks
+/// `node/get`, `node/attach`, `tree/subscribe`'s snapshot and stream, `run/get`, and a node's
+/// `review_of`. Writes are held to the nodes below the caller by their own checks
 /// ([`RegistryHandle::authorize_descendant`]); both stand on [`is_strict_ancestor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ReadScope {

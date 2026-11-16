@@ -1935,17 +1935,22 @@ impl RegistryHandle {
     /// changed something. Every refusal is [`crate::review::refusal`]'s plain sentence. Shared by a
     /// fresh review and by the resume of a reviewer, so a resumed reviewer is as read-only and as
     /// grounded as the one it continues.
+    ///
+    /// `scope` is what the asker may read: a node asking to review a node outside its subtree is
+    /// answered as for an id the journal never recorded, since a review hands the reviewer that
+    /// node's task, report and diff.
     pub(super) fn reviewed(
         &self,
         env: &crate::run::Env,
         target: &AgentId,
+        scope: &super::ReadScope,
     ) -> Result<Reviewed, RpcError> {
         let refuse = |why: String| RpcError::refused(&target.0, why, "review");
         let (intent, state, model) = self
             .live
             .read(|r| {
-                r.tree()
-                    .get(target)
+                scope
+                    .node(r.tree(), target)
                     .map(|n| (n.intent.clone(), n.state, n.model.clone()))
             })
             .ok_or_else(|| {
@@ -2030,6 +2035,11 @@ impl RegistryHandle {
                 repo
             }
         };
+        // A node reviews only work it may read: its own subtree's.
+        let scope = match p.caller.as_ref() {
+            Some(c) => super::ReadScope::Subtree(c.agent_id.clone()),
+            None => super::ReadScope::Everything,
+        };
         let decision = lock(&self.spawn_decision);
         self.live.refresh();
         let Reviewed {
@@ -2037,7 +2047,7 @@ impl RegistryHandle {
             contract,
             intent,
             model,
-        } = self.reviewed(&env, target)?;
+        } = self.reviewed(&env, target, &scope)?;
         let agent_type = tree_types(&repo)?
             .resolve(&intent.agent_type)
             .ok_or_else(|| {
@@ -3018,7 +3028,10 @@ impl RegistryHandle {
             .intent
             .as_ref()
             .and_then(|i| i.review_of.as_ref())
-            .map(|target| self.reviewed(env, target).map(|r| r.review))
+            .map(|target| {
+                self.reviewed(env, target, &super::ReadScope::Everything)
+                    .map(|r| r.review)
+            })
             .transpose()?;
         let req = crate::run::SpawnRequest {
             // The schema its spawn journaled, never its agent dir's copy, which it may write.

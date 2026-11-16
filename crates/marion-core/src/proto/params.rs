@@ -576,8 +576,8 @@ pub struct AgentSpawnParams {
     /// **A review of an ended node**: the spawn becomes a read-only reviewer of that node's work,
     /// placed under it in the tree, shown its task, report, verification and diff, and asked for
     /// findings. `prompt` is then marion's own review prompt, and a caller's is ignored in favour
-    /// of it. With a `caller` the asker is that node (a parent reviewing its child); without one it
-    /// is the operator, on a root spawn's authorization and `repo`. Skipped on the wire when absent,
+    /// of it. With a `caller` the asker is that node, which reviews only a node below it (any
+    /// other is answered as unknown); without one it is the operator, on a root spawn's authorization and `repo`. Skipped on the wire when absent,
     /// so every other frame is byte for byte what it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_of: Option<crate::contract::AgentId>,

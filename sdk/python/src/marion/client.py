@@ -309,7 +309,8 @@ class Client:
         marion places the reviewer under the node it reviews, shows it that node's task, report,
         verification and diff, and writes its own prompt; the reviewer's ``findings`` are in its
         contract. A reviewer is in the run of the node it reviews. ``output`` asks the reviewer
-        for typed ``data`` beside its findings, as on :meth:`spawn`.
+        for typed ``data`` beside its findings, as on :meth:`spawn`. A node reviews only nodes
+        below it; any other target is refused as unknown.
         """
         params: dict[str, Any] = {"agent_type": agent_type, "prompt": "", "review_of": _agent_id(target)}
         if model is not None:
