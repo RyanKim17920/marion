@@ -252,10 +252,11 @@ fn parse_shortstat(out: &str) -> Option<DiffStat> {
     Some(stat)
 }
 
-/// Keep the prompt a root was launched with beside its stream, owner-only, for [`read`] to show
-/// as its task. Best-effort by the same policy as its event record: a viewer never fails a run, so
+/// Keep the prompt a node was launched with beside its stream, owner-only: a root's, for [`read`]
+/// to show as its task, and a child's, for a resume that has no session to hand back and starts
+/// the node again with it. Best-effort by the same policy as its event record: a viewer never fails a run, so
 /// a write that fails is said on stderr and the run goes on.
-pub fn persist_root_prompt(dir: &marion_core::paths::AgentDir, prompt: &str) {
+pub fn persist_prompt(dir: &marion_core::paths::AgentDir, prompt: &str) {
     use std::io::Write;
     let path = dir.prompt();
     let written = crate::agent_fs::AgentFs::open(dir.path())
@@ -763,7 +764,7 @@ mod tests {
     fn a_root_shows_the_prompt_it_was_launched_with() {
         let (p, id) = project("detail-root-prompt");
         let dir = p.agent(&id);
-        persist_root_prompt(&dir, "list the limiter files");
+        persist_prompt(&dir, "list the limiter files");
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dir.prompt())
             .unwrap()

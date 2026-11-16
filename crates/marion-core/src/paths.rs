@@ -276,8 +276,9 @@ impl AgentDir {
         self.0.join("root-change.json")
     }
 
-    /// `prompt.txt` — the prompt a **root** was launched with, 0600, so a watcher can show its
-    /// task: a child's task is in its contract, and §9 gives a root none. Written once, at a fresh
+    /// `prompt.txt` — the prompt a node was launched with, 0600: a root's, so a watcher can show
+    /// its task (§9 gives a root no contract), and a child's task as its caller asked it, so a
+    /// node whose harness never wrote a session can start again with it. Written once, at a fresh
     /// launch; a resume's message is not the task and leaves it alone.
     pub fn prompt(&self) -> PathBuf {
         self.0.join("prompt.txt")

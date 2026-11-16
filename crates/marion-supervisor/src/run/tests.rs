@@ -299,7 +299,7 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
 
     req.resume = Some(ChildResume {
         agent_id: agent_id.clone(),
-        session: "sess-1".into(),
+        session: Some("sess-1".into()),
         workspace: recorded.clone(),
         usage: None,
         trust: Default::default(),

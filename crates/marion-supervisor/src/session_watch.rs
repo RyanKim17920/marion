@@ -50,6 +50,11 @@ pub(crate) struct SessionWatch<'a> {
     reader: Option<Box<dyn HarnessAdapter + Send + Sync>>,
     /// The session journaled for this node, once a frame has named one.
     session: RefCell<Option<String>>,
+    /// **Where a named session is held until it exists.** A row whose harness writes its session
+    /// only once the model has replied ([`marion_harness::spec::Resume::written_once_replied`])
+    /// names an id before there is anything to resume, so the id waits here, unjournaled, until a
+    /// frame of the row's dialect ends a turn. `None` on every other row, which journals at once.
+    held: Option<Held>,
     /// The node's profiles and which attempt is running: the profile's name rides the session
     /// record, and each frame's usage-window reading is kept for `marion profile list`. `None`
     /// on every launch that runs on no profile.
@@ -72,6 +77,7 @@ impl<'a> SessionWatch<'a> {
             workspace: None,
             reader: adapter_for(harness).ok(),
             session: RefCell::new(None),
+            held: Held::for_row(marion_harness::adapter::harness_spec(harness)),
             profiles: None,
             attempt: Cell::new(0),
         }
@@ -89,6 +95,9 @@ impl<'a> SessionWatch<'a> {
     pub(crate) fn restart(&self, at: usize) {
         self.attempt.set(at);
         *self.session.borrow_mut() = None;
+        if let Some(held) = &self.held {
+            *held.named.borrow_mut() = None;
+        }
     }
 
     /// **Name the tree this node runs in.** A separate step rather than a fifth constructor
@@ -128,7 +137,12 @@ impl<'a> SessionWatch<'a> {
             return;
         }
         let Some(reader) = &self.reader else { return };
-        if let Some(id) = reader.session_id(frame) {
+        let named = reader.session_id(frame);
+        let id = match &self.held {
+            None => named,
+            Some(held) => held.take_once_replied(named, frame),
+        };
+        if let Some(id) = id {
             *self.session.borrow_mut() = Some(id.clone());
             crate::journal::record(
                 self.project,
@@ -157,6 +171,35 @@ impl<'a> SessionWatch<'a> {
     #[cfg(test)]
     pub(crate) fn seen(&self) -> bool {
         self.session.borrow().is_some()
+    }
+}
+
+/// A named session waiting for the turn that makes it exist ([`SessionWatch::held`]).
+struct Held {
+    dialect: crate::duplex::Dialect,
+    named: RefCell<Option<String>>,
+}
+
+impl Held {
+    fn for_row(row: &marion_harness::spec::HarnessSpec) -> Option<Self> {
+        row.resume
+            .is_some_and(marion_harness::spec::Resume::written_once_replied)
+            .then(|| Held {
+                dialect: crate::duplex::Dialect::of(row),
+                named: RefCell::new(None),
+            })
+    }
+
+    /// The session to journal now: the one named so far, once `frame` ends a turn. A turn that
+    /// ended has had the model's reply, which is what wrote the session to the harness's store.
+    fn take_once_replied(&self, named: Option<String>, frame: &Value) -> Option<String> {
+        if let Some(id) = named {
+            *self.named.borrow_mut() = Some(id);
+        }
+        match self.dialect.seen(frame) {
+            crate::duplex::Seen::TurnEnded => self.named.borrow_mut().take(),
+            crate::duplex::Seen::TurnStarted | crate::duplex::Seen::Other => None,
+        }
     }
 }
 
@@ -239,6 +282,30 @@ mod tests {
         watch.observe_line(r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#);
         assert_eq!(sessions(&project), vec!["ses_1".to_string()]);
         assert_eq!(records(&project), 1);
+    }
+
+    /// **A session its harness writes only once replied is journaled at the turn's end**, never at
+    /// the frame that names it: pi 0.80.2 names its session on the `get_state` handshake, and a
+    /// child lost before its first reply left an id no `--session` could open.
+    #[test]
+    fn a_session_written_once_replied_is_journaled_when_the_turn_ends() {
+        let (_dir, project) = scratch_project("once-replied");
+        let id = AgentId("n-5".into());
+        let watch = SessionWatch::new(&project, &id, Harness::Pi, false);
+        watch.observe_line(
+            r#"{"id":"i","type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1"}}"#,
+        );
+        watch.observe_line(r#"{"type":"agent_start"}"#);
+        assert_eq!(
+            records(&project),
+            0,
+            "named, but nothing exists to resume yet"
+        );
+        assert_eq!(watch.session(), None);
+        watch.observe_line(r#"{"type":"agent_end","willRetry":false,"messages":[]}"#);
+        assert_eq!(sessions(&project), vec!["p-1".to_string()]);
+        assert_eq!(records(&project), 1);
+        assert_eq!(watch.session().as_deref(), Some("p-1"));
     }
 
     /// **The workspace the launch chose reaches the record**, so a resume reads where the node ran

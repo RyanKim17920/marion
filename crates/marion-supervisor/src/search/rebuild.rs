@@ -543,7 +543,7 @@ mod tests {
         journal(&project, kinds);
         let dir = project.agent(&AgentId(ROOT.into()));
         std::fs::create_dir_all(dir.path()).unwrap();
-        crate::node_detail::persist_root_prompt(&dir, "wire the limiter into ci");
+        crate::node_detail::persist_prompt(&dir, "wire the limiter into ci");
         assert_eq!(
             rebuild(&project, Some(Path::new("/r/.git"))).unwrap().runs,
             1

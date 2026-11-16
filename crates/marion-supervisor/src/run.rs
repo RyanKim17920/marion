@@ -251,8 +251,11 @@ impl SpawnRequest {
 pub struct ChildResume {
     /// The node's own id, reused so the relaunch is a second lifetime and not a second node.
     pub agent_id: AgentId,
-    /// The harness's own name for the conversation, handed back verbatim.
-    pub session: String,
+    /// The harness's own name for the conversation, handed back verbatim — or `None` where the
+    /// harness has none to hand back: a row whose session exists only once the model has replied
+    /// ([`marion_harness::spec::Resume::written_once_replied`]), for a node lost before its first
+    /// reply. That node starts again in place, under its id and in its tree, with its task.
+    pub session: Option<String>,
     /// The tree the session was created in, from the node's `SessionObserved`. A harness resumes a
     /// session only from the cwd that created it, and the caller has already proved this one is
     /// still on disk.
@@ -2289,6 +2292,7 @@ pub fn run_spawn_watched(
     // The type's standing instruction and marion's report instruction, once, here — and `req` is
     // the child's full request from this line on, so the four places that read its prompt read
     // one value.
+    let task: &str = &req.prompt;
     let req = &SpawnRequest {
         prompt: child_prompt(&agent_type, &req.prompt),
         // A type that may only read runs read-only, so its row's switch holds it to that.
@@ -2444,6 +2448,12 @@ pub fn run_spawn_watched(
     let agent_dir = env.project_dir.agent(&agent_id);
     let ch = agent_dir.config_dir();
     crate::agent_fs::AgentFs::open(agent_dir.path())?.dir(&ch)?;
+    // The task as the caller asked it, kept for a node that has to start again: one lost before
+    // its harness wrote a session has nothing to resume but this. A resume's message is not the
+    // task and leaves it alone.
+    if req.resume.is_none() {
+        crate::node_detail::persist_prompt(&agent_dir, task);
+    }
     // The child's children resolve through the same table, and are held inside the scope this
     // child was granted: handed down before the child exists.
     snapshot
@@ -3009,9 +3019,10 @@ pub fn run_spawn_watched(
     let mut parsed = adapter.parse_stream(&run.stdout, run.exit);
     // A resume the harness answered with a fresh session (agy's unknown `--conversation`, exit 0)
     // is a run with none of the resumed node's history: the more specific claim, so it wins.
-    if let Some(why) =
-        adapter.resume_refusal(&run.stdout, req.resume.as_ref().map(|r| r.session.as_str()))
-    {
+    if let Some(why) = adapter.resume_refusal(
+        &run.stdout,
+        req.resume.as_ref().and_then(|r| r.session.as_deref()),
+    ) {
         parsed.failure = Some(why);
     }
     let row = marion_harness::adapter::harness_spec(adapter.harness());
@@ -3906,7 +3917,7 @@ pub fn child_launch_spec(
         // The session this launch resumes, handed to the row's measured resume flag — or `None` on
         // every fresh spawn. A row whose caps refuse resume refuses the launch by name here rather
         // than starting fresh under a resumed node's id.
-        resume: req.resume.as_ref().map(|r| r.session.clone()),
+        resume: req.resume.as_ref().and_then(|r| r.session.clone()),
         // Filled by endpoint resolution, where the child names a provider.
         wire: None,
         provider: None,

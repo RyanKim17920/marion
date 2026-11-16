@@ -172,7 +172,9 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     token: TokenCarriers::DECLARED_FILE,
     // The `--tools` list itself, prefixed with its axis.
     constraint: Constraint::Allowed { prefix: "tools:" },
-    resume: Some(Resume::Flag("--session")),
+    // Written once replied: a `--session` naming a node that never replied exits 1 (s34
+    // `pi-resume-unknown`; live, a child lost on its first request could not resume).
+    resume: Some(Resume::FlagOnceReplied("--session")),
     // `pi [options] [@files...] [messages...]` (0.80.2 `--help`): an `@path` argument is a file to attach.
     prompt_specials: &['@'],
     // pi never replaces itself (`pi update` is manual); the one startup update traffic is the
