@@ -464,8 +464,9 @@ fn run_help() -> String {
          \x20 --model <name>       the model; `openrouter:<model>` runs on a key from `marion key add`\n\
          \x20 --timeout <secs>     stop the agent after this many seconds (default: its type's)\n\
          \x20 --profile <name>     which of your logins to use (see `marion profile`)\n\
-         \x20 --budget-tokens <n>  stop it and everything it starts once they spend n tokens\n\
-         \x20 --worktree           run it in its own worktree on a marion/ branch, with a record of\n\
+         \x20 --budget-tokens <n>  stop it and everything it starts once they spend n tokens,\n\
+         \x20                      cache reads and writes counted in full beside input and output\n\
+         \x20 --worktree          run it in its own worktree on a marion/ branch, with a record of\n\
          \x20                      what it did, instead of in your checkout\n\
          \x20 --verify <command>   a check run in its worktree when it ends; exit 0 passes, and\n\
          \x20                      the run fails otherwise (implies --worktree; repeatable)\n\
@@ -601,7 +602,8 @@ fn runs_help() -> String {
          A run is one token budget and one wall clock shared by every agent started into it with\n\
          `marion run --run <id>`, and by everything those agents start. Each gets no more than\n\
          the run has left. When the budget or the clock is spent, its running agents are\n\
-         cancelled, keeping their work, and the run closes.\n\
+         cancelled, keeping their work, and the run closes. A token budget counts input,\n\
+         output, cache-read and cache-write tokens, each in full.\n\
          \n\
          \x20 open          open a run and print its id; --budget-tokens caps what its agents\n\
          \x20               spend together, --timeout is its wall clock in seconds, --label a\n\

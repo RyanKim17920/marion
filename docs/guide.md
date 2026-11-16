@@ -102,7 +102,11 @@ result: its contract records its own status and evidence, not a cancel, and note
 A child's `spawn` may state a smaller `budget.tokens`, never a
 larger one, and an agent type may carry its own:
 `budget = { tokens = 50000, tree_tokens = 200000, warn_pct = 80 }` in `.marion/agents.toml`.
-Budgets are tokens only, and are refused on a harness whose stream reports no usage.
+Budgets are tokens only, and are refused on a harness whose stream reports no usage. A token
+budget counts every token the harness reports, each in full: input, output, cache reads and cache
+writes. Cache reads are often most of it (a small codex task: 52k input, 1.4k output, 423k cache
+reads), so size a budget from a run's total, not its input and output. A stop says what it
+counted, and an ended agent's preview and `marion ls <id>` show each part.
 
 **Desktop notifications** are off until you run `marion notify on`. Then the supervisor tells
 you when a node needs you, fails, hits a limit or a root finishes, through `osascript` on macOS or
