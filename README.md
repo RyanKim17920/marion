@@ -1,4 +1,7 @@
-# marion
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img alt="marion" src="assets/logo-light.svg" height="56">
+</picture>
 
 marion lets one coding agent hand work to another. A Claude Code session can start a codex
 child, and codex can start any other harness once you allow it. Each child works in its own git
