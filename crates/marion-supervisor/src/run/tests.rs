@@ -4118,7 +4118,7 @@ fn a_read_only_node_on_a_row_that_cannot_refuse_a_write_is_refused() {
     use marion_harness::adapter::harness_spec;
     for h in Harness::ALL {
         let Some(name) = marion_core::agent_type::builtin_names()
-            .into_iter()
+            .iter()
             .find(|n| marion_core::agent_type::builtin(n).is_some_and(|t| t.harness == h))
         else {
             continue;

@@ -2875,7 +2875,7 @@ mod gate_refusal_tests {
             },
             SpawnGateError::TooManyChildren { live: 2, max: 2 },
         ] {
-            let rpc = super::gate_refusal(e.clone());
+            let rpc = super::gate_refusal(e);
             assert!(!rpc.message.contains('§'), "{}", rpc.message);
             let spawn = crate::spawn::SpawnError::Gate(e).to_string();
             assert!(!spawn.contains('§'), "{spawn}");
