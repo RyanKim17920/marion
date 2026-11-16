@@ -81,8 +81,23 @@ It records the verdict for that exact binary under marion's state directory
 whose basics fail, or that was never probed, or whose record is another binary's, fails every
 gated test naming the harness, the version and why; `marion doctor` says the same on its row.
 
+**Rows with no canned route** (every ACP agent but opencode, and agy) still get a tier that needs
+no model at all, run on a scratch launch: the row's launch shape with no login, `HOME` and the XDG
+directories under scratch, its own no-self-update switch.
+
+| probe | what it checks |
+|---|---|
+| P-version | the release: `--version`, or an ACP adapter's `agentInfo.version` where its row reads it off the handshake (`acp::Release::Handshake`) |
+| P-flags | every flag the row renders is still in `--help`; for an ACP row, the words after its harness word (`acp::Agent::harness_word`) and its argv declaration flag |
+| P-handshake | ACP `initialize` (protocol, identity, release, capabilities), `session/new` with marion's declaration, the exit at stdin EOF; no prompt. The capability set is the cell: a release that drops one its verified release had fails, one that only adds passes |
+
+Such a row is admitted when P-version and P-handshake pass and nothing fails
+(`row_file::admits_usage_free`). The gate reads an adapter's release off the same handshake
+(`gate_agent_at`), and its record is filed as `acp-<id>`.
+
 `.github/workflows/canary.yml` does this every night on a macOS runner and needs no hand: it
-installs the newest release of every harness (npm, and Homebrew for goose; no logins), runs the
+installs the newest release of every harness (npm, the codex-acp adapter included, and Homebrew
+for goose; no logins), runs the
 battery on each unlisted one, runs the whole suite strict, and opens one pull request adding
 every release the battery admitted to its row's `verified` list (`scripts/admit-harness.sh`).
 Each harness is judged alone: a release that fails its basic tests fails every test that drives
