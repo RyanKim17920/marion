@@ -18,7 +18,7 @@ env:
   OPENCODE_DISABLE_SHARE=1
   OPENCODE_DB=/state/x/config/opencode.db
   PWD=/wt
-  OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000}}
+  OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000},"permission":{"execute":"deny"}}
   OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## live headless
@@ -37,7 +37,7 @@ env:
   OPENCODE_DISABLE_SHARE=1
   OPENCODE_DB=/state/x/config/opencode.db
   PWD=/wt
-  OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000}}
+  OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000},"permission":{"execute":"deny"}}
   OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## canned tools=[read] headless
@@ -71,5 +71,5 @@ env:
   OPENCODE_DISABLE_SHARE=1
   OPENCODE_DB=/state/x/config/opencode.db
   PWD=/wt
-  OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000}}
+  OPENCODE_CONFIG_CONTENT={"experimental":{"mcp_timeout":86400000},"permission":{"execute":"deny"}}
   OPENCODE_DISABLE_AUTOUPDATE=1
