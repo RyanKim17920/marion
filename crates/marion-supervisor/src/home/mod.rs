@@ -580,15 +580,11 @@ impl Home {
         }
     }
 
-    /// Whether anything the page shows moves with time — a running node's time and spinner, a
-    /// harness still being checked — and so needs a clock. `false` is the idle screen, which sleeps
-    /// until something happens.
+    /// Whether anything the page shows moves with time — a running node's time — and so needs a
+    /// clock. `false` is the idle screen, which sleeps until something happens. A probe still out
+    /// on Setup is not a clock's business: its glyph is still, and its answer wakes the screen.
     pub fn animating(&self) -> bool {
-        match self.page {
-            Page::Agents => self.watch.nodes.iter().any(|n| !n.state.is_exited()),
-            Page::Setup => self.checking || self.setup.profiles.iter().any(|p| p.login.is_none()),
-            Page::Help => false,
-        }
+        self.page == Page::Agents && self.watch.nodes.iter().any(|n| !n.state.is_exited())
     }
 
     // ------------------------------------------------------------------ the forest

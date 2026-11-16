@@ -1,5 +1,6 @@
 ---
 source: crates/marion-tui/tests/home_screens.rs
+assertion_line: 877
 expression: "report(&setup_screen(&v, setup_keys()), 100, 30)"
 ---
 --- 100x30 ---
@@ -15,10 +16,10 @@ expression: "report(&setup_screen(&v, setup_keys()), 100, 30)"
       version  0.9.1
       auth     not signed in
       fix      run qwen once and sign in
-  ⠧ opencode     —         checking…                   headless · pane · ACP
-    ⠇ oc         checking…
-  ⠏ copilot      —         checking…                   headless · ACP
-  ⠋ agy          —         checking…                   —
+  ◌ opencode     —         checking…                   headless · pane · ACP
+    ◌ oc         checking…
+  ◌ copilot      —         checking…                   headless · ACP
+  ◌ agy          —         checking…                   —
 
   api keys
   ● anthropic    anthropic
@@ -38,7 +39,7 @@ expression: "report(&setup_screen(&v, setup_keys()), 100, 30)"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
    20  Style::new().fg(Color::Reset).bg(Color::Reset).bold().dim()  "binaryversionauthfix"
   326  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-   12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠧⠇⠏⠋"
+   12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌◌◌◌"
    14  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "qwenenteraresc"
    36  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐qwen0.9.1sign-inneededh"
     9  Style::new().green().bg(Color::Reset)  "●●●●●●●✓●"

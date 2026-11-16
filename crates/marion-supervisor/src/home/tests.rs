@@ -440,7 +440,6 @@ fn screen_of(h: &Home, page: Page, w: u16, rows: u16) -> String {
         body: f.body(page),
         footer: f.footer.clone(),
         notice: None,
-        frame: 0,
     };
     let area = ratatui::layout::Rect::new(0, 0, w, rows);
     let mut buf = ratatui::buffer::Buffer::empty(area);
@@ -516,7 +515,11 @@ fn only_a_moving_screen_asks_for_a_clock() {
     h.page = Page::Setup;
     assert!(!h.animating());
     h.checking = true;
-    assert!(h.animating(), "a harness still being checked spins");
+    h.setup.profiles = vec![profile("claude", "work", true)];
+    assert!(
+        !h.animating(),
+        "a probe still out keeps no clock: its glyph is still and its answer wakes the screen"
+    );
 }
 
 // ------------------------------------------------------------------ the footer
@@ -2570,7 +2573,6 @@ fn a_logged_out_login_shows_its_login_command_and_a_logged_in_one_does_not() {
     );
     h.setup.profiles[1].login = None;
     assert_eq!(rows(&h)[1].note, "checking…");
-    assert!(h.animating(), "a probe still out keeps the spinner turning");
 }
 
 #[test]
