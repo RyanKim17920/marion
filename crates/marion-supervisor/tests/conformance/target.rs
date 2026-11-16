@@ -49,6 +49,27 @@ impl Target {
     pub fn acp_agent(&self) -> Option<acp::Agent> {
         self.agent_type.acp_agent.as_deref().and_then(acp::agent)
     }
+
+    /// The releases the row is verified on: an ACP agent's own ([`acp::Release::verified`]), else
+    /// the row's list.
+    pub fn verified(&self) -> Vec<&'static str> {
+        match self.acp_agent() {
+            Some(a) => a.release.verified(),
+            None => self.spec.verified.to_vec(),
+        }
+    }
+
+    /// The program whose file an admission record names: an ACP agent's release program (its
+    /// twin row's, or its own), `None` for a pinned one, which has no file to admit; else the
+    /// row's own.
+    pub fn release_program(&self) -> Option<String> {
+        match self.acp_agent().map(|a| a.release) {
+            Some(acp::Release::Row(h)) => harness_spec(h).program.map(str::to_string),
+            Some(acp::Release::Handshake { program, .. }) => Some(program.to_string()),
+            Some(acp::Release::Pinned(_)) => None,
+            None => self.spec.program.map(str::to_string),
+        }
+    }
 }
 
 /// Every row, as `(selector, target or the reason none could be built)`.
@@ -185,6 +206,39 @@ pub fn compile(
     prompt: &str,
     knobs: &Knobs,
 ) -> Result<Launch, String> {
+    compile_as(t, w, Auth::Canned, Some(base_url), prompt, knobs)
+}
+
+/// **A launch for the probes that need no model** (the version, the help, the handshake), where
+/// the row has no canned one: the launch marion compiles on the operator's own login, run with
+/// none of it — every login variable withheld, `HOME` and the XDG directories under the probe's
+/// scratch tree, the row's no-self-update switch as that launch carries it. No model request can
+/// leave it: no probe that uses it sends a prompt.
+pub fn scratch(t: &Target, w: &World) -> Result<Launch, String> {
+    let mut launch = compile_as(t, w, Auth::Inherited, None, "", &Knobs::default())?;
+    let home = w.root.join("home");
+    let homes = marion_harness::acp_probe::scratch_homes(&home)
+        .map_err(|e| format!("{}: {e}", home.display()))?;
+    launch
+        .inv
+        .env
+        .retain(|(k, _)| !homes.iter().any(|(h, _)| h == k));
+    launch.inv.env.extend(homes);
+    launch
+        .inv
+        .env_remove
+        .extend(marion_harness::acp_probe::credential_removals());
+    Ok(launch)
+}
+
+fn compile_as(
+    t: &Target,
+    w: &World,
+    auth: Auth,
+    base_url: Option<&str>,
+    prompt: &str,
+    knobs: &Knobs,
+) -> Result<Launch, String> {
     let bridge = knobs.bridge.clone().unwrap_or_else(bridge);
     let env = Env {
         os_sandbox: true,
@@ -192,8 +246,8 @@ pub fn compile(
         state: w.state.clone(),
         project_root: w.repo.clone(),
         bridge: bridge.clone(),
-        base_url: Some(base_url.to_string()),
-        auth: Auth::Canned,
+        base_url: base_url.map(str::to_string),
+        auth,
     };
     let req = SpawnRequest {
         report_schema: None,

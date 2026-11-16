@@ -315,13 +315,20 @@ fn record_admission(
         .iter()
         .map(|o| (o.probe.to_string(), o.status.word().to_string()))
         .collect();
+    // A row with no canned launch ran no probe that needs a model: its usage-free cells are all
+    // there is to judge it on.
+    let canned = !r.outcomes.iter().any(|o| {
+        o.probe == "P-launch"
+            && matches!(&o.status, report::Status::Unsupported(why) if why.starts_with(probes::NO_CANNED))
+    });
     let verdict = match verified {
         Some(row) => row_file::admits_newer(&probes, &cells(row)),
+        None if !canned => row_file::admits_usage_free(&probes),
         None => row_file::admits(t.spec, &probes),
     };
     let h = t.agent_type.harness;
     let binary = t
-        .program()
+        .release_program()
         .and_then(|p| row_file::binary_on_path(&p, &std::env::var_os("PATH").unwrap_or_default()));
     let record = json!({
         "row": r.selector,
@@ -337,7 +344,13 @@ fn record_admission(
     });
     // The matrix's row name, which is the row file's name for a row from a file and keeps two ACP
     // agents' records apart (`acp-opencode`) for a built-in one.
-    let path = row_file::admission_path(state, &r.selector.replace(':', "-"), &r.version);
+    // Keyed on the release alone: an ACP agent's reading is `<name> <release>`, and its name may
+    // hold a `/` (`@agentclientprotocol/codex-acp`).
+    let path = row_file::admission_path(
+        state,
+        &r.selector.replace(':', "-"),
+        probes::release_of(&r.version),
+    );
     std::fs::create_dir_all(path.parent().expect("<state>/conformance"))
         .expect("create the conformance record directory");
     std::fs::write(
@@ -374,7 +387,7 @@ fn verified_row<'m>(
     matrix?["harnesses"].get(selector).filter(|row| {
         row["version"]
             .as_str()
-            .is_some_and(|v| t.spec.verified.contains(&v))
+            .is_some_and(|v| t.verified().contains(&probes::release_of(v)))
     })
 }
 
