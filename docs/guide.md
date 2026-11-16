@@ -706,7 +706,7 @@ only; canned runs keep marion's own isolation.
   allow_wider_children = true` in `~/.config/marion/config.toml`. Only you can opt in, and every
   child it lets through is journaled and marked on its row.
 - **An idle supervisor barely wakes up.** marion waits on events instead of polling. An idle supervisor with no
-  running nodes measured 4 context switches per second, down from 264. The release binaries
+  running nodes measured 0.4 context switches per second, down from 264. The release binaries
   are 2.7 MB (`marion`) and 4.6 MB (`marion-supervisor`) on arm64 macOS.
   `scripts/perf-idle.sh` reproduces the measurement.
 
