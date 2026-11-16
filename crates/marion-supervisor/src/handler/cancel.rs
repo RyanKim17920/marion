@@ -271,7 +271,18 @@ impl RegistryHandle {
             for m in &level {
                 let straggler = !aborted.contains(&m.agent_id) || left.contains(&m.agent_id);
                 let forced = straggler && self.kill_straggler(m)?;
-                self.confirm(m, forced)?;
+                if m.owned {
+                    // The thread's reading of the end, before anything is confirmed over it: a
+                    // budget's stop that found the node's work reported is the thread's to record.
+                    self.wait_processes_gone(
+                        std::slice::from_ref(&m.agent_id),
+                        Instant::now() + FINISH_BOUND,
+                        &[],
+                    );
+                }
+                if !(m.owned && self.overrun(&m.agent_id)) {
+                    self.confirm(m, forced)?;
+                }
                 ended.push(CancelledNode {
                     agent_id: m.agent_id.clone(),
                     forced,
@@ -686,6 +697,82 @@ mod tests {
                 limit: 1_000,
             })
         );
+    }
+
+    /// A driver whose node had already reported when the abort came: its process ends on it, and
+    /// its thread says the stream held a report.
+    struct Reported {
+        handle: Weak<RegistryHandle>,
+        agent: AgentId,
+    }
+
+    impl DeliveryPort for Reported {
+        fn wake(&self) {}
+        fn abort(&self) -> bool {
+            let (handle, agent) = (self.handle.clone(), self.agent.clone());
+            std::thread::spawn(move || {
+                if let Some(h) = handle.upgrade() {
+                    h.process_ended_reported(&agent, true);
+                    h.mark_finished(&agent, NodeOutcome::Root(Ok(())));
+                }
+            });
+            true
+        }
+    }
+
+    /// **A budget stop that lands on finished work keeps the work** (live: two runs stopped at
+    /// 106,701 of 80,000 and 214,624 of 200,000 after their child had reported, recorded
+    /// `Cancelled`). The stop still ends the process, the crossing and the intent are journaled,
+    /// and the result is the thread's: no `KillConfirmed` folds it into a cancellation. The same
+    /// report under an operator's cancel is still a cancellation.
+    #[test]
+    fn a_budget_stop_after_the_report_is_an_overrun_not_a_cancellation() {
+        use marion_core::budget::{BudgetLevel, BudgetScope};
+        let fx = Fx::new("cancel-budget-overrun");
+        fx.running("root", None, Harness::Pi, 101, true);
+        let port = Arc::new(Reported {
+            handle: Arc::downgrade(&fx.handle),
+            agent: id("root"),
+        });
+        assert!(fx.handle.inboxes.attach_port(&id("root"), port));
+        let by = CancelBy::Budget {
+            owner: id("root"),
+            scope: BudgetScope::Node,
+            spent: 106_701,
+            limit: 80_000,
+        };
+        fx.handle.budget_crossed(crate::budget::Crossing {
+            owner: id("root"),
+            scope: BudgetScope::Node,
+            level: BudgetLevel::Stop,
+            spent: 106_701,
+            limit: 80_000,
+        });
+        assert_eq!(
+            fx.trail(),
+            [
+                ("BudgetCrossed", "root".to_string()),
+                ("CancelRequested", "root".to_string())
+            ],
+            "the crossing and the stop are journaled, and nothing confirms a cancellation"
+        );
+        assert_eq!(
+            fx.handle.marion_end(&id("root")),
+            Some(crate::run::MarionEnd::Overrun { by })
+        );
+        assert_eq!(fx.handle.ended_by(&id("root")), None);
+
+        // An operator's cancel of a node that reported is still the operator's.
+        let fx = Fx::new("cancel-operator-reported");
+        fx.running("root", None, Harness::Pi, 101, true);
+        let port = Arc::new(Reported {
+            handle: Arc::downgrade(&fx.handle),
+            agent: id("root"),
+        });
+        assert!(fx.handle.inboxes.attach_port(&id("root"), port));
+        let r = fx.cancel("root", None).expect("cancelled");
+        assert_eq!(r.state, NodeState::Exited(ExitStatus::Cancelled));
+        assert_eq!(fx.handle.ended_by(&id("root")), Some(CancelBy::Operator));
     }
 
     /// **A row with no abort verb is killed at once**, with the intent still durable first — the

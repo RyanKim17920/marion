@@ -363,8 +363,8 @@ impl crate::run::SpawnObserver for NodeOwner {
     }
 
     /// [`RegistryHandle::process_ended`]: this supervisor is the one a `node/kill` reaches.
-    fn process_ended(&self, agent_id: &AgentId) -> bool {
-        self.handle.process_ended(agent_id)
+    fn process_ended(&self, agent_id: &AgentId, reported: bool) -> bool {
+        self.handle.process_ended_reported(agent_id, reported)
     }
 
     fn ended_by(&self, agent_id: &AgentId) -> Option<marion_core::journal::CancelBy> {
@@ -2286,7 +2286,7 @@ impl RegistryHandle {
                 // and for whom, which its ending names.
                 let ended_by = || {
                     observer
-                        .process_ended(&node.agent_id)
+                        .process_ended(&node.agent_id, false)
                         .then(|| observer.ended_by(&node.agent_id))
                         .flatten()
                 };

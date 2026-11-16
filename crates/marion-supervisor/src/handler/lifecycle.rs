@@ -177,11 +177,18 @@ impl RegistryHandle {
     /// `false` settles the other way — the exit is the thread's to record, and a kill arriving now
     /// is refused rather than signalling a reaped pid.
     pub(crate) fn process_ended(&self, agent_id: &AgentId) -> bool {
+        self.process_ended_reported(agent_id, false)
+    }
+
+    /// [`Self::process_ended`] for a node whose thread read, before asking, whether the node had
+    /// reported — which turns a budget's stop into an overrun beside the node's own result
+    /// ([`Ending::process_ended`]).
+    pub(crate) fn process_ended_reported(&self, agent_id: &AgentId, reported: bool) -> bool {
         let mut nodes = lock(&self.nodes);
         let Some(node) = nodes.get_mut(agent_id) else {
             return false;
         };
-        let by_marion = node.ending.process_ended();
+        let by_marion = node.ending.process_ended(reported);
         self.ended.notify_all();
         by_marion
     }
@@ -197,6 +204,14 @@ impl RegistryHandle {
         lock(&self.nodes)
             .get_mut(agent_id)
             .is_some_and(|n| n.ending.claim_signal())
+    }
+
+    /// Whether a budget's stop of this node was overtaken by its report: its thread records its
+    /// own end, and the cancel confirms nothing over it.
+    pub(super) fn overrun(&self, agent_id: &AgentId) -> bool {
+        lock(&self.nodes)
+            .get(agent_id)
+            .is_some_and(|n| n.ending.overrun())
     }
 
     /// **A native root this supervisor claimed has reached its end**, and its table entry says so.

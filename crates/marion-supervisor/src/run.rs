@@ -1800,11 +1800,15 @@ pub trait SpawnObserver: Sync {
     /// Asking also settles the race the other way: once this has answered `false`, the owner
     /// refuses a kill of the node rather than signalling a process already reaped. Defaulted to
     /// `false` for an owner that cannot be asked to kill anything.
-    fn process_ended(&self, _agent_id: &AgentId) -> bool {
+    ///
+    /// `reported`: the node's stream holds its report. A budget's stop that arrives after it is an
+    /// overrun beside the node's result, not a cancellation of it ([`Self::marion_end`]).
+    fn process_ended(&self, _agent_id: &AgentId, _reported: bool) -> bool {
         false
     }
-    /// **How marion ended the node** — who for, and the signal it sent — settling nothing: what
-    /// the contract says of the end. `None` for a node marion did not end.
+    /// **How marion ended the node** — who for, and the signal it sent — or the budget stop its
+    /// report overtook, settling nothing: what the contract says of the end. `None` for a node
+    /// marion did not end.
     fn marion_end(&self, _agent_id: &AgentId) -> Option<MarionEnd> {
         None
     }
@@ -3010,10 +3014,6 @@ pub fn run_spawn_watched(
     };
     let announce_started =
         |pid: i32| announce(pid, &version, inv.model.as_deref(), endpoint.as_ref());
-    // **The process has ended; nothing terminal is written yet.** The one instant at which "did
-    // marion end this on a kill?" can be asked and answered for good — see
-    // [`SpawnObserver::process_ended`].
-    let ended_by_kill = observer.process_ended(&agent_id);
     // **Every permission marion refused on this child's behalf**, through the same emitter the root
     // uses (`journal::record_permission_denials`), which is also where the argument for the journal
     // being the *only* destination lives. Until this call existed `duplex_child` discarded
@@ -3045,6 +3045,11 @@ pub fn run_spawn_watched(
     let mut outcome = ChildOutcome::from_stream(parsed, run.exit, row.quiet_stderr(&run.stderr));
     outcome.unreported_tail = unreported_tail(adapter.as_ref(), run.last_turn());
     note_stopped(&mut outcome, &run);
+    // **The process has ended; nothing terminal is written yet.** The one instant at which "did
+    // marion end this on a kill?" can be asked and answered for good — see
+    // [`SpawnObserver::process_ended`] — told whether the node had reported, which a budget's
+    // stop does not undo.
+    let ended_by_kill = observer.process_ended(&agent_id, outcome.narrative.is_some());
     // **§7.6's descendant gate, at the only moment it can run**: the process has stopped and
     // nothing terminal is written yet — no `Exited`, no contract, no closing bookend. A voluntary,
     // unreported stop with a live descendant is *held* here, on the remainder of `bound`, and the
@@ -3355,6 +3360,7 @@ pub fn run_spawn_watched(
         Some(MarionEnd::Ended { by, signal }) if ended_by_kill => {
             record_cancelled(&mut contract, &by, signal)
         }
+        Some(MarionEnd::Overrun { by }) => record_overrun(&mut contract, &by),
         Some(MarionEnd::Ended { .. }) | None => {}
     }
     // **What the node spent, from the stream as it was recorded** — every generation's, added —
@@ -3483,6 +3489,9 @@ pub enum MarionEnd {
         by: marion_core::journal::CancelBy,
         signal: Option<i32>,
     },
+    /// A budget stop arrived after the node had reported: its result stands, and the stop is said
+    /// beside it as an overrun.
+    Overrun { by: marion_core::journal::CancelBy },
 }
 
 fn record_cancelled(
@@ -3517,6 +3526,19 @@ fn record_cancelled(
             });
         }
         completion.exit.description = ended_on_cancel("node", by, &completion.exit.description);
+    }
+}
+
+/// **A budget's stop that arrived after the node had reported**: the result stands — status,
+/// evidence and all — and the stop is said beside it as an overrun.
+fn record_overrun(contract: &mut TaskContract, by: &marion_core::journal::CancelBy) {
+    if let Some(completion) = contract.completion.as_mut() {
+        completion.exit.description = format!(
+            "{}; its report had landed when marion stopped it on {} — an overrun after finished \
+             work, so its result is kept",
+            completion.exit.description,
+            by.describe()
+        );
     }
 }
 

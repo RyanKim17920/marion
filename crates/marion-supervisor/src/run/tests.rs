@@ -4242,3 +4242,29 @@ fn a_contract_marion_ended_with_a_signal_names_the_signal_and_the_cause() {
         completion.exit.description
     );
 }
+
+/// **A budget stop after the report is an overrun beside the result**, which keeps its status.
+#[test]
+fn a_budget_stop_after_the_report_keeps_the_result_and_says_the_overrun() {
+    let mut contract = ended_contract(Some(0), Some("done"));
+    let before = contract.completion.as_ref().map(|c| c.status);
+    record_overrun(
+        &mut contract,
+        &marion_core::journal::CancelBy::Budget {
+            owner: AgentId("child".into()),
+            scope: marion_core::budget::BudgetScope::Node,
+            spent: 106_701,
+            limit: 80_000,
+        },
+    );
+    let completion = contract.completion.expect("a completion");
+    assert_eq!(Some(completion.status), before);
+    assert_ne!(completion.status, ExitStatus::Cancelled);
+    assert_eq!(completion.failure_cause, None);
+    assert!(
+        completion.exit.description.contains("overrun")
+            && completion.exit.description.contains("106701"),
+        "{}",
+        completion.exit.description
+    );
+}
