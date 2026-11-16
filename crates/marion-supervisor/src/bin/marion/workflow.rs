@@ -107,20 +107,20 @@ pub fn run(
     };
     match args.verb.as_str() {
         "list" => {
-            let found = workflow_file::all(repo, user);
-            if found.is_empty() {
-                say(format!(
-                    "no workflows; add one as {}/<name>.toml",
-                    workflow_file::repo_dir(repo).display()
-                ));
-                return ExitCode::SUCCESS;
-            }
-            for f in found {
-                let state = match workflow_file::check(repo, &f.path) {
-                    Err(e) => format!("invalid: {}", short(&e)),
-                    Ok(_) if f.source == Source::User => "yours".to_string(),
-                    Ok((text, _)) => {
-                        match marion_supervisor::trust::require_workflow(&f.path, &text) {
+            // Never empty: the built-ins are always listed.
+            for f in workflow_file::all(repo, user) {
+                let state = match (workflow_file::check_found(repo, &f), &f.path) {
+                    // The first clause only: a missing agent type's refusal goes on to list
+                    // every type and the rows to add, which `show` and `check` print whole.
+                    (Err(e), _) => {
+                        let why = short(&e);
+                        let first = why.lines().next().unwrap_or_default();
+                        format!("invalid: {}", first.split("; ").next().unwrap_or(first))
+                    }
+                    (Ok(_), _) if f.source == Source::User => "yours".to_string(),
+                    (Ok(_), None) => "ready".to_string(),
+                    (Ok((text, _)), Some(path)) => {
+                        match marion_supervisor::trust::require_workflow(path, &text) {
                             Ok(()) => "trusted".into(),
                             Err(marion_supervisor::trust::TrustError::UntrustedWorkflow {
                                 edited: true,
@@ -131,11 +131,11 @@ pub fn run(
                     }
                 };
                 say(format!(
-                    "{:<16} {:<5} {:<22} {}",
+                    "{:<16} {:<8} {:<22} {}",
                     f.name,
                     f.source.word(),
                     state,
-                    f.path.display()
+                    f.whence()
                 ));
             }
             ExitCode::SUCCESS
@@ -153,7 +153,10 @@ pub fn run(
                 );
                 return ExitCode::FAILURE;
             };
-            describe_file(repo, &found.path, &mut say)
+            match &found.path {
+                Some(path) => describe_file(repo, path, &mut say),
+                None => show_builtin(repo, &found, &mut say),
+            }
         }
         "check" => describe_file(repo, Path::new(&args.rest[0]), &mut say),
         _ => ExitCode::from(2),
@@ -297,6 +300,39 @@ fn describe_file(repo: &Path, path: &Path, say: &mut dyn FnMut(String)) -> ExitC
     }
 }
 
+/// **A built-in, which has no file to open**: its text, for the operator to copy into a file of
+/// their own, after what it runs as TOML comments, so the whole output is a workflow file
+/// (`marion workflow show swe > ~/.config/marion/workflows/swe.toml`). Its text is printed even
+/// where this tree lacks the agent types it needs, since copying it is how one starts.
+fn show_builtin(
+    repo: &Path,
+    found: &workflow_file::Found,
+    say: &mut dyn FnMut(String),
+) -> ExitCode {
+    let Some(text) = workflow_file::builtin(&found.name) else {
+        return ExitCode::FAILURE;
+    };
+    say(format!("# {}  {}", found.name, found.whence()));
+    match workflow_file::check_found(repo, found) {
+        Ok((_, workflow)) => {
+            for line in workflow_file::describe(&workflow) {
+                say(format!("#   {line}"));
+            }
+        }
+        Err(e) => {
+            for line in short(&e).lines() {
+                say(format!("#   {line}"));
+            }
+        }
+    }
+    say(String::new());
+    // A line at a time: one `say` of several lines marks each break as a continuation.
+    for line in text.trim_end().lines() {
+        say(line.to_string());
+    }
+    ExitCode::SUCCESS
+}
+
 /// An error's own sentence, without the path a listing already shows.
 fn short(e: &LoadError) -> String {
     match e {
@@ -343,7 +379,7 @@ mod tests {
         let (code, listed) = output(&parse(&argv(&["list"])).unwrap(), &repo, &user);
         assert_eq!(code, ExitCode::SUCCESS);
         let lines: Vec<&str> = listed.lines().collect();
-        assert_eq!(lines.len(), 3, "{listed}");
+        assert_eq!(lines.len(), 4, "{listed}");
         assert!(
             lines[0].starts_with("broken") && lines[0].contains("invalid: schema"),
             "{listed}"
@@ -354,6 +390,13 @@ mod tests {
         );
         assert!(
             lines[2].starts_with("plan") && lines[2].contains("repo"),
+            "{listed}"
+        );
+
+        assert_eq!(
+            lines[3],
+            "swe              built-in invalid: step[0].on: no agent type is named `planner`, \
+             `coder`, `reviewer` marion's built-in swe",
             "{listed}"
         );
 
@@ -370,5 +413,46 @@ mod tests {
         for bad in [&["list", "x"][..], &["show"], &["run"], &[]] {
             assert!(parse(&argv(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    /// **`show` on a built-in prints a file to copy**: what it runs (or what it lacks) as TOML
+    /// comments, then its text, so the whole output parses as the same workflow.
+    #[test]
+    fn show_prints_a_builtin_as_a_file_to_copy() {
+        let dir = marion_testsupport::scratch("wf-cli-builtin");
+        let (repo, user) = (dir.join("repo"), dir.join("user"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let show = || output(&parse(&argv(&["show", "swe"])).unwrap(), &repo, &user);
+        let (code, shown) = show();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(
+            shown.starts_with("# swe  marion's built-in swe\n#   step[0].on: no agent type"),
+            "{shown}"
+        );
+        let builtin = workflow_file::builtin("swe").unwrap();
+        assert!(
+            shown.ends_with(&format!("\n{}\n", builtin.trim_end())),
+            "{shown}"
+        );
+        let copied = marion_core::workflow::parse(&shown).expect("the output is a workflow");
+        assert_eq!(copied, marion_core::workflow::parse(builtin).unwrap());
+
+        std::fs::create_dir_all(repo.join(".marion")).unwrap();
+        std::fs::write(
+            repo.join(".marion/agents.toml"),
+            "[[agent]]\nname = \"planner\"\nharness = \"claude\"\ndescription = \"p\"\n\
+             [[agent]]\nname = \"coder\"\nharness = \"codex\"\ndescription = \"c\"\n\
+             [[agent]]\nname = \"reviewer\"\nharness = \"claude\"\ndescription = \"r\"\n",
+        )
+        .unwrap();
+        let (_, shown) = show();
+        assert!(
+            shown.contains("\n#   step 1 plan: agent on planner (read-only)\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("#   step 8 ship2: land gate2 on its branch, when gate2:clean"),
+            "{shown}"
+        );
     }
 }
