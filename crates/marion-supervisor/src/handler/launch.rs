@@ -892,6 +892,17 @@ fn listed_workspace(
     })
 }
 
+/// Whether `node`'s harness writes its session only once the model has replied — its row's
+/// [`marion_harness::spec::Resume::written_once_replied`]. On such a row the journal names a
+/// session only after a turn has ended, so a node that names none never replied and has none.
+fn session_written_once_replied(node: &ReplayedNode) -> bool {
+    node.intent.as_ref().is_some_and(|i| {
+        marion_harness::adapter::harness_spec(i.harness)
+            .resume
+            .is_some_and(marion_harness::spec::Resume::written_once_replied)
+    })
+}
+
 fn resumable_root_cwd(project_root: &std::path::Path) -> PathBuf {
     match project_root.file_name() {
         Some(name) if name == ".git" => project_root
@@ -2470,9 +2481,14 @@ impl RegistryHandle {
         // once a response streams. Where the harness says so, that listing also says where the
         // session was created — the tree a child's resume must run in, which only a named session
         // would otherwise have journaled.
+        //
+        // **And a node whose harness writes its session only once replied** has none on the
+        // journal until a turn has ended (`SessionWatch`), so a node lost before its first reply
+        // has no session anywhere: it starts again in place with its task (`None` below).
         let mut node = node;
         let session = match node.harness_session.clone() {
-            Some(session) => session,
+            Some(session) => Some(session),
+            None if session_written_once_replied(&node) => None,
             None => {
                 let found = self.session_by_title(&node, &env).ok_or_else(|| {
                     RpcError::refused(
@@ -2494,7 +2510,7 @@ impl RegistryHandle {
                         .as_deref()
                         .and_then(|dir| listed_workspace(&node, &env, dir));
                 }
-                found.id
+                Some(found.id)
             }
         };
         // **The recorded process must be provably not still running before a second one is started
@@ -2548,6 +2564,18 @@ impl RegistryHandle {
         // therefore hands its own children what it would have handed them in its first life.
         let repo = resumable_root_cwd(&env.project_root);
         let (agent_id, state) = if depth == 0 {
+            let Some(session) = session else {
+                return Err(RpcError::refused(
+                    "agent_id",
+                    format!(
+                        "`{}` is a root whose harness writes its session only once the model has \
+                         replied, and it was lost before its first reply, so there is no session \
+                         to resume. Start it again with `marion run`.",
+                        p.agent_id.0
+                    ),
+                    "§8",
+                ));
+            };
             self.relaunch_root(me, &node, &env, &p.prompt, repo, session)?
         } else {
             self.relaunch_child(me, &node, &env, &p.prompt, repo, session)?
@@ -2771,7 +2799,7 @@ impl RegistryHandle {
         env: &crate::run::Env,
         prompt: &str,
         repo: PathBuf,
-        session: String,
+        session: Option<String>,
     ) -> Result<(AgentId, NodeState), RpcError> {
         // **§7.5's immutable parent link, read back.** The intent is the only record that names it:
         // a node's child names its caller, and a contracted node the operator asked for directly
@@ -2801,7 +2829,20 @@ impl RegistryHandle {
             Some(parent_id) => Some(self.decided_parent(node, parent_id)?),
             None => None,
         };
-        let Some(workspace) = node.launch_workspace.clone() else {
+        // A node starting again has no session record to have carried its tree; the worktree marion
+        // cut for it is that tree, where it still stands.
+        let started_again_in = || {
+            let worktree = env.project_dir.agent(&node.agent_id).worktree();
+            worktree
+                .is_dir()
+                .then(|| listed_workspace(node, env, &worktree))
+                .flatten()
+        };
+        let workspace = match &session {
+            Some(_) => node.launch_workspace.clone(),
+            None => node.launch_workspace.clone().or_else(started_again_in),
+        };
+        let Some(workspace) = workspace else {
             return Err(RpcError::refused(
                 "agent_id",
                 format!(
@@ -2888,12 +2929,33 @@ impl RegistryHandle {
             .and_then(|i| i.review_of.as_ref())
             .map(|target| self.reviewed(env, target).map(|r| r.review))
             .transpose()?;
+        // A resumed session already holds the task, so only the message goes; a node starting
+        // again is given its task first, as its first life was, then the message.
+        let prompt = match &session {
+            Some(_) => prompt.to_string(),
+            None => {
+                let agent_dir = env.project_dir.agent(&node.agent_id);
+                let task = std::fs::read_to_string(agent_dir.prompt()).map_err(|_| {
+                    RpcError::refused(
+                        "agent_id",
+                        format!(
+                            "`{}` was lost before its harness wrote a session, so it can only start \
+                             again, and its task was not kept (it ran under an older marion). \
+                             Nothing was started.",
+                            node.agent_id.0
+                        ),
+                        "§8",
+                    )
+                })?;
+                format!("{task}\n\n{prompt}")
+            }
+        };
         let req = crate::run::SpawnRequest {
             // A second life runs under the budget its first was spawned with.
             budget: node.intent.as_ref().and_then(|i| i.budget),
             review,
             agent_type: agent_type.name.clone(),
-            prompt: prompt.to_string(),
+            prompt,
             repo: repo.clone(),
             // Not journaled; see this function's doc for why it is empty rather than invented.
             acceptance_criteria: vec![],

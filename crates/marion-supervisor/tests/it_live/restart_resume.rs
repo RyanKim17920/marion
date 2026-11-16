@@ -281,15 +281,16 @@ const ACP_OPENCODE_TREE: Tree = Tree {
     script: acp_opencode_script,
 };
 
-/// A pi child names its session on the `get_state` handshake's reply, before any request, so
-/// holding its first request (the root's is the first on the wire) parks it with the session
-/// journaled.
+/// A pi child names its session on the `get_state` handshake's reply, but pi 0.80.2 writes it
+/// only once the model has replied, so marion journals it only once a turn has ended. Holding its
+/// first request (the root's is the first on the wire) parks it with no session anywhere: its
+/// resume starts it again in its own tree with its task, then the resume message.
 const PI_TREE: Tree = Tree {
     program: "pi",
     root_type: "pi-orchestrator",
     wire: "openai",
     hold_from: 2,
-    named_before_kill: true,
+    named_before_kill: false,
     script: pi_script,
 };
 
@@ -688,9 +689,9 @@ fn an_opencode_child_lost_during_its_first_request_resumes_the_session_its_title
     );
 }
 
-/// **And on a pi child**, the JSONL-channel row: its session is the one pi's `get_state` reply
-/// named, and its second life is `pi --mode rpc --session <id>` in the worktree its first life
-/// left, so the request after the relaunch carries the resume prompt and the first life's task.
+/// **And on a pi child**, the JSONL-channel row, lost on its first request: pi had written no
+/// session yet, so its second life starts again in the worktree its first life left, with the
+/// first life's task and then the resume prompt — both on the request after the relaunch.
 #[test]
 #[ignore = "drives a real pi binary and a detached supervisor; run deliberately"]
 fn a_lost_pi_child_resumes_its_own_session_under_its_parent_and_takes_its_next_turn() {

@@ -364,7 +364,7 @@ fn flag_of(arg: &Arg, resume: Option<Resume>) -> Option<&'static str> {
         | Arg::Allowlist(f, _)
         | Arg::Isolation(f, _) => f,
         Arg::Resume => match resume? {
-            Resume::Flag(f) | Resume::FlagEq(f) => f,
+            Resume::Flag(f) | Resume::FlagEq(f) | Resume::FlagOnceReplied(f) => f,
             Resume::Subcommand(_) => return None,
         },
         Arg::Pos(_)
@@ -719,7 +719,8 @@ mod tests {
                     assert!(!s.flags[..i].contains(f), "{h}: {f} twice");
                 }
             }
-            if let Some(Resume::Flag(f) | Resume::FlagEq(f)) = spec.resume
+            if let Some(Resume::Flag(f) | Resume::FlagEq(f) | Resume::FlagOnceReplied(f)) =
+                spec.resume
                 && spec.argv.contains(&Arg::Resume)
             {
                 assert!(

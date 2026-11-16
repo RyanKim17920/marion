@@ -1443,6 +1443,23 @@ pub enum Resume {
     FlagEq(&'static str),
     /// `<word> <id>` as a subcommand after the row's own — codex `exec resume [SESSION_ID]`.
     Subcommand(&'static str),
+    /// `<flag> <id>`, for a harness that writes a session to its store **only once the model has
+    /// replied**: until then the id it named is no session at all. pi 0.80.2 names its session on
+    /// the `get_state` handshake, but a `--session <id>` of a node that never replied exits 1 "No
+    /// session found matching '<id>'" (s34 `pi-resume-unknown`). marion journals such a session
+    /// only once a turn has ended, and a node lost before that starts again rather than resumes.
+    FlagOnceReplied(&'static str),
+}
+
+impl Resume {
+    /// Whether the harness's session exists only once the model has replied
+    /// ([`Self::FlagOnceReplied`]).
+    pub fn written_once_replied(self) -> bool {
+        match self {
+            Resume::FlagOnceReplied(_) => true,
+            Resume::Flag(_) | Resume::FlagEq(_) | Resume::Subcommand(_) => false,
+        }
+    }
 }
 
 /// Where an environment value comes from.
@@ -1874,7 +1891,9 @@ fn arg_resume(spec: &HarnessSpec, f: &Fields) -> Vec<String> {
         return Vec::new();
     };
     match how {
-        Resume::Flag(flag) | Resume::Subcommand(flag) => vec![flag.to_string(), id],
+        Resume::Flag(flag) | Resume::FlagOnceReplied(flag) | Resume::Subcommand(flag) => {
+            vec![flag.to_string(), id]
+        }
         Resume::FlagEq(flag) => vec![format!("{flag}={id}")],
     }
 }

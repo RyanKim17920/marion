@@ -1243,6 +1243,7 @@ pub enum ResumeDto {
     Flag(String),
     FlagEq(String),
     Subcommand(String),
+    FlagOnceReplied(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1733,6 +1734,7 @@ impl RowDto {
                 ResumeDto::Flag(f) => Resume::Flag(leak(f)),
                 ResumeDto::FlagEq(f) => Resume::FlagEq(leak(f)),
                 ResumeDto::Subcommand(f) => Resume::Subcommand(leak(f)),
+                ResumeDto::FlagOnceReplied(f) => Resume::FlagOnceReplied(leak(f)),
             }),
             updates: match self.updates {
                 UpdatePolicyDto::Env { key, value, note } => UpdatePolicy::Env {
