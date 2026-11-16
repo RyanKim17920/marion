@@ -10,7 +10,7 @@ use marion_core::proto::{
 };
 
 use super::launch::root_spawn_authorized;
-use super::{Ending, NodeHandle, NodeOutcome, RegistryHandle, cancel, getpgid, lock};
+use super::{NodeHandle, NodeOutcome, RegistryHandle, cancel, getpgid, lock};
 use crate::serve::Peer;
 
 pub(super) trait QuitRuntime: Send + Sync {
@@ -42,15 +42,7 @@ impl RegistryHandle {
         let Some(node) = nodes.get_mut(agent_id) else {
             return true;
         };
-        if node.ending == Ending::ProcessEnded || !node.running() {
-            return false;
-        }
-        // A kill of a node already cancelling is the cancel's escalation: the cancel keeps its
-        // attribution, and the kill signals now rather than after the grace.
-        if !matches!(node.ending, Ending::CancelRequested(_)) {
-            node.ending = Ending::KillRequested;
-        }
-        true
+        node.running() && node.ending.claim_kill()
     }
 
     /// **A cancel's half of [`Ending`]**, the graceful sibling of [`Self::claim_kill`]: claim the
@@ -62,14 +54,9 @@ impl RegistryHandle {
         agent_id: &AgentId,
         by: &marion_core::journal::CancelBy,
     ) -> bool {
-        let mut nodes = lock(&self.nodes);
-        match nodes.get_mut(agent_id) {
-            Some(node) if node.running() && node.ending == Ending::Running => {
-                node.ending = Ending::CancelRequested(by.clone());
-                true
-            }
-            _ => false,
-        }
+        lock(&self.nodes)
+            .get_mut(agent_id)
+            .is_some_and(|node| node.running() && node.ending.claim_cancel(by))
     }
 
     /// A journal failure after [`Self::claim_cancel`]: hand the node's end back, so its thread
@@ -79,11 +66,8 @@ impl RegistryHandle {
     /// writes no `Exited`, so the end stays the cancel's — handing it back would let a `node/kill`
     /// claim the node and signal a pid already reaped.
     pub(super) fn unclaim_cancel(&self, agent_id: &AgentId) {
-        if let Some(node) = lock(&self.nodes).get_mut(agent_id)
-            && matches!(node.ending, Ending::CancelRequested(_))
-            && !node.process_gone
-        {
-            node.ending = Ending::Running;
+        if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
+            node.ending.unclaim_cancel();
         }
     }
 
@@ -91,13 +75,13 @@ impl RegistryHandle {
     pub(super) fn process_gone(&self, agent_id: &AgentId) -> bool {
         lock(&self.nodes)
             .get(agent_id)
-            .is_some_and(|n| n.process_gone)
+            .is_some_and(|n| n.ending.process_gone())
     }
 
     /// **`node/kill` on a node being cancelled**: tell the cancel to stop waiting out the grace.
     fn escalate(&self, agent_id: &AgentId) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.escalated = true;
+            node.ending.escalate();
         }
         self.ended.notify_all();
     }
@@ -126,7 +110,7 @@ impl RegistryHandle {
     pub(crate) fn cancelling(&self, agent_id: &AgentId) -> bool {
         lock(&self.nodes)
             .get(agent_id)
-            .is_some_and(|n| matches!(n.ending, Ending::CancelRequested(_)))
+            .is_some_and(|n| n.ending.cancelling())
     }
 
     /// **A node being cancelled spawns nothing** — no child and no race seat. Its subtree was
@@ -148,11 +132,7 @@ impl RegistryHandle {
     /// [`crate::run::SpawnObserver::ended_by`]. A kill is always the operator's — only an operator
     /// may call `node/kill` or confirm a KillTree.
     pub(crate) fn ended_by(&self, agent_id: &AgentId) -> Option<marion_core::journal::CancelBy> {
-        match &lock(&self.nodes).get(agent_id)?.ending {
-            Ending::KillRequested => Some(marion_core::journal::CancelBy::Operator),
-            Ending::CancelRequested(by) => Some(by.clone()),
-            Ending::Running | Ending::ProcessEnded => None,
-        }
+        lock(&self.nodes).get(agent_id)?.ending.ended_by()
     }
 
     /// Wait until every node in `ids` this supervisor owns has seen its process end, or
@@ -171,14 +151,14 @@ impl RegistryHandle {
                 .filter(|id| {
                     nodes
                         .get(*id)
-                        .is_some_and(|n| !n.process_gone && n.running())
+                        .is_some_and(|n| !n.ending.process_gone() && n.running())
                 })
                 .cloned()
                 .collect();
             let wait = deadline.saturating_duration_since(std::time::Instant::now());
             let escalated = watch
                 .iter()
-                .any(|id| nodes.get(id).is_some_and(|n| n.escalated));
+                .any(|id| nodes.get(id).is_some_and(|n| n.ending.escalated()));
             if left.is_empty() || wait.is_zero() || escalated {
                 return left;
             }
@@ -200,15 +180,9 @@ impl RegistryHandle {
         let Some(node) = nodes.get_mut(agent_id) else {
             return false;
         };
-        node.process_gone = true;
+        let by_marion = node.ending.process_ended();
         self.ended.notify_all();
-        match node.ending {
-            Ending::KillRequested | Ending::CancelRequested(_) => true,
-            Ending::Running | Ending::ProcessEnded => {
-                node.ending = Ending::ProcessEnded;
-                false
-            }
-        }
+        by_marion
     }
 
     /// **A native root this supervisor claimed has reached its end**, and its table entry says so.
