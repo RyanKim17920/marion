@@ -527,22 +527,35 @@ impl RegistryHandle {
                 }
             };
         }
-        let (agents, prompt, read_only, verify): (Vec<_>, _, bool, Vec<String>) = match &def.kind {
+        let (agents, prompt, read_only, verify, report) = match &def.kind {
             StepKind::Agent {
                 on,
                 prompt,
                 read_only,
                 verify,
-            } => (vec![on.clone()], prompt, *read_only, verify.clone()),
-            StepKind::Parallel { on, prompt } => (on.clone(), prompt, true, Vec::new()),
+                report,
+            } => (
+                vec![on.clone()],
+                prompt,
+                *read_only,
+                verify.clone(),
+                report.as_ref(),
+            ),
+            StepKind::Parallel { on, prompt } => (on.clone(), prompt, true, Vec::new(), None),
             _ => return Err(format!("step `{}` is not an agent step", def.id)),
         };
+        // Checked when the workflow was read; checked again here, as a resume checks a journaled
+        // one, so a spec this build cannot hold reports to fails the step rather than dropping it.
+        let report_schema = report
+            .map(|v| marion_core::report_schema::ReportSchema::new(v.clone()))
+            .transpose()
+            .map_err(|why| format!("step `{}`'s report schema: {why}", def.id))?;
         let text = prompt.render(values);
         let mut started = 0;
         let mut refused = Vec::new();
         for (part, agent) in agents.iter().enumerate() {
             let req = crate::run::SpawnRequest {
-                report_schema: None,
+                report_schema: report_schema.clone(),
                 budget: self.step_budget(&spec.repo, &agent.agent_type, limits.tokens),
                 review: None,
                 agent_type: agent.agent_type.clone(),

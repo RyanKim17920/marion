@@ -363,13 +363,19 @@ pub fn describe(workflow: &Workflow) -> Vec<String> {
                 on,
                 read_only,
                 verify,
+                report,
                 ..
             } => {
                 commands.extend(verify.iter().map(String::as_str));
                 format!(
-                    "agent on {}{}",
+                    "agent on {}{}{}",
                     on.label(),
-                    if *read_only { " (read-only)" } else { "" }
+                    if *read_only { " (read-only)" } else { "" },
+                    if report.is_some() {
+                        " (typed report)"
+                    } else {
+                        ""
+                    }
                 )
             }
             StepKind::Parallel { on, .. } => {

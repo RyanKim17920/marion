@@ -17,6 +17,7 @@
 //! on = "claude"
 //! read_only = true
 //! prompt = "Plan: {input.task}"
+//! report = { type = "object", required = ["tasks"] }
 //! [[step]]
 //! id = "impl"
 //! kind = "race"
@@ -161,6 +162,9 @@ pub struct RawStep {
     /// This step's own wall clock, a duration as [`RawBudget::wall`] spells one.
     #[serde(default)]
     pub timeout: Option<String>,
+    /// An `agent` step's report schema (`crate::report_schema`), as a TOML table.
+    #[serde(default)]
+    pub report: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------------- the checked form
@@ -200,6 +204,10 @@ pub enum StepKind {
         prompt: Template,
         read_only: bool,
         verify: Vec<String>,
+        /// The schema the node's report must carry `data` for, checked at [`parse`] as
+        /// `agent/spawn`'s `report_schema` is. Absent in a spec written before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<serde_json::Value>,
     },
     /// The same read-only task on several agents at once; the step's report is all of theirs.
     Parallel {
@@ -705,7 +713,7 @@ pub fn check(raw: RawWorkflow) -> Result<Workflow, WorkflowError> {
 /// `timeout`). Any other key set on a step of this kind is refused by name.
 fn keys_of(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
-        "agent" => &["on", "prompt", "read_only", "verify"],
+        "agent" => &["on", "prompt", "read_only", "verify", "report"],
         "parallel" => &["on", "prompt"],
         "race" => &["on", "prompt", "verify", "first", "prune"],
         "review" => &["of", "max_rounds", "on"],
@@ -731,7 +739,7 @@ fn step_kind(
             ),
         ));
     };
-    let set: [(&str, bool); 9] = [
+    let set: [(&str, bool); 10] = [
         ("on", rs.on.is_some()),
         ("prompt", rs.prompt.is_some()),
         ("read_only", rs.read_only.is_some()),
@@ -741,6 +749,7 @@ fn step_kind(
         ("mode", rs.mode.is_some()),
         ("first", rs.first.is_some()),
         ("prune", rs.prune.is_some()),
+        ("report", rs.report.is_some()),
     ];
     if let Some((key, _)) = set.iter().find(|(k, s)| *s && !allowed.contains(k)) {
         return Err(err(
@@ -820,6 +829,17 @@ fn step_kind(
             prompt: prompt()?,
             read_only: rs.read_only.unwrap_or(false),
             verify: verify(),
+            // Checked as a spawn's is, so a keyword marion would not hold the report to is
+            // refused before the workflow runs, never dropped.
+            report: rs
+                .report
+                .clone()
+                .map(|v| {
+                    crate::report_schema::ReportSchema::new(v.clone())
+                        .map(|_| v)
+                        .map_err(|why| err(at("report"), why))
+                })
+                .transpose()?,
         },
         "parallel" => StepKind::Parallel {
             on: many(MIN_FANOUT, MAX_FANOUT)?,
@@ -1281,6 +1301,35 @@ mode = "ff"
         assert_eq!(wf.steps[1].share, Some(0.5));
     }
 
+    /// **An agent step may ask for a typed report**: its `report` table is checked as a spawn's
+    /// `report_schema` is and carried on the step, and a spec written before it reads back as none.
+    #[test]
+    fn an_agent_step_carries_a_checked_report_schema() {
+        let wf = parse(
+            "schema = 1\nname = \"t\"\n[[step]]\nid = \"plan\"\nkind = \"agent\"\non = \"claude\"\nprompt = \"p\"\nreport = { type = \"object\", required = [\"tasks\"], properties = { tasks = { type = \"array\", items = { type = \"string\" } } } }",
+        )
+        .unwrap();
+        let StepKind::Agent { report, .. } = &wf.steps[0].kind else {
+            panic!("an agent step")
+        };
+        let want = serde_json::json!({
+            "type": "object",
+            "required": ["tasks"],
+            "properties": {"tasks": {"type": "array", "items": {"type": "string"}}}
+        });
+        assert_eq!(report.as_ref(), Some(&want));
+        let mut spec = serde_json::to_value(&wf).unwrap();
+        spec["steps"][0]["kind"]["Agent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("report");
+        let older: Workflow = serde_json::from_value(spec).unwrap();
+        assert!(matches!(
+            &older.steps[0].kind,
+            StepKind::Agent { report: None, .. }
+        ));
+    }
+
     /// **Every mistake is refused where it is**, by key path, before anything could run.
     #[test]
     fn each_mistake_is_refused_at_its_key_path() {
@@ -1318,6 +1367,16 @@ mode = "ff"
             (
                 "[[step]]\nid = \"a\"\nkind = \"agent\"\non = \"claude\"\nprompt = \"p\"\nof = \"x\"",
                 "step[0].of",
+                "does not read",
+            ),
+            (
+                "[[step]]\nid = \"a\"\nkind = \"agent\"\non = \"claude\"\nprompt = \"p\"\nreport = { type = \"string\", pattern = \"^a\" }",
+                "step[0].report",
+                "`pattern`",
+            ),
+            (
+                "[[step]]\nid = \"a\"\nkind = \"parallel\"\non = [\"claude\", \"codex\"]\nprompt = \"p\"\nreport = { type = \"object\" }",
+                "step[0].report",
                 "does not read",
             ),
             (
