@@ -1551,28 +1551,37 @@ struct Recorders {
     next_durable_failure: Option<String>,
 }
 
+/// The authoritative stream's recorder: where its lifecycle is, plus whether the output it holds
+/// is still the whole display.
 struct DurableRecorder {
-    writer: Option<stream::SessionWriter>,
-    failure: Option<String>,
-    sealed: Option<stream::TerminalOutcome>,
+    stream: DurableStream,
+    /// False once output was truncated (or never recorded): a fact about the bytes, independent
+    /// of the stream's lifecycle, so it qualifies the outcome whenever the stream is sealed.
     output_complete: bool,
+}
+
+/// One stream's lifecycle. A recording stream has its writer; sealing or failing consumes it, so
+/// a stream with no writer to append to is not a state that can be built.
+enum DurableStream {
+    Recording(stream::SessionWriter),
+    Sealed(stream::TerminalOutcome),
+    /// The first failure, kept and reported to every later call.
+    Failed(String),
 }
 
 impl DurableRecorder {
     fn available(writer: stream::SessionWriter) -> Self {
         Self {
-            writer: Some(writer),
-            failure: None,
-            sealed: None,
+            stream: DurableStream::Recording(writer),
             output_complete: true,
         }
     }
 
     fn unavailable(error: stream::StreamError) -> Self {
         Self {
-            writer: None,
-            failure: Some(format!("authoritative PTY stream is unavailable: {error}")),
-            sealed: None,
+            stream: DurableStream::Failed(format!(
+                "authoritative PTY stream is unavailable: {error}"
+            )),
             output_complete: false,
         }
     }
@@ -1581,16 +1590,7 @@ impl DurableRecorder {
         if !self.output_complete {
             return Ok(());
         }
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
-        if self.sealed.is_some() {
-            return Err("authoritative PTY stream is already sealed".to_string());
-        }
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| "authoritative PTY stream has no active writer".to_string())?;
+        let writer = self.writer()?;
         match writer.append_output(bytes) {
             Ok(()) => Ok(()),
             Err(stream::StreamError::OutputBudgetExhausted { .. }) => {
@@ -1615,63 +1615,56 @@ impl DurableRecorder {
         &mut self,
         append: impl FnOnce(&mut stream::SessionWriter) -> Result<(), stream::StreamError>,
     ) -> Result<(), String> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
-        if self.sealed.is_some() {
-            return Err("authoritative PTY stream is already sealed".to_string());
-        }
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| "authoritative PTY stream has no active writer".to_string())?;
+        let writer = self.writer()?;
         if let Err(error) = append(writer) {
-            let error = format!("authoritative PTY stream durability failed: {error}");
-            self.failure = Some(error.clone());
-            self.writer.take();
-            return Err(error);
+            return Err(self.fail(error.to_string()));
         }
         Ok(())
     }
 
-    fn fail(&mut self, error: String) -> String {
-        let error = format!("authoritative PTY stream durability failed: {error}");
-        if self.failure.is_none() {
-            self.failure = Some(error);
-            self.writer.take();
+    /// The writer of a stream still recording, or why there is none.
+    fn writer(&mut self) -> Result<&mut stream::SessionWriter, String> {
+        match &mut self.stream {
+            DurableStream::Recording(writer) => Ok(writer),
+            DurableStream::Sealed(_) => Err("authoritative PTY stream is already sealed".into()),
+            DurableStream::Failed(error) => Err(error.clone()),
         }
-        self.failure
-            .clone()
-            .expect("the failure was just installed")
     }
 
-    fn seal(&mut self, mut outcome: stream::TerminalOutcome) -> Result<(), String> {
-        outcome = self.qualify_outcome(outcome);
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
-        if let Some(sealed) = self.sealed {
-            return if sealed == outcome {
-                Ok(())
-            } else {
-                Err("authoritative PTY stream was already sealed with another outcome".into())
-            };
-        }
-        let writer = self
-            .writer
-            .take()
-            .ok_or_else(|| "authoritative PTY stream has no active writer to seal".to_string())?;
-        match writer.seal(outcome) {
-            Ok(()) => {
-                self.sealed = Some(outcome);
-                Ok(())
-            }
-            Err(error) => {
-                let error = format!("authoritative PTY stream seal failed: {error}");
-                self.failure = Some(error.clone());
-                Err(error)
+    /// Fail the stream unless it already failed, and return the failure it now reports.
+    fn fail(&mut self, error: String) -> String {
+        match &self.stream {
+            DurableStream::Failed(first) => first.clone(),
+            DurableStream::Recording(_) | DurableStream::Sealed(_) => {
+                let error = format!("authoritative PTY stream durability failed: {error}");
+                self.stream = DurableStream::Failed(error.clone());
+                error
             }
         }
+    }
+
+    fn seal(&mut self, outcome: stream::TerminalOutcome) -> Result<(), String> {
+        let outcome = self.qualify_outcome(outcome);
+        let writer = match std::mem::replace(&mut self.stream, DurableStream::Sealed(outcome)) {
+            DurableStream::Recording(writer) => writer,
+            DurableStream::Sealed(sealed) => {
+                self.stream = DurableStream::Sealed(sealed);
+                return if sealed == outcome {
+                    Ok(())
+                } else {
+                    Err("authoritative PTY stream was already sealed with another outcome".into())
+                };
+            }
+            DurableStream::Failed(error) => {
+                self.stream = DurableStream::Failed(error.clone());
+                return Err(error);
+            }
+        };
+        writer.seal(outcome).map_err(|error| {
+            let error = format!("authoritative PTY stream seal failed: {error}");
+            self.stream = DurableStream::Failed(error.clone());
+            error
+        })
     }
 
     /// Seal `outcome`, then refuse an outcome that sealed but is not replay-eligible, so a known
@@ -1695,7 +1688,7 @@ impl DurableRecorder {
 
     #[cfg(test)]
     fn limit_output_for_test(&mut self, limit: usize) {
-        if let Some(writer) = self.writer.as_mut() {
+        if let DurableStream::Recording(writer) = &mut self.stream {
             writer.limit_output_for_test(limit);
         }
     }
