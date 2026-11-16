@@ -131,6 +131,25 @@ jobs:
             cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
           "$RUNNER_TEMP/cargo-deny" --locked check advisories licenses bans sources
 
+  # The Python SDK's unit tests, with the runner's own python3: the package has no dependencies,
+  # so there is nothing to install. They replay the golden frames in sdk/fixtures/, which the Rust
+  # tests in the test job check against the protocol types, so a wire change that breaks the SDK
+  # fails one job or the other. The integration test skips here: no supervisor is built.
+  python-sdk:
+    name: python sdk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        working-directory: sdk/python
+        env:
+          PYTHONPATH: src:tests
+        run: |
+          python3 --version
+          python3 -m unittest discover -s tests -v
+
   test:
     name: tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
