@@ -55,7 +55,7 @@ impl RegistryHandle {
             ));
         }
         if let Some(theirs) = p.protocol.filter(|v| *v != PROTOCOL_VERSION) {
-            return Err(protocol_mismatch(theirs));
+            return Err(RpcError::protocol_mismatch(theirs));
         }
         let principal = match (&p.operator, &p.node) {
             (Some(key), None) => self.prove_operator_from(peer_pid, key)?,
@@ -353,20 +353,6 @@ impl RegistryHandle {
             protocol: None,
         }
     }
-}
-
-/// A client stating a protocol number this supervisor does not speak. `Unsupported`, not
-/// `Refused`: no retry on this connection or another can succeed until one side is upgraded.
-fn protocol_mismatch(theirs: u32) -> RpcError {
-    RpcError::unsupported(
-        "protocol",
-        format!(
-            "this client speaks marion protocol {theirs} and this supervisor speaks protocol \
-             {PROTOCOL_VERSION}, so it cannot serve this connection. Upgrade whichever side is \
-             older; `marion --version` names the supervisor's build."
-        ),
-        "§2",
-    )
 }
 
 fn operator_only(call: &Call) -> RpcError {
