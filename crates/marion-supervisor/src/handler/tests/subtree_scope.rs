@@ -395,6 +395,43 @@ fn writes_resolve_their_target_through_the_callers_scope() {
     }
 }
 
+/// **A snapshot's `read_point` tells a node nothing about the rest of the journal.** The
+/// operator's is the journal's own and grows with every record; a node's is the zero point,
+/// before and after the tree outside its subtree moves, so it cannot be used to count activity
+/// beside or above it.
+#[test]
+fn a_nodes_snapshot_carries_no_journal_position() {
+    let fx = fixture("subtree-scope-read-point");
+    let point = |conn| match call_on(&fx, conn, Call::TreeSubscribe(TreeSubscribeParams {})) {
+        Ok(MethodResult::TreeSubscribe(r)) => r.read_point,
+        other => panic!("{other:?}"),
+    };
+    let zero = marion_core::proto::ReplayPoint {
+        records: 0,
+        src_seq: None,
+    };
+    let before = point(OPERATOR);
+    assert_eq!(
+        before,
+        fx.handle.live.read(|r| r.read_point()),
+        "the operator's is the journal's"
+    );
+    assert!(before.records > 0);
+    for conn in [A, B, A1] {
+        assert_eq!(point(conn), zero);
+    }
+    fx.handle
+        .journal_now(member("a12", Some("a1"), Some(run())))
+        .expect("journaled");
+    assert!(point(OPERATOR).records > before.records);
+    assert_eq!(point(B), zero, "a move beside b is not counted for b");
+    // On the wire it is the same object, its one required field zero.
+    assert_eq!(
+        serde_json::to_value(point(B)).unwrap(),
+        serde_json::json!({"records": 0})
+    );
+}
+
 /// **A node reviews only work it may read.** A review hands the reviewer the reviewed node's task,
 /// report and diff, so `review_of` outside the caller's subtree is answered as an unknown node;
 /// inside it, the review goes on to its own checks (here: the node has not ended).

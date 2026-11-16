@@ -26,6 +26,9 @@ use crate::proto::model::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeSubscribeResult {
     pub nodes: Vec<NodeSummary>,
+    /// The journal's position for the operator. A node's connection is told `{"records": 0}`:
+    /// the journal holds the whole tree, and its length would tell a node how much happened
+    /// outside its subtree. The seam is the supervisor's to keep, so neither needs it to resume.
     pub read_point: ReplayPoint,
 }
 

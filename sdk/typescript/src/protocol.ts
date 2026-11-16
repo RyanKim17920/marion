@@ -549,6 +549,8 @@ export interface SessionQuitResult {
 export type TreeSubscribeParams = Record<never, never>;
 export interface TreeSubscribeResult {
   nodes: NodeSummary[];
+  /** The journal's position for the operator; `{ records: 0 }` on a node's connection, which may
+   * not learn how much happened outside its subtree. Nothing resumes from it. */
   read_point: ReplayPoint;
 }
 
