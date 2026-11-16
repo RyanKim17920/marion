@@ -449,7 +449,10 @@ mod tests {
         assert_eq!(list.width, 72);
         assert!(matches!(pane, Pane::Beside(r) if r.x == 72 && r.width == 48));
         let (list, pane) = split(Rect::new(0, 1, 100, 28), 7);
-        assert_eq!(list.width, 100, "at 100 columns the list keeps every column");
+        assert_eq!(
+            list.width, 100,
+            "at 100 columns the list keeps every column"
+        );
         assert!(matches!(pane, Pane::Below(r) if r.width == 100 && r.height == 21));
         let (list, pane) = split(Rect::new(0, 1, 80, 22), 40);
         assert_eq!(list.height, 14);
