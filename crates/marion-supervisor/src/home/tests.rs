@@ -861,6 +861,13 @@ fn x_on_a_node_being_cancelled_asks_to_kill_it() {
             "--force".into()
         ])
     );
+    // Declined, the notice says the kill is what did not happen: the cancel is still under way.
+    assert_eq!(h.key(Key::Char('x')), Effect::None);
+    assert_eq!(h.key(Key::Char('n')), Effect::None);
+    assert_eq!(
+        h.notice.as_deref(),
+        Some("not killed; its cancel still waits out the grace")
+    );
 }
 
 /// **No destructive effect is reachable without a `y`**: every key on every page, from a fresh
