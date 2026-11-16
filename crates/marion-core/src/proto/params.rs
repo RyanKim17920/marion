@@ -31,11 +31,15 @@ use crate::proto::native::NativeLaunchContext;
 /// pane renders all of it, so a filter would be applied by the client either way and declaring it
 /// here would mean marion accepting a narrowing it does not perform. An empty struct rather than
 /// `null` params so the shape is stable when the first real parameter arrives.
+///
+/// The one narrowing marion does perform is authority, not a filter: a node's connection is
+/// answered, and told, of that node and its subtree alone; the operator's, of everything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreeSubscribeParams {}
 
-/// `node/get`.
+/// `node/get`. A node's connection reads itself and its subtree; any other id is answered as one
+/// the journal never recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeGetParams {
@@ -614,7 +618,9 @@ pub struct RunOpenParams {
     pub label: Option<String>,
 }
 
-/// `run/get` — **a run's state, members and spend**. The operator's alone.
+/// `run/get` — **a run's state, members and spend**. A node reads only the run it is in: its
+/// state, budget, deadline and whole spend, which bind the node, and of its members only the node
+/// and its subtree. Any other run is answered as one the journal never recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunGetParams {
@@ -622,7 +628,7 @@ pub struct RunGetParams {
 }
 
 /// `run/list` — **every run this project's journal has opened**, oldest first, each with its state
-/// and spend. The operator's alone, as `run/get` is. Empty, so the shape is stable when a filter
+/// and spend. The operator's alone. Empty, so the shape is stable when a filter
 /// arrives.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

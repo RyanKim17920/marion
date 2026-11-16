@@ -252,8 +252,9 @@ For a fan-out that your code drives, the supervisor has three more primitives:
   merge, and for a branch checked out in another worktree. marion never makes a merge commit and
   never forces.
 
-Opening, reading and cancelling runs, and landing, are the operator's alone. A node can spawn only
-into the run it is already in, and its children inherit that run. `sdk/python/examples/dag_fanout.py`
+Opening, listing and cancelling runs, and landing, are the operator's alone. A node can spawn only
+into the run it is already in, and its children inherit that run. A node may `run/get` that run:
+its state, budget, deadline and total spend, with only itself and its subtree among the members. `sdk/python/examples/dag_fanout.py`
 uses all three to plan, build in dependency order on an integration branch, review and land.
 
 **Typed reports.** A spawn can name `report_schema`, a JSON Schema the child's result must match.
@@ -771,9 +772,10 @@ only; canned runs keep marion's own isolation.
   supervisor's socket checks each caller's uid.
 - **A node cannot act as you on the supervisor's socket.** Every connection first says who it
   speaks for: you, by presenting the key in `<state>/operator.key` (created `0600`, never handed
-  to a node), or one node, by presenting that node's token. A node's connection may read the tree
-  and steer, attach to or end only the nodes below it; starting a root, resuming, quitting and
-  answering permission requests are yours alone. The key is a file of your own user, so a node
+  to a node), or one node, by presenting that node's token. A node's connection reads only itself
+  and the nodes below it (lists, event streams and its own run are filtered to them, and any other
+  node reads as unknown), and steers, attaches to or ends only the nodes below it; starting a root,
+  resuming, quitting and answering permission requests are yours alone. The key is a file of your own user, so a node
   running with no OS sandbox could still read it; the supervisor therefore also refuses the key
   from any process running inside a live node's process tree.
 - **Each node has file and process limits.** Every node starts with at most 8192 open files and a

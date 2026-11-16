@@ -1,0 +1,304 @@
+//! **A node reads itself and its subtree; the operator reads everything** — every read verb, for
+//! three callers, through the one dispatch a socket call takes ([`super::super::ReadScope`]).
+//!
+//! The tree: `a → a1 → a11` and `b`, all four in one run, plus `c` in none. The callers are the
+//! operator, `a` (an ancestor of what it reads) and `b` (beside it, in the same run).
+
+use super::owns_nodes::{Owning, call_on, hello_operator, owning};
+use super::*;
+use marion_core::journal::RunOpened;
+use marion_core::proto::SpawnCaller;
+use marion_core::proto::params::{
+    NodeAttachParams, NodeGetParams, RunGetParams, SessionHelloParams, TreeSubscribeParams,
+};
+use marion_core::proto::{FailureKind, Notification};
+use marion_core::runs::RunId;
+
+const OPERATOR: ConnId = ConnId(601);
+const A: ConnId = ConnId(602);
+const B: ConnId = ConnId(603);
+const A1: ConnId = ConnId(604);
+
+fn run() -> RunId {
+    RunId("run-shared".into())
+}
+
+fn member(agent: &str, parent: Option<&str>, run: Option<RunId>) -> RecordKind {
+    let RecordKind::SpawnIntent(mut i) =
+        intent(agent, parent, "codex", u32::from(parent.is_some()))
+    else {
+        unreachable!()
+    };
+    i.run = run;
+    RecordKind::SpawnIntent(i)
+}
+
+fn fixture(tag: &str) -> Owning {
+    let fx = owning(
+        tag,
+        vec![
+            RecordKind::RunOpened(RunOpened {
+                run_id: run(),
+                label: None,
+                budget_tokens: Some(9_000),
+                deadline: None,
+            }),
+            member("a", None, Some(run())),
+            member("a1", Some("a"), Some(run())),
+            member("a11", Some("a1"), Some(run())),
+            member("b", None, Some(run())),
+            member("c", None, None),
+        ],
+    );
+    hello_operator(&fx, OPERATOR).expect("the operator's hello");
+    for (conn, agent) in [(A, "a"), (B, "b"), (A1, "a1")] {
+        let token = fx.handle.claim(&id(agent), None, fx.repo.clone());
+        let said = call_on(
+            &fx,
+            conn,
+            Call::SessionHello(SessionHelloParams {
+                operator: None,
+                node: Some(SpawnCaller {
+                    agent_id: id(agent),
+                    node_token: token,
+                }),
+                protocol: None,
+            }),
+        );
+        assert!(said.is_ok(), "{agent}: {said:?}");
+    }
+    fx
+}
+
+/// The error with `named` swapped for `ghost`, as JSON: what must match an unknown id's error.
+fn shape(e: &RpcError, named: &str) -> String {
+    serde_json::to_string(e).unwrap().replace(named, "ghost")
+}
+
+/// The ids in a list of rows, sorted.
+fn ids(nodes: &[marion_core::proto::model::NodeSummary]) -> Vec<String> {
+    let mut v: Vec<String> = nodes.iter().map(|n| n.agent_id.0.clone()).collect();
+    v.sort();
+    v
+}
+
+/// **Each read verb, for each caller, on a target in `a`'s subtree.** The operator and `a` read
+/// it; `b` is answered exactly as for an id that does not exist — the same JSON, id aside — so
+/// the refusal cannot be used to learn that the node is there.
+#[test]
+fn reads_are_confined_to_the_callers_subtree() {
+    let fx = fixture("subtree-reads-verbs");
+    let get = |id_: &str| {
+        Call::NodeGet(NodeGetParams {
+            agent_id: id(id_),
+            activity: None,
+            contract: None,
+        })
+    };
+    let get_contract = |id_: &str| {
+        Call::NodeGet(NodeGetParams {
+            agent_id: id(id_),
+            activity: None,
+            contract: Some(marion_core::contract::TaskId("t-none".into())),
+        })
+    };
+    let attach = |id_: &str| {
+        Call::NodeAttach(NodeAttachParams {
+            agent_id: id(id_),
+            pane_stream: None,
+        })
+    };
+    let verbs: [(&str, &dyn Fn(&str) -> Call); 3] = [
+        ("node/get", &get),
+        ("node/get contract", &get_contract),
+        ("node/attach", &attach),
+    ];
+    for (verb, call) in verbs {
+        for target in ["a1", "a11"] {
+            for (who, conn, reads) in [
+                ("operator", OPERATOR, true),
+                ("a", A, true),
+                ("b", B, false),
+            ] {
+                let got = call_on(&fx, conn, call(target));
+                let unknown = call_on(&fx, conn, call("ghost"));
+                if reads {
+                    // A contract that was never written is the task's `NotFound`, not the node's.
+                    match &got {
+                        Ok(_) => {}
+                        Err(e) => assert!(
+                            verb == "node/get contract" && e.message.contains("t-none"),
+                            "{verb} {target} by {who}: {e:?}"
+                        ),
+                    }
+                } else {
+                    let e = got.expect_err(&format!("{verb} {target} by {who}"));
+                    assert_eq!(e.kind(), Some(FailureKind::NotFound), "{verb}: {e:?}");
+                    let unknown = unknown.expect_err("ghost is unknown");
+                    assert_eq!(
+                        shape(&e, target),
+                        shape(&unknown, "ghost"),
+                        "{verb} {target} by {who}: answered as an unknown id"
+                    );
+                }
+            }
+        }
+    }
+    // Upward is outside too: a child does not read its parent, nor its parent's sibling.
+    for target in ["a", "b", "c"] {
+        let e = call_on(&fx, A1, get(target)).expect_err(target);
+        assert_eq!(e.kind(), Some(FailureKind::NotFound), "{target}: {e:?}");
+    }
+    // Itself, always.
+    for (conn, me) in [(A, "a"), (B, "b"), (A1, "a1")] {
+        assert!(call_on(&fx, conn, get(me)).is_ok(), "{me} reads itself");
+    }
+
+    // `tree/subscribe`'s snapshot: the caller's subtree.
+    let snapshot = |conn| match call_on(&fx, conn, Call::TreeSubscribe(TreeSubscribeParams {})) {
+        Ok(MethodResult::TreeSubscribe(r)) => ids(&r.nodes),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(snapshot(OPERATOR), ["a", "a1", "a11", "b", "c"]);
+    assert_eq!(snapshot(A), ["a", "a1", "a11"]);
+    assert_eq!(snapshot(B), ["b"]);
+    assert_eq!(snapshot(A1), ["a1", "a11"]);
+
+    // `run/get`: a node reads its own run — its state and limits, which bind it — and only the
+    // members it may read. A run it is not in is an unknown run.
+    let run_get = |conn, run_id: RunId| call_on(&fx, conn, Call::RunGet(RunGetParams { run_id }));
+    let read = |conn| match run_get(conn, run()) {
+        Ok(MethodResult::RunGet(r)) => r,
+        other => panic!("{other:?}"),
+    };
+    let whole = read(OPERATOR);
+    assert_eq!(ids(&whole.nodes), ["a", "a1", "a11", "b"]);
+    for (conn, seen) in [(A, vec!["a", "a1", "a11"]), (B, vec!["b"])] {
+        let r = read(conn);
+        assert_eq!(ids(&r.nodes), seen);
+        assert_eq!(
+            (r.state, r.budget_tokens, r.spent_tokens, r.deadline),
+            (
+                whole.state,
+                whole.budget_tokens,
+                whole.spent_tokens,
+                whole.deadline
+            ),
+            "the run's limits and spend are the ones that bind the node"
+        );
+    }
+    let c_token = fx.handle.claim(&id("c"), None, fx.repo.clone());
+    let c_conn = ConnId(605);
+    call_on(
+        &fx,
+        c_conn,
+        Call::SessionHello(SessionHelloParams {
+            operator: None,
+            node: Some(SpawnCaller {
+                agent_id: id("c"),
+                node_token: c_token,
+            }),
+            protocol: None,
+        }),
+    )
+    .expect("c's hello");
+    let e = run_get(c_conn, run()).expect_err("c is in no run");
+    let unknown = run_get(c_conn, RunId("ghost".into())).expect_err("no such run");
+    assert_eq!(shape(&e, &run().0), shape(&unknown, "ghost"));
+    // `run/list` stays the operator's.
+    let e = call_on(
+        &fx,
+        A,
+        Call::RunList(marion_core::proto::params::RunListParams {}),
+    )
+    .expect_err("a node lists no runs");
+    assert!(e.message.contains("operator"), "{}", e.message);
+}
+
+/// **`tree/subscribe`'s stream is filtered as its snapshot is**: each subscriber is told of the
+/// nodes it may read and of nothing else, and the supervisor's own exit reaches everyone.
+#[test]
+fn a_subscription_hears_only_its_subtree() {
+    let fx = fixture("subtree-reads-stream");
+    let subscribe = |conn| {
+        let (out, captured) = crate::serve::capture(conn);
+        fx.handle
+            .call(conn, &Call::TreeSubscribe(TreeSubscribeParams {}), &out)
+            .expect("subscribed");
+        // Whatever the subscription itself flushed is not under test.
+        while captured.try_recv().is_ok() {}
+        captured
+    };
+    let operator = subscribe(OPERATOR);
+    let a = subscribe(A);
+    let b = subscribe(B);
+
+    for kind in [
+        member("a12", Some("a1"), Some(run())),
+        member("b1", Some("b"), Some(run())),
+        member("d", None, None),
+        RecordKind::StateChanged(marion_core::journal::StateChanged {
+            agent_id: id("a11"),
+            state: marion_core::node::NodeState::Running,
+            reason: None,
+        }),
+    ] {
+        fx.handle.journal_now(kind).expect("journaled");
+    }
+    fx.handle.flush();
+
+    let heard = |captured: &crate::serve::Captured| {
+        let mut about: Vec<String> = Vec::new();
+        while let Ok(bytes) = captured.try_recv() {
+            let line = String::from_utf8(bytes).unwrap();
+            let Ok(Frame::Notification(Notification { event, .. })) = Frame::from_line(&line)
+            else {
+                continue;
+            };
+            about.push(match event {
+                Event::NodeAdded { node, .. } => format!("added {}", node.agent_id.0),
+                Event::NodeState { agent_id, .. } => format!("state {}", agent_id.0),
+                other => format!("{}", other.method()),
+            });
+        }
+        about.sort();
+        about.dedup();
+        about
+    };
+    let all = heard(&operator);
+    for expected in ["added a12", "added b1", "added d", "state a11"] {
+        assert!(all.iter().any(|h| h == expected), "{expected}: {all:?}");
+    }
+    let only = |heard: Vec<String>, mine: &[&str]| {
+        for h in &heard {
+            let node = h.split(' ').nth(1).unwrap_or_default();
+            assert!(mine.contains(&node), "told of `{h}`, outside {mine:?}");
+        }
+        heard
+    };
+    let a_heard = only(heard(&a), &["a", "a1", "a11", "a12"]);
+    assert!(a_heard.contains(&"added a12".to_string()), "{a_heard:?}");
+    assert!(a_heard.contains(&"state a11".to_string()), "{a_heard:?}");
+    let b_heard = only(heard(&b), &["b", "b1"]);
+    assert_eq!(b_heard, ["added b1"]);
+
+    // The supervisor's exit is everyone's news; a desktop notice, which may name any node, is the
+    // operator's alone.
+    let scope = ReadScope::Subtree(id("b"));
+    fx.handle.live.read(|r| {
+        assert!(scope.sees_event(
+            r.tree(),
+            &Event::SupervisorExiting {
+                ts: SystemTime::from_unix_millis(0),
+                held_by: None,
+            }
+        ));
+        let notice = Event::NotifyNotice {
+            title: "a finished".into(),
+            body: String::new(),
+            ring: "bell".into(),
+        };
+        assert!(!scope.sees_event(r.tree(), &notice));
+        assert!(ReadScope::Everything.sees_event(r.tree(), &notice));
+    });
+}

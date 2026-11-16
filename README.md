@@ -130,7 +130,7 @@ Per-harness versions, resume and steer behaviour, and the ACP agents table are i
 - **A node cannot act as you on the supervisor's socket.** Starting a root, resuming, quitting,
   opening runs, landing and answering permission requests need the operator key in
   `<state>/operator.key`, which no node is given; a node may steer, attach to or end only the
-  nodes below it.
+  nodes below it, and reads only itself and its subtree, with every other node answered as unknown.
 - **An agent never starts one with more authority than its own.** marion checks write, shell,
   sandbox, approval mode and writable scope before the child exists. Only you can opt in to wider
   children, and each one is journaled.

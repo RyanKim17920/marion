@@ -3111,7 +3111,7 @@ fn a_flush_walks_the_tree_only_for_a_subscriber_and_only_when_it_changed() {
     );
 
     let (out, captured) = crate::serve::capture(ConnId(77));
-    let snapshot = h.subscribe(&out);
+    let snapshot = h.subscribe(&out, &ReadScope::Everything);
     assert_eq!(
         snapshot.nodes.len(),
         2,
@@ -4579,7 +4579,7 @@ fn an_exited_pane_node_with_no_event_stream_still_attaches_over_v1() {
     let (out, _rx) = crate::serve::capture(ConnId(1_301));
     let attached =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect("an ended pane is its own record");
     let pane = attached.pane.expect("the Completed pane is advertised");
     assert!(pane.ended && !pane.writable);
@@ -4596,7 +4596,7 @@ fn an_exited_pane_node_with_no_event_stream_still_attaches_over_v1() {
     let (out, _rx) = crate::serve::capture(ConnId(1_302));
     let refused =
         w.fx.handle
-            .node_attach(&id("root"), false, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), false, &out)
             .unwrap_err();
     assert!(
         refused.message.contains("never recorded"),
@@ -4616,7 +4616,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     say(&events_of(&w.fx, "root"), "root", &["ready"]);
     assert!(
         w.fx.handle
-            .node_get(&id("root"), None, None)
+            .node_get(&ReadScope::Everything, &id("root"), None, None)
             .unwrap()
             .node
             .pane
@@ -4627,7 +4627,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     assert!(
         !w.fx
             .handle
-            .node_get(&id("root"), None, None)
+            .node_get(&ReadScope::Everything, &id("root"), None, None)
             .unwrap()
             .node
             .pane
@@ -4636,7 +4636,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     let (closing_out, _closing_rx) = crate::serve::capture(ConnId(1_111));
     let closing =
         w.fx.handle
-            .node_attach(&id("root"), false, &closing_out)
+            .node_attach(&ReadScope::Everything, &id("root"), false, &closing_out)
             .unwrap();
     assert!(!closing.node.pane);
     assert!(closing.pane.is_none());
@@ -4645,7 +4645,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     let (closing_v1_out, closing_v1_rx) = crate::serve::capture(closing_v1_conn);
     let closing_v1 =
         w.fx.handle
-            .node_attach(&id("root"), true, &closing_v1_out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &closing_v1_out)
             .expect("Closing remains explicitly replayable");
     let closing_v1_pane = closing_v1.pane.expect("Closing advertises only v1 replay");
     assert!(
@@ -4700,7 +4700,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     assert!(
         !w.fx
             .handle
-            .node_get(&id("root"), None, None)
+            .node_get(&ReadScope::Everything, &id("root"), None, None)
             .unwrap()
             .node
             .pane
@@ -4709,7 +4709,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     let (completed_out, _completed_rx) = crate::serve::capture(ConnId(1_112));
     let completed =
         w.fx.handle
-            .node_attach(&id("root"), false, &completed_out)
+            .node_attach(&ReadScope::Everything, &id("root"), false, &completed_out)
             .unwrap();
     assert!(!completed.node.pane);
     assert!(completed.pane.is_none());
@@ -4717,7 +4717,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     let (completed_v1_out, _completed_v1_rx) = crate::serve::capture(ConnId(1_205));
     let completed_v1 =
         w.fx.handle
-            .node_attach(&id("root"), true, &completed_v1_out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &completed_v1_out)
             .expect("Completed remains explicitly replayable");
     let completed_v1_pane = completed_v1
         .pane
@@ -4745,7 +4745,7 @@ fn ready_pane_v1_subscription_survives_same_host_completion() {
     let (out, captured) = crate::serve::capture(conn);
     let attached =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect("Live v1 attach");
     let descriptor = attached
         .pane
@@ -4822,7 +4822,7 @@ fn node_attach_summary_matches_the_post_replay_pane_selection() {
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     let attaching = std::thread::spawn(move || {
         result_tx
-            .send(handle.node_attach(&id("root"), true, &out))
+            .send(handle.node_attach(&ReadScope::Everything, &id("root"), true, &out))
             .expect("the assertion side is alive");
     });
     reached_rx
@@ -4870,7 +4870,7 @@ fn pane_v1_attach_refuses_a_replaced_generation_at_final_selection() {
 
     let error =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect_err("a dead Ready descriptor was returned");
 
     assert_eq!(error.kind(), Some(FailureKind::Conflict));
@@ -4901,7 +4901,7 @@ fn pane_v1_attach_separates_a_busy_writer_from_a_pane_that_ended() {
     let (writer_out, _writer_rx) = crate::serve::capture(writer_conn);
     let first =
         w.fx.handle
-            .node_attach(&id("root"), true, &writer_out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &writer_out)
             .expect("the first attach takes the write half");
     let first_pane = first.pane.expect("a live pane answers v1");
     assert!(first_pane.writable);
@@ -4911,7 +4911,7 @@ fn pane_v1_attach_separates_a_busy_writer_from_a_pane_that_ended() {
     let (reader_out, _reader_rx) = crate::serve::capture(reader_conn);
     let second =
         w.fx.handle
-            .node_attach(&id("root"), true, &reader_out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &reader_out)
             .expect("a second attach is read-only, not refused");
     let second_pane = second.pane.expect("a live pane answers v1");
     assert!(!second_pane.writable);
@@ -4947,7 +4947,7 @@ fn pane_v1_attach_finalizes_same_host_closing_as_read_only() {
 
     let attached =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect("same-host Closing keeps replay reachable");
     let pane = attached.pane.expect("Closing remains v1 replayable");
     let descriptor = pane.pane_ready.expect("the reserved descriptor survives");
@@ -4979,7 +4979,7 @@ fn failed_pane_v1_reservation_has_no_attach_side_effects() {
 
     let error =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect_err("invalid replay silently downgraded");
 
     assert_eq!(error.kind(), Some(FailureKind::Internal));
@@ -5244,7 +5244,7 @@ fn an_events_only_attach_takes_no_pane_and_no_write_half() {
     let (out, rx) = crate::serve::capture(conn);
     let attached =
         w.fx.handle
-            .node_attach(&id("root"), false, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), false, &out)
             .expect("an events-only attach does not consult replay state");
 
     assert!(attached.pane.is_none(), "an events-only attach got a pane");
@@ -8348,18 +8348,13 @@ mod owns_nodes {
         )
         .expect_err("a node cannot stop the operator's workflow run");
         assert!(stop.message.contains("operator"), "{}", stop.message);
-        // Runs and landing are the operator's: a node neither opens, reads, ends a run nor lands.
+        // Runs and landing are the operator's: a node neither opens, lists, ends a run nor lands.
+        // (It reads its own run with `run/get`: `reads_are_confined_to_the_callers_subtree`.)
         let run = marion_core::runs::RunId("r-1".into());
         for (what, call) in [
             (
                 "run/open",
                 Call::RunOpen(marion_core::proto::params::RunOpenParams::default()),
-            ),
-            (
-                "run/get",
-                Call::RunGet(marion_core::proto::params::RunGetParams {
-                    run_id: run.clone(),
-                }),
             ),
             (
                 "run/list",
@@ -8422,8 +8417,8 @@ mod owns_nodes {
     }
 
     /// **`node/get` hands back a task's contract when asked, to whoever may read it**: the
-    /// operator and the nodes above it (and itself), never a node beside it, which still reads the
-    /// row. An unknown task is `NotFound` naming it, and a call that asks for nothing is the
+    /// operator and the nodes above it (and itself), never a node beside it, which reads nothing of
+    /// it at all. An unknown task is `NotFound` naming it, and a call that asks for nothing is the
     /// answer it always was.
     #[test]
     fn node_get_returns_a_contract_only_to_a_principal_that_may_read_it() {
@@ -8493,15 +8488,15 @@ mod owns_nodes {
         let beside = ConnId(94);
         as_node(beside, "sibling");
         let e = got(beside, "child").expect_err("a node beside it reads no contract");
-        assert!(e.message.contains("below"), "{}", e.message);
+        assert_eq!(e.kind(), Some(marion_core::proto::FailureKind::NotFound));
         assert!(
             call_on(
                 &fx,
                 beside,
                 Call::NodeGet(marion_core::proto::params::NodeGetParams::of(id("child")))
             )
-            .is_ok(),
-            "and still reads the row"
+            .is_err(),
+            "nor the row"
         );
     }
 
@@ -9939,3 +9934,6 @@ fn a_nodes_trust_record_is_kept_for_the_nodes_it_spawns() {
 
 /// Runs, spawn bases and `node/land`, served.
 mod runs_land;
+
+/// What a node may read: itself and its subtree.
+mod subtree_reads;

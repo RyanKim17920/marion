@@ -24,6 +24,15 @@ use crate::serve::Peer;
 /// The longest label a run takes.
 const MAX_LABEL: usize = 120;
 
+/// The one answer for a run this caller may not name: no such run, whether or not one exists.
+fn unknown_run(run_id: &RunId) -> RpcError {
+    RpcError::not_found(
+        &run_id.0,
+        format!("this project's journal records no run `{}`.", run_id.0),
+        "run",
+    )
+}
+
 impl RegistryHandle {
     /// `run/open`: journal the run, durable before anything joins it, and put its budget in the
     /// book. The operator's alone, authorized as a root spawn is.
@@ -103,24 +112,42 @@ impl RegistryHandle {
         self.live
             .read(|r| r.tree().run(run_id).cloned())
             .filter(|run| run.opened.is_some())
-            .ok_or_else(|| {
-                RpcError::not_found(
-                    &run_id.0,
-                    format!("this project's journal records no run `{}`.", run_id.0),
-                    "run",
-                )
-            })
+            .ok_or_else(|| unknown_run(run_id))
     }
 
     /// `run/get`: the run's state and budget, every member's row, and what they have spent. Read
     /// from the journal and the live figures, as `tree/subscribe` reads them.
-    pub(super) fn run_get(&self, p: &RunGetParams) -> Result<RunGetResult, RpcError> {
+    ///
+    /// **A node reads only the run it is in**, and of it: the run's state, budget, deadline and
+    /// whole spend — the limits that bind the node — and the members it may read
+    /// ([`super::ReadScope`]). Any other run is answered as one the journal never recorded.
+    pub(super) fn run_get(
+        &self,
+        scope: &super::ReadScope,
+        p: &RunGetParams,
+    ) -> Result<RunGetResult, RpcError> {
+        let own = match scope {
+            super::ReadScope::Everything => true,
+            super::ReadScope::Subtree(me) => self.live.read(|r| {
+                r.tree()
+                    .get(me)
+                    .and_then(|n| n.intent.as_ref()?.run.as_ref())
+                    == Some(&p.run_id)
+            }),
+        };
+        if !own {
+            return Err(unknown_run(&p.run_id));
+        }
         let run = self.opened_run(&p.run_id)?;
-        Ok(self.run_read(run))
+        let mut read = self.run_read(run);
+        self.live
+            .read(|r| read.nodes.retain(|n| scope.sees(r.tree(), &n.agent_id)));
+        Ok(read)
     }
 
     /// `run/list`: every run the journal has opened, oldest first, each as `run/get` reads it with
-    /// its members counted. The operator's alone, as `run/get` is (`session::node_may`).
+    /// its members counted. The operator's alone (`session::node_may`): a node reads its own run
+    /// with `run/get`.
     pub(super) fn run_list(&self) -> RunListResult {
         self.live.refresh();
         let runs = self.live.read(|r| {

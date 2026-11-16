@@ -565,12 +565,14 @@ impl RegistryHandle {
     /// answer's `pane` is `None` and no write half is taken: the attach is the event stream alone.
     pub(super) fn node_attach(
         &self,
+        scope: &super::ReadScope,
         id: &AgentId,
         pane_stream_v1: bool,
         out: &Outbound,
     ) -> Result<NodeAttachResult, RpcError> {
         let (mut summary, state, reap_state, project) = self.live.read(|r| {
-            let Some(node) = r.tree().get(id) else {
+            // A node outside what `scope` may read takes the unknown id's branch.
+            let Some(node) = scope.node(r.tree(), id) else {
                 return Err(RpcError::not_found(
                     &id.0,
                     format!(
