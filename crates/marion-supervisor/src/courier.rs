@@ -37,7 +37,8 @@
 //! blocked for the length of a child's run would put a minutes-long request on the JSON-RPC surface
 //! — which is exactly what took a whole bridge down when it hung. So the tool call blocks and the
 //! wire does not: `agent/spawn` → `node/attach` → read the node's own stream until its terminal
-//! bookend → read `contracts/<task_id>.json`. [`marion_core::proto::Method::ALL`] stays at fifteen.
+//! bookend → ask `node/get` for that task's contract on the same connection. No method was added
+//! for it: `node/get` takes the task id and answers with the contract.
 //!
 //! The reader may act on that bookend because `run_spawn` writes the contract *before* it — an
 //! ordering that is now explicit and commented there, since without it this module would race one
@@ -638,12 +639,76 @@ pub fn await_contract(
         }),
         // `Opened` never ends the loop (see [`terminal_of`]), so the only remaining arm is `Exited`
         // with a task id.
-        _ => read_contract(
-            project,
-            agent_id,
-            task_id.expect("a child names its contract"),
-        )
-        .map(|c| Delivered::Contract(Box::new(c))),
+        _ => {
+            let task_id = task_id.expect("a child names its contract");
+            c.bound(READ_ANSWER_BOUND)?;
+            contract_over_wire(&mut c, project, agent_id, task_id)
+                .map(|c| Delivered::Contract(Box::new(c)))
+        }
+    }
+}
+
+/// **Task `task_id`'s contract, asked of the supervisor** (`node/get` with `contract`), on the
+/// connection that just read the node's end: the same capped copy [`read_contract`] makes, so a
+/// `wait` hands back what it always did.
+///
+/// A supervisor that predates the parameter refuses it as an invalid parameter, which is the one
+/// case read from disk instead: a supervisor started by an older build keeps running across an
+/// upgrade while its nodes' bridges are the new binary. Every other refusal is the contract's
+/// absence, in the supervisor's own sentence.
+fn contract_over_wire(
+    c: &mut Conn,
+    project: &ProjectDir,
+    agent_id: &AgentId,
+    task_id: &TaskId,
+) -> Result<TaskContract, SpawnError> {
+    let missing = |why: String| SpawnError::NoContract {
+        path: project.agent(agent_id).contract(task_id),
+        why,
+    };
+    let asked = c.send(Call::NodeGet(NodeGetParams {
+        agent_id: agent_id.clone(),
+        activity: None,
+        contract: Some(task_id.clone()),
+    }))?;
+    loop {
+        let Next::Frame(f) = c.next()? else {
+            return Err(missing(format!(
+                "the supervisor did not answer `node/get` for it within {} s",
+                READ_ANSWER_BOUND.as_secs()
+            )));
+        };
+        match *f {
+            Frame::Response(r) if r.id == RequestId::Number(asked) => {
+                return match r.outcome {
+                    Outcome::Error(e) if e.code == marion_core::proto::error::INVALID_PARAMS => {
+                        read_contract(project, agent_id, task_id)
+                    }
+                    Outcome::Error(e) => Err(missing(e.message)),
+                    // Only the field asked for is read: the row beside it is not this caller's
+                    // business, and a result is tolerant of what it does not need.
+                    Outcome::Result(mut body) => match body.get_mut("contract").map(|c| c.take()) {
+                        Some(c) if !c.is_null() => serde_json::from_value(c).map_err(|e| {
+                            missing(format!("the supervisor's contract did not parse: {e}"))
+                        }),
+                        _ => Err(missing(
+                            "the supervisor's `node/get` answer carried no contract".into(),
+                        )),
+                    },
+                };
+            }
+            // The attach is still live on this connection, so its stream may go on arriving; and
+            // a node that had already ended answered the attach only after its replayed bookend,
+            // so that earlier answer can arrive here too.
+            Frame::Notification(_) => continue,
+            Frame::Response(r) if matches!(r.id, RequestId::Number(n) if n < asked) => continue,
+            other => {
+                return Err(unreachable(
+                    &c.socket,
+                    &format!("it sent an unexpected frame in answer to `node/get`: {other:?}"),
+                ));
+            }
+        }
     }
 }
 
@@ -1131,5 +1196,122 @@ mod tests {
             older.sentence(),
             "queued as m-7; reaches codex-impl 8ea3 at its next turn boundary"
         );
+    }
+
+    /// A connection to a fake supervisor that answers one `node/get` with `answer`, and the request
+    /// it was sent. Ahead of the answer come a notification, as a live attach interleaves, and the
+    /// attach's own answer (request 1), as an attach to a node that had already ended sends it.
+    fn answered_by(
+        answer: impl FnOnce(RequestId) -> marion_core::proto::Response + Send + 'static,
+    ) -> (Conn, std::thread::JoinHandle<(Call, UnixStream)>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(&theirs).read_line(&mut line).unwrap();
+            let Ok(Frame::Request(r)) = Frame::from_line(line.trim_end()) else {
+                panic!("not a request: {line}");
+            };
+            let chatter = Frame::Notification(marion_core::proto::Notification::new(
+                marion_core::proto::Event::SupervisorExiting {
+                    ts: marion_core::encoding::SystemTime::from_unix_millis(0),
+                    held_by: None,
+                },
+            ));
+            let attach = Frame::Response(marion_core::proto::Response {
+                jsonrpc: marion_core::proto::JsonRpcVersion,
+                id: RequestId::Number(1),
+                outcome: Outcome::Result(serde_json::json!({})),
+            });
+            let reply = Frame::Response(answer(r.id.clone()));
+            let lines = [chatter, attach, reply].map(|f| f.to_line()).concat();
+            (&theirs).write_all(lines.as_bytes()).unwrap();
+            (r.call, theirs)
+        });
+        let conn = Conn {
+            socket: PathBuf::from("/fake/supervisor.sock"),
+            lines: BufReader::new(ours.try_clone().unwrap()),
+            stream: ours,
+            pending: String::new(),
+            next_id: 2,
+        };
+        conn.bound(Duration::from_secs(10)).unwrap();
+        (conn, server)
+    }
+
+    /// **A `wait` takes the contract from the supervisor's `node/get`, not from disk**: the
+    /// request names the task, a notification ahead of the answer is skipped, and the contract
+    /// handed back is the one on the wire even with no file anywhere.
+    #[test]
+    fn a_waits_contract_comes_over_the_wire() {
+        let dir = marion_testsupport::scratch("courier-contract-wire");
+        let project = ProjectDir::new(&dir.join("state"), &dir.join("repo"));
+        let contract = crate::bridge::contract_that_ran(crate::spawn::ChildOutcome {
+            exit_code: Some(0),
+            ..Default::default()
+        });
+        let agent_id = AgentId("019fbf94-0000-7000-8000-000000000002".into());
+        let sent = contract.clone();
+        let (mut conn, server) = answered_by(move |id| {
+            let body = serde_json::json!({
+                "node": serde_json::Value::Null,
+                "contract": sent,
+            });
+            marion_core::proto::Response {
+                jsonrpc: marion_core::proto::JsonRpcVersion,
+                id,
+                outcome: Outcome::Result(body),
+            }
+        });
+        let got = contract_over_wire(&mut conn, &project, &agent_id, &contract.task_id);
+        let (call, _keep) = server.join().unwrap();
+        let Call::NodeGet(p) = call else {
+            panic!("{call:?}")
+        };
+        assert_eq!(p.agent_id, agent_id);
+        assert_eq!(p.contract.as_ref(), Some(&contract.task_id));
+        let got = got.expect("the wire's contract");
+        assert_eq!(got.task_id, contract.task_id);
+    }
+
+    /// **A supervisor that predates `node/get`'s `contract` is still waited on**: its
+    /// invalid-parameter refusal, and only that one, sends the read to the file it wrote. Any other
+    /// refusal is the contract's absence in the supervisor's words.
+    #[test]
+    fn an_older_supervisor_refusing_the_parameter_falls_back_to_the_file() {
+        let dir = marion_testsupport::scratch("courier-contract-older");
+        let project = ProjectDir::new(&dir.join("state"), &dir.join("repo"));
+        let contract = crate::bridge::contract_that_ran(crate::spawn::ChildOutcome {
+            exit_code: Some(0),
+            ..Default::default()
+        });
+        let agent_id = AgentId("019fbf94-0000-7000-8000-000000000003".into());
+        let path = project.agent(&agent_id).contract(&contract.task_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&contract).unwrap()).unwrap();
+
+        let (mut conn, server) = answered_by(|id| {
+            marion_core::proto::Response::err(
+                id,
+                marion_core::proto::RpcError::invalid_params("unknown field `contract`"),
+            )
+        });
+        let got = contract_over_wire(&mut conn, &project, &agent_id, &contract.task_id)
+            .expect("read from the file an older supervisor wrote");
+        assert_eq!(got.task_id, contract.task_id);
+        drop(server.join().unwrap());
+
+        let (mut conn, server) = answered_by(|id| {
+            marion_core::proto::Response::err(
+                id,
+                marion_core::proto::RpcError::refused("agent_id", "not below you", "§5.4"),
+            )
+        });
+        let e = contract_over_wire(&mut conn, &project, &agent_id, &contract.task_id)
+            .expect_err("a refusal is not read around");
+        assert!(
+            matches!(&e, SpawnError::NoContract { why, .. } if why == "not below you"),
+            "{e}"
+        );
+        drop(server.join().unwrap());
     }
 }
