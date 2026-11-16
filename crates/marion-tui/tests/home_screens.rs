@@ -27,7 +27,7 @@ use marion_tui::home::{
     self, AgentRow, AgentsView, Body, Footer, HarnessRow, HelpView, Hint, Ink, KeyRow, LineKind,
     LoginRow, Preview, ProfileRow, Ready, Screen, SetupLine, SetupView, StreamLine, Theme,
 };
-use marion_tui::tree::{self, Tone};
+use marion_tui::tree::Tone;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -301,14 +301,15 @@ fn check(buf: &Buffer) {
             let c = &buf[(x, y)];
             // Nothing paints a background: the terminal's own ground shows on dark and light alike.
             assert_eq!(c.bg, Color::Reset, "a background at ({x},{y}):\n{text}");
-            // Status colours are ANSI-16; the only truecolour values are the accent and the tree's
-            // own grey for an unknown state.
+            // Status colours are ANSI-16; the only truecolour values are the theme's accent and
+            // its grey for an unknown state, each with its 256-colour entry.
             if let Color::Rgb(..) | Color::Indexed(_) = c.fg {
                 assert!(
                     [
                         home::theme::ACCENT_RGB,
                         home::theme::ACCENT_256,
-                        tree::greyed().fg.unwrap()
+                        home::theme::GREY_RGB,
+                        home::theme::GREY_256,
                     ]
                     .contains(&c.fg),
                     "an off-palette colour {:?} at ({x},{y}):\n{text}",

@@ -804,8 +804,11 @@ impl Widget for TreeView<'_> {
 /// dark terminal themes ship — and it clears 6:1 against pure black.
 /// `an_absent_capability_is_legible_grey_rather_than_dimmed_dark_grey` measures both rather than
 /// taking this sentence's word for it.
+///
+/// The value lives in the theme ([`crate::home::theme::GREY_RGB`], with its 256-colour entry
+/// beside the accent's). These widgets take no theme, so they draw the truecolour value.
 pub fn greyed() -> Style {
-    Style::default().fg(Color::Rgb(0x8a, 0x8a, 0x8a))
+    Style::default().fg(crate::home::theme::GREY_RGB)
 }
 
 /// The style an available action is drawn in: bold, so the offered set is the figure and the
