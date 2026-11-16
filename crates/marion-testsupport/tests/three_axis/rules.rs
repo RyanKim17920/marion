@@ -592,6 +592,27 @@ fn a_struct_whose_phase_fields_its_methods_write_is_flagged() {
     );
 }
 
+/// A table entry mutated through a lock guard is never written through `self`, so a listed struct
+/// is judged by writes through any binding — and only a listed one.
+#[test]
+fn a_listed_struct_written_through_a_lock_guard_is_flagged() {
+    let through_a_guard = |name: &str| {
+        format!(
+            "struct {name} {{ pid: Option<i32>, gone: bool, escalated: bool }}
+             impl Handle {{ fn f(&self) {{
+                 if let Some(node) = lock(&self.nodes).get_mut(id) {{
+                     node.pid = Some(1); node.gone = true; node.escalated = true;
+                 }}
+             }} }}"
+        )
+    };
+    assert_eq!(
+        shape(&through_a_guard("NodeHandle")),
+        ["phase-fields@NodeHandle"]
+    );
+    assert!(shape(&through_a_guard("Unlisted")).is_empty());
+}
+
 #[test]
 fn a_struct_built_once_written_elsewhere_or_on_the_wire_is_not_flagged() {
     let three_writes = "fn f(&mut self) { self.open = true; self.closed = true; self.at = None; }";
