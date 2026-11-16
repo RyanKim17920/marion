@@ -490,21 +490,40 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             each: None,
             unit: &[],
         },
-        words: &["/error/data/message", "/error/name"],
+        // 1.x's `{name, data: {message}}`, then 2.x's `{message, status, type}` (2.2.6).
+        words: &["/error/data/message", "/error/name", "/error/message"],
         fallback: "the child's stream carried an error frame",
     }],
     // S37 (`opencode-1.18.32/p-errors-401.jsonl`): the `error` frame carries the provider's
     // status at `error.data.statusCode`. A 429 or 500 is retried with nothing on stdout.
-    errors: &[ErrorRule {
-        at: Where {
-            frame: &[Cond::Eq("/type", "error")],
-            each: None,
-            unit: &[],
+    //
+    // 2.x (conformance P-errors on 2.2.6) reshaped it: the `error` frame is `{"error": {"message",
+    // "status": 401, "type": "provider.auth"}}`, and **each retry of a 429 or 500 is a `retry`
+    // frame on stdout** carrying the same object (`"status": 429, "type":
+    // "provider.rate-limit"`), where 1.x logged it only. One rule reads both frame types by the
+    // object they share; 1.x's frames carry no `error.status`.
+    errors: &[
+        ErrorRule {
+            at: Where {
+                frame: &[Cond::Eq("/type", "error")],
+                each: None,
+                unit: &[],
+            },
+            status: Some("/error/data/statusCode"),
+            kind: None,
+            words: &["/error/data/message", "/error/name"],
         },
-        status: Some("/error/data/statusCode"),
-        kind: None,
-        words: &["/error/data/message", "/error/name"],
-    }],
+        ErrorRule {
+            at: Where {
+                frame: &[Cond::Has("/error/status")],
+                each: None,
+                unit: &[],
+            },
+            status: Some("/error/status"),
+            kind: Some("/error/type"),
+            words: &["/error/message"],
+        },
+    ],
     file_changes: None,
     // `sessionID` (`ses_` + 26 chars) is on **every** event (`s13/README.md`), so the first frame
     // of any shape names the session `run --session` takes back — once the first response streams:
@@ -1739,6 +1758,32 @@ mod tests {
     /// `opencode session list --format json` already lists the session under the `--title` marion
     /// gave it, with the directory it was created in (`session-list.json`, captured from a child
     /// parked on its first request). Only the node's own title matches, and only once.
+    /// **A 2.x provider error reads with its status, the way 1.x's does**: 2.2.6's `error` frame
+    /// carries `{message, status, type}` rather than 1.x's `{name, data: {message, statusCode}}`,
+    /// and each retry of a 429 or 500 is a `retry` frame carrying the same object (conformance
+    /// P-errors on 2.2.6, verbatim but for the ids). 1.x's frame still reads as it did.
+    #[test]
+    fn a_2x_error_or_retry_frame_reads_with_its_status() {
+        let auth = r#"{"error":{"message":"Incorrect API key provided: dummy.","response":{"body":"{}"},"status":401,"type":"provider.auth"},"sessionID":"ses_x","timestamp":1,"type":"error"}"#;
+        let retry = r#"{"attempt":2,"error":{"message":"rate limit exceeded","response":{"body":"{}"},"status":429,"type":"provider.rate-limit"},"messageID":"msg_x","nextRetryAt":2,"sessionID":"ses_x","timestamp":1,"type":"retry"}"#;
+        let v1 = r#"{"type":"error","sessionID":"ses_x","error":{"name":"APIError","data":{"message":"Incorrect API key provided: dummy.","statusCode":401}}}"#;
+        let lines = |s: &str| crate::grammar::error_lines(&STREAM, s);
+        assert_eq!(
+            lines(auth),
+            ["HTTP 401 provider.auth: Incorrect API key provided: dummy."]
+        );
+        assert_eq!(
+            lines(retry),
+            ["HTTP 429 provider.rate-limit: rate limit exceeded"]
+        );
+        assert_eq!(lines(v1), ["HTTP 401: Incorrect API key provided: dummy."]);
+        let failure = |s: &str| crate::grammar::stream_failure(&STREAM, s);
+        assert_eq!(
+            failure(auth).as_deref(),
+            Some("Incorrect API key provided: dummy.")
+        );
+    }
+
     /// **The session listing runs on a private server on 2.x, as the node did**: 2.x attaches
     /// `session list` to the operator's background service otherwise, which lists their sessions,
     /// not the node's store. Never on 1.x, which refuses the flag, and not at all for a release
