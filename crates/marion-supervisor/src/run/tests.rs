@@ -2537,7 +2537,12 @@ fn launch_spec(model: Option<String>) -> LaunchSpec {
         resume: None,
         wire: None,
         provider: None,
-        extra: Extras::default(),
+        extra: Extras {
+            // A launch's installed release, read only by a row whose argv depends on it; no
+            // binary is run here to ask.
+            release: Some("1.18.33".into()),
+            ..Extras::default()
+        },
     }
 }
 

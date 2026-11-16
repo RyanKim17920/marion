@@ -1046,6 +1046,8 @@ mod tests {
             prompt: "do the task".into(),
             model: Some(model().qualified()),
             title: Some("marion-019f-child".into()),
+            // The argv reads the release (`Arg::FromRelease`): the newest listed one.
+            release: SPEC.verified.last().map(|v| v.to_string()),
             ..Fields::default()
         }
     }
@@ -1180,7 +1182,8 @@ mod tests {
     /// `--log-level` takes only upper case; 2.2.6 refuses `--pure` (`Unrecognized flag`) and the
     /// upper-case `ERROR` (`Invalid value for flag --log-level`). So the logging and plugin
     /// switches ride the variables both read, and the one flag only 2.x takes is rendered only
-    /// for a 2.x release — never for 1.x, and never for a release nobody read.
+    /// for a 2.x release, never for 1.x. A launch whose release nobody read is refused, never run
+    /// without the flag: on a 2.x install that would attach it to the operator's service.
     #[test]
     fn a_launch_carries_no_flag_one_major_refuses() {
         let at = |release: Option<&str>, f: Fields| {
@@ -1190,8 +1193,18 @@ mod tests {
             })
         };
         for f in [spec(), live_spec()] {
+            assert_eq!(
+                render(
+                    &SPEC,
+                    Shape::Headless,
+                    &Fields {
+                        release: None,
+                        ..f.clone()
+                    }
+                ),
+                Err(crate::spec::Refusal::UnreadRelease)
+            );
             for release in [
-                None,
                 Some("1.18.33"),
                 Some("1.19.5"),
                 Some("2.2.6"),

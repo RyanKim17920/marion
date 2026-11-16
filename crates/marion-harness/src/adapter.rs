@@ -198,8 +198,9 @@ pub struct Extras {
     pub parent_tree: Option<PathBuf>,
     /// **The release of the program this launch runs**, as the supervisor's `--version` probe
     /// read it before compiling ([`spec::Fields::release`]): what a row's
-    /// [`spec::Arg::FromRelease`] is rendered against. `None` where nobody asked — a probe, a
-    /// test — and then no such token renders.
+    /// [`spec::Arg::FromRelease`] is rendered against. `None` where nobody asked or the probe did
+    /// not answer, and then a row whose argv reads it refuses the launch
+    /// ([`spec::Refusal::UnreadRelease`]).
     pub release: Option<String>,
 }
 
@@ -1392,6 +1393,12 @@ fn render_row(
         spec::Refusal::UntrustedRepoConfig { any_auth } => {
             untrusted_repo_config(row.harness, row.repo_config, any_auth)
         }
+        spec::Refusal::UnreadRelease => HarnessError::MissingInput {
+            harness: row.harness,
+            what: "its `--version` did not answer, and this launch's command line depends on the \
+                   release installed (a flag one major takes and another refuses); marion \
+                   launches no release it could not read. Check that the program runs, then retry",
+        },
         spec::Refusal::UnreadableRepoMcp => HarnessError::Unspellable {
             harness: row.harness,
             what: "this repository's .mcp.json does not read as an object of servers, so marion \
@@ -2544,10 +2551,16 @@ mod tests {
     }
 
     fn opencode_spec() -> LaunchSpec {
+        let base = codex_spec();
         LaunchSpec {
             model: Some("canned/canned-1".into()),
             api_key: Some("sk-fake".into()),
-            ..codex_spec()
+            // A launch reads its release (`Arg::FromRelease`); the newest listed one.
+            extra: Extras {
+                release: crate::opencode::SPEC.verified.last().map(|v| v.to_string()),
+                ..base.extra.clone()
+            },
+            ..base
         }
     }
 

@@ -1112,7 +1112,8 @@ pub(crate) fn harness_version(program: &str, harness: marion_core::harness::Harn
 /// **The release a launch is compiled against** ([`marion_harness::adapter::Extras::release`]):
 /// the row's program's [`harness_version`], asked only of a row that renders a token some releases
 /// take and others refuse ([`marion_harness::spec::Arg::FromRelease`]), and `None` for every other
-/// row and wherever the probe did not answer — so such a token is then left out. The same cached
+/// row and wherever the probe did not answer — so such a launch is then refused by its row
+/// ([`marion_harness::spec::Refusal::UnreadRelease`]) rather than guessed at. The same cached
 /// probe the audit record reads, so the release compiled against is the one recorded.
 pub fn launch_release(adapter: &dyn marion_harness::HarnessAdapter) -> Option<String> {
     let spec = adapter.spec();
