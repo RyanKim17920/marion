@@ -3098,8 +3098,8 @@ mod tests {
         }
         assert_eq!(
             first_line(&launch),
-            "marion: the codex-impl child could not be launched — spawn refused (§6.1 step 2): \
-             spawn would create a node at depth 4, past max_depth 3",
+            "marion: the codex-impl child could not be launched — spawn refused by the delegation \
+             limits: spawn would create a node at depth 4, past max_depth 3",
             "the bound and the value it broke are still in the sentence"
         );
     }

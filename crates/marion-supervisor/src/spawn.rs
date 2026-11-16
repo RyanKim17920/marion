@@ -83,7 +83,7 @@ pub enum SpawnError {
     /// Carried as its own variant rather than flattened into a string so the caller that reads the
     /// tool result gets a sentence naming what it may not do, and so a test can match the shape
     /// rather than a message.
-    #[error("spawn refused (§6.1 step 2): {0}")]
+    #[error("spawn refused by the delegation limits: {0}")]
     Gate(#[from] marion_core::agent_type::SpawnGateError),
     /// **A node asked for a child with more authority than its own**, on the axes the refusal
     /// names — write, shell, read-only, containment, approval mode or writable scope — and it says
