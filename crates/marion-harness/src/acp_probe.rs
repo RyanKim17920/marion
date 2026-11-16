@@ -450,33 +450,11 @@ pub fn release(
 mod tests {
     use super::*;
 
-    /// A stand-in ACP agent: answers `initialize` with `$VERSION` and `$CAPS`, `session/new` with
-    /// a session offering a mode select (or refuses it where `$REFUSE` is set), and exits at
-    /// stdin EOF (or never, where `$HANG` is set).
-    pub(crate) const STAND_IN: &str = r#"#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  case $line in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"stand-in","version":"%s"},"agentCapabilities":%s}}\n' "$id" "$VERSION" "$CAPS" ;;
-    *'"method":"session/new"'*)
-      if [ -n "${REFUSE:-}" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
-      else
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{}}\n'
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"a","availableModes":[{"id":"a","name":"A"}]}}}\n' "$id"
-      fi ;;
-  esac
-done
-if [ -n "${HANG:-}" ]; then trap '' TERM; while :; do sleep 1; done; fi
-exit 0
-"#;
-
     const CAPS: &str = r#"{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{}},"promptCapabilities":{"image":true,"audio":false},"mcpCapabilities":{"http":true,"sse":false}}"#;
 
     fn stand_in(dir: &Path, env: &[(&str, &str)]) -> Command {
         let program = dir.join("agent");
-        marion_testsupport::write_executable(&program, STAND_IN);
+        marion_testsupport::write_executable(&program, marion_testsupport::ACP_STAND_IN);
         let mut c = Command::new(program);
         c.env("VERSION", "1.2.3").env("CAPS", CAPS);
         c.envs(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
