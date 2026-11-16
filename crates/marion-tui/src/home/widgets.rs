@@ -308,7 +308,10 @@ mod tests {
             keys: vec![Hint::new("enter", "run")],
         };
         let (plain, _) = footer_row(&input, None, 80);
-        assert!(plain.starts_with(" new claude opus › --pane --detach"), "{plain}");
+        assert!(
+            plain.starts_with(" new claude opus › --pane --detach"),
+            "{plain}"
+        );
         let why = "--pane or --detach, not both";
         let (refused, buf) = footer_row(&input, Some(why), 80);
         assert!(
@@ -335,9 +338,15 @@ mod tests {
         assert!(wide.ends_with("esc dismiss  ? help"), "{wide}");
         assert!(!wide.contains("move"), "{wide}");
         let (plain, _) = sticky_row(&keys, Some(why), false, 80);
-        assert!(plain.ends_with(" ? help") && !plain.contains("esc"), "{plain}");
+        assert!(
+            plain.ends_with(" ? help") && !plain.contains("esc"),
+            "{plain}"
+        );
         let (mid, _) = sticky_row(&keys, Some(why), true, 52);
-        assert!(mid.ends_with("esc dismiss") && !mid.contains("help"), "{mid}");
+        assert!(
+            mid.ends_with("esc dismiss") && !mid.contains("help"),
+            "{mid}"
+        );
         assert!(mid.contains(why), "{mid}");
         let (narrow, _) = sticky_row(&keys, Some(why), true, 30);
         assert!(!narrow.contains("esc") && narrow.ends_with('…'), "{narrow}");

@@ -164,11 +164,7 @@ pub fn render(v: &SetupView, theme: Theme, area: Rect, buf: &mut Buffer) {
 }
 
 /// Every line, and the range of lines the selected row covers.
-fn body_lines<'a>(
-    v: &SetupView,
-    theme: Theme,
-    w: usize,
-) -> (Vec<Line<'a>>, (usize, usize)) {
+fn body_lines<'a>(v: &SetupView, theme: Theme, w: usize) -> (Vec<Line<'a>>, (usize, usize)) {
     let mut out: Vec<Line> = Vec::new();
     let mut selected = (0, 0);
     let name_w = name_col(&v.lines);

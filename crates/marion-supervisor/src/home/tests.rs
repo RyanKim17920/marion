@@ -1143,9 +1143,7 @@ fn the_colon_line_runs_every_native_command() {
         h.key(Key::Tab);
         let completed = completions(native).len() == 1;
         if completed {
-            assert!(
-                matches!(&h.mode, Mode::Typing { text, .. } if *text == format!("{native} "))
-            );
+            assert!(matches!(&h.mode, Mode::Typing { text, .. } if *text == format!("{native} ")));
         }
         assert_eq!(
             h.key(Key::Enter),
@@ -2664,20 +2662,46 @@ fn the_footers_the_tui_snapshots_spell_out_are_the_real_ones() {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect::<Vec<_>>()
     };
-    let tail = [(":", "command"), (",", "setup"), ("q", "quit"), ("?", "help")];
+    let tail = [
+        (":", "command"),
+        (",", "setup"),
+        ("q", "quit"),
+        ("?", "help"),
+    ];
     let mut h = home();
     h.select("root");
-    let live = [("j/k", "move"), ("enter", "output"), ("n", "new"), ("x", "cancel")];
-    assert_eq!(pairs(&h), want(&[&live[..], &tail[..]].concat()), "live_keys");
+    let live = [
+        ("j/k", "move"),
+        ("enter", "output"),
+        ("n", "new"),
+        ("x", "cancel"),
+    ];
+    assert_eq!(
+        pairs(&h),
+        want(&[&live[..], &tail[..]].concat()),
+        "live_keys"
+    );
     h.select("child");
     let ended = [("j/k", "move"), ("enter", "output"), ("n", "new")];
-    assert_eq!(pairs(&h), want(&[&ended[..], &tail[..]].concat()), "ended_keys");
+    assert_eq!(
+        pairs(&h),
+        want(&[&ended[..], &tail[..]].concat()),
+        "ended_keys"
+    );
     h.key(Key::Enter);
     let full = [("j/k", "move"), ("esc", "back"), ("n", "new")];
-    assert_eq!(pairs(&h), want(&[&full[..], &tail[..]].concat()), "agents_output_full");
+    assert_eq!(
+        pairs(&h),
+        want(&[&full[..], &tail[..]].concat()),
+        "agents_output_full"
+    );
     let mut none = Home::new();
     none.set_nodes(vec![]);
-    assert_eq!(pairs(&none), want(&[&[("n", "new")][..], &tail[..]].concat()), "agents_none_yet");
+    assert_eq!(
+        pairs(&none),
+        want(&[&[("n", "new")][..], &tail[..]].concat()),
+        "agents_none_yet"
+    );
     h.setup.profile_harnesses = vec!["claude".into()];
     h.key(Key::Esc);
     h.key(Key::Char(','));
@@ -2748,7 +2772,11 @@ fn typing_on_a_line_leaves_the_preview_and_moving_changes_it() {
         h.key(open);
         for c in "steer use the shared limiter".chars() {
             h.key(Key::Char(c));
-            assert_eq!(h.previewed(), first.as_ref(), "typing `{c}` moved the preview");
+            assert_eq!(
+                h.previewed(),
+                first.as_ref(),
+                "typing `{c}` moved the preview"
+            );
         }
         h.key(Key::Backspace);
         h.key(Key::Paste("more text".into()));
@@ -2761,7 +2789,10 @@ fn typing_on_a_line_leaves_the_preview_and_moving_changes_it() {
     h.key(Key::Char(','));
     assert_eq!(h.previewed(), None, "Setup previews nothing");
     h.key(Key::Esc);
-    assert!(h.previewed().is_some(), "back on the agents, the preview is read");
+    assert!(
+        h.previewed().is_some(),
+        "back on the agents, the preview is read"
+    );
 }
 
 /// **A tick re-reads only a running preview**: with one agent still running the screen ticks,
@@ -2773,8 +2804,14 @@ fn a_tick_rereads_the_preview_only_while_its_agent_runs() {
     assert!(h.animating() && h.previewed_running());
     h.select("child");
     assert!(h.animating(), "root still runs, so the screen still ticks");
-    assert!(!h.previewed_running(), "an ended agent is not read again on a tick");
+    assert!(
+        !h.previewed_running(),
+        "an ended agent is not read again on a tick"
+    );
     h.page = Page::Setup;
     h.select("root");
-    assert!(!h.previewed_running(), "nothing is previewed off the agents page");
+    assert!(
+        !h.previewed_running(),
+        "nothing is previewed off the agents page"
+    );
 }
