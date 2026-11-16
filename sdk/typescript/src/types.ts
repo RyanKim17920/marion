@@ -121,6 +121,8 @@ export interface NodeStatus {
   /** `"Ok"` for `{ Exited: "Ok" }`; `null` for a state that is not an exit. */
   readonly exitStatus: string | null;
   readonly tokens: number | null;
+  /** The run this node is a member of, or `null`. Absent from an older supervisor's rows. */
+  readonly run: string | null;
   readonly raw: wire.NodeSummary;
 }
 
@@ -150,6 +152,20 @@ export interface RunStatus {
   readonly deadline: string | null;
   readonly nodes: NodeStatus[];
   readonly raw: wire.RunGetResult;
+}
+
+/** One run as `run/list` reports it: what `run/get` says of it, with `nodes` the number of its
+ * members (their descendants included) rather than their rows. */
+export interface RunSummary {
+  readonly runId: string;
+  readonly state: wire.RunState;
+  readonly label: string | null;
+  readonly budgetTokens: number | null;
+  readonly spentTokens: number;
+  readonly remainingTokens: number | null;
+  readonly deadline: string | null;
+  readonly nodes: number;
+  readonly raw: wire.RunSummary;
 }
 
 /** What `node/land` did. `landed` is true when `onto` now holds `commit` (`ff`); in `branch` mode
@@ -288,6 +304,7 @@ export function nodeStatusFromWire(v: wire.NodeSummary): NodeStatus {
     state: stateWord(v.state),
     exitStatus: exitStatus(v.state),
     tokens: v.tokens ?? null,
+    run: v.run ?? null,
     raw: v,
   };
 }
@@ -305,6 +322,11 @@ export function cancelledFromWire(nodes: wire.CancelledNode[] | undefined): Canc
   return (nodes ?? []).map((n) => ({ agentId: String(n.agent_id), forced: Boolean(n.forced) }));
 }
 
+/** What is left of a run's budget, never below zero; `null` for a run without one. */
+function remaining(budgetTokens: number | null, spentTokens: number): number | null {
+  return budgetTokens === null ? null : Math.max(budgetTokens - spentTokens, 0);
+}
+
 export function runStatusFromWire(v: wire.RunGetResult): RunStatus {
   const budgetTokens = v.budget_tokens ?? null;
   const spentTokens = Number(v.spent_tokens ?? 0);
@@ -314,9 +336,25 @@ export function runStatusFromWire(v: wire.RunGetResult): RunStatus {
     label: v.label ?? null,
     budgetTokens,
     spentTokens,
-    remainingTokens: budgetTokens === null ? null : Math.max(budgetTokens - spentTokens, 0),
+    remainingTokens: remaining(budgetTokens, spentTokens),
     deadline: v.deadline ?? null,
     nodes: (v.nodes ?? []).map(nodeStatusFromWire),
+    raw: v,
+  };
+}
+
+export function runSummaryFromWire(v: wire.RunSummary): RunSummary {
+  const budgetTokens = v.budget_tokens ?? null;
+  const spentTokens = Number(v.spent_tokens ?? 0);
+  return {
+    runId: String(v.run_id ?? ""),
+    state: v.state,
+    label: v.label ?? null,
+    budgetTokens,
+    spentTokens,
+    remainingTokens: remaining(budgetTokens, spentTokens),
+    deadline: v.deadline ?? null,
+    nodes: Number(v.nodes ?? 0),
     raw: v,
   };
 }

@@ -215,6 +215,8 @@ export interface NodeSummary {
   widened?: string[];
   review_of?: AgentId;
   review?: unknown;
+  /** The run this node is a member of; a child inherits its parent's. */
+  run?: RunId;
   endpoint?: unknown;
   race?: unknown;
   cancel?: unknown;
@@ -500,6 +502,21 @@ export interface RunGetResult {
   nodes: NodeSummary[];
 }
 
+export type RunListParams = Record<never, never>;
+export interface RunListResult {
+  runs: RunSummary[];
+}
+/** One run as `run/list` reports it: `run/get`'s fields, with `nodes` its member count. */
+export interface RunSummary {
+  run_id: RunId;
+  state: RunState;
+  label?: string;
+  budget_tokens?: number;
+  spent_tokens: number;
+  deadline?: Timestamp;
+  nodes: number;
+}
+
 export interface RunOpenParams {
   budget_tokens?: number;
   timeout_secs?: number;
@@ -576,6 +593,7 @@ export interface Methods {
   "policy/set": { params: null; result: null };
   "run/cancel": { params: RunCancelParams; result: RunCancelResult };
   "run/get": { params: RunGetParams; result: RunGetResult };
+  "run/list": { params: RunListParams; result: RunListResult };
   "run/open": { params: RunOpenParams; result: RunOpenResult };
   "session/hello": { params: SessionHelloParams; result: SessionHelloResult };
   "session/quit": { params: SessionQuitParams; result: SessionQuitResult };
@@ -662,6 +680,7 @@ export const METHOD_FIELDS = {
     params: ["run_id"],
     result: ["budget_tokens", "deadline", "label", "nodes", "run_id", "spent_tokens", "state"],
   },
+  "run/list": { params: [], result: ["runs"] },
   "run/open": { params: ["budget_tokens", "label", "timeout_secs"], result: ["deadline", "run_id"] },
   "session/hello": { params: ["node", "operator", "protocol"], result: ["principal", "protocol"] },
   "session/quit": { params: ["disposition"], result: ["outcome"] },
@@ -795,7 +814,7 @@ export const TYPE_NAMES = {
     fields: [
       "agent_id", "agent_type", "attention", "budget", "cancel", "changed", "depth", "ended_at",
       "endpoint", "harness", "harness_version", "name", "pane", "parent_id", "race", "reap_state",
-      "review", "review_of", "started_at", "state", "timeout", "tokens", "widened", "workflow",
+      "review", "review_of", "run", "started_at", "state", "timeout", "tokens", "widened", "workflow",
     ],
   },
   PaneFrameV1: { fields: ["agent_id", "frame", "seq", "version"] },
