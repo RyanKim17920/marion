@@ -285,6 +285,7 @@ pub fn node_get_with(
         Call::NodeGet(NodeGetParams {
             agent_id: agent_id.clone(),
             activity,
+            contract: None,
         }),
         READ_ANSWER_BOUND,
         &format!(

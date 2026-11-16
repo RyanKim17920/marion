@@ -44,6 +44,13 @@ pub struct NodeGetParams {
     /// carries no stream, which is what every caller that only wants the row needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<ActivityCursor>,
+    /// **Ask for the contract of this task of the node** in the answer
+    /// ([`crate::proto::result::NodeGetResult::contract`]), so a client never reads marion's state
+    /// directory for it. The task id is the one `agent/spawn` answered with. A node's connection may
+    /// ask only about itself or a node below it, which is whose contracts its bridge already
+    /// returned. Absent, the answer carries no contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::contract::TaskId>,
 }
 
 impl NodeGetParams {
@@ -52,6 +59,7 @@ impl NodeGetParams {
         NodeGetParams {
             agent_id,
             activity: None,
+            contract: None,
         }
     }
 }
@@ -682,11 +690,13 @@ mod tests {
         rt!(NodeGetParams::of(agent()));
         rt!(NodeGetParams {
             agent_id: agent(),
-            activity: Some(ActivityCursor::From(812))
+            activity: Some(ActivityCursor::From(812)),
+            contract: None,
         });
         rt!(NodeGetParams {
             agent_id: agent(),
-            activity: Some(ActivityCursor::Tail)
+            activity: Some(ActivityCursor::Tail),
+            contract: Some(crate::contract::TaskId("t".into())),
         });
         rt!(NodeAttachParams {
             agent_id: agent(),

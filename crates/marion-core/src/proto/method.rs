@@ -422,6 +422,7 @@ mod tests {
                 MethodResult::NodeGet(NodeGetResult {
                     node: node(),
                     detail: Default::default(),
+                    contract: None,
                 }),
             ),
             (
@@ -821,6 +822,7 @@ mod tests {
         let body = MethodResult::NodeGet(NodeGetResult {
             node: node(),
             detail: Default::default(),
+            contract: None,
         })
         .to_body();
         let e = Method::DoctorRun.decode_result(&body).unwrap_err();

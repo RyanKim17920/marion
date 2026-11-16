@@ -655,6 +655,7 @@ impl Handle for Recorder {
             Call::NodeGet(_) => Ok(MethodResult::NodeGet(NodeGetResult {
                 node: a_node(),
                 detail: Default::default(),
+                contract: None,
             })),
             Call::TreeSubscribe(_) => {
                 lock(&self.subs).push(out.clone());
@@ -1482,7 +1483,8 @@ fn a_call_is_answered_on_the_connection_that_made_it() {
         Method::NodeGet.decode_result(&body).unwrap(),
         MethodResult::NodeGet(NodeGetResult {
             node: a_node(),
-            detail: Default::default()
+            detail: Default::default(),
+            contract: None,
         })
     );
 }

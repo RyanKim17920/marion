@@ -868,6 +868,7 @@ impl RegistryHandle {
         &self,
         id: &AgentId,
         cursor: Option<marion_core::proto::params::ActivityCursor>,
+        task: Option<&marion_core::contract::TaskId>,
     ) -> Result<NodeGetResult, RpcError> {
         let pane = lock(&self.panes).has_live(id);
         self.live.read(|r| match r.tree().get(id) {
@@ -886,9 +887,13 @@ impl RegistryHandle {
                 .map(|summary| (summary, crate::node_detail::inputs(node), r.project()))
                 .map_err(|e| e.as_error(id)),
         })
-        .map(|(node, inputs, project)| {
+        .and_then(|(node, inputs, project)| {
             // The detail's file reads happen here, after the registry lock is released: a long
             // stream or a slow disk must never hold up the tree for everyone else.
+            let contract = match task {
+                None => None,
+                Some(task) => Some(Box::new(task_contract(project.as_ref(), id, task)?)),
+            };
             let mut detail: marion_core::proto::result::NodeDetail = match (inputs, project) {
                 (Some(i), Some(p)) => {
                     crate::node_detail::read(&p, id, &i, cursor, self.spending.get(id).as_ref())
@@ -900,7 +905,11 @@ impl RegistryHandle {
             if detail.task.is_none() {
                 detail.task = lock(&self.sent).get(id).cloned();
             }
-            NodeGetResult { node, detail }
+            Ok(NodeGetResult {
+                node,
+                detail,
+                contract,
+            })
         })
     }
 
@@ -976,6 +985,33 @@ impl RegistryHandle {
     }
 }
 
+/// **Task `task`'s contract, as a parent is handed it** (`courier::read_contract`, capped for
+/// return), for `node/get`. A task the node never ran, a root's (which has none) and a file marion
+/// cannot read back are all `NotFound`, in a sentence naming the node and the task, so a client
+/// that asks over the wire never has to know where marion keeps the file.
+fn task_contract(
+    project: Option<&marion_core::paths::ProjectDir>,
+    id: &AgentId,
+    task: &marion_core::contract::TaskId,
+) -> Result<marion_core::contract::TaskContract, RpcError> {
+    let missing = |why: &str| {
+        RpcError::not_found(
+            &task.0,
+            format!(
+                "node `{}` has no contract for task `{}` that marion can return: {why}. A root has \
+                 none; a child's is the task id `agent/spawn` answered with.",
+                id.0, task.0
+            ),
+            "§6.7",
+        )
+    };
+    let project = project.ok_or_else(|| missing("this registry names no project directory"))?;
+    crate::courier::read_contract(project, id, task).map_err(|e| match e {
+        crate::spawn::SpawnError::NoContract { why, .. } => missing(&why),
+        other => missing(&other.to_string()),
+    })
+}
+
 impl Handle for RegistryHandle {
     fn connected(&self, conn: ConnId) {
         lock(&self.shared).clients.insert(conn);
@@ -997,7 +1033,7 @@ impl Handle for RegistryHandle {
         self.authorize(conn, call)?;
         match call {
             Call::NodeGet(p) => self
-                .node_get(&p.agent_id, p.activity)
+                .node_get(&p.agent_id, p.activity, p.contract.as_ref())
                 .map(MethodResult::NodeGet),
             Call::TreeSubscribe(_) => Ok(MethodResult::TreeSubscribe(self.subscribe(out))),
             Call::NodeAttach(p) => self

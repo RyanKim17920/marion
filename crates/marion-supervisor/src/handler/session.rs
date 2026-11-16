@@ -301,6 +301,14 @@ impl RegistryHandle {
             None => Err(operator_only(call)),
         };
         match call {
+            // A task's contract carries its diff, its verification output and its narrative: a
+            // node reads those of itself and of the nodes below it, whose ends its bridge already
+            // returns, and no others. The row and its detail stay any node's to read.
+            Call::NodeGet(p)
+                if p.contract.is_some() && &p.agent_id != me && !self.is_below(me, &p.agent_id) =>
+            {
+                Err(not_below("read the contract of"))
+            }
             Call::TreeSubscribe(_) | Call::NodeGet(_) | Call::NodeDetach(_) => Ok(()),
             Call::NodeAttach(p) if &p.agent_id == me || self.is_below(me, &p.agent_id) => Ok(()),
             Call::NodeAttach(_) => Err(not_below("attach to")),

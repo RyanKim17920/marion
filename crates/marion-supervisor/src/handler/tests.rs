@@ -4339,11 +4339,24 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     let w = Wired::new("handler-pane-live-projection");
     let host = pane(&w, "root", "sleep 30");
     say(&events_of(&w.fx, "root"), "root", &["ready"]);
-    assert!(w.fx.handle.node_get(&id("root"), None).unwrap().node.pane);
+    assert!(
+        w.fx.handle
+            .node_get(&id("root"), None, None)
+            .unwrap()
+            .node
+            .pane
+    );
     assert!(w.fx.handle.pane_ids().contains(&id("root")));
 
     w.fx.handle.closing_pane(&id("root"), &host);
-    assert!(!w.fx.handle.node_get(&id("root"), None).unwrap().node.pane);
+    assert!(
+        !w.fx
+            .handle
+            .node_get(&id("root"), None, None)
+            .unwrap()
+            .node
+            .pane
+    );
     assert!(!w.fx.handle.pane_ids().contains(&id("root")));
     let (closing_out, _closing_rx) = crate::serve::capture(ConnId(1_111));
     let closing =
@@ -4409,7 +4422,14 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
             if matches!(&note.event, Event::NodePaneFrame(frame)
                 if matches!(frame.frame, marion_core::proto::PaneFrameKindV1::End {}))
     ));
-    assert!(!w.fx.handle.node_get(&id("root"), None).unwrap().node.pane);
+    assert!(
+        !w.fx
+            .handle
+            .node_get(&id("root"), None, None)
+            .unwrap()
+            .node
+            .pane
+    );
     assert!(!w.fx.handle.pane_ids().contains(&id("root")));
     let (completed_out, _completed_rx) = crate::serve::capture(ConnId(1_112));
     let completed =
@@ -8060,6 +8080,99 @@ mod owns_nodes {
             }),
         );
         assert!(forged.is_err(), "a forged token names nobody");
+    }
+
+    /// `node/get` for `agent`, asking for task `task`'s contract.
+    fn contract_of(agent: &str, task: &marion_core::contract::TaskId) -> Call {
+        Call::NodeGet(marion_core::proto::params::NodeGetParams {
+            agent_id: id(agent),
+            activity: None,
+            contract: Some(task.clone()),
+        })
+    }
+
+    /// **`node/get` hands back a task's contract when asked, to whoever may read it**: the
+    /// operator and the nodes above it (and itself), never a node beside it, which still reads the
+    /// row. An unknown task is `NotFound` naming it, and a call that asks for nothing is the
+    /// answer it always was.
+    #[test]
+    fn node_get_returns_a_contract_only_to_a_principal_that_may_read_it() {
+        let fx = owning(
+            "owns-get-contract",
+            vec![
+                intent("root", None, "claude", 0),
+                intent("child", Some("root"), "claude", 1),
+                intent("sibling", None, "claude", 0),
+            ],
+        );
+        let contract = crate::bridge::contract_that_ran(crate::spawn::ChildOutcome {
+            exit_code: Some(0),
+            ..Default::default()
+        });
+        let task = contract.task_id.clone();
+        let path = fx.project.agent(&id("child")).contract(&task);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&contract).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        // As written: the file's timestamps are millisecond-encoded.
+        let expected = marion_core::cap::cap_for_return(serde_json::from_slice(&bytes).unwrap());
+
+        let got = |conn: ConnId, agent: &str| match call_on(&fx, conn, contract_of(agent, &task)) {
+            Ok(MethodResult::NodeGet(r)) => Ok(r.contract.map(|c| *c)),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        let operator = ConnId(91);
+        assert!(hello_operator(&fx, operator).is_ok());
+        assert_eq!(got(operator, "child").unwrap(), Some(expected.clone()));
+        match call_on(
+            &fx,
+            operator,
+            Call::NodeGet(marion_core::proto::params::NodeGetParams::of(id("child"))),
+        ) {
+            Ok(MethodResult::NodeGet(r)) => assert_eq!(r.contract, None, "asked for none"),
+            other => panic!("{other:?}"),
+        }
+        let unknown = marion_core::contract::TaskId("no-such-task".into());
+        let e = call_on(&fx, operator, contract_of("child", &unknown)).expect_err("no such task");
+        assert_eq!(e.kind(), Some(marion_core::proto::FailureKind::NotFound));
+        assert!(e.message.contains("no-such-task"), "{}", e.message);
+
+        let as_node = |conn: ConnId, agent: &str| {
+            let token = fx.handle.claim(&id(agent), None, fx.repo.clone());
+            let said = call_on(
+                &fx,
+                conn,
+                Call::SessionHello(marion_core::proto::params::SessionHelloParams {
+                    operator: None,
+                    node: Some(SpawnCaller {
+                        agent_id: id(agent),
+                        node_token: token,
+                    }),
+                    protocol: None,
+                }),
+            );
+            assert!(said.is_ok(), "{said:?}");
+        };
+        let parent = ConnId(92);
+        as_node(parent, "root");
+        assert_eq!(got(parent, "child").unwrap(), Some(expected.clone()));
+        let own = ConnId(93);
+        as_node(own, "child");
+        assert_eq!(got(own, "child").unwrap(), Some(expected));
+        let beside = ConnId(94);
+        as_node(beside, "sibling");
+        let e = got(beside, "child").expect_err("a node beside it reads no contract");
+        assert!(e.message.contains("below"), "{}", e.message);
+        assert!(
+            call_on(
+                &fx,
+                beside,
+                Call::NodeGet(marion_core::proto::params::NodeGetParams::of(id("child")))
+            )
+            .is_ok(),
+            "and still reads the row"
+        );
     }
 
     /// The `ForeignPeer` records in `fx`'s journal, in order.
