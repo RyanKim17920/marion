@@ -557,6 +557,21 @@ impl Home {
         Effect::None
     }
 
+    /// The agent the preview shows, while the agents page is up: what the session reads
+    /// `node/get` for. A key that leaves it as it was has nothing new to read.
+    pub fn previewed(&self) -> Option<&AgentId> {
+        if self.page != Page::Agents {
+            return None;
+        }
+        self.selected().map(|n| &n.agent_id)
+    }
+
+    /// The previewed agent is still running, so its output moves with the clock: what a tick reads
+    /// again. One that has ended changes only with the forest.
+    pub fn previewed_running(&self) -> bool {
+        self.previewed().is_some() && self.selected().is_some_and(|n| !n.state.is_exited())
+    }
+
     pub fn selected_detail(&self) -> Option<&NodeDetail> {
         let sel = self.selected()?;
         match &self.watch.detail {

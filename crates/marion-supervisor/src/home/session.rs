@@ -100,6 +100,8 @@ enum Report {
     Title(AgentId, Option<String>),
     /// A node whose `node/get` failed: nothing is known of its task, so it is asked again.
     TitleUnread(AgentId),
+    /// The previewed node's detail and the next page of its output; `None` where the read failed.
+    Detail(AgentId, Option<marion_core::proto::result::NodeDetail>),
 }
 
 /// Run the home screen until the operator quits.
@@ -166,6 +168,8 @@ struct Session {
     /// The selected node's detail must be read again: the selection, the tab or the forest
     /// changed, or a tick passed over a running node.
     detail_stale: bool,
+    /// A read of the selected node's detail is out on a thread ([`Session::follow_selection`]).
+    detail_reading: bool,
     /// A root a run just started, to select once the forest shows it.
     pending_select: Option<String>,
     reports: Receiver<Report>,
@@ -226,6 +230,7 @@ impl Session {
             sub: None,
             last_dial: None,
             detail_stale: true,
+            detail_reading: false,
             pending_select: None,
             reports,
             reporter,
@@ -263,6 +268,8 @@ impl Session {
         let mut size = (cols, rows);
         let mut buf = [0u8; 1024];
         self.dirty = true;
+        // Back from a hand-off, which may have taken a while: the preview is read afresh.
+        self.detail_stale = true;
         loop {
             self.timers();
             self.follow_selection();
@@ -313,13 +320,14 @@ impl Session {
                 };
                 for key in keys::decode(&buf[..n]) {
                     self.dirty = true;
+                    let previewed = self.home.previewed().cloned();
                     if let Some(handoff) = self.key(key) {
                         leave(&terminal);
                         return Ok(handoff);
                     }
-                    // A key may have moved the selection or come back to the agents: read what
-                    // the preview shows.
-                    self.detail_stale |= self.home.page == Page::Agents;
+                    // Read again only where the key moved the selection or came back to the
+                    // agents: a character typed on a line leaves the preview as it was.
+                    self.detail_stale |= self.home.previewed() != previewed.as_ref();
                 }
             }
         }
@@ -353,8 +361,8 @@ impl Session {
             if self.home.animating() {
                 self.tick = self.tick.wrapping_add(1);
                 self.dirty = true;
-                // A running selected node's output moves with it.
-                self.detail_stale |= self.home.page == Page::Agents;
+                // A running selected node's output moves with it; an ended one's does not.
+                self.detail_stale |= self.home.previewed_running();
             }
         }
         let due = match self.last_dial {
@@ -583,9 +591,15 @@ impl Session {
 
     /// Read the selected node's detail and the next page of its stream, while Watch shows it:
     /// when it is stale (a new selection, a forest change, a tick over a running node), never on a
-    /// timer of its own.
+    /// timer of its own. **On a thread**, one read at a time: the answer arrives as
+    /// [`Report::Detail`], and a read asked for meanwhile goes out once it has, from the page it
+    /// left off at.
     fn follow_selection(&mut self) {
-        if !self.detail_stale || self.home.page != Page::Agents || self.sub.is_none() {
+        if !self.detail_stale
+            || self.detail_reading
+            || self.home.page != Page::Agents
+            || self.sub.is_none()
+        {
             return;
         }
         self.detail_stale = false;
@@ -596,10 +610,14 @@ impl Session {
             (Some((d, _)), Some(next)) if *d == id => ActivityCursor::From(next),
             _ => ActivityCursor::Tail,
         };
-        if let Ok(r) = crate::courier::node_get_with(&self.sock, &id, Some(cursor)) {
-            self.home.absorb_detail(id, r.detail);
-            self.dirty = true;
-        }
+        self.detail_reading = true;
+        let (sock, tx) = (self.sock.clone(), self.reporter.clone());
+        std::thread::spawn(move || {
+            let detail = crate::courier::node_get_with(&sock, &id, Some(cursor))
+                .ok()
+                .map(|r| r.detail);
+            tx.send(Report::Detail(id, detail));
+        });
     }
 
     fn paint(&mut self, terminal: &mut Terminal<ScreenBackend>) {
@@ -982,6 +1000,15 @@ impl Session {
                 }
                 Report::TitleUnread(id) => {
                     self.titles_asked.remove(&id);
+                }
+                Report::Detail(id, detail) => {
+                    self.detail_reading = false;
+                    // Not once the supervisor has gone: the forest it came from has too.
+                    if let Some(d) = detail
+                        && self.sub.is_some()
+                    {
+                        self.home.absorb_detail(id, d);
+                    }
                 }
                 Report::Ran { ok, line, root } => {
                     self.home.notice = Some(if ok { line } else { format!("{line}  (esc)") });
