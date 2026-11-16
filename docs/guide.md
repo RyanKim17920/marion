@@ -97,7 +97,7 @@ harness.
 
 Bare `marion` on a terminal opens it, and so does `marion ls`; in a pipe it prints usage and exits
 non-zero. It is one list of the project's agents with the selected one previewed beside it (under
-it on a screen narrower than 100 columns), a status line above with what runs, what needs you and
+it on a screen narrower than 120 columns), a status line above with what runs, what needs you and
 what is ready to land, and one footer line below with the keys the selection takes. It has eight:
 `j/k` move, Enter opens, `n` starts a task, `x` cancels, `:` runs any `marion` command, `,` opens
 Setup, `?` lists every key with the command it stands for, and `q` or `^c` quits. Esc goes back.

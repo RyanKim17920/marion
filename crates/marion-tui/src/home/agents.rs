@@ -114,8 +114,10 @@ pub struct AgentsView {
     pub empty: String,
 }
 
-/// From this width the preview sits beside the list; below it, under the list.
-pub const SPLIT_MIN: u16 = 100;
+/// From this width the preview sits beside the list; below it, under the list. At 100 columns a
+/// side preview kept under 40 of them and clipped most output lines, where one under the list has
+/// the full width and the list keeps every column.
+pub const SPLIT_MIN: u16 = 120;
 /// The list's share of a split screen, in percent.
 const LIST_SHARE: u16 = 60;
 /// The stacked preview's least share of the body's height, in percent: it takes every row the list
@@ -446,6 +448,9 @@ mod tests {
         let (list, pane) = split(Rect::new(0, 1, 120, 30), 40);
         assert_eq!(list.width, 72);
         assert!(matches!(pane, Pane::Beside(r) if r.x == 72 && r.width == 48));
+        let (list, pane) = split(Rect::new(0, 1, 100, 28), 7);
+        assert_eq!(list.width, 100, "at 100 columns the list keeps every column");
+        assert!(matches!(pane, Pane::Below(r) if r.width == 100 && r.height == 21));
         let (list, pane) = split(Rect::new(0, 1, 80, 22), 40);
         assert_eq!(list.height, 14);
         assert!(matches!(pane, Pane::Below(r) if r.y == 15 && r.height == 8));
