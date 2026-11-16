@@ -621,6 +621,13 @@ pub struct RunGetParams {
     pub run_id: crate::runs::RunId,
 }
 
+/// `run/list` — **every run this project's journal has opened**, oldest first, each with its state
+/// and spend. The operator's alone, as `run/get` is. Empty, so the shape is stable when a filter
+/// arrives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunListParams {}
+
 /// `run/cancel` — **end a run**: it takes no member from now on, every live member is cancelled as
 /// `node/cancel` would (keeping the work each committed) — or with `force` killed now — and the run
 /// closes. Cancelling a run with no live member just closes it. The operator's alone.

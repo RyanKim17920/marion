@@ -490,6 +490,20 @@ class Runs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status.budget_tokens, status.spent_tokens), (2_000_000, 1540))
         self.assertEqual(status.remaining_tokens, 2_000_000 - 1540)
         self.assertEqual([(n.agent_id, n.exit_status) for n in status.nodes], [(CHILD, "Ok")])
+        self.assertEqual([n.run for n in status.nodes], [RUN], "a member's row names its run")
+
+    async def test_list_runs_reads_every_run_with_its_spend(self) -> None:
+        async with FakeSupervisor({"run/list": replying("run_list_ok")}) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                runs = await client.list_runs()
+        (asked,) = fake.of("run/list")
+        self.assertEqual(asked["params"], golden("run_list_request")["params"])
+        self.assertEqual(
+            [(r.run_id, r.state, r.label, r.budget_tokens, r.spent_tokens, r.nodes) for r in runs],
+            [(RUN, "open", "fan-out", 2_000_000, 1540, 1)],
+        )
+        self.assertEqual(runs[0].remaining_tokens, 2_000_000 - 1540)
+        self.assertIsInstance(runs[0], marion.RunSummary)
 
     async def test_a_run_block_cancels_its_run_when_the_block_raises(self) -> None:
         handlers = {"run/open": replying("run_open_ok"), "run/cancel": replying("run_cancel_ok")}

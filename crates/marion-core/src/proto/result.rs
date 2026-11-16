@@ -540,6 +540,29 @@ pub struct RunGetResult {
     pub nodes: Vec<crate::proto::model::NodeSummary>,
 }
 
+/// `run/list`'s answer: every opened run, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunListResult {
+    pub runs: Vec<RunSummary>,
+}
+
+/// One run in `run/list`: what `run/get` says of it, with its members counted rather than listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub run_id: crate::runs::RunId,
+    pub state: crate::runs::RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+    /// Tokens its members and everything below them have spent, as `run/get` sums them.
+    pub spent_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<crate::encoding::SystemTime>,
+    /// Its members, their descendants included.
+    pub nodes: u32,
+}
+
 /// `run/cancel`'s answer: each member it ended. The run is closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCancelResult {

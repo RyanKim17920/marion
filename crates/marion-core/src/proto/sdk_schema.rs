@@ -145,6 +145,7 @@ fn method_shapes(m: Method) -> (Value, Value) {
         ),
         Method::RunOpen => (shape::<RunOpenParams>(), shape::<RunOpenResult>()),
         Method::RunGet => (shape::<RunGetParams>(), shape::<RunGetResult>()),
+        Method::RunList => (shape::<RunListParams>(), shape::<RunListResult>()),
         Method::RunCancel => (shape::<RunCancelParams>(), shape::<RunCancelResult>()),
         Method::NodeLand => (shape::<NodeLandParams>(), shape::<NodeLandResult>()),
     }
@@ -345,6 +346,7 @@ fn caller() -> SpawnCaller {
 
 fn summary(id: &str, parent: Option<&str>, state: NodeState) -> NodeSummary {
     NodeSummary {
+        run: None,
         widened: vec![],
         budget: None,
         changed: None,
@@ -909,7 +911,31 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     budget_tokens: Some(2_000_000),
                     spent_tokens: 1_540,
                     deadline: Some(ts()),
-                    nodes: vec![summary(CHILD, None, NodeState::Exited(ExitStatus::Ok))],
+                    nodes: vec![NodeSummary {
+                        run: Some(crate::runs::RunId(RUN.into())),
+                        ..summary(CHILD, None, NodeState::Exited(ExitStatus::Ok))
+                    }],
+                }),
+            ),
+        ),
+        (
+            "run_list_request",
+            request(14, Call::RunList(RunListParams {})),
+        ),
+        (
+            "run_list_ok",
+            ok(
+                14,
+                MethodResult::RunList(RunListResult {
+                    runs: vec![RunSummary {
+                        run_id: crate::runs::RunId(RUN.into()),
+                        state: crate::runs::RunState::Open,
+                        label: Some("fan-out".into()),
+                        budget_tokens: Some(2_000_000),
+                        spent_tokens: 1_540,
+                        deadline: Some(ts()),
+                        nodes: 1,
+                    }],
                 }),
             ),
         ),
@@ -1053,6 +1079,7 @@ fn every_golden_frame_round_trips() {
         ("hello_ok_node", Method::SessionHello),
         ("run_open_ok", Method::RunOpen),
         ("run_get_ok", Method::RunGet),
+        ("run_list_ok", Method::RunList),
         ("run_cancel_ok", Method::RunCancel),
         ("land_ok", Method::NodeLand),
     ];

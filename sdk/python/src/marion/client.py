@@ -40,6 +40,7 @@ from .types import (
     Refused,
     RootEnded,
     RunStatus,
+    RunSummary,
 )
 
 #: The protocol number this SDK speaks. It names breaking revisions only; see ``sdk/protocol.json``.
@@ -366,6 +367,11 @@ class Client:
     async def run_status(self, run: Union[str, "Run"]) -> RunStatus:
         """A run's state, its spend against its budget, and its members."""
         return RunStatus.from_wire(await self.wire.call("run/get", {"run_id": _run_id(run)}))
+
+    async def list_runs(self) -> builtins.list[RunSummary]:
+        """Every run this project has opened, oldest first, each with its state and spend."""
+        result = await self.wire.call("run/list", {})
+        return [RunSummary.from_wire(r) for r in result.get("runs", [])]
 
     async def cancel_run(self, run: Union[str, "Run"], *, force: bool = False) -> builtins.list[Cancelled]:
         """Cancel every live node in the run and close it; ``force`` kills them instead."""

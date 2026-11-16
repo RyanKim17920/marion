@@ -407,6 +407,16 @@
         ]
       }
     },
+    "run/list": {
+      "params": {
+        "fields": []
+      },
+      "result": {
+        "fields": [
+          "runs"
+        ]
+      }
+    },
     "run/open": {
       "params": {
         "fields": [
@@ -713,6 +723,7 @@
         "reap_state",
         "review",
         "review_of",
+        "run",
         "started_at",
         "state",
         "timeout",
