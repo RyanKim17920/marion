@@ -2311,7 +2311,13 @@ mod tests {
         use marion_core::price::{Basis, PriceTable};
         let dir = scratch("events-priced");
         // (harness, capture, canned name -> listed name, the model the stream names)
-        let cases: &[(Harness, &str, Option<(&str, &str)>, Option<&str>)] = &[
+        type Case = (
+            Harness,
+            &'static str,
+            Option<(&'static str, &'static str)>,
+            Option<&'static str>,
+        );
+        let cases: &[Case] = &[
             (
                 Harness::ClaudeCode,
                 "conformance/claude-code-2.1.308/p-activity.jsonl",
