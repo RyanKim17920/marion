@@ -76,6 +76,12 @@ pub const VERBS: &[Verb] = &[
         main: super::workflow::main,
     },
     Verb {
+        name: "runs",
+        aliases: &[],
+        help: runs_help,
+        main: super::runs::main,
+    },
+    Verb {
         name: "harness",
         aliases: &[],
         help: harness_help,
@@ -578,6 +584,30 @@ fn workflow_help() -> String {
          A workflow's budget splits across its steps: each gets its own cap, its share of the\n\
          total, or what is left, whichever is least, divided among the agents it starts at once;\n\
          and no step outlives the workflow's wall clock.\n\
+         \n\
+         {PLACE_HELP}"
+    )
+}
+
+fn runs_help() -> String {
+    format!(
+        "usage: marion runs open [--budget-tokens <n>] [--timeout <secs>] [--label <text>] |\n\
+         \x20                  get <run id> | cancel <run id> [--force]\n\
+         \n\
+         A run is one token budget and one wall clock shared by every agent started into it with\n\
+         `marion run --run <id>`, and by everything those agents start. Each gets no more than\n\
+         the run has left. When the budget or the clock is spent, its running agents are\n\
+         cancelled, keeping their work, and the run closes.\n\
+         \n\
+         \x20 open          open a run and print its id; --budget-tokens caps what its agents\n\
+         \x20               spend together, --timeout is its wall clock in seconds, --label a\n\
+         \x20               name for your own reading\n\
+         \x20 get <id>      its state (open, cancelling, closed), label, tokens spent against its\n\
+         \x20               budget, deadline, and every agent in it\n\
+         \x20 cancel <id>   cancel its running agents, keeping their work, and close it; --force\n\
+         \x20               kills them now\n\
+         \n\
+         There is no list of every run: keep the id `open` prints.\n\
          \n\
          {PLACE_HELP}"
     )
