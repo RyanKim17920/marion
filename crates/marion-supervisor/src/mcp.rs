@@ -1114,9 +1114,6 @@ fn tool_cancel(
 ) -> Result<serde_json::Value, serde_json::Value> {
     let refuse = |text: &str| bridge::tool_result(id, text, true);
     if let Some(wf_id) = workflow_named(who, bg, args) {
-        if matches!(who, Principal::Node) {
-            return Err(refuse(NODE_WORKFLOW));
-        }
         let (sock, _) = paths_or_refuse(who, id)?;
         return match courier::workflow_cancel(
             &sock,
@@ -1165,11 +1162,18 @@ fn workflow_of(
 
 /// **The workflow run a `cancel` names**: one this bridge started, or any run of this project by its
 /// id — the operator's client may stop a run `marion workflow run` started.
+///
+/// **Never for a node**: workflows are the operator's alone ([`NODE_WORKFLOW`]), and a node may see
+/// only its own subtree. Looking the id up for a node would answer an existing run differently from
+/// an unknown id and so tell it which runs exist; skipped, both reach the same node-cancel refusal.
 fn workflow_named(
     who: &Principal,
     bg: &background::Background,
     args: &serde_json::Value,
 ) -> Option<marion_core::workflow::WorkflowId> {
+    if matches!(who, Principal::Node) {
+        return None;
+    }
     let handle = args["id"].as_str()?;
     if let Some((wf_id, _)) = bg.workflow(handle) {
         return Some(wf_id);
