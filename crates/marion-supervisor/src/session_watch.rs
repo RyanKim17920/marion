@@ -50,11 +50,8 @@ pub(crate) struct SessionWatch<'a> {
     reader: Option<Box<dyn HarnessAdapter + Send + Sync>>,
     /// The session journaled for this node, once a frame has named one.
     session: RefCell<Option<String>>,
-    /// **Where a named session is held until it exists.** A row whose harness writes its session
-    /// only once the model has replied ([`marion_harness::spec::Resume::written_once_replied`])
-    /// names an id before there is anything to resume, so the id waits here, unjournaled, until a
-    /// frame of the row's dialect ends a turn. `None` on every other row, which journals at once.
-    held: Option<Held>,
+    /// **When a named session is journaled** — see [`Journals`].
+    journals: Journals,
     /// The node's profiles and which attempt is running: the profile's name rides the session
     /// record, and each frame's usage-window reading is kept for `marion profile list`. `None`
     /// on every launch that runs on no profile.
@@ -77,7 +74,7 @@ impl<'a> SessionWatch<'a> {
             workspace: None,
             reader: adapter_for(harness).ok(),
             session: RefCell::new(None),
-            held: Held::for_row(marion_harness::adapter::harness_spec(harness)),
+            journals: Journals::for_row(marion_harness::adapter::harness_spec(harness)),
             profiles: None,
             attempt: Cell::new(0),
         }
@@ -95,9 +92,7 @@ impl<'a> SessionWatch<'a> {
     pub(crate) fn restart(&self, at: usize) {
         self.attempt.set(at);
         *self.session.borrow_mut() = None;
-        if let Some(held) = &self.held {
-            *held.named.borrow_mut() = None;
-        }
+        self.journals.forget();
     }
 
     /// **Name the tree this node runs in.** A separate step rather than a fifth constructor
@@ -138,11 +133,7 @@ impl<'a> SessionWatch<'a> {
         }
         let Some(reader) = &self.reader else { return };
         let named = reader.session_id(frame);
-        let id = match &self.held {
-            None => named,
-            Some(held) => held.take_once_replied(named, frame),
-        };
-        if let Some(id) = id {
+        if let Some(id) = self.journals.now(named, frame) {
             *self.session.borrow_mut() = Some(id.clone());
             crate::journal::record(
                 self.project,
@@ -174,31 +165,57 @@ impl<'a> SessionWatch<'a> {
     }
 }
 
-/// A named session waiting for the turn that makes it exist ([`SessionWatch::held`]).
-struct Held {
-    dialect: crate::duplex::Dialect,
-    named: RefCell<Option<String>>,
+/// **When a node's named session is journaled.** A harness's session can be resumed only once
+/// it exists, and on most rows it exists as it is named; a row whose harness writes it only once
+/// the model has replied ([`marion_harness::spec::Resume::written_once_replied`]) names an id
+/// before there is anything to resume, so the id waits, unjournaled, until a turn ends.
+enum Journals {
+    /// At the frame that names it.
+    AtNaming,
+    /// At the first frame of the row's dialect that ends a turn, holding the id named so far.
+    OnceReplied {
+        dialect: crate::duplex::Dialect,
+        named: RefCell<Option<String>>,
+    },
 }
 
-impl Held {
-    fn for_row(row: &marion_harness::spec::HarnessSpec) -> Option<Self> {
-        row.resume
-            .is_some_and(marion_harness::spec::Resume::written_once_replied)
-            .then(|| Held {
+impl Journals {
+    fn for_row(row: &marion_harness::spec::HarnessSpec) -> Self {
+        match row.resume {
+            Some(resume) if resume.written_once_replied() => Journals::OnceReplied {
                 dialect: crate::duplex::Dialect::of(row),
                 named: RefCell::new(None),
-            })
+            },
+            Some(_) | None => Journals::AtNaming,
+        }
     }
 
-    /// The session to journal now: the one named so far, once `frame` ends a turn. A turn that
-    /// ended has had the model's reply, which is what wrote the session to the harness's store.
-    fn take_once_replied(&self, named: Option<String>, frame: &Value) -> Option<String> {
-        if let Some(id) = named {
-            *self.named.borrow_mut() = Some(id);
+    /// The session to journal at `frame`, given the id it `named`, if any. Once replied: the id
+    /// named so far, when `frame` ends a turn — a turn that ended had the model's reply, which is
+    /// what wrote the session to the harness's store.
+    fn now(&self, named: Option<String>, frame: &Value) -> Option<String> {
+        match self {
+            Journals::AtNaming => named,
+            Journals::OnceReplied {
+                dialect,
+                named: held,
+            } => {
+                if let Some(id) = named {
+                    *held.borrow_mut() = Some(id);
+                }
+                match dialect.seen(frame) {
+                    crate::duplex::Seen::TurnEnded => held.borrow_mut().take(),
+                    crate::duplex::Seen::TurnStarted | crate::duplex::Seen::Other => None,
+                }
+            }
         }
-        match self.dialect.seen(frame) {
-            crate::duplex::Seen::TurnEnded => self.named.borrow_mut().take(),
-            crate::duplex::Seen::TurnStarted | crate::duplex::Seen::Other => None,
+    }
+
+    /// A fresh process of the node names a new session: forget the one held.
+    fn forget(&self) {
+        match self {
+            Journals::AtNaming => {}
+            Journals::OnceReplied { named, .. } => *named.borrow_mut() = None,
         }
     }
 }
