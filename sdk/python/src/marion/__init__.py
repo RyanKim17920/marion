@@ -6,7 +6,7 @@ enforces depth, budgets, authority and timeouts underneath, whoever calls it.
 """
 
 from ._wire import ConnectionState
-from .client import PROTOCOL_VERSION, Client, connect
+from .client import PROTOCOL_VERSION, Client, Run, connect
 from .types import (
     Cancelled,
     Conflict,
@@ -17,6 +17,7 @@ from .types import (
     Handle,
     Internal,
     InvalidFrame,
+    Landed,
     MarionError,
     NodeAborted,
     NodeStatus,
@@ -25,6 +26,8 @@ from .types import (
     ProtocolMismatch,
     Refused,
     RootEnded,
+    RunStatus,
+    SupervisorTooOld,
     TokenUsage,
     Unimplemented,
     Unsupported,
@@ -44,6 +47,7 @@ __all__ = [
     "Handle",
     "Internal",
     "InvalidFrame",
+    "Landed",
     "MarionError",
     "NodeAborted",
     "NodeStatus",
@@ -52,6 +56,9 @@ __all__ = [
     "ProtocolMismatch",
     "Refused",
     "RootEnded",
+    "Run",
+    "RunStatus",
+    "SupervisorTooOld",
     "TokenUsage",
     "Unimplemented",
     "Unsupported",

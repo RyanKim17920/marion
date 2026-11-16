@@ -37,6 +37,8 @@ WORKSPACE = Path(__file__).resolve().parents[3]
 SDK_SRC = Path(__file__).resolve().parents[1] / "src"
 ROOT_MARK = "SDK-IT-ROOT-41d9"
 CHILD_MARK = "SDK-IT-CHILD-41d9"
+# A node whose turn writes the file its task names and then reports to marion.
+FANOUT_MARK = "SDK-IT-FANOUT-REPORT-41d9"
 
 
 def supervisor_binary() -> Optional[Path]:
@@ -73,6 +75,9 @@ for line in sys.stdin:
         out({"id": i, "result": {"turn": {"id": u, "status": "inProgress"}}})
         out({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": u}}})
         failed = subprocess.run(["/bin/sh", hook, text], stdout=subprocess.DEVNULL).returncode != 0
+        if not failed and "REPORT-41d9" in text:
+            # marion's `report` tool, called as codex reports a call to it.
+            out({"method": "item/completed", "params": {"threadId": thread, "turnId": u, "item": {"type": "mcpToolCall", "id": "r-%d" % turn, "server": "marion", "tool": "report", "status": "completed", "arguments": {"narrative": "did the work"}}}})
         out({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": u, "status": "failed" if failed else "completed", "items": [], "error": {"message": "the hook failed"} if failed else None}}})
     elif meth == "turn/interrupt":
         out({"id": i, "result": {}})
@@ -149,6 +154,8 @@ class AgainstARealSupervisor(unittest.TestCase):
                 f"""\
                 case "$1" in --version) echo "codex-cli 0.146.0-marion-shim"; exit 0 ;; esac
                 case "$*" in
+                  *{FANOUT_MARK}*) f=$(printf '%s' "$1" | sed -n 's|.*write \\(src/[a-z]*\\.txt\\).*|\\1|p')
+                      echo "$f" > "$f" ;;
                   *{CHILD_MARK}*) echo child > src/child.txt ;;
                   *{ROOT_MARK}*) PYTHONPATH='{SDK_SRC}' '{sys.executable}' '{self.dir / "driver.py"}' \\
                       '{self.state}' "$PWD" '{self.out}' 2> '{self.dir / "driver.err"}' ;;
@@ -230,6 +237,84 @@ class AgainstARealSupervisor(unittest.TestCase):
         self.assertEqual(contract.changed_paths, ["src/child.txt"])
         self.assertEqual([v.passed for v in contract.verification], [True])
         self.assertFalse((self.repo / "src" / "child.txt").exists(), "the operator's checkout is untouched")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def test_a_run_fans_out_in_dependency_order_and_lands_onto_an_integration_branch(self) -> None:
+        """Level one cuts `a` from the integration branch and lands it; level two cuts `b` and `c`
+        from the integration branch as `a` left it, so both see `a`'s work. The first of them to
+        end lands; the second is refused, since landing it now would need a merge."""
+        self.git("branch", "integration")
+        start = self.git("rev-parse", "integration")
+
+        def task(name: str) -> str:
+            return f"{FANOUT_MARK}: write src/{name}.txt"
+
+        async def run() -> dict[str, object]:
+            async with marion.connect(self.repo, state_dir=self.state) as m:
+                async with m.run(budget_tokens=1_000_000, timeout_secs=300, label="sdk-it") as fan:
+                    a = await fan.agent("codex", task("a"), base="integration",
+                                        verification=["test -f src/a.txt"], timeout_secs=90)
+                    assert isinstance(a, marion.Contract), a
+                    done = dict(a.raw.get("completion") or {})
+                    done.pop("diff", None)
+                    self.assertTrue(a.passed, json.dumps(done, indent=1)[:3000])
+                    landed_a = await fan.land(a, "integration")
+                    level_two = [
+                        await fan.spawn("codex", task(n), base="integration",
+                                        verification=["test -f src/a.txt", f"test -f src/{n}.txt"],
+                                        timeout_secs=90)
+                        for n in ("b", "c")
+                    ]
+                    first, first_contract = await fan.wait_any(level_two, timeout=120)
+                    (second,) = [h for h in level_two if h != first]
+                    second_contract = await fan.wait(second, timeout=120)
+                    landed_first = await fan.land(first_contract, "integration")
+                    with self.assertRaises(marion.Refused) as refused:
+                        await fan.land(second_contract, "integration")
+                    with self.assertRaises(marion.Refused):
+                        await m.land(a, "integration-that-is-not-there")
+                    status = await fan.status()
+                closed = await m.run_status(fan)
+                return {
+                    "a": a, "landed_a": landed_a, "first": first_contract, "second": second_contract,
+                    "landed_first": landed_first, "refused": refused.exception, "status": status,
+                    "closed": closed,
+                }
+
+        seen = asyncio.run(run())
+        a, first, second = seen["a"], seen["first"], seen["second"]
+        assert isinstance(a, marion.Contract) and isinstance(first, marion.Contract)
+        assert isinstance(second, marion.Contract)
+        for contract in (a, first, second):
+            self.assertTrue(contract.passed, contract.raw)
+            self.assertEqual(contract.base_ref, "integration")
+        self.assertEqual(a.base_commit, start, "level one is cut from the integration branch")
+        self.assertEqual(first.base_commit, a.commit, "level two is cut from it after the land")
+        self.assertEqual(second.base_commit, a.commit)
+        landed_a = seen["landed_a"]
+        assert isinstance(landed_a, marion.Landed)
+        self.assertTrue(landed_a.landed)
+        self.assertEqual((landed_a.onto, landed_a.commit), ("integration", a.commit))
+        self.assertEqual(self.git("rev-parse", "integration"), first.commit)
+        refused = seen["refused"]
+        assert isinstance(refused, marion.Refused)
+        self.assertIn("never makes", refused.message)
+        landed_files = self.git("ls-tree", "-r", "--name-only", "integration", "src").split()
+        self.assertEqual(len(landed_files), 3, landed_files)  # lib, a and one of b or c
+        self.assertIn("src/a.txt", landed_files)
+        status, closed = seen["status"], seen["closed"]
+        assert isinstance(status, marion.RunStatus) and isinstance(closed, marion.RunStatus)
+        self.assertEqual(status.state, "open")
+        self.assertEqual(status.budget_tokens, 1_000_000)
+        self.assertEqual(
+            {n.agent_id for n in status.nodes}, {a.agent_id, first.agent_id, second.agent_id}
+        )
+        self.assertEqual(closed.state, "closed", "leaving the block closes the run")
+        self.assertEqual(self.git("rev-parse", "HEAD"), start, "the operator's checkout is untouched")
 
 
 if __name__ == "__main__":
