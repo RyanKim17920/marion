@@ -4,7 +4,7 @@
 //! The tree: `a → a1 → a11` and `b`, all four in one run, plus `c` in none. The callers are the
 //! operator, `a` (an ancestor of what it reads) and `b` (beside it, in the same run).
 
-use super::owns_nodes::{Owning, call_on, hello_operator, owning};
+use super::owns_nodes::{Owning, call_on, hello_operator, owning, params};
 use super::*;
 use marion_core::journal::RunOpened;
 use marion_core::proto::SpawnCaller;
@@ -68,6 +68,14 @@ fn fixture(tag: &str) -> Owning {
         assert!(said.is_ok(), "{agent}: {said:?}");
     }
     fx
+}
+
+/// `agent`'s token, as its connection's hello presented it — claimed again, which replaces it.
+fn caller(fx: &Owning, agent: &str) -> SpawnCaller {
+    SpawnCaller {
+        agent_id: id(agent),
+        node_token: fx.handle.claim(&id(agent), None, fx.repo.clone()),
+    }
 }
 
 /// The error with `named` swapped for `ghost`, as JSON: what must match an unknown id's error.
@@ -213,6 +221,24 @@ fn reads_are_confined_to_the_callers_subtree() {
     )
     .expect_err("a node lists no runs");
     assert!(e.message.contains("operator"), "{}", e.message);
+}
+
+/// **A node reviews only work it may read.** A review hands the reviewer the reviewed node's task,
+/// report and diff, so `review_of` outside the caller's subtree is answered as an unknown node;
+/// inside it, the review goes on to its own checks (here: the node has not ended).
+#[test]
+fn a_node_reviews_only_its_own_subtree() {
+    let fx = fixture("subtree-reads-review");
+    let review = |conn, by: &str, target: &str| {
+        let mut p = params(Some(caller(&fx, by)), 60);
+        p.review_of = Some(id(target));
+        call_on(&fx, conn, Call::AgentSpawn(p))
+    };
+    let own = review(A, "a", "a1").expect_err("a1 has not ended");
+    assert!(own.message.contains("not ended"), "{}", own.message);
+    let beside = review(B, "b", "a1").expect_err("a1 is not b's to review");
+    let unknown = review(B, "b", "ghost").expect_err("no such node");
+    assert_eq!(shape(&beside, "a1"), shape(&unknown, "ghost"));
 }
 
 /// **`tree/subscribe`'s stream is filtered as its snapshot is**: each subscriber is told of the

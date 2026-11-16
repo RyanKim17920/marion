@@ -660,7 +660,8 @@ impl RegistryHandle {
         let timeout_secs = limits.timeout_secs;
         let req = match act {
             crate::workflow::Act::Review { round, target } => {
-                let reviewed = match self.reviewed(env, target) {
+                // The operator's workflow names its step's target outright.
+                let reviewed = match self.reviewed(env, target, &super::ReadScope::Everything) {
                     Ok(r) => r,
                     Err(e) => {
                         eprintln!(

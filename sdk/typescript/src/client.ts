@@ -499,7 +499,8 @@ export class Client implements AsyncDisposable {
    *
    * marion places the reviewer under the node it reviews, shows it that node's task, report,
    * verification and diff, and writes its own prompt; the reviewer's `findings` are in its
-   * contract. `output` asks the reviewer for typed `data` beside its findings.
+   * contract. `output` asks the reviewer for typed `data` beside its findings. A node reviews only
+   * nodes below it; any other target is refused as unknown.
    */
   async review<const S extends ReportSchema | undefined = undefined>(
     target: Target,
