@@ -34,7 +34,12 @@ pub fn render(r: &Report) -> String {
 }
 
 fn node(out: &mut String, n: &NodeReport) {
-    let _ = writeln!(out, "## {} · {}\n", inline(&n.label), inline(&n.status));
+    let _ = writeln!(
+        out,
+        "## {} · {}\n",
+        inline(&n.label),
+        inline(&n.status.to_string())
+    );
     let mut facts = vec![
         ("harness", inline(&words::harness(n))),
         ("type", inline(&n.agent_type)),
