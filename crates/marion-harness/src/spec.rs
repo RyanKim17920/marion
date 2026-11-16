@@ -620,6 +620,20 @@ impl TurnDelivery {
         }
     }
 
+    /// **Whether a node taking turns this way can be asked for a report it still owes**: a typed
+    /// turn and a relaunch of the session both carry one more turn; every other strategy has no
+    /// headless way to, so its node ends with the report missing.
+    pub const fn owed_report(self) -> OwedReport {
+        match self {
+            TurnDelivery::TypedTurn { .. } | TurnDelivery::Continuation { .. } => {
+                OwedReport::AskOnce
+            }
+            TurnDelivery::McpChannel { .. }
+            | TurnDelivery::TerminalPaste { .. }
+            | TurnDelivery::None { .. } => OwedReport::EndMissing,
+        }
+    }
+
     /// **When a message queued for a node taking turns this way reaches its model**: the clause a
     /// steer's acknowledgement ends with ("reaches codex-impl 8ea3 …"). Read off the strategy
     /// alone, so a row that changes strategy changes what marion promises, and no harness is named.
@@ -678,6 +692,19 @@ pub enum MidTurn {
     /// loses a response on this agent (codex-acp never answers the first prompt; copilot's ACP
     /// supersedes it with an empty `end_turn`), or it was never measured.
     Queue,
+}
+
+/// **What marion does when a node's turn ends and the node still owes its report** — read off the
+/// row's [`TurnDelivery`] ([`TurnDelivery::owed_report`]), so no lane names a harness to decide it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwedReport {
+    /// The harness can take another turn, so marion asks once for the report, as the node's next
+    /// turn, and the node ends only after that turn (§7.6's grace turn). Asking costs one turn,
+    /// and ending first would lose a report the node was about to make.
+    AskOnce,
+    /// The harness cannot take another turn: the node ends at once and its contract states the
+    /// report missing.
+    EndMissing,
 }
 
 /// How marion tells an interactive node is waiting for input. One measured variant.
@@ -2835,6 +2862,41 @@ mod tests {
             base_url_root("http://127.0.0.1:8099/v1"),
             "http://127.0.0.1:8099"
         );
+    }
+
+    /// **A node is asked for an owed report only where its row can carry one more turn**: a typed
+    /// turn, or a relaunch under a resume the row measured. Every other strategy ends the node
+    /// with the report missing. Read off the strategy, so every row answers without being named.
+    #[test]
+    fn an_owed_report_is_asked_for_only_where_the_row_takes_another_turn() {
+        let ask = [
+            TurnDelivery::TypedTurn {
+                mid_turn: MidTurn::Fold,
+                note: "",
+            },
+            TurnDelivery::TypedTurn {
+                mid_turn: MidTurn::Queue,
+                note: "",
+            },
+            TurnDelivery::Continuation { note: "" },
+        ];
+        let end = [
+            TurnDelivery::McpChannel { note: "" },
+            TurnDelivery::bracketed_paste(BootSignal::FirstDraw, ""),
+            TurnDelivery::None { note: "" },
+        ];
+        for d in ask {
+            assert_eq!(d.owed_report(), OwedReport::AskOnce, "{d:?}");
+        }
+        for d in end {
+            assert_eq!(d.owed_report(), OwedReport::EndMissing, "{d:?}");
+        }
+        for h in marion_core::Harness::ALL {
+            let row = crate::adapter::harness_spec(h);
+            if let TurnDelivery::Continuation { .. } = delivery_for(row, NodeShape::Headless) {
+                assert!(row.resume.is_some(), "{h:?}: a relaunch needs a resume");
+            }
+        }
     }
 
     /// **What a steer's acknowledgement promises is the row's own strategy.** A live run was told
