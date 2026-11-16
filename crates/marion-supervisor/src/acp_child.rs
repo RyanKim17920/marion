@@ -59,6 +59,7 @@ use serde_json::{Value, json};
 
 use marion_harness::{AgentHandshake, Invocation, acp};
 
+use crate::inbox::Boundary;
 use crate::rpc::{Peer, clip};
 
 pub use crate::rpc::turn_exit;
@@ -752,18 +753,19 @@ fn prompt_session(
         };
         // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
         let since = agent.frames_since(agent.last_turn_line);
-        feed.ask_for_report(&since, Instant::now() < deadline);
-        match feed.source.take_or_seal() {
-            Some(msg) => {
+        let decided = feed.boundary(None, &since, Instant::now() < deadline, || {
+            feed.reported(&agent.frames_since(0))
+        });
+        match decided {
+            Boundary::Deliver(msg) => {
                 last_id += 1;
                 if !send_turn(agent, feed, session, last_id, &msg, VIA_NEXT_TURN) {
                     return Ok(true);
                 }
                 pending.push(last_id);
             }
-            // Owed a background child's end: wait for the inbox, bounded by the wall clock — unless
-            // the node reported, which concludes it (§7.6's reported-early exemption).
-            None if feed.source.held() && !feed.reported(&agent.frames_since(0)) => loop {
+            // Owed a background child's end: wait for the inbox, bounded by the wall clock.
+            Boundary::Hold => loop {
                 if agent.take_wake() {
                     break;
                 }
@@ -777,7 +779,7 @@ fn prompt_session(
                 agent.classify();
                 agent.wait_event(deadline);
             },
-            None => return Ok(true),
+            Boundary::End => return Ok(true),
         }
     }
 }
