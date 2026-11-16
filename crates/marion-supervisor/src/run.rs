@@ -2706,7 +2706,7 @@ pub fn run_spawn_watched(
     ) {
         (LaunchPath::LaunchOnly, marion_harness::spec::TurnDelivery::Continuation { .. }) => turns
             .as_ref()
-            .map(|feed| crate::continuation::Turns::attach(Arc::clone(&feed.source))),
+            .map(|feed| crate::continuation::Turns::attach(feed.clone())),
         _ => None,
     };
     // **§6.1 step 7's confirmation, moved to the instant it becomes true.**
