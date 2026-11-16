@@ -256,6 +256,10 @@ enum Ending {
     },
     /// The thread saw its process end first and records the exit it observed.
     ProcessEnded,
+    /// **A budget stop that found the node's work already reported.** The stop still ended the
+    /// process, but the result is the node's: its thread records its own exit and the overrun
+    /// beside it, and the cancel confirms nothing over it.
+    Overrun { by: marion_core::journal::CancelBy },
 }
 
 pub(crate) use crate::run::MarionEnd;
@@ -274,7 +278,7 @@ impl Ending {
                 true
             }
             Ending::KillRequested { .. } | Ending::CancelRequested { .. } => true,
-            Ending::ProcessEnded => false,
+            Ending::ProcessEnded | Ending::Overrun { .. } => false,
         }
     }
 
@@ -292,7 +296,8 @@ impl Ending {
             }
             Ending::KillRequested { .. }
             | Ending::CancelRequested { .. }
-            | Ending::ProcessEnded => false,
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => false,
         }
     }
 
@@ -309,9 +314,10 @@ impl Ending {
                 true
             }
             Ending::KillRequested { gone } => !*gone,
-            Ending::CancelRequested { gone: true, .. } | Ending::Running | Ending::ProcessEnded => {
-                false
-            }
+            Ending::CancelRequested { gone: true, .. }
+            | Ending::Running
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => false,
         }
     }
 
@@ -323,7 +329,8 @@ impl Ending {
             Ending::CancelRequested { gone: true, .. }
             | Ending::Running
             | Ending::KillRequested { .. }
-            | Ending::ProcessEnded => {}
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => {}
         }
     }
 
@@ -332,14 +339,30 @@ impl Ending {
     fn escalate(&mut self) {
         match self {
             Ending::CancelRequested { escalated, .. } => *escalated = true,
-            Ending::Running | Ending::KillRequested { .. } | Ending::ProcessEnded => {}
+            Ending::Running
+            | Ending::KillRequested { .. }
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => {}
         }
     }
 
-    /// **The thread saw its process end.** `true` means marion ended it on request, so the thread
-    /// records the cancellation; `false` settles it as the thread's own to record.
-    fn process_ended(&mut self) -> bool {
+    /// **The thread saw its process end**, and whether the node had reported by then. `true`
+    /// means marion ended it on request, so the thread records the cancellation; `false` settles
+    /// it as the thread's own to record.
+    ///
+    /// **The one rule for a stop that lands on finished work**: a budget's cancel of a node that
+    /// had already reported becomes [`Ending::Overrun`] — its result is kept and the overrun is
+    /// said beside it. Every other claim stays marion's, and a node still working is stopped and
+    /// recorded cancelled exactly as before.
+    fn process_ended(&mut self, reported: bool) -> bool {
         match self {
+            Ending::CancelRequested {
+                by: by @ marion_core::journal::CancelBy::Budget { .. },
+                ..
+            } if reported => {
+                *self = Ending::Overrun { by: by.clone() };
+                false
+            }
             Ending::KillRequested { gone } | Ending::CancelRequested { gone, .. } => {
                 *gone = true;
                 true
@@ -348,6 +371,7 @@ impl Ending {
                 *self = Ending::ProcessEnded;
                 false
             }
+            Ending::Overrun { .. } => false,
         }
     }
 
@@ -355,22 +379,34 @@ impl Ending {
         match self {
             Ending::Running => false,
             Ending::KillRequested { gone } | Ending::CancelRequested { gone, .. } => *gone,
-            Ending::ProcessEnded => true,
+            Ending::ProcessEnded | Ending::Overrun { .. } => true,
         }
     }
 
     fn escalated(&self) -> bool {
         match self {
             Ending::CancelRequested { escalated, .. } => *escalated,
-            Ending::Running | Ending::KillRequested { .. } | Ending::ProcessEnded => false,
+            Ending::Running
+            | Ending::KillRequested { .. }
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => false,
         }
     }
 
     fn cancelling(&self) -> bool {
         match self {
             Ending::CancelRequested { .. } => true,
-            Ending::Running | Ending::KillRequested { .. } | Ending::ProcessEnded => false,
+            Ending::Running
+            | Ending::KillRequested { .. }
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => false,
         }
+    }
+
+    /// Whether the end is the thread's to record with an overrun beside it, and the cancel
+    /// confirms nothing over it.
+    fn overrun(&self) -> bool {
+        matches!(self.marion_end(), Some(MarionEnd::Overrun { .. }))
     }
 
     /// How marion ended the node, if it did. A kill is always the operator's, and always signals.
@@ -384,14 +420,16 @@ impl Ending {
                 by: by.clone(),
                 signal: signalled.then_some(SIGKILL),
             }),
+            Ending::Overrun { by } => Some(MarionEnd::Overrun { by: by.clone() }),
             Ending::Running | Ending::ProcessEnded => None,
         }
     }
 
-    /// Who ended the node, if marion did.
+    /// Who ended the node, if marion did. A stop overtaken by the node's report ended nothing.
     fn ended_by(&self) -> Option<marion_core::journal::CancelBy> {
         match self.marion_end()? {
             MarionEnd::Ended { by, .. } => Some(by),
+            MarionEnd::Overrun { .. } => None,
         }
     }
 }
