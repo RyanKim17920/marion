@@ -557,6 +557,15 @@ impl Home {
         Effect::None
     }
 
+    /// What the screen says on its way out, once the terminal is the shell's again: how many agents
+    /// are still running, which quitting does not stop, and how to come back to them. `None` when
+    /// none is, so a quit over an idle forest stays silent.
+    pub fn quit_line(&self) -> Option<String> {
+        let n = crate::tree::running(&self.watch.nodes);
+        let agents = if n == 1 { "agent" } else { "agents" };
+        (n > 0).then(|| format!("marion: {n} {agents} still running; `marion` opens them again"))
+    }
+
     /// The agent the preview shows, while the agents page is up: what the session reads
     /// `node/get` for. A key that leaves it as it was has nothing new to read.
     pub fn previewed(&self) -> Option<&AgentId> {

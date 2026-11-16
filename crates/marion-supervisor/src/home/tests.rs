@@ -2599,6 +2599,29 @@ fn a_new_listing_selects_the_login_just_added_and_keeps_the_cursor_on_a_real_row
     assert!(h.setup.cursor < h.setup_items().len());
 }
 
+/// **A quit with agents still running says so**, once the screen has gone, and how to come back;
+/// over a forest with nothing running it says nothing.
+#[test]
+fn a_quit_names_the_agents_still_running() {
+    let mut h = home();
+    assert_eq!(
+        h.quit_line().as_deref(),
+        Some("marion: 1 agent still running; `marion` opens them again")
+    );
+    h.set_nodes(vec![
+        node("a", None, NodeState::Running),
+        node("b", None, NodeState::Running),
+    ]);
+    assert_eq!(
+        h.quit_line().as_deref(),
+        Some("marion: 2 agents still running; `marion` opens them again")
+    );
+    h.set_nodes(vec![node("a", None, NodeState::Exited(ExitStatus::Ok))]);
+    assert_eq!(h.quit_line(), None);
+    h.lost_supervisor();
+    assert_eq!(h.quit_line(), None);
+}
+
 /// **Typing on a line reads nothing**: the session reads `node/get` again only where a key leaves
 /// [`Home::previewed`] on another agent, and no character typed on the `n` or `:` line does. A
 /// key that does move the selection, or comes back to the agents, does.
