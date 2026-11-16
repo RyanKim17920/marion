@@ -1012,6 +1012,24 @@ fn concluded_by_report(
     memo.0
 }
 
+/// **Where [`drive`] is in the node's turns** — one value, moved only by `drive`'s loop. The
+/// session's end (an `Ok` return) and the abort of a running turn ([`abort_turn`]) are where the
+/// loop leaves, not phases it stays in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnPhase {
+    /// A turn is running. `folded`: a message was written into it, which the node may yet run as
+    /// a turn of its own after this one's end ([`FOLD_SETTLE`]).
+    InTurn { folded: bool },
+    /// The turn that took a mid-turn write has ended; watching until `until` for the turn the node
+    /// queued from it. The only phase with a timer of its own.
+    Settling { until: Instant },
+    /// Between turns: the inbox decides the next one.
+    Boundary,
+    /// The inbox is empty but owed a background child's end: waiting for its wake, a turn the node
+    /// starts itself, or the wall clock.
+    Held,
+}
+
 /// Drive the node from its first turn to its last, answering every inbound `control_request` on
 /// the way.
 ///
@@ -1021,6 +1039,8 @@ fn concluded_by_report(
 /// kill ends stdout); and an empty inbox that seals ends the session. On a folding row a message
 /// queued mid-turn is written at once. A child's turn that ended without a report is asked once
 /// for it ([`crate::inbox::TurnFeed::ask_for_report`]) before the inbox may seal.
+///
+/// The phases and every move between them are [`TurnPhase`]'s, all in this one loop.
 fn drive(
     rx: &Receiver<Event>,
     stdin: &mut std::process::ChildStdin,
@@ -1030,109 +1050,117 @@ fn drive(
 ) -> std::io::Result<()> {
     let feed = spec.turns.as_ref();
     let folds = feed.is_some_and(crate::inbox::TurnFeed::folds);
-    let mut running = true;
-    // A mid-turn write in the turn that just ended, which the node may yet run as a turn of its own.
-    let mut unsettled = false;
     // Whether the node's stream holds its report, and how much of it that was read over: a held
     // boundary re-reads only a stream that grew, and a report once made stays made.
     let mut concluded = (false, 0);
+    let mut phase = TurnPhase::InTurn { folded: false };
     loop {
-        if running {
-            let Some(event) = next_before(rx, abort_at) else {
-                outcome.timed_out = true;
-                return abort_turn(rx, stdin, spec, outcome);
-            };
-            match event {
-                Event::Line(line) => {
-                    if handle_line(stdin, spec, outcome, &line)? == Seen::TurnEnded {
-                        running = false;
+        phase = match phase {
+            TurnPhase::InTurn { folded } => {
+                let Some(event) = next_before(rx, abort_at) else {
+                    outcome.timed_out = true;
+                    return abort_turn(rx, stdin, spec, outcome);
+                };
+                match event {
+                    Event::Line(line) => {
+                        let seen = handle_line(stdin, spec, outcome, &line)?;
+                        if outcome.stopped.is_some() {
+                            return Ok(());
+                        }
+                        match seen {
+                            Seen::TurnEnded if folded => TurnPhase::Settling {
+                                until: Instant::now() + FOLD_SETTLE,
+                            },
+                            Seen::TurnEnded => TurnPhase::Boundary,
+                            // Recorded and answered; the turn runs on.
+                            Seen::TurnStarted | Seen::Other => TurnPhase::InTurn { folded },
+                        }
                     }
-                    if outcome.stopped.is_some() {
-                        return Ok(());
-                    }
-                }
-                Event::Wake => {
-                    if let Some(feed) = feed.filter(|_| folds) {
-                        while let Some(msg) = feed.source.take_next() {
-                            if !deliver(stdin, spec, feed, &msg, true) {
-                                return Ok(());
+                    Event::Wake => {
+                        let mut folded = folded;
+                        if let Some(feed) = feed.filter(|_| folds) {
+                            while let Some(msg) = feed.source.take_next() {
+                                if !deliver(stdin, spec, feed, &msg, true) {
+                                    return Ok(());
+                                }
+                                outcome.last_turn_at = outcome.stdout.len();
+                                folded = true;
                             }
-                            outcome.last_turn_at = outcome.stdout.len();
-                            unsettled = true;
                         }
+                        // A queueing row's message waits for the boundary.
+                        TurnPhase::InTurn { folded }
                     }
+                    // A cancel: end the turn by the row's abort; closing stdin then ends the session.
+                    Event::Abort => return abort_turn(rx, stdin, spec, outcome),
+                    Event::Eof => return Ok(()),
                 }
-                // A cancel: end the turn by the row's abort; closing stdin then ends the session.
-                Event::Abort => return abort_turn(rx, stdin, spec, outcome),
-                Event::Eof => return Ok(()),
             }
-            continue;
-        }
-        let Some(feed) = feed else {
-            return Ok(());
-        };
-        if std::mem::take(&mut unsettled) {
-            let until = Instant::now() + FOLD_SETTLE;
-            loop {
-                let left = until.saturating_duration_since(Instant::now());
-                match rx.recv_timeout(left) {
+            TurnPhase::Settling { until } => {
+                match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                     Ok(Event::Line(line)) => {
-                        if handle_line(stdin, spec, outcome, &line)? == Seen::TurnStarted {
-                            running = true;
-                            break;
+                        match handle_line(stdin, spec, outcome, &line)? {
+                            Seen::TurnStarted => TurnPhase::InTurn { folded: false },
+                            // Not a turn of its own (yet): the window runs on to its end.
+                            Seen::TurnEnded | Seen::Other => TurnPhase::Settling { until },
                         }
                     }
-                    // Still queued; the boundary below takes it.
-                    Ok(Event::Wake) => {}
+                    // Still queued; the boundary after the window takes it.
+                    Ok(Event::Wake) => TurnPhase::Settling { until },
                     // Cancelled between turns: there is no turn to abort, and closing stdin ends
                     // the session.
                     Ok(Event::Abort) => return Ok(()),
-                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Timeout) => TurnPhase::Boundary,
                     Ok(Event::Eof) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 }
             }
-            if running {
-                continue;
+            TurnPhase::Boundary => {
+                let Some(feed) = feed else {
+                    return Ok(());
+                };
+                // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
+                let time_left = abort_at.is_none_or(|at| Instant::now() < at);
+                feed.ask_for_report(
+                    outcome
+                        .stdout
+                        .get(outcome.last_turn_at..)
+                        .unwrap_or_default(),
+                    time_left,
+                );
+                match feed.source.take_or_seal() {
+                    Some(msg) => {
+                        if !deliver(stdin, spec, feed, &msg, false) {
+                            return Ok(());
+                        }
+                        outcome.last_turn_at = outcome.stdout.len();
+                        TurnPhase::InTurn { folded: false }
+                    }
+                    // Owed a background child's end — unless the node reported, which concludes it.
+                    None if feed.source.held()
+                        && !concluded_by_report(feed, outcome, &mut concluded) =>
+                    {
+                        TurnPhase::Held
+                    }
+                    None => return Ok(()),
+                }
             }
-        }
-        // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
-        let time_left = abort_at.is_none_or(|at| Instant::now() < at);
-        feed.ask_for_report(
-            outcome
-                .stdout
-                .get(outcome.last_turn_at..)
-                .unwrap_or_default(),
-            time_left,
-        );
-        match feed.source.take_or_seal() {
-            Some(msg) => {
-                if !deliver(stdin, spec, feed, &msg, false) {
+            TurnPhase::Held => match next_before(rx, abort_at) {
+                // A turn the node queued itself, starting late.
+                Some(Event::Line(line)) => match handle_line(stdin, spec, outcome, &line)? {
+                    Seen::TurnStarted => TurnPhase::InTurn { folded: false },
+                    // Recorded; the boundary looks again.
+                    Seen::TurnEnded | Seen::Other => TurnPhase::Boundary,
+                },
+                // Something reached the inbox (a message, a settled debt): the boundary looks.
+                Some(Event::Wake) => TurnPhase::Boundary,
+                Some(Event::Eof | Event::Abort) => return Ok(()),
+                // The clock ran out while the node was idle and held: there is no turn to abort,
+                // and closing stdin ends the session.
+                None => {
+                    outcome.timed_out = true;
                     return Ok(());
                 }
-                outcome.last_turn_at = outcome.stdout.len();
-                running = true;
-            }
-            // Owed a background child's end — unless the node reported, which concludes it.
-            None if feed.source.held() && !concluded_by_report(feed, outcome, &mut concluded) => {
-                match next_before(rx, abort_at) {
-                    // A turn the node queued itself, starting late.
-                    Some(Event::Line(line)) => {
-                        if handle_line(stdin, spec, outcome, &line)? == Seen::TurnStarted {
-                            running = true;
-                        }
-                    }
-                    Some(Event::Wake) => {}
-                    Some(Event::Eof | Event::Abort) => return Ok(()),
-                    // The clock ran out while the node was idle and held: there is no turn to abort,
-                    // and closing stdin ends the session.
-                    None => {
-                        outcome.timed_out = true;
-                        return Ok(());
-                    }
-                }
-            }
-            None => return Ok(()),
-        }
+            },
+        };
     }
 }
 
