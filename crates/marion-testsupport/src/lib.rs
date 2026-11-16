@@ -287,6 +287,22 @@ pub fn gated_rows() -> impl Iterator<Item = &'static HarnessSpec> {
         .filter(|spec| spec.program.is_some() && !spec.verified.is_empty())
 }
 
+/// **The ACP agent whose release `program` is, when the suite gates it**: one that states its
+/// release only in its `initialize` answer ([`marion_harness::acp::Release::Handshake`]) and lists
+/// the releases its row was captured on. The gate reads such a release off the handshake.
+pub fn gated_agent(program: &str) -> Option<marion_harness::acp::Agent> {
+    gated_agents().find(|a| {
+        matches!(a.release, marion_harness::acp::Release::Handshake { program: p, .. } if p == program)
+    })
+}
+
+/// Every ACP agent the suite gates on its handshake, in `acp::AGENTS`' order.
+pub fn gated_agents() -> impl Iterator<Item = marion_harness::acp::Agent> {
+    marion_harness::acp::AGENTS.into_iter().filter(|a| {
+        matches!(a.release, marion_harness::acp::Release::Handshake { verified, .. } if !verified.is_empty())
+    })
+}
+
 /// **The row that runs `program` natively** (`claude` → `claude-code`): the name its conformance
 /// records are filed under, and the one `scripts/conformance.sh --harness` takes. `program` itself
 /// where no row runs it.
@@ -362,14 +378,12 @@ pub fn gate(program: &str) -> Gate {
     if let Some((_, g)) = decided.iter().find(|(p, _)| p == program) {
         return g.clone();
     }
-    let g = match gated_row(program) {
-        Some(spec) => gate_at(
-            program,
-            spec,
-            &std::env::var_os("PATH").unwrap_or_default(),
-            &marion_harness::row_file::conformance_state().unwrap_or_default(),
-        ),
-        None => Gate::Refused {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let state = marion_harness::row_file::conformance_state().unwrap_or_default();
+    let g = match (gated_row(program), gated_agent(program)) {
+        (Some(spec), _) => gate_at(program, spec, &path, &state),
+        (None, Some(agent)) => gate_agent_at(program, &agent, &path, &state),
+        (None, None) => Gate::Refused {
             found: None,
             diagnosis: format!("{program:?} has no row with verified releases"),
         },
@@ -558,7 +572,7 @@ pub fn gate_at(program: &str, spec: &HarnessSpec, path: &OsStr, state: &Path) ->
     if spec.verified.contains(&found) {
         return admitted(true);
     }
-    match admitted_by_record(program, spec, found, &binary, state) {
+    match admitted_by_record(row_name(program), spec.verified[0], found, &binary, state) {
         Ok(()) => admitted(false),
         Err(why) => Gate::Refused {
             found: Some(found.to_string()),
@@ -578,23 +592,74 @@ pub fn gate_at(program: &str, spec: &HarnessSpec, path: &OsStr, state: &Path) ->
 /// (`row_file::admission_for`: every probe the row's newest verified release passed in the
 /// committed matrix passed again, on this file). `Err` is the clause the diagnosis carries.
 fn admitted_by_record(
-    program: &str,
-    spec: &HarnessSpec,
+    row: &str,
+    pinned: &str,
     found: &str,
     binary: &Path,
     state: &Path,
 ) -> Result<(), String> {
     use marion_harness::row_file::{Admission, admission_for};
-    let pinned = spec.verified[0];
     if marion_harness::cmp_versions(found, pinned).is_lt() {
         return Err(format!(
             "it is older than {pinned}, the release these behaviours were first measured on"
         ));
     }
-    let row = row_name(program);
     match admission_for(state, row, found, binary) {
         Admission::Admitted => Ok(()),
         other => Err(other.describe(row, found)),
+    }
+}
+
+/// [`gate`]'s decision for an ACP adapter that states its release only in its handshake
+/// ([`gated_agent`]): the release is its `initialize` answer's `agentInfo.version`, asked of the
+/// exact file `program` resolves to under scratch homes, with no login and no prompt
+/// (`marion_harness::acp_probe::release`). Listed, or admitted by the conformance record filed
+/// under the battery's name for the agent (`acp-<id>`), as [`gate_at`] admits a row's release.
+pub fn gate_agent_at(
+    program: &str,
+    agent: &marion_harness::acp::Agent,
+    path: &OsStr,
+    state: &Path,
+) -> Gate {
+    let Some(binary) = marion_harness::row_file::binary_on_path(program, path) else {
+        return Gate::Absent;
+    };
+    let verified = agent.release.verified();
+    let home = scratch(&format!("gate-{program}"));
+    let found = match marion_harness::acp_probe::release(agent, &binary, &home, VERSION_BUDGET) {
+        Ok(found) => found,
+        Err(why) => {
+            return Gate::Refused {
+                found: None,
+                diagnosis: format!(
+                    "`{program}`'s handshake names no release ({why}), so the binary on PATH \
+                     ({}) is unidentified. This suite expects {program} {} or later.",
+                    binary.display(),
+                    verified[0]
+                ),
+            };
+        }
+    };
+    if verified.contains(&found.as_str()) {
+        return Gate::Admitted {
+            version: found,
+            listed: true,
+        };
+    }
+    let row = format!("acp-{}", agent.id);
+    match admitted_by_record(&row, verified[0], &found, &binary, state) {
+        Ok(()) => Gate::Admitted {
+            version: found,
+            listed: false,
+        },
+        Err(why) => Gate::Refused {
+            diagnosis: format!(
+                "`{program}`'s handshake reports {found}, which its row does not list \
+                 ({verified:?}), and {why}.\nThe conformance battery is the basic test that \
+                 admits it."
+            ),
+            found: Some(found),
+        },
     }
 }
 
@@ -627,7 +692,7 @@ fn admitted_by_record(
 /// that is there. And `cargo test` captures the stdout of a passing test, so a warning on a green
 /// run is invisible: the choice is between failing and passing quietly.
 pub fn on_path(program: &str) -> bool {
-    if gated_row(program).is_none() {
+    if gated_row(program).is_none() && gated_agent(program).is_none() {
         // Not a harness this suite gates — `git`, and anything else a caller probes for. Presence
         // is the whole question for those.
         return Command::new(program)
@@ -2029,6 +2094,63 @@ mod tests {
         assert_eq!(
             marion_harness::row_file::conformance_state_from(env, Some(account)),
             Some(PathBuf::from(&explicit))
+        );
+    }
+
+    /// **An adapter's release is read off its handshake**: a stand-in on `PATH` under the release
+    /// program's name answers `initialize` with a listed release (admitted, listed), an unlisted
+    /// one (refused, naming it), or that one with an admitting record filed under the battery's
+    /// name for the agent (admitted). Nothing on `PATH` is absent.
+    #[test]
+    fn an_adapters_release_is_read_off_its_handshake() {
+        let agent = gated_agents().next().expect("some adapter is gated");
+        let marion_harness::acp::Release::Handshake { program, verified } = agent.release else {
+            panic!("a gated agent reads its release off its handshake");
+        };
+        assert_eq!(gated_agent(program), Some(agent));
+        let dir = scratch("gate-acp");
+        let standin = dir.join("stand-in");
+        write_executable(&standin, ACP_STAND_IN);
+        let at = |version: &str| {
+            let bin = dir.join(version).join(program);
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            write_executable(
+                &bin,
+                format!(
+                    "#!/bin/sh\nNAME='{}' VERSION='{version}' CAPS='{{}}' exec '{}' \"$@\"\n",
+                    agent.agent_info,
+                    standin.display()
+                ),
+            );
+            (
+                bin.canonicalize().unwrap(),
+                dir.join(version).into_os_string(),
+            )
+        };
+        let state = dir.join("state");
+        let listed = verified[verified.len() - 1];
+        let (_, path) = at(listed);
+        assert_eq!(
+            gate_agent_at(program, &agent, &path, &state),
+            Gate::Admitted {
+                version: listed.into(),
+                listed: true
+            }
+        );
+        let (bin, path) = at("99.0.0");
+        let e = refused(gate_agent_at(program, &agent, &path, &state));
+        assert!(e.contains("reports 99.0.0") && e.contains("never"), "{e}");
+        record(&state, &format!("acp-{}", agent.id), "99.0.0", &bin, &[]);
+        assert_eq!(
+            gate_agent_at(program, &agent, &path, &state),
+            Gate::Admitted {
+                version: "99.0.0".into(),
+                listed: false
+            }
+        );
+        assert_eq!(
+            gate_agent_at(program, &agent, std::ffi::OsStr::new(""), &state),
+            Gate::Absent
         );
     }
 
