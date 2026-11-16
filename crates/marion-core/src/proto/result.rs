@@ -531,6 +531,10 @@ pub enum SessionPrincipal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHelloResult {
     pub principal: SessionPrincipal,
+    /// **The protocol number this supervisor speaks** ([`crate::proto::PROTOCOL_VERSION`]),
+    /// whatever the client stated. `None` only from a supervisor that predates the number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
 }
 
 #[cfg(test)]

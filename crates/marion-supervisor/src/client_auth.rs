@@ -111,10 +111,12 @@ fn exchange(stream: &mut UnixStream, identity: &Identity) -> Result<(), HelloErr
         Identity::Operator(key) => SessionHelloParams {
             operator: Some(key.clone()),
             node: None,
+            protocol: None,
         },
         Identity::Node(caller) => SessionHelloParams {
             operator: None,
             node: Some(caller.clone()),
+            protocol: None,
         },
     };
     let frame = Frame::Request(Request::new(

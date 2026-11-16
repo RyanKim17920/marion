@@ -7790,6 +7790,7 @@ mod owns_nodes {
             Call::SessionHello(marion_core::proto::params::SessionHelloParams {
                 operator: Some(key),
                 node: None,
+                protocol: None,
             }),
         )
     }
@@ -7831,6 +7832,7 @@ mod owns_nodes {
             Call::SessionHello(marion_core::proto::params::SessionHelloParams {
                 operator: Some(Secret::new("0".repeat(64))),
                 node: None,
+                protocol: None,
             }),
         );
         assert!(wrong.is_err(), "a guessed key is refused");
@@ -7845,6 +7847,79 @@ mod owns_nodes {
             hello_operator(&fx, ConnId(73)).is_err(),
             "a connection says who it speaks for once"
         );
+    }
+
+    /// The operator's hello stating `protocol`, on `conn`.
+    fn hello_speaking(
+        fx: &Owning,
+        conn: ConnId,
+        protocol: Option<u32>,
+    ) -> Result<MethodResult, RpcError> {
+        let mut p = fx.handle.operator_hello();
+        p.protocol = protocol;
+        call_on(fx, conn, Call::SessionHello(p))
+    }
+
+    /// **A hello that states no protocol number is served as before, and every answer names the
+    /// supervisor's**: clients older than the number keep working, and newer ones learn it.
+    #[test]
+    fn a_hello_without_a_protocol_number_is_served_and_told_the_supervisors() {
+        let fx = owning(
+            "owns-hello-proto-none",
+            vec![intent("root", None, "claude", 0)],
+        );
+        for (conn, stated) in [
+            (ConnId(81), None),
+            (ConnId(82), Some(marion_core::proto::PROTOCOL_VERSION)),
+        ] {
+            match hello_speaking(&fx, conn, stated) {
+                Ok(MethodResult::SessionHello(r)) => {
+                    assert_eq!(
+                        r.protocol,
+                        Some(marion_core::proto::PROTOCOL_VERSION),
+                        "stated {stated:?}"
+                    );
+                    assert_eq!(
+                        r.principal,
+                        marion_core::proto::result::SessionPrincipal::Operator
+                    );
+                }
+                other => panic!("stated {stated:?}: {other:?}"),
+            }
+            assert!(call_on(&fx, conn, quit_detach()).is_ok());
+        }
+    }
+
+    /// **A client stating another protocol number is refused before its key is looked at**, as
+    /// `Unsupported` naming `protocol` and both numbers, and its connection speaks for nobody.
+    #[test]
+    fn a_hello_stating_another_protocol_number_is_refused() {
+        let fx = owning(
+            "owns-hello-proto-other",
+            vec![intent("root", None, "claude", 0)],
+        );
+        for theirs in [0, marion_core::proto::PROTOCOL_VERSION + 1, u32::MAX] {
+            let conn = ConnId(83 + u64::from(theirs % 7));
+            let e = hello_speaking(&fx, conn, Some(theirs)).expect_err("another number");
+            assert_eq!(e.kind(), Some(marion_core::proto::FailureKind::Unsupported));
+            assert_eq!(
+                e.data.as_ref().and_then(|d| d.subject.as_deref()),
+                Some("protocol")
+            );
+            assert!(
+                e.message.contains(&format!("protocol {theirs}"))
+                    && e.message.contains(&format!(
+                        "protocol {}",
+                        marion_core::proto::PROTOCOL_VERSION
+                    )),
+                "{}",
+                e.message
+            );
+            assert!(
+                call_on(&fx, conn, quit_detach()).is_err(),
+                "a refused hello binds no principal"
+            );
+        }
     }
 
     /// **The operator's key is refused from inside a node's process tree** — defense in depth
@@ -7895,6 +7970,7 @@ mod owns_nodes {
                     agent_id: id("root"),
                     node_token: token.clone(),
                 }),
+                protocol: None,
             }),
         );
         assert!(
@@ -7980,6 +8056,7 @@ mod owns_nodes {
                     agent_id: id("root"),
                     node_token: Secret::new("f".repeat(64)),
                 }),
+                protocol: None,
             }),
         );
         assert!(forged.is_err(), "a forged token names nobody");
@@ -8019,6 +8096,7 @@ mod owns_nodes {
                     agent_id: id(agent),
                     node_token: token.clone(),
                 }),
+                protocol: None,
             }),
             &out,
         )

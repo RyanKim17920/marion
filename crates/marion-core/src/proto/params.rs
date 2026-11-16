@@ -618,6 +618,11 @@ pub struct SessionHelloParams {
     pub operator: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<SpawnCaller>,
+    /// **The protocol number this client speaks** ([`crate::proto::PROTOCOL_VERSION`]). A client
+    /// stating another number is refused before its principal is proved. Absent is a client that
+    /// predates the number, and it is served as it always was: the field is additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
 }
 
 /// `notify/configure` — **turn the running supervisor's desktop notices on or off**, as `marion
@@ -1117,5 +1122,22 @@ mod tests {
         let printed = format!("{caller:?} {caller:#?}");
         assert!(!printed.contains("SENTINEL"), "{printed}");
         assert!(printed.contains("agent_id"), "{printed}");
+    }
+
+    /// **A hello from a client that predates the protocol number is the frame it always was**: it
+    /// parses with no number, and a hello built without one writes no `protocol` key. The answer
+    /// from a supervisor that predates it parses too.
+    #[test]
+    fn a_hello_without_a_protocol_number_keeps_the_legacy_frame() {
+        let legacy: SessionHelloParams =
+            serde_json::from_str(r#"{"operator":"fake-operator-key"}"#).unwrap();
+        assert_eq!(legacy.protocol, None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("protocol"));
+        let stated: SessionHelloParams =
+            serde_json::from_str(r#"{"operator":"fake-operator-key","protocol":1}"#).unwrap();
+        assert_eq!(stated.protocol, Some(1));
+        let answer: crate::proto::result::SessionHelloResult =
+            serde_json::from_str(r#"{"principal":"operator"}"#).unwrap();
+        assert_eq!(answer.protocol, None);
     }
 }

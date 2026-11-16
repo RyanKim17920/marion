@@ -65,6 +65,16 @@
 //!
 //! Comments here argue and cite. A comment that only restates the field name has been deleted.
 
+/// **The number of the wire protocol this build speaks**, stated in `session/hello` both ways.
+///
+/// It names a *breaking* revision and nothing else. Every change this module makes is additive
+/// (a new method, a new optional parameter, a new result field a client may ignore, a new event),
+/// and an additive change does not move it: the unknown-field rules above are what keep two builds
+/// of one protocol number able to talk. It moves only when a client of the old number could no
+/// longer be served correctly, and a client stating any other number is then refused at hello
+/// rather than served a protocol it does not speak.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 pub mod envelope;
 pub mod error;
 pub mod input;
