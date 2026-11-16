@@ -210,6 +210,13 @@ any other client. Run from your terminal, the script speaks for you and each spa
 and a contract; run inside a node, its spawns are that node's children. `sdk/python/README.md` has
 the details and an example.
 
+`sdk/typescript` is the same client for Node 20 or newer (package `@ryankim17920/marion-sdk`, no
+runtime dependencies). It has the same methods in camelCase, `await using` for connections and
+runs, `AbortSignal` for waits, and contract `data` typed from the `output` schema. Node cannot read
+a unix socket peer's uid, so before sending a key it checks that the socket file and its directory
+belong to you and that no one else can write into the directory; `sdk/typescript/README.md` says
+what that does not cover.
+
 For a fan-out that your code drives, the supervisor has three more primitives:
 
 - **Runs** (`run/open`, `run/get`, `run/cancel`, and `run` on `agent/spawn`). A run is one token
@@ -259,12 +266,14 @@ the contract's fields, and the error kinds. Changes are additive only (a new opt
 method, a new event); anything else takes a new number. Note that an added param is still refused
 by a supervisor older than it, so a client using a new field needs a supervisor that knows it.
 Runs, `base`, `node/land` and `report_schema` were added this way, within protocol 1. A supervisor that predates
-them answers "no such method" or "unknown field", and the Python SDK raises that as
+them answers "no such method" or "unknown field", and both SDKs raise that as
 `SupervisorTooOld`, naming what is missing.
 
 `sdk/protocol.json` describes all of this and `sdk/fixtures/frames.json` holds example frames for
 each method. The Rust tests generate both from the protocol types and fail when they are stale;
-regenerate them with `MARION_UPDATE_SDK=1 cargo test -p marion-core --lib sdk_schema`.
+regenerate them with `MARION_UPDATE_SDK=1 cargo test -p marion-core --lib sdk_schema`. The
+TypeScript SDK's tests compare its wire types with `sdk/protocol.json` both ways, so a regenerated
+file that adds or drops a name fails there until the types follow.
 
 ## What an agent can start
 
