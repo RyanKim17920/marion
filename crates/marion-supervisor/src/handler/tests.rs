@@ -220,7 +220,31 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
     // Each run at its own model's rates: 90 in, 20 out and 10 cache reads on sonnet ($3, $15,
     // $0.30 a million), 7 in on haiku ($1 a million), each rounded up to a millionth.
     let usd = marion_core::price::Usd::from_micros;
-    assert_eq!(spending.shown_cost(&running), Some(usd(270 + 300 + 3 + 7)));
+    let listed = |micros| marion_core::price::Cost {
+        usd: usd(micros),
+        basis: Some(marion_core::price::Basis::Listed),
+    };
+    assert_eq!(
+        spending.shown_cost(&running),
+        Some(listed(270 + 300 + 3 + 7))
+    );
+    // A run in progress on a model with no row makes the whole figure an estimate, and says so on
+    // the row a view reads.
+    let unpriced = crate::spending::Spent {
+        model: Some("marion-canned".into()),
+        ..spending.get(&id("child")).unwrap()
+    };
+    spending.publish(&id("child"), unpriced);
+    assert_eq!(
+        spending.shown_cost(&running).and_then(|c| c.basis),
+        Some(marion_core::price::Basis::Fallback)
+    );
+    assert_eq!(
+        crate::handler::summarize_spent(&running, false, &spending)
+            .map(|s| s.spent_basis)
+            .ok(),
+        Some(Some(marion_core::price::Basis::Fallback))
+    );
     let records = [intent, recorded, ended];
     let n = node_of(&records, "child");
     assert_eq!(
@@ -228,7 +252,7 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
         Some(120),
         "the stale live run is not added"
     );
-    assert_eq!(spending.shown_cost(&n), Some(usd(270 + 300 + 3)));
+    assert_eq!(spending.shown_cost(&n), Some(listed(270 + 300 + 3)));
     spending.forget_ended(&replay_of(&records));
     assert_eq!(spending.get(&id("child")), None);
     assert_eq!(

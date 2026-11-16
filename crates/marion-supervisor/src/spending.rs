@@ -15,7 +15,7 @@
 
 use marion_core::contract::{AgentId, TokenUsage, add_usage_claims};
 use marion_core::journal::MAX_RECORDED_TURNS;
-use marion_core::price::{Cost, Usd};
+use marion_core::price::Cost;
 use marion_core::registry::{Replay, ReplayedNode};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -167,8 +167,8 @@ impl Spending {
 
     /// What `node` has cost, as a row carries it: every run the journal recorded, priced at each
     /// run's model, and while it runs the run in progress on top. `None` where nothing claimed any
-    /// spend.
-    pub fn shown_cost(&self, node: &ReplayedNode) -> Option<Usd> {
+    /// spend. Its basis says whether any part was priced at the fallback rate.
+    pub fn shown_cost(&self, node: &ReplayedNode) -> Option<Cost> {
         let live = if node.state.is_exited() {
             None
         } else {
@@ -179,7 +179,7 @@ impl Spending {
         };
         match (node.usage, live) {
             (None, None) => None,
-            (_, live) => Some(node.cost.plus(live.unwrap_or_default()).usd),
+            (_, live) => Some(node.cost.plus(live.unwrap_or_default())),
         }
     }
 
@@ -205,6 +205,7 @@ impl Spending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use marion_core::price::Usd;
 
     /// **A figure that moves is priced and checked against the budgets, and only a move is**: the
     /// line it crosses is sent once, and publishing the same figure again sends nothing. Haiku 4.5

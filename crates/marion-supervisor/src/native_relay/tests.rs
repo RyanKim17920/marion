@@ -2079,6 +2079,7 @@ fn summary(
 ) -> marion_core::proto::NodeSummary {
     marion_core::proto::NodeSummary {
         spent_usd: None,
+        spent_basis: None,
         run: None,
         widened: vec![],
         budget: None,
@@ -2285,6 +2286,7 @@ fn attach_response_for(pane: marion_core::proto::result::PaneAttach) -> Frame {
         &MethodResult::NodeAttach(marion_core::proto::result::NodeAttachResult {
             node: NodeSummary {
                 spent_usd: None,
+                spent_basis: None,
                 run: None,
                 widened: vec![],
                 budget: None,

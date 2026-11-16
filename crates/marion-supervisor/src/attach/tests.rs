@@ -539,6 +539,7 @@ fn pane_attach_response_with_id(
         &MethodResult::NodeAttach(marion_core::proto::result::NodeAttachResult {
             node: NodeSummary {
                 spent_usd: None,
+                spent_basis: None,
                 run: None,
                 widened: vec![],
                 budget: None,

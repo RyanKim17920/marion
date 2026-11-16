@@ -6525,6 +6525,7 @@ mod tests {
         use marion_core::proto::result::{CompletionSummary, DiffStat, NodeDetail};
         let node = marion_core::proto::NodeSummary {
             spent_usd: None,
+            spent_basis: None,
             run: None,
             widened: vec![],
             budget: None,

@@ -27,6 +27,8 @@ pub struct Own {
     pub tokens: Option<u64>,
     /// What those tokens cost ([`marion_core::price`]); `None` exactly where `tokens` is.
     pub usd: Option<marion_core::price::Usd>,
+    /// How `usd` was priced ([`marion_core::price::Basis`]); `None` exactly where `usd` is.
+    pub basis: Option<marion_core::price::Basis>,
     /// How many paths its landed work changed, where marion recorded it.
     pub changed: Option<u32>,
     /// Whether it has not reached a terminal state.
@@ -43,6 +45,7 @@ impl Own {
         Own {
             tokens: n.tokens,
             usd: n.spent_usd,
+            basis: n.spent_basis,
             changed: n.changed,
             live,
             started: n.started_at,
@@ -59,6 +62,10 @@ pub struct Totals {
     /// What the claimed tokens cost, in US dollars.
     #[serde(default)]
     pub usd: marion_core::price::Usd,
+    /// The least certain basis any node's dollars were priced on: `fallback` where one was an
+    /// estimate, which makes the sum one too.
+    #[serde(default)]
+    pub basis: Option<marion_core::price::Basis>,
     /// How many nodes claimed any tokens.
     pub claimed: u32,
     /// Changed paths, summed across nodes (see the module doc for the double count).
@@ -75,6 +82,7 @@ impl Totals {
         Totals {
             tokens: own.tokens.unwrap_or(0),
             usd: own.usd.unwrap_or_default(),
+            basis: own.basis,
             claimed: u32::from(own.tokens.is_some()),
             changed: own.changed.unwrap_or(0),
             nodes: 1,
@@ -88,6 +96,7 @@ impl Totals {
     pub fn add(&mut self, other: &Totals) {
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.usd = self.usd.saturating_add(other.usd);
+        self.basis = self.basis.max(other.basis);
         self.claimed = self.claimed.saturating_add(other.claimed);
         self.changed = self.changed.saturating_add(other.changed);
         self.nodes = self.nodes.saturating_add(other.nodes);
@@ -103,6 +112,15 @@ impl Totals {
             t.add(&Totals::of(own));
         }
         t
+    }
+
+    /// What the subtree cost, as a view states it: shown as an estimate where any part was priced
+    /// at the fallback rate.
+    pub fn cost(&self) -> marion_core::price::Cost {
+        marion_core::price::Cost {
+            usd: self.usd,
+            basis: self.basis,
+        }
     }
 
     /// First start to last end, once nothing runs: while a node is live the subtree has no end
@@ -330,6 +348,30 @@ mod tests {
         assert_eq!(left, Totals::sum(&[a, b, c]));
     }
 
+    /// **One node priced at the fallback rate makes its subtree's dollars an estimate**, and the
+    /// figure a view prints says so; a subtree priced wholly from listed rows prints plain.
+    #[test]
+    fn a_fallback_priced_node_marks_its_subtrees_dollars_as_an_estimate() {
+        use marion_core::price::{Basis, Usd};
+        let priced = |micros, basis| Own {
+            tokens: Some(1),
+            usd: Some(Usd::from_micros(micros)),
+            basis: Some(basis),
+            ..Own::default()
+        };
+        let listed = priced(1_000_000, Basis::Listed);
+        let guessed = priced(3_200_000, Basis::Fallback);
+        assert_eq!(Totals::sum(&[listed, listed]).cost().to_string(), "$2.00");
+        assert_eq!(
+            Totals::sum(&[listed, guessed]).cost().to_string(),
+            "$4.20 (estimate)"
+        );
+        assert_eq!(
+            Totals::sum(&[guessed, listed]),
+            Totals::sum(&[listed, guessed])
+        );
+    }
+
     mod summaries {
         use super::*;
         use marion_core::contract::ExitStatus;
@@ -340,6 +382,7 @@ mod tests {
             NodeSummary {
                 // A token's worth a millionth of a dollar, so the figures read alike.
                 spent_usd: tokens.map(marion_core::price::Usd::from_micros),
+                spent_basis: tokens.map(|_| marion_core::price::Basis::Listed),
                 run: None,
                 agent_id: AgentId(id.into()),
                 parent_id: parent.map(|p| AgentId(p.into())),
