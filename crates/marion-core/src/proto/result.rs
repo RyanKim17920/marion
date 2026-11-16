@@ -37,6 +37,13 @@ pub struct NodeGetResult {
     /// older keeps parsing and one talking to an older supervisor reads an empty detail.
     #[serde(default, skip_serializing_if = "NodeDetail::is_empty")]
     pub detail: NodeDetail,
+    /// **The task contract the call asked for** with
+    /// [`crate::proto::params::NodeGetParams::contract`], as marion returns it to a parent: capped
+    /// by §6.7's rules for return, exactly the copy the MCP `wait` hands a model. `completion` is
+    /// `None` while the task runs. Absent when none was asked for, so every other answer is byte for
+    /// byte what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<Box<crate::contract::TaskContract>>,
 }
 
 /// `node/get`'s detail. Every field is optional because a node reports them at different times: a
@@ -636,6 +643,7 @@ mod tests {
                 turns: Vec::new(),
                 repo_config_held: vec![".mcp.json".into()],
             },
+            contract: None,
         };
         let s = serde_json::to_string(&full).unwrap();
         assert_eq!(
