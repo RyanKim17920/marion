@@ -2481,6 +2481,34 @@ fn an_unclaimed_cancel_hands_the_end_back_to_the_thread() {
     );
 }
 
+/// **A cancel whose thread was already told it ended the node is never handed back.** The
+/// thread took the cancel's answer at its process's end and writes no `Exited`; handing the end
+/// back to it would leave a `node/kill` free to claim the node and signal a pid already reaped.
+#[test]
+fn a_cancel_the_thread_was_already_told_of_is_never_handed_back() {
+    use marion_core::journal::CancelBy;
+    let (fx, runtime) = recording_fx_with("handle-unclaim-after-end", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_cancel(&root, &CancelBy::Operator));
+    assert!(
+        fx.handle.process_ended(&root),
+        "the thread is told the cancel ended it"
+    );
+    fx.handle.unclaim_cancel(&root);
+    assert_eq!(
+        fx.handle.ended_by(&root),
+        Some(CancelBy::Operator),
+        "what the thread was told stays true"
+    );
+    let _ = node_kill(&fx, "root");
+    assert!(
+        runtime.killed().is_empty(),
+        "a reaped pid is never signalled"
+    );
+}
+
 /// **Resume claims an ended node afresh**: a new entry, running, with no process, no claim on its
 /// end and nothing seen ending, whatever its previous life left behind.
 #[test]
