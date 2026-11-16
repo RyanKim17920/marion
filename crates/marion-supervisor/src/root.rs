@@ -218,8 +218,11 @@ pub use crate::duplex::{LaunchPath as RootPath, launch_path as root_path};
 pub struct RootResume {
     /// The node's own id, reused so the relaunch is a second lifetime and not a second node.
     pub agent_id: AgentId,
-    /// The harness's own name for the conversation, handed back verbatim.
-    pub session: String,
+    /// The harness's own name for the conversation, handed back verbatim — or `None` where the
+    /// harness has none to hand back (a row whose session exists only once the model has replied,
+    /// for a root lost before its first reply): that root starts again in place, under its id,
+    /// with its kept task, as `run::ChildResume` does for a child.
+    pub session: Option<String>,
     /// What the node's earlier runs recorded spending (`ReplayedNode::usage`).
     pub usage: Option<TokenUsage>,
     /// What the root's repository-config trust was held to at its first launch, from its intent:
@@ -881,17 +884,18 @@ pub fn prepare_watched(
         agent_type.acp_agent.as_deref(),
         spec.budget.as_ref(),
     )?;
+    // Kept as the operator asked it, as a child's task is: for a watcher to show (a root has no
+    // contract to hold it, §9), and for a start-again, which is prefixed below like any launch.
+    // A resume's prompt is its next message, not the task, and leaves it alone.
+    if spec.resume.is_none() {
+        crate::node_detail::persist_prompt(&project, &agent_id, &spec.prompt);
+    }
     // The type's standing instruction, once, exactly where `run_spawn_watched` applies it; `spec`
     // is the prefixed spec from this line on, so the node and the record read one prompt.
     let spec = &RootSpec {
         prompt: crate::run::prefixed_prompt(&agent_type, &spec.prompt),
         ..spec.clone()
     };
-    // Kept for a watcher to show as the root's task, as delivered: a root has no contract to hold
-    // it (§9). A resume's prompt is its next message, not the task, and leaves the file alone.
-    if spec.resume.is_none() {
-        crate::node_detail::persist_prompt(&project, &agent_id, &spec.prompt);
-    }
     let harness = agent_type.harness;
     // Which of the operator's own logins the root runs on, refused before any side effect.
     let mut profiles = crate::profiles::Launch::resolve(
@@ -1167,7 +1171,7 @@ pub fn prepare_watched(
         invocation,
         acp_agent: agent_type.acp_agent.clone(),
         boot: adapter.boot(),
-        resumed: spec.resume.as_ref().map(|r| r.session.clone()),
+        resumed: spec.resume.as_ref().and_then(|r| r.session.clone()),
         resumed_usage: spec.resume.as_ref().and_then(|r| r.usage),
         spending: observer.spending(),
     })
@@ -1344,7 +1348,7 @@ fn root_launch_spec(
         // The session this launch resumes, handed to the row's measured resume flag — or `None`
         // for a fresh run. A row with no measured flag for this shape refuses at `compile`, by
         // name, rather than starting fresh under the resumed session's id.
-        resume: spec.resume.as_ref().map(|r| r.session.clone()),
+        resume: spec.resume.as_ref().and_then(|r| r.session.clone()),
         base_url: spec.base_url.clone(),
         // The per-run token, through the neutral field on every path: it is **not** an env var
         // marion can push after the fact — claude wants `ANTHROPIC_AUTH_TOKEN` beside a blanked
