@@ -15,7 +15,7 @@ use marion_core::node::NodeState;
 use marion_core::proto::model::NodeSummary;
 use marion_core::search::{Query, State};
 use marion_supervisor::search::digest::{PROMPT_CAP, Run};
-use marion_supervisor::search::open::{Kind, read_agent_file};
+use marion_supervisor::search::open::{Kind, read_kept_file};
 use marion_supervisor::search::{self, Found, Hit, Matcher, Options, Project};
 use marion_supervisor::{socket, tree};
 
@@ -232,12 +232,8 @@ fn live_rows(
             run.started = n.started_at;
             run.tokens = n.tokens;
             if n.parent_id.is_none()
-                && let Ok(bytes) = read_agent_file(
-                    project.dir.path(),
-                    &n.agent_id.0,
-                    &["prompt.txt"],
-                    Kind::Prompt,
-                )
+                && marion_core::ids::is_uuid_v7(&n.agent_id.0)
+                && let Ok(bytes) = read_kept_file(&project.dir.prompt(&n.agent_id), Kind::Prompt)
             {
                 let mut prompt = scrub.clean(&String::from_utf8_lossy(&bytes));
                 let mut at = prompt.len().min(PROMPT_CAP);

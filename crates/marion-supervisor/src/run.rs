@@ -2499,9 +2499,9 @@ pub fn run_spawn_watched(
     crate::agent_fs::AgentFs::open(agent_dir.path())?.dir(&ch)?;
     // The task as the caller asked it, kept for a node that has to start again: one lost before
     // its harness wrote a session has nothing to resume but this. A resume's message is not the
-    // task and leaves it alone.
+    // task and leaves it alone. Kept where the node cannot write it, so it is the task it was given.
     if req.resume.is_none() {
-        crate::node_detail::persist_prompt(&agent_dir, task);
+        crate::node_detail::persist_prompt(&env.project_dir, &agent_id, task);
     }
     // The node's bridge states the schema in `report`'s own and refuses data that does not match,
     // so the child can correct a report within its turn. Before the process exists, so the first

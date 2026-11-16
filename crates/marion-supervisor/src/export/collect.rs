@@ -185,14 +185,16 @@ impl Walk<'_> {
         let root_prompt = contract.is_none() && node.is_root();
         let (task, task_withheld) = match &contract {
             Some(c) => (Some(crate::node_detail::task_sent(c)), false),
-            None if root_prompt => match std::fs::read_to_string(dir.prompt()) {
-                Ok(p) if self.opts.include_prompt => (
-                    Some(crate::node_detail::task_of(&p, Vec::new(), Vec::new())),
-                    false,
-                ),
-                Ok(_) => (None, true),
-                Err(_) => (None, false),
-            },
+            None if root_prompt => {
+                match crate::node_detail::kept_prompt(self.project, &node.agent_id) {
+                    Some(p) if self.opts.include_prompt => (
+                        Some(crate::node_detail::task_of(&p, Vec::new(), Vec::new())),
+                        false,
+                    ),
+                    Some(_) => (None, true),
+                    None => (None, false),
+                }
+            }
             None => (None, false),
         };
 

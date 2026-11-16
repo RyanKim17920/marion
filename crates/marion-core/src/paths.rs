@@ -171,6 +171,16 @@ impl ProjectDir {
         self.0.join("authority").join(format!("{}.json", id.0))
     }
 
+    /// `prompts/<agent_id>.txt` — the task a node was launched with, as its caller asked it, 0600:
+    /// a root's, so a watcher can show it (§9 gives a root no contract), and any node's, so one
+    /// whose harness never wrote a session can start again with it. Written once, at a fresh
+    /// launch; a resume's message is not the task and leaves it alone. **Outside the node's agent
+    /// directory on purpose**, as [`Self::authority`] is: a sandboxed node may write its own agent
+    /// directory, and a task it could rewrite would be the task it is started again with.
+    pub fn prompt(&self, id: &AgentId) -> PathBuf {
+        self.0.join("prompts").join(format!("{}.txt", id.0))
+    }
+
     pub fn races_dir(&self) -> PathBuf {
         self.0.join("races")
     }
@@ -274,14 +284,6 @@ impl AgentDir {
     /// root none.
     pub fn root_change(&self) -> PathBuf {
         self.0.join("root-change.json")
-    }
-
-    /// `prompt.txt` — the prompt a node was launched with, 0600: a root's, so a watcher can show
-    /// its task (§9 gives a root no contract), and a child's task as its caller asked it, so a
-    /// node whose harness never wrote a session can start again with it. Written once, at a fresh
-    /// launch; a resume's message is not the task and leaves it alone.
-    pub fn prompt(&self) -> PathBuf {
-        self.0.join("prompt.txt")
     }
 
     /// IR, append-only.

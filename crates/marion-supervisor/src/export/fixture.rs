@@ -310,7 +310,7 @@ fn claude_text(text: &str) -> String {
 }
 
 fn write_root(p: &ProjectDir) {
-    crate::node_detail::persist_prompt(&p.agent(&id(ROOT)), ROOT_PROMPT);
+    crate::node_detail::persist_prompt(p, &id(ROOT), ROOT_PROMPT);
     let frames = [
         claude_text("I'll read the api first, then hand the limiter to codex."),
         claude_call(

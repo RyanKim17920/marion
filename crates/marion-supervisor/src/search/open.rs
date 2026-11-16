@@ -1,5 +1,6 @@
 //! **The one opener for every file search reads that a node could have written or replaced**: its
-//! contract, its `prompt.txt`, its `root-change.json`.
+//! contract, its `root-change.json` and (by the same leaf rules, from outside its agent dir) its
+//! kept task.
 //!
 //! A node owns its agent dir, so anything there may be a FIFO, a link to `/dev/zero`, a link to
 //! a key under `~/.ssh` or a file of any size. Every read here therefore:
@@ -31,7 +32,7 @@ use marion_core::ids::is_uuid_v7;
 pub enum Kind {
     /// `contracts/<task>.json`. The caps in `marion_core::cap` bound a real one well below this.
     Contract,
-    /// `prompt.txt`.
+    /// A node's kept task (`ProjectDir::prompt`).
     Prompt,
     /// `root-change.json`.
     RootChange,
@@ -107,6 +108,13 @@ pub fn read_agent_file(
         dir = rustix::fs::openat(&dir, *p, DIR, Mode::empty()).map_err(opened)?;
     }
     let fd = rustix::fs::openat(&dir, *leaf, LEAF, Mode::empty()).map_err(opened)?;
+    read_regular(fd, kind.cap())
+}
+
+/// **A file marion keeps outside every agent dir** (a node's task, `ProjectDir::prompt`), read by
+/// the same leaf rules: no link followed, no FIFO waited on, a regular file under `kind`'s cap.
+pub fn read_kept_file(path: &Path, kind: Kind) -> Result<Vec<u8>, Refusal> {
+    let fd = rustix::fs::open(path, LEAF, Mode::empty()).map_err(opened)?;
     read_regular(fd, kind.cap())
 }
 
