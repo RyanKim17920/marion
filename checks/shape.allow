@@ -23,6 +23,7 @@ crates/marion-harness/src/grammar.rs:UsageMeter  accumulators: ended, current an
 crates/marion-supervisor/src/attach.rs:Session  independent: the view arrives with the attach answer, writable is which half this client holds, keyboard is a worker handle
 crates/marion-supervisor/src/export/cli.rs:Args  parsed flags; written by name in bin/marion/cli.rs's flag parser (`self.repo = …`), never a phase
 crates/marion-supervisor/src/gateway/from_chat.rs:Completion  accumulator: one chat.completion folded from its chunks, each field the last chunk that carried it
+crates/marion-supervisor/src/handler.rs:NodeHandle  independent: task_id is fixed at claim (a same-named field elsewhere is what counts it), branch and trust are each recorded once by their own hook; its lifecycle is the Proc, Thread and Ending enums
 crates/marion-supervisor/src/handler/summary.rs:Extra  a value compared for change, rebuilt each time; its names collide with fields other structs write
 crates/marion-supervisor/src/native_relay/sequence.rs:StreamPosition  independent terminal modes the node's byte stream switches (private, synchronized, alternate screen) and an overflow latch
 crates/marion-supervisor/src/pty.rs:PtyChild  independent: the stdin handle, the reap latch and the operator's session id are separate facts about one child

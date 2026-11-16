@@ -37,6 +37,13 @@ const PHASE_TYPES: &[&str] = &["bool", "Option", "Instant"];
 /// How many such fields make a struct a state machine in disguise.
 const PHASE_FIELDS_AT: usize = 3;
 
+/// **Structs kept in a table and mutated through the guard of a lock**, never through `self`:
+/// `if let Some(node) = lock(&self.nodes).get_mut(id) { node.f = … }`. A write reached from `self`
+/// is what the rule counts, so these would never be seen; for them a write through any binding
+/// counts. A short list rather than every struct, because a field name written on some local in
+/// the same crate (`outcome.code = …`) would otherwise count against every struct that has one.
+const WRITTEN_THROUGH_A_GUARD: &[&str] = &["NodeHandle"];
+
 /// One struct's candidate phase fields, kept until the whole crate's writes are known.
 pub struct StructShape {
     pub file: String,
@@ -52,6 +59,9 @@ pub struct FileShape {
     pub structs: Vec<StructShape>,
     /// Field names production code in this file writes after construction.
     pub written: BTreeSet<String>,
+    /// Field names written through any binding, `self` or not: what a
+    /// [`WRITTEN_THROUGH_A_GUARD`] struct is judged by.
+    pub written_anywhere: BTreeSet<String>,
 }
 
 fn derives_serde(attrs: &[syn::Attribute]) -> bool {
@@ -121,9 +131,26 @@ fn field_name(e: &syn::Expr) -> Option<String> {
     }
 }
 
+/// `x.f`, from any root (through `&mut`, `*` and parentheses): the field name written.
+fn any_field_name(e: &syn::Expr) -> Option<String> {
+    match e {
+        syn::Expr::Field(f) => match &f.member {
+            syn::Member::Named(n) => Some(n.to_string()),
+            syn::Member::Unnamed(_) => None,
+        },
+        syn::Expr::Reference(r) => any_field_name(&r.expr),
+        syn::Expr::Paren(p) => any_field_name(&p.expr),
+        syn::Expr::Unary(u) => any_field_name(&u.expr),
+        _ => None,
+    }
+}
+
 fn write(s: &mut Scanner, place: &syn::Expr) {
     if let Some(name) = field_name(place) {
         s.shape.written.insert(name);
+    }
+    if let Some(name) = any_field_name(place) {
+        s.shape.written_anywhere.insert(name);
     }
 }
 
@@ -308,16 +335,25 @@ fn crate_of(rel: &str) -> &str {
 /// phase-fields, judged once every file of every crate has been read.
 pub fn phase_fields(files: &[(String, FileShape)]) -> Vec<Finding> {
     let mut written: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut written_anywhere: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (rel, shape) in files {
         written
             .entry(crate_of(rel))
             .or_default()
             .extend(shape.written.iter().map(String::as_str));
+        written_anywhere
+            .entry(crate_of(rel))
+            .or_default()
+            .extend(shape.written_anywhere.iter().map(String::as_str));
     }
     let mut out = Vec::new();
     for (rel, shape) in files {
-        let crate_writes = &written[crate_of(rel)];
         for st in &shape.structs {
+            let crate_writes = if WRITTEN_THROUGH_A_GUARD.contains(&st.item.as_str()) {
+                &written_anywhere[crate_of(rel)]
+            } else {
+                &written[crate_of(rel)]
+            };
             let phased: Vec<&str> = st
                 .fields
                 .iter()
