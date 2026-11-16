@@ -41,11 +41,19 @@
 
 name: CI
 
+# Pushes run CI only on main and on `ci-scratch/` branches, which are how a change gets a run before
+# it lands without opening a pull request. Any other branch gets CI from its pull request or by hand.
 on:
   push:
-    branches: ["**"]
+    branches: [main, "ci-scratch/**"]
   pull_request:
   workflow_dispatch:
+
+# A newer push to the same branch or pull request cancels the run it supersedes. main keeps every
+# run, so a red result still names the commit that caused it.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Read the code and nothing else. No step pushes, comments or publishes, and the checkout keeps no
 # credential behind for a build script or test to find.
