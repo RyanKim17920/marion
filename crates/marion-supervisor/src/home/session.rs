@@ -113,7 +113,13 @@ pub fn run(opts: &Options) -> Result<(), String> {
         let screen = Screen::enter(std::io::stdout(), 0, &Sticky::initial(cols, rows))
             .map_err(|e| format!("entering the terminal: {e}"))?;
         match s.draw_loop(screen, cols, rows)? {
-            Handoff::Quit => return Ok(()),
+            Handoff::Quit => {
+                // After the screen has gone: a quit that says nothing reads as having stopped them.
+                if let Some(line) = s.home.quit_line() {
+                    eprintln!("{line}");
+                }
+                return Ok(());
+            }
             Handoff::Attach(id) => {
                 if let Err(e) = crate::attach::run(&id, &s.repo, &s.state) {
                     s.home.notice = Some(format!("attach refused: {e}"));
