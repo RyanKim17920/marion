@@ -259,7 +259,10 @@ impl FailureCause {
                 spent,
                 limit,
                 ..
-            } => format!("{} budget spent: {spent} of {limit}", scope.word()),
+            } => format!(
+                "{} budget spent: {spent} of {limit} ({BUDGET_COUNTS})",
+                scope.word()
+            ),
         }
     }
 }
@@ -512,6 +515,12 @@ pub fn merge_command(branch: &str) -> String {
     format!("git merge --no-ff -- {}", crate::text::shell_quote(branch))
 }
 
+/// **What a token budget counts, in words**: [`TokenUsage::total`], every counter at full weight.
+/// One spelling for a budget stop's reason and the help, so neither can drift from the other or
+/// from `total`. A codex task that spent 52k input and 1.4k output also read 423k cached tokens,
+/// and a reader who saw only the first two could not tell why a 150k budget stopped it.
+pub const BUDGET_COUNTS: &str = "input, output, cache-read and cache-write tokens, each in full";
+
 /// The tokens one node's run spent, as its harness's own stream reported them.
 ///
 /// **Harness-sourced and unverified**, like `narrative`: marion reads these counters out of the
@@ -666,6 +675,32 @@ mod tests {
         cache_write: 0,
         reasoning: None,
     };
+
+    /// **A budget stop says what it counted.** The words name every counter [`TokenUsage::total`]
+    /// adds, so a reader can see that cache reads are in the figure.
+    #[test]
+    fn a_budget_stop_names_what_the_budget_counts() {
+        let words = FailureCause::Budget {
+            owner: AgentId("a".into()),
+            scope: crate::budget::BudgetScope::Node,
+            spent: 183_000,
+            limit: 150_000,
+        }
+        .words();
+        assert_eq!(
+            words,
+            "token budget spent: 183000 of 150000 (input, output, cache-read and cache-write \
+             tokens, each in full)"
+        );
+        let all = TokenUsage {
+            input: 1,
+            output: 10,
+            cache_read: 100,
+            cache_write: 1000,
+            reasoning: Some(5),
+        };
+        assert_eq!(all.total(), 1111, "the four counters the words name");
+    }
 
     /// The push text and every copy of the merge are one command: the one that keeps a merge
     /// commit.
