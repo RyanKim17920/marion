@@ -801,14 +801,14 @@ per harness on your login, which makes a model call.
 
 | harness | admitted | headless shape | resume | a steer reaches it | native lane |
 |---|---|---|---|---|---|
-| `claude` | 2.1.220 – 2.1.283 | `-p` stream-json, or a pane | `--resume` | folded into the running turn | yes |
-| `codex` | 0.146.0 – 0.155.1 | `exec --json`, or a pane | `exec resume` | next generation | yes |
-| `opencode` | 1.17.3 – 1.18.32 | `run --format json` | `--session` | next generation (native: pasted) | yes |
-| `pi` | 0.80.2 | `--mode rpc`; marion's tools through its own `-e` extension | `--session` | folded into the running turn | yes |
-| `copilot` | 1.0.83 | `-p` | `--resume=` | next generation (native: pasted) | yes |
-| `qwen` | 0.23.0 | `-p` stream-json | `--resume` | next generation | disabled: interactive surface unmeasured |
+| `claude` | 2.1.220 – 2.1.301 | `-p` stream-json, or a pane | `--resume` | folded into the running turn | yes |
+| `codex` | 0.146.0 – 0.159.2 | `app-server` turns over JSON-RPC, or a pane | `thread/resume` | folded into the running turn (`turn/steer`) | yes |
+| `opencode` | 1.17.3 – 1.18.33; 2.x not yet admitted | `run --format json` | `--session` | next generation (native: pasted) | yes |
+| `pi` | 0.80.2, 0.99.1 | `--mode rpc`; marion's tools through its own `-e` extension | `--session` | folded into the running turn | yes |
+| `copilot` | 1.0.83, 1.0.89 | `-p` | `--resume=` | next generation (native: pasted) | yes |
+| `qwen` | 0.23.0, 0.24.7 | `-p` stream-json | `--resume` | next generation | disabled: interactive surface unmeasured |
 | `goose` | 1.49.0 – 1.52.0 | `run -t` | no | no | disabled: interactive surface unmeasured |
-| `cline` | 3.0.61 | prompt + `--json` | no | no | disabled: interactive surface unmeasured |
+| `cline` | 3.0.61, 3.0.66 | prompt + `--json` | no | no | disabled: interactive surface unmeasured |
 | `agy` (Antigravity) | 1.2.8 | `-p` stream-json; needs your own `permissions.allow` rule for `mcp(marion/*)`, which marion never writes | `--conversation` | next generation | disabled |
 | `hermes` | 0.22.2, read from source; conformance pending | `chat -q` stream-json, on your own login only | `--resume` | no | disabled |
 | `acp:<command>` | n/a | the Agent Client Protocol | `session/load` where offered | per agent | — |
@@ -841,8 +841,8 @@ against the canned provider, or for `status` and usage a reader held to a real c
 |---|---|---|---|---|---|
 | child: spawn, report, worktree, verification, landed branch | yes (verification and branch untested) | yes | yes | yes (verification on a fake agent) | — (a root) |
 | parent: `spawn` reaches marion, contract comes back | yes | yes | yes | yes | yes |
-| a steer reaches it | mid-turn fold | next generation | next generation (`--session`) | mid-turn fold | pasted |
-| a background child's end reaches it | next turn | next generation | next generation | next prompt | pasted |
+| a steer reaches it | mid-turn fold | mid-turn fold | next generation (`--session`) | queued, sent as the next prompt | pasted |
+| a background child's end reaches it | next turn | next turn | next generation | next prompt | pasted |
 | resumed after the supervisor is killed | unit-tested only | yes | yes | yes (`session/load`) | — |
 | `status` shows its recent calls; usage read | yes | yes | yes (reasoning counted) | yes | — (no stream) |
 | an expired child leaves no tool process | — | yes | yes | yes | — |
