@@ -79,10 +79,52 @@ write. `writable_scope` narrows what a writable child may change.
 | `cancel(target)` | Cancel a node and its subtree |
 | `status(target)` / `list()` | One node's row, or every row in the tree |
 | `events()` | The supervisor's events, as an async iterator |
+| `run(budget_tokens=, timeout_secs=, label=)` | Async context manager: a run for the block (operator only) |
+| `run_status(run)` / `cancel_run(run)` | A run's state, spend and members; cancel all of it |
+| `land(target, onto, mode="ff")` | Land an ended node's branch onto a branch (operator only) |
+
+## Runs, bases and landing
+
+A run is one token budget and one wall clock shared by every node spawned into it, and by
+everything below those nodes. The supervisor narrows each member's budget and clock to what the
+run has left, the same way it narrows a child's to its parent's. When the budget or the clock is
+spent, the supervisor cancels the run's live nodes and closes it. The run is journaled, so a
+supervisor restart keeps the run and what it has left.
+
+```python
+async with m.run(budget_tokens=2_000_000, timeout_secs=3600) as run:
+    a = await run.agent("codex", "add the parser", base="integration", verification=["make test"])
+    await run.land(a, "integration")                  # fast-forward only
+    b = await run.spawn("codex", "use the parser", base="integration")
+    first, contract = await run.wait_any([b])
+    print((await run.status()).spent_tokens)
+# Leaving the block cancels anything still running in the run and closes it.
+```
+
+- `base=` cuts a node's worktree from that branch, tag or commit id of the repository instead of
+  the checkout's `HEAD`. Only a plain name is accepted, with no options, revision expressions or
+  `@{...}`. The contract records it as `base_ref`, beside the resolved `base_commit`.
+- `land(..., mode="ff")` fast-forwards `onto` to the node's commit. It is refused for a node that did
+  not pass its verification, for a node whose branch moved off its contract's commit, where landing
+  would need a merge, and for a branch checked out in another worktree. marion never makes a merge
+  commit and never forces. `mode="branch"` moves nothing and returns the command that merges it.
+- Opening a run, reading or cancelling one, and landing are the operator's. A node can only spawn
+  into the run it is already in, and its children join that run on their own.
+
+`examples/dag_fanout.py` plans with a read-only agent, then spawns writable children in dependency
+order, each cut from an integration branch. As each child finishes, it is reviewed and landed onto
+that branch. Siblings cut from the same tip cannot all fast-forward, so the example cuts the later
+ones again from the new tip. Typed, schema-checked reports do not exist yet, so the example parses
+the planner's narrative as JSON itself. That is a stopgap.
+
+## Errors
 
 A refusal raises a subclass of `marion.MarionError` named for the supervisor's error kind
 (`Refused`, `NotFound`, `Conflict`, `Unsupported`, ...). `ProtocolMismatch` means the supervisor
 speaks a different protocol number than this package; upgrade whichever is older.
+`SupervisorTooOld` (an `Unsupported`) means the supervisor predates a method or field the call
+used, such as `run/open` or `base`. It answered "no such method" or "unknown field", and its
+`feature` names what it lacks. Upgrade marion to use it.
 
 ## Tests
 

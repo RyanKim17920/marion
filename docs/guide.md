@@ -189,12 +189,36 @@ any other client. Run from your terminal, the script speaks for you and each spa
 and a contract; run inside a node, its spawns are that node's children. `sdk/python/README.md` has
 the details and an example.
 
+For a fan-out that your code drives, the supervisor has three more primitives:
+
+- **Runs** (`run/open`, `run/get`, `run/cancel`, and `run` on `agent/spawn`). A run is one token
+  budget and one wall clock shared by every node spawned into it and everything below those nodes.
+  Each member gets no more than the run has left, the same narrowing a child gets from its parent.
+  When the budget or the clock is spent, the run's live nodes are cancelled and the run closes.
+  A run is open, cancelling or closed. It is journaled, so a supervisor restart keeps the run and
+  what it has left.
+- **`base` on `agent/spawn`** cuts the node's worktree from a branch, tag or commit id of the
+  repository instead of `HEAD`. Only a plain name that resolves to a commit here is accepted. git
+  runs with hooks off, and the contract records the name as `base_ref`.
+- **`node/land` `{agent_id, onto, mode}`** lands an ended node's branch, using the same two modes as
+  a workflow's `land` step. `ff` fast-forwards `onto` and nothing else. `branch` moves nothing and
+  names the command that merges. It is refused for a node that did not pass its verification, for a
+  node whose branch moved off its contract's commit, where landing would need a merge, and for a
+  branch checked out in another worktree. marion never makes a merge commit and never forces.
+
+Opening, reading and cancelling runs, and landing, are the operator's alone. A node can spawn only
+into the run it is already in, and its children inherit that run. `sdk/python/examples/dag_fanout.py`
+uses all three to plan, build in dependency order on an integration branch, review and land.
+
 The protocol has a number, sent both ways in `session/hello`. A supervisor refuses a client that
 states a different one, and the SDK refuses a supervisor that answers with one. Within a number,
 what is frozen is: method names, the fields of each method's params and result, event names,
 the contract's fields, and the error kinds. Changes are additive only (a new optional field, a new
 method, a new event); anything else takes a new number. Note that an added param is still refused
 by a supervisor older than it, so a client using a new field needs a supervisor that knows it.
+Runs, `base` and `node/land` were added this way, within protocol 1. A supervisor that predates
+them answers "no such method" or "unknown field", and the Python SDK raises that as
+`SupervisorTooOld`, naming what is missing.
 
 `sdk/protocol.json` describes all of this and `sdk/fixtures/frames.json` holds example frames for
 each method. The Rust tests generate both from the protocol types and fail when they are stale;
