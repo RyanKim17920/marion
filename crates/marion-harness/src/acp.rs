@@ -889,9 +889,12 @@ pub const OPENCODE: Agent = Agent {
     tools: Some(ToolSpelling::ServerUnderscoreTool),
     canned: Some(CannedRecipe::OpencodeConfigDocument),
     declaration: Declaration::Session,
-    // S31 `p0a/acp-opencode-fold` (opencode 1.18.32): the second prompt is folded into the running
-    // loop and both responses arrive when it drains.
-    mid_turn: Some(MidTurn::Fold),
+    // **Queue, on every release.** S31 `p0a/acp-opencode-fold` (1.18.32) measured a second prompt
+    // folded into the running loop, but 2.x refuses one outright: conformance P-midturn on 2.2.6
+    // answered it `Session already has an active ACP prompt` and it never reached the model. A
+    // queued prompt is the next turn on either major (P-midturn on 1.19.5 already saw it run as
+    // its own turn), and the agent's release is not known before its first turn.
+    mid_turn: Some(MidTurn::Queue),
     // s36 (1.18.32): the prompt response's `thoughtTokens` 7 sits beside `outputTokens` 43 of the
     // provider's 50 completion tokens, and `totalTokens` 1050 counts both.
     reasoning: Some(Reasoning::Beside(THOUGHT_TOKENS)),
@@ -2925,7 +2928,7 @@ impl HarnessAdapter for AcpAdapter {
     /// any spelling and matches nothing in any transcript. It is unreachable from a launch:
     /// `compile` refuses an unbound adapter by name before anything is put in front of a model.
     /// The row's typed turn, with the bound agent's measured [`spec::MidTurn`] where a refinement
-    /// row carries one: opencode and claude-agent-acp fold, codex-acp and copilot queue, and an
+    /// row carries one: claude-agent-acp folds, opencode, codex-acp and copilot queue, and an
     /// unmeasured agent keeps the row's queue.
     fn turn_delivery(&self, shape: spec::NodeShape) -> spec::TurnDelivery {
         match spec::delivery_for(self.spec(), shape) {
@@ -4430,7 +4433,7 @@ mod tests {
                 "opencode",
                 &["opencode", "acp"],
                 Some(ToolSpelling::ServerUnderscoreTool),
-                Some(MidTurn::Fold),
+                Some(MidTurn::Queue),
             ),
             (
                 "claude-acp",
