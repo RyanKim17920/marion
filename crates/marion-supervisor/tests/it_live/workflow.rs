@@ -770,6 +770,150 @@ fn a_review_still_blocking_at_its_last_round_fails_the_run() {
     );
 }
 
+/// The built-in `swe` workflow's prompts, each keyed on a phrase only its own step's prompt has:
+/// a first review that blocks through all three rounds, one replan, a rebuild, and a second review
+/// that is clean. Listed so the first marker a request carries is its own (a review or a fix
+/// quotes the work it is about, so those come first).
+fn swe_script() -> Script {
+    Script {
+        nodes: vec![
+            reviewer("its report: REBUILT-3z", false),
+            reviewer("its report: FIXED-9x", true),
+            reviewer("its report: WORK-1a", true),
+            node(
+                "A first attempt at this task was blocked in review",
+                &[REVIEWED_FILE],
+                "REBUILT-3z",
+            ),
+            node("found blocking problems", &[REVIEWED_FILE], "FIXED-9x"),
+            node("You are the planner. A first attempt", &[], "PLAN-2"),
+            node(
+                "You are the coder. Carry out the task",
+                &[REVIEWED_FILE],
+                "WORK-1a",
+            ),
+            node(
+                "You are the planner. Read the code this task touches",
+                &[],
+                "PLAN-1",
+            ),
+        ],
+        ..Script::default()
+    }
+}
+
+/// **(s) The built-in `swe` workflow: blocked, replanned, rebuilt, reviewed clean, landed on a
+/// branch.** Its three role types are the repository's rows, all on claude here (any harness
+/// fills any role), trusted into the bed's own store. The first review blocks through its three
+/// rounds, so its land is skipped and the replan is given the findings and the first attempt's
+/// diffstat; the rebuild is given the new plan; the second review is clean and its land names the
+/// branch and leaves the checkout alone.
+#[test]
+fn swe_replans_once_after_a_blocked_review_and_lands_the_clean_rebuild() {
+    let Some(bed) = bed("wf-swe", swe_script()) else {
+        return;
+    };
+    let file = bed.repo.join(marion_supervisor::run::AGENT_TYPES_FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let row = |name: &str, tools: &str| {
+        format!(
+            "[[agent]]\nname = \"{name}\"\nharness = \"claude\"\ndescription = \"{name}\"\n\
+             tools = [{tools}]\n"
+        )
+    };
+    std::fs::write(
+        &file,
+        [
+            row("planner", "\"read\""),
+            row("coder", "\"read\", \"write\""),
+            row("reviewer", "\"read\""),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    marion_testsupport::git(&bed.repo, &["add", "-A"]);
+    marion_testsupport::git(
+        &bed.repo,
+        &[
+            "-c",
+            "user.email=marion@example.invalid",
+            "-c",
+            "user.name=marion",
+            "commit",
+            "-qm",
+            "role types",
+        ],
+    );
+    marion_supervisor::trust::run(
+        &["allow".into()],
+        &bed.repo,
+        bed.data
+            .join("marion")
+            .join(marion_supervisor::trust::STORE_FILE),
+        &mut Vec::new(),
+    )
+    .expect("the role rows are allowed");
+    let head = marion_testsupport::git(&bed.repo, &["rev-parse", "HEAD"]);
+
+    let result = bed.run_to_close("swe", &[("task", "SWETASK-4k: fix the feature line")]);
+    assert_eq!(
+        result.outcome,
+        RunOutcome::Succeeded,
+        "{}",
+        result.scoreboard()
+    );
+    use StepVerdict::*;
+    assert_eq!(
+        verdicts(&result),
+        [
+            Some(Succeeded),
+            Some(Succeeded),
+            Some(Blocked),
+            Some(Skipped),
+            Some(Succeeded),
+            Some(Succeeded),
+            Some(Clean),
+            Some(Succeeded),
+        ],
+        "{}",
+        result.scoreboard()
+    );
+    assert_eq!(
+        result.steps[2].nodes.len(),
+        5,
+        "reviewer, fixer, reviewer, fixer, reviewer"
+    );
+    assert_eq!(result.steps[6].nodes.len(), 1, "one clean review");
+
+    let replan = bed.requests_with("You are the planner. A first attempt");
+    assert!(
+        replan
+            .iter()
+            .any(|r| r.contains("the feature line is wrong")
+                && r.contains(REVIEWED_FILE)
+                && r.contains("SWETASK-4k")),
+        "the replan was given the findings, the first diffstat and the task"
+    );
+    let rebuild = bed.requests_with("A first attempt at this task was blocked in review");
+    assert!(
+        rebuild.iter().any(|r| r.contains("PLAN-2")),
+        "the rebuild was given the new plan"
+    );
+    let note = result.steps[7]
+        .note
+        .clone()
+        .expect("the second land says where the work is");
+    assert!(
+        note.contains("changes on branch") && note.contains("git merge"),
+        "{note}"
+    );
+    assert_eq!(
+        marion_testsupport::git(&bed.repo, &["rev-parse", "HEAD"]),
+        head,
+        "marion never merges for the operator"
+    );
+}
+
 /// **A hold on every request that carries `marker`**, until released: the nodes it catches have
 /// asked their question and wait for an answer, so a test can act on them mid-turn.
 #[derive(Debug)]
