@@ -1,0 +1,2 @@
+requests: 3
+tools: ['glob', 'grep', 'opencode_list_mcp_resources', 'opencode_models', 'opencode_read_mcp_resource', 'opencode_session_move', 'opencode_session_rename', 'opencode_worktree_create', 'opencode_worktree_list', 'question', 'read', 'skill', 'subagent', 'webfetch', 'websearch']

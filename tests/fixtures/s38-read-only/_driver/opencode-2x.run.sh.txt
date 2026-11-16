@@ -1,0 +1,31 @@
+#!/bin/bash
+# run.sh <label> <bin> <mode: write|bash> <perm-route: none|env|file|inline> [extra args]
+S=<SCRATCH>
+W=<REPO>
+l=$1 bin=$2 mode=$3 route=$4; shift 4
+PORT=${PORT:-8138}; EV=$S/ev/$l; mkdir -p $EV
+PERMJ=${PERMJ:-'{"edit":"deny","bash":"deny"}'}
+if [ $mode = write ]; then export S38_SCRIPT='{"openai_edit":{"tool":"write","args":{"'"${WKEY:-path}"'":"src/ro.txt","content":"s38"}}}'
+elif [ $mode = sub ]; then export S38_SCRIPT='{"node":{"marker":"S38RO","turns":[{"tool":"subagent","args":{"agent":"general","description":"write it","prompt":"S38RO write the file"}},{"tool":"write","args":{"path":"src/ro.txt","content":"s38"}}],"final":"done"}}'
+else export S38_SCRIPT='{"node":{"marker":"S38RO","turns":[{"tool":"'"${STOOL:-shell}"'","args":{"command":"printf s38 > src/ro.txt","description":"write it"}}],"final":"done"}}'; fi
+H=/tmp/s38h-$l; rm -rf $H; mkdir -p $H/xdg/opencode $H/data $H/cache $H/state
+PERM=""; [ $route = file ] && PERM=",\"permission\":$PERMJ"
+[ $route = both ] && PERM=",\"permission\":$OPPERM" && route=inline
+cat > $H/xdg/opencode/opencode.json <<T
+{"model":"canned/canned-1","small_model":"canned/canned-1","provider":{"canned":{"npm":"@ai-sdk/openai-compatible","name":"canned","options":{"baseURL":"http://127.0.0.1:$PORT/v1","apiKey":"canned-placeholder","timeout":30000},"models":{"canned-1":{"name":"canned-1","tool_call":true}}}}$PERM}
+T
+EXTRA=(OPENCODE_DISABLE_SHARE=1)
+[ $route = env ] && EXTRA+=("OPENCODE_PERMISSION=$PERMJ")
+[ $route = inline ] && EXTRA+=("OPENCODE_CONFIG_CONTENT={\"permission\":$PERMJ}")
+WK=/tmp/s38w-$l; rm -rf $WK; mkdir -p $WK/src
+(cd $WK && git init -q && echo hi > README && git add . && git -c user.email=a@b -c user.name=t commit -qm init)
+rm -f $S/req-$l.jsonl
+MARION_CANNED_PORT=$PORT MARION_CANNED_REQLOG=$S/req-$l.jsonl $W/target/debug/s38-canned 2>$S/canned-$l.log &
+CP=$!
+for i in $(seq 50); do nc -z 127.0.0.1 $PORT 2>/dev/null && break; sleep 0.1; done
+(cd $WK && env HOME=$H XDG_CONFIG_HOME=$H/xdg XDG_DATA_HOME=$H/data XDG_CACHE_HOME=$H/cache XDG_STATE_HOME=$H/state OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_PURE=1 OPENCODE_DB=$H/session.db PWD="$WK" "${EXTRA[@]}" timeout 90 $bin run "$@" --format json --title s38 -m canned/canned-1 -- "S38RO write the file" </dev/null > $EV/stdout.txt 2> $EV/stderr.txt; echo "exit=$?" > $EV/exit.txt)
+kill $CP; wait $CP 2>/dev/null
+f=$(cat $WK/src/ro.txt 2>/dev/null); echo "file src/ro.txt: ${f:-ABSENT}" >> $EV/exit.txt
+echo "bin=$($bin --version) mode=$mode route=$route perm=$PERMJ args=$*" > $EV/argv.txt
+python3 $S/tools.py $S/req-$l.jsonl > $EV/provider.txt
+echo "== $l: $(tr '\n' ' ' < $EV/exit.txt) | $(tr '\n' ' ' < $EV/provider.txt)"

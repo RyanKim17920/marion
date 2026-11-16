@@ -42,7 +42,7 @@ use crate::spec::{
 /// [`live_config_json`] as the one-line value `OPENCODE_CONFIG_CONTENT` carries: the live
 /// declaration's body, and what `OpenCodeAdapter::fields` places in `Fields::inline_config`.
 pub fn live_config_document(b: &BridgeEnv) -> String {
-    serde_json::to_string(&live_config_json(Some(b))).expect("a Value always serialises")
+    serde_json::to_string(&live_config_json(Some(b), false)).expect("a Value always serialises")
 }
 
 /// `$XDG_CONFIG_HOME`'s name under the sandbox — one spelling for [`SPEC`]'s env row and for
@@ -334,14 +334,18 @@ pub const SPEC: HarnessSpec = HarnessSpec {
                `{\"marion_*\": \"ask\"}` with no grant rejects it headless",
     },
     // s38 (1.18.32): `edit` covers the `write` tool and `bash` must be denied too — `edit` alone let
-    // `printf > file` land, and `write` is not a permission key at all.
-    read_only: ReadOnly::EnvVar {
-        key: PERMISSION_ENV,
+    // `printf > file` land, and `write` is not a permission key at all. **In the config's
+    // `permission` block, not `OPENCODE_PERMISSION`**: 2.x reads no such variable, and a 2.2.6
+    // node carrying it wrote its file (s38 `opencode-2.2.6/write-envperm`). The block is read by
+    // both majors, on every route marion declares through ([`READ_ONLY_PERMISSION`]).
+    read_only: ReadOnly::DeclarationKey {
+        key: APPROVAL_KEY,
         value: READ_ONLY_PERMISSION,
-        note: "s38 on 1.18.32: `OPENCODE_PERMISSION={\"edit\":\"deny\",\"bash\":\"deny\"}` takes \
-               `write`, `edit` and `bash` out of `tools[]` (a subagent's too); a scripted write \
-               becomes `invalid`, no file. `{\"write\":\"deny\"}` and `{\"edit\":\"deny\"}` alone \
-               both let a file land",
+        note: "s38 on 1.18.32 and 1.19.5, and 2.2.6: `permission: {\"edit\":\"deny\",\"bash\":\"deny\"\
+               ,…}` in the config file or OPENCODE_CONFIG_CONTENT takes `write`, `edit` and the \
+               shell out of `tools[]` (a subagent's too); a scripted write or shell redirect is \
+               refused, no file, also over an operator's `\"*\":\"allow\"`. \
+               `{\"write\":\"deny\"}` and `{\"edit\":\"deny\"}` alone both let a file land (1.18.32)",
     },
     client_name: None,
     stderr_boilerplate: &[],
@@ -663,6 +667,8 @@ pub struct ConfigSpec {
     /// The header the provider reads [`Self::api_key`] from: `apiKey` for a Bearer key, a
     /// `headers` entry for `x-api-key`.
     pub key_header: marion_core::provider::KeyHeader,
+    /// A read-only node's: the document carries [`READ_ONLY_PERMISSION`].
+    pub read_only: bool,
 }
 
 /// The opencode config document, written under `$XDG_CONFIG_HOME/opencode/`.
@@ -721,7 +727,9 @@ pub fn config_json(spec: &ConfigSpec, mcp: Option<&BridgeEnv>) -> Value {
 
     if let Some(b) = mcp {
         config["mcp"] = json!({ MCP_ALIAS: mcp_block(b) });
-        config[APPROVAL_KEY] = approval_block();
+    }
+    if let Some(p) = permission_block(mcp.is_some(), spec.read_only) {
+        config[APPROVAL_KEY] = p;
     }
     config
 }
@@ -775,20 +783,42 @@ fn mcp_block(b: &BridgeEnv) -> Value {
 /// by an operator's `"ask"`.
 pub const APPROVAL_KEY: &str = "permission";
 
-/// The variable opencode merges a `permission` object from, and the object a **read-only** node
-/// carries in it ([`SPEC`]'s `read_only`). Both keys, because s38 measured `edit` alone leaving
-/// `bash` able to write, and `write` is no permission key: the `write` tool falls under `edit`.
-pub const PERMISSION_ENV: &str = "OPENCODE_PERMISSION";
-pub const READ_ONLY_PERMISSION: &str = r#"{"edit":"deny","bash":"deny"}"#;
+/// The object a **read-only** node carries in its config's `permission` block ([`SPEC`]'s
+/// `read_only`), on every route: the canned document, the live inline one.
+///
+/// - `edit` and `bash`, because s38 measured `edit` alone leaving `bash` able to write on 1.x, and
+///   `write` is no permission key: the `write` tool falls under `edit` on both majors. 2.x names
+///   its shell tool `shell` and reads the `bash` key for it (2.2.6: a scripted `shell` redirect
+///   refused, the tool gone from `tools[]`).
+/// - `execute`, 2.x's Code Mode ([`CODE_MODE_TOOL`]): model-written code calling tools a read-only
+///   node has no use for.
+/// - `opencode_*`, 2.x's own tools that Code Mode otherwise hides, offered directly once `execute`
+///   is denied, of which `opencode_worktree_create` adds a worktree to the repository and carries
+///   no permission of its own (2.2.6 `name:"worktree_create",…,options:{namespace:"opencode",
+///   codemode:!0}`).
+///
+/// A key a major does not know names no tool there, so one object serves both.
+pub const READ_ONLY_PERMISSION: &str =
+    r#"{"edit":"deny","bash":"deny","execute":"deny","opencode_*":"deny"}"#;
 
-fn approval_block() -> Value {
-    let mut grant = serde_json::Map::new();
-    grant.insert(
-        ToolSpelling::ServerUnderscoreTool.spell("*"),
-        json!("allow"),
-    );
-    grant.insert(CODE_MODE_TOOL.to_string(), json!("deny"));
-    Value::Object(grant)
+/// The `permission` block a document carries, or `None` where it needs none: the grant for
+/// marion's tools and the Code Mode denial where marion's server is declared, and a read-only
+/// node's denials over both.
+fn permission_block(mcp: bool, read_only: bool) -> Option<Value> {
+    let mut block = serde_json::Map::new();
+    if mcp {
+        block.insert(
+            ToolSpelling::ServerUnderscoreTool.spell("*"),
+            json!("allow"),
+        );
+        block.insert(CODE_MODE_TOOL.to_string(), json!("deny"));
+    }
+    if read_only {
+        let denials: serde_json::Map<String, Value> =
+            serde_json::from_str(READ_ONLY_PERMISSION).expect("a JSON object");
+        block.extend(denials);
+    }
+    (!block.is_empty()).then_some(Value::Object(block))
 }
 
 /// **2.x's Code Mode tool, denied so that marion's tools reach the model as tools.** 2.x puts
@@ -811,11 +841,16 @@ pub const CODE_MODE_TOOL: &str = "execute";
 /// would repoint their title/summary model at it too — marion overriding the model an operator
 /// chose, on a run whose whole premise is that the operator's own setup is in charge. `model` is
 /// likewise absent: `-m` already carries it and takes precedence over config.
-pub fn live_config_json(mcp: Option<&BridgeEnv>) -> Value {
+///
+/// A read-only node carries its denials here too ([`READ_ONLY_PERMISSION`]), merged over the
+/// operator's own `permission` block, with or without marion's server.
+pub fn live_config_json(mcp: Option<&BridgeEnv>, read_only: bool) -> Value {
     let mut config = json!({});
     if let Some(b) = mcp {
         config["mcp"] = json!({ MCP_ALIAS: mcp_block(b) });
-        config[APPROVAL_KEY] = approval_block();
+    }
+    if let Some(p) = permission_block(mcp.is_some(), read_only) {
+        config[APPROVAL_KEY] = p;
     }
     config
 }
@@ -912,8 +947,12 @@ impl HarnessAdapter for OpenCodeAdapter {
         f.model = Self::model_ref(spec)?.map(|m| m.qualified());
         f.inline_config = match spec.auth {
             Auth::Canned | Auth::Endpoint => None,
-            Auth::Inherited => (spec.mcp == McpDeclaration::Marion)
-                .then(|| live_config_document(&declared_bridge(self, spec, ctx))),
+            Auth::Inherited => {
+                let bridge =
+                    (spec.mcp == McpDeclaration::Marion).then(|| declared_bridge(self, spec, ctx));
+                let doc = live_config_json(bridge.as_ref(), spec.extra.read_only);
+                (doc != json!({})).then(|| doc.to_string())
+            }
         };
         Ok(f)
     }
@@ -957,6 +996,7 @@ impl HarnessAdapter for OpenCodeAdapter {
                 base_url: base_url.to_string(),
                 api_key: spec.api_key.clone(),
                 key_header: spec.extra.key_header.unwrap_or_default(),
+                read_only: spec.extra.read_only,
             },
             bridge.as_ref(),
         );
@@ -1008,11 +1048,14 @@ mod tests {
             auth: Auth::Inherited,
             model: Some("anthropic/claude-sonnet-4-5".into()),
             inline_config: Some(
-                serde_json::to_string(&live_config_json(Some(&BridgeEnv {
-                    auth: Auth::Inherited,
-                    base_url: None,
-                    ..bridge()
-                })))
+                serde_json::to_string(&live_config_json(
+                    Some(&BridgeEnv {
+                        auth: Auth::Inherited,
+                        base_url: None,
+                        ..bridge()
+                    }),
+                    false,
+                ))
                 .unwrap(),
             ),
             ..spec()
@@ -1046,7 +1089,46 @@ mod tests {
             base_url: "http://127.0.0.1:8099/v1".into(),
             api_key: Some("sk-fake".into()),
             key_header: Default::default(),
+            read_only: false,
         }
+    }
+
+    /// **A read-only node's denials ride the config's `permission` block, never a variable 2.x
+    /// does not read.** 2.2.6 reads no `OPENCODE_PERMISSION`: a node carrying it wrote its file
+    /// (s38 `opencode-2.2.6/write-envperm`). The block is what both majors read, so it is on every
+    /// route a read-only node is declared through, beside marion's grant where its server is
+    /// declared and alone where it is not, and never on a writable node.
+    #[test]
+    fn a_read_only_node_denies_writes_in_the_permission_block_on_every_route() {
+        let denials: serde_json::Map<String, Value> =
+            serde_json::from_str(READ_ONLY_PERMISSION).unwrap();
+        for k in ["edit", "bash", CODE_MODE_TOOL, "opencode_*"] {
+            assert_eq!(denials[k], "deny", "{k}");
+        }
+        let carries = |doc: &Value| denials.iter().all(|(k, v)| doc[APPROVAL_KEY][k] == *v);
+        for mcp in [Some(bridge()), None] {
+            let canned = |read_only| config_json(&ConfigSpec { read_only, ..cfg() }, mcp.as_ref());
+            let live = |read_only| live_config_json(mcp.as_ref(), read_only);
+            for (route, ro, rw) in [
+                ("canned", canned(true), canned(false)),
+                ("live", live(true), live(false)),
+            ] {
+                assert!(carries(&ro), "{route} {:?}: {ro}", mcp.is_some());
+                assert!(!carries(&rw), "{route} {:?}: {rw}", mcp.is_some());
+                if mcp.is_some() {
+                    assert_eq!(ro[APPROVAL_KEY]["marion_*"], "allow", "{route}");
+                }
+            }
+        }
+        let inv = compile_run(&Fields {
+            read_only: true,
+            ..spec()
+        });
+        assert!(
+            !inv.env.iter().any(|(k, _)| k == "OPENCODE_PERMISSION"),
+            "{:?}",
+            inv.env
+        );
     }
 
     #[test]
@@ -1270,7 +1352,7 @@ mod tests {
     /// live inline document, and so the native injection.
     #[test]
     fn marions_server_outlasts_the_sixty_second_call_and_thirty_second_startup_defaults() {
-        let live = live_config_json(Some(&bridge()));
+        let live = live_config_json(Some(&bridge()), false);
         for (route, v) in [
             ("canned", config_json(&cfg(), Some(&bridge()))),
             ("live", live),
@@ -1297,7 +1379,7 @@ mod tests {
     fn the_declaration_approves_marions_own_tools_and_nothing_else() {
         for (route, v) in [
             ("canned", config_json(&cfg(), Some(&bridge()))),
-            ("live", live_config_json(Some(&bridge()))),
+            ("live", live_config_json(Some(&bridge()), false)),
         ] {
             assert_eq!(
                 v["permission"],
@@ -1526,7 +1608,7 @@ mod tests {
     /// a live node is meant to authenticate against.
     #[test]
     fn the_live_config_shadows_none_of_the_operators_own_provider_settings() {
-        let v = live_config_json(Some(&bridge()));
+        let v = live_config_json(Some(&bridge()), false);
         for shadowing in ["provider", "small_model", "model"] {
             assert!(
                 v.get(shadowing).is_none(),
@@ -1538,7 +1620,12 @@ mod tests {
             vec!["mcp", "permission"],
             "marion's bridge and the grant for its own tools, nothing else"
         );
-        assert!(live_config_json(None).as_object().unwrap().is_empty());
+        assert!(
+            live_config_json(None, false)
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// **Every route that declares marion's server denies 2.x's Code Mode tool**, so marion's tools
@@ -1549,7 +1636,7 @@ mod tests {
         let acp: Value = serde_json::from_str(&acp_session_document()).unwrap();
         for (route, v) in [
             ("canned", config_json(&cfg(), Some(&bridge()))),
-            ("live", live_config_json(Some(&bridge()))),
+            ("live", live_config_json(Some(&bridge()), false)),
             ("acp", acp),
         ] {
             assert_eq!(

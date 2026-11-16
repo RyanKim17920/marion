@@ -1,0 +1,1 @@
+bin=1.19.5 mode=write route=inline perm={"edit":"deny","bash":"deny","execute":"deny"} args=
