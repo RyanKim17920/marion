@@ -2607,6 +2607,48 @@ fn a_new_listing_selects_the_login_just_added_and_keeps_the_cursor_on_a_real_row
     assert!(h.setup.cursor < h.setup_items().len());
 }
 
+/// **The footers `marion-tui`'s snapshots spell by hand are the real ones.** Its
+/// `tests/home_screens.rs` cannot call [`view::frame`] (`marion-tui` sits under this crate, and a
+/// dev-dependency back on it would build a second `marion-tui` whose types do not match), so it
+/// writes each footer out; this pins every one of them to what the frame gives for the same state.
+#[test]
+fn the_footers_the_tui_snapshots_spell_out_are_the_real_ones() {
+    let pairs = |h: &Home| match frame(h).footer {
+        Footer::Keys(k) => k.into_iter().map(|x| (x.key, x.verb)).collect::<Vec<_>>(),
+        other => panic!("not a key row: {other:?}"),
+    };
+    let want = |p: &[(&str, &str)]| {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let tail = [(":", "command"), (",", "setup"), ("q", "quit"), ("?", "help")];
+    let mut h = home();
+    h.select("root");
+    let live = [("j/k", "move"), ("enter", "output"), ("n", "new"), ("x", "cancel")];
+    assert_eq!(pairs(&h), want(&[&live[..], &tail[..]].concat()), "live_keys");
+    h.select("child");
+    let ended = [("j/k", "move"), ("enter", "output"), ("n", "new")];
+    assert_eq!(pairs(&h), want(&[&ended[..], &tail[..]].concat()), "ended_keys");
+    h.key(Key::Enter);
+    let full = [("j/k", "move"), ("esc", "back"), ("n", "new")];
+    assert_eq!(pairs(&h), want(&[&full[..], &tail[..]].concat()), "agents_output_full");
+    let mut none = Home::new();
+    none.set_nodes(vec![]);
+    assert_eq!(pairs(&none), want(&[&[("n", "new")][..], &tail[..]].concat()), "agents_none_yet");
+    h.setup.profile_harnesses = vec!["claude".into()];
+    h.key(Key::Esc);
+    h.key(Key::Char(','));
+    assert_eq!(h.selected_item(), Some(SetupItem::Harness(0)));
+    let setup = [
+        ("enter", "details"),
+        ("a", marion_tui::home::setup::ADD_LOGIN),
+        ("r", "re-check"),
+        ("esc", "back"),
+    ];
+    assert_eq!(pairs(&h), want(&setup), "setup_keys");
+}
+
 /// **An empty agents page says how to start one**, and tells apart a project with no supervisor
 /// yet from one whose supervisor has no agents, and both from a search that hides every row.
 #[test]
