@@ -81,7 +81,11 @@ else `~/.local/state/marion` (`--state-dir <path>` still says it for one command
 follows that rule, so `marion ls` shows a session only when it sees the same value the session
 started with. Keep it outside the repository: on Linux a sandboxed node working in a checkout that
 holds the state dir is refused, since the sandbox there cannot keep other nodes' files in it from
-the node. `MARION_CANNED=1` (or the provider's URL) runs agents on marion's free test provider
+the node. `$MARION_STATE_DIR` also holds the trust store (`trust/trusted.toml`); `--state-dir`
+does not move it. Your logins, profiles, keys and `notify.toml` stay under `$XDG_CONFIG_HOME` and
+`$XDG_DATA_HOME` whatever the state dir, and are written only by the verbs that manage them
+(`marion login`, `key`, `profile`, `notify`), apart from a launch on a profile refreshing that
+profile's links to your harness settings. `MARION_CANNED=1` (or the provider's URL) runs agents on marion's free test provider
 (`marion-canned`) instead of your login, for trying marion out; `--canned` and `--base-url` say the
 same for one command. `marion ls --plain` prints the tree as lines even on a terminal (`marion
 list` is its old name).
@@ -559,7 +563,9 @@ descendants is still running.
 
 A row can name its own command with `harness = "acp:<command>"`, and marion runs it only after
 you allow the file. `marion trust allow [<file>]` shows each such type's program and argv, then
-records the file's canonical path and sha256 in `$XDG_DATA_HOME/marion/trusted.toml` (0600).
+records the file's canonical path and sha256 in `$XDG_DATA_HOME/marion/trusted.toml` (0600), or
+in `$MARION_STATE_DIR/trust/trusted.toml` when that variable is set, so a scratch state dir
+never writes your real store (it starts empty and trusts nothing).
 Until then, and again after any edit to the file, a spawn of that type is refused with the exact
 `marion trust allow` command; there is never a prompt, since an MCP spawn cannot consent.
 `marion trust deny [<file>]` forgets a file and `marion trust list` shows each one as trusted,

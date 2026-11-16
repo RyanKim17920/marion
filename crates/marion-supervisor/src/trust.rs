@@ -7,7 +7,8 @@
 //!
 //! So a file that names such a command runs it only after the operator has read it and said so:
 //! `marion trust allow` shows what the file would run and records the file's canonical path and
-//! the SHA-256 of its bytes in `$XDG_DATA_HOME/marion/trusted.toml`. Trust is by **content**: any
+//! the SHA-256 of its bytes in `$XDG_DATA_HOME/marion/trusted.toml` (an explicit
+//! `$MARION_STATE_DIR` holds its own, [`store_path_from`]). Trust is by **content**: any
 //! edit to the file, by anyone (a node included), revokes it until it is allowed again.
 //!
 //! A row that runs no command of its own can still widen what a node may do: an ACP
@@ -54,7 +55,8 @@ use marion_core::agent_type::{AgentType, AgentTypes};
 use marion_core::provider::Registry;
 use marion_core::text::visible;
 
-/// The trust store's file name, under `$XDG_DATA_HOME/marion/`.
+/// The trust store's file name, under `$XDG_DATA_HOME/marion/` or an explicit
+/// `$MARION_STATE_DIR/trust/` ([`store_path_from`]).
 pub const STORE_FILE: &str = "trusted.toml";
 
 pub const USAGE: &str = "usage: marion trust allow [<file>] | deny [<file>] | list\n\
@@ -484,14 +486,29 @@ pub fn allow_own_edit_in(
     Ok(OwnEdit::Trusted)
 }
 
+/// The trust store's directory under an explicit `$MARION_STATE_DIR`.
+pub const STATE_STORE_DIR: &str = "trust";
+
+/// `$MARION_STATE_DIR/trust/trusted.toml` where that is set, else
 /// `$XDG_DATA_HOME/marion/trusted.toml`, else `~/.local/share/marion/trusted.toml`.
 pub fn store_path() -> Option<PathBuf> {
     store_path_from(|k| std::env::var(k).ok())
 }
 
 /// [`store_path`] over `var`; an empty value counts as unset, as it does for profiles.
+///
+/// **An explicit `$MARION_STATE_DIR` holds its own store.** A scratch or test state dir is how a
+/// run is kept off the operator's real one, and the trust store used to ignore it: a demo run
+/// under a scratch state dir answered the repository-trust question, and its `declined` entry
+/// landed in the operator's own `~/.local/share/marion/trusted.toml`. A fresh state dir starts
+/// with an empty store, so it trusts nothing until asked, which is the safe direction. Without the
+/// variable the per-user store under `$XDG_DATA_HOME` is used, so an operator who sets nothing
+/// keeps one store, as before.
 pub fn store_path_from(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(state) = set("MARION_STATE_DIR") {
+        return Some(state.join(STATE_STORE_DIR).join(STORE_FILE));
+    }
     let data = set("XDG_DATA_HOME").or_else(|| set("HOME").map(|h| h.join(".local/share")))?;
     Some(data.join("marion").join(STORE_FILE))
 }
@@ -2057,6 +2074,38 @@ mod tests {
             Some(PathBuf::from("/h/.local/share/marion/trusted.toml"))
         );
         assert_eq!(store_path_from(vars(&[])), None);
+    }
+
+    /// **An explicit `$MARION_STATE_DIR` moves the store, and an empty one does not.** A scratch
+    /// state dir once wrote a `declined` answer into the operator's real store.
+    #[test]
+    fn an_explicit_state_dir_holds_its_own_store() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(
+            store_path_from(vars(&[
+                ("MARION_STATE_DIR", "/s"),
+                ("XDG_DATA_HOME", "/d"),
+                ("HOME", "/h")
+            ])),
+            Some(PathBuf::from("/s/trust/trusted.toml"))
+        );
+        assert_eq!(
+            store_path_from(vars(&[("MARION_STATE_DIR", ""), ("HOME", "/h")])),
+            Some(PathBuf::from("/h/.local/share/marion/trusted.toml")),
+            "an empty value is unset"
+        );
+        assert_eq!(
+            store_path_from(vars(&[("XDG_STATE_HOME", "/x"), ("HOME", "/h")])),
+            Some(PathBuf::from("/h/.local/share/marion/trusted.toml")),
+            "only the explicit variable moves it"
+        );
     }
 
     #[test]
