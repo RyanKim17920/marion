@@ -676,9 +676,9 @@ pub fn which(program: &str) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
 }
 
-/// **Whether a version a harness reported is one the gate admits for `program`**: a token of
-/// `reported` that starts with a version its row lists, or with the one [`gate`] admitted this
-/// process (`2.1.285 (Claude Code)`, `codex-cli 0.159.2`). A test that checks a recorded
+/// **Whether a version a harness reported is one the gate admits for `program`**: the version
+/// token of `reported` is one its row lists, or the one [`gate`] admitted this process
+/// (`2.1.285 (Claude Code)`, `codex-cli 0.159.2`). A test that checks a recorded
 /// `harness_version` asks this rather than the list directly.
 pub fn reported_version_admitted(program: &str, reported: &str) -> bool {
     let spec = gated_row(program)
@@ -692,11 +692,11 @@ pub fn reported_version_admitted(program: &str, reported: &str) -> bool {
     }
 }
 
-/// The list half of [`reported_version_admitted`], pure.
+/// The list half of [`reported_version_admitted`], pure: the version [`parse_version`] reads out
+/// of `reported`, the same reading [`gate`] makes of `--version`, is one of `accepted` exactly. A
+/// prefix test would let an admitted `0.146.1` admit `0.146.10`.
 fn reported_in(accepted: &[&str], reported: &str) -> bool {
-    reported
-        .split_whitespace()
-        .any(|token| accepted.iter().any(|v| token.starts_with(v)))
+    parse_version(reported).is_some_and(|found| accepted.contains(&found))
 }
 
 /// The one variable that turns an absent harness into a named skip instead of a failure.
@@ -1863,6 +1863,35 @@ mod tests {
         assert!(reported_in(&accepted, "codex-cli 0.159.2"));
         assert!(!reported_in(&accepted, "2.1.286 (Claude Code)"));
         assert!(!reported_in(&accepted, ""));
+    }
+
+    /// An admitted `0.146.1` is not `0.146.10`: a version matches only as a whole token, read the
+    /// way the gate reads `--version`, in every shape a row's binary prints.
+    #[test]
+    fn a_reported_version_matches_only_on_a_whole_version_token() {
+        let accepted = ["0.146.1", "1.18.3", "2.1.308", "1.0.83", "2026.10.16"];
+        for other in [
+            "codex-cli 0.146.10",
+            "1.18.33",
+            "2.1.3080 (Claude Code)",
+            "0.146.1.2",
+            "v1.18.3",
+        ] {
+            assert!(!reported_in(&accepted, other), "{other:?}");
+        }
+        for shape in [
+            "2.1.308 (Claude Code)",
+            "codex-cli 0.146.1",
+            "1.18.3",
+            " 1.18.3",
+            "1.18.3\n",
+            "GitHub Copilot CLI 1.0.83.\nRun 'copilot update' to check for updates.",
+            "2026.10.16-e3cb207",
+        ] {
+            assert!(reported_in(&accepted, shape), "{shape:?}");
+        }
+        // A pre-release is not its release.
+        assert!(!reported_in(&accepted, "1.18.3-beta.1"));
     }
 
     /// A scratch `bin/<program>` printing `prints`, and the `PATH` that holds only it.
