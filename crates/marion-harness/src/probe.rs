@@ -432,6 +432,38 @@ pub fn release_of(token: &str) -> &str {
     }
 }
 
+/// **The release a `--version` output names**: its first `major.minor.patch` token, or `None`.
+///
+/// The one reading every version gate makes (the doctor, the conformance battery's P-version and
+/// the test suite's gate), so a shape one of them reads cannot be one another calls unreadable.
+/// The binaries do not agree on a shape, so this scans rather than taking a line whole:
+///
+/// | prints                                          | reads        |
+/// |-------------------------------------------------|--------------|
+/// | `0.147.0`, ` 1.49.0` (bare, goose's leading space) | the token |
+/// | `codex-cli 0.147.0` (name first)                | `0.147.0`    |
+/// | `2.1.223 (Claude Code)` (name after, in parentheses) | `2.1.223` |
+/// | `opencode v2.2.6` (a `v` prefix)                | `2.2.6`      |
+/// | `GitHub Copilot CLI 1.0.83.` then a second line | `1.0.83`     |
+/// | `2026.10.16-e3cb207` (a trailing commit id)     | `2026.10.16` |
+/// | `1.2.3-beta.1` (a pre-release)                  | nothing      |
+///
+/// One `v` and one trailing full stop are stripped from a token before its shape is judged: a
+/// single stop, so a truncated `1.2.` stays the truncation it is. A pre-release is not the
+/// release it precedes and is not read ([`release_of`]). Exactly three numeric parts, because the
+/// callers compare the result numerically and a token they cannot parse must never reach them.
+pub fn version_in(out: &str) -> Option<&str> {
+    let numeric = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    out.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
+        .map(|t| t.strip_prefix('v').unwrap_or(t))
+        .map(|t| t.strip_suffix('.').unwrap_or(t))
+        .map(release_of)
+        .find(|t| {
+            let parts: Vec<&str> = t.split('.').collect();
+            parts.len() == 3 && parts.iter().all(|p| numeric(p))
+        })
+}
+
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -465,6 +497,52 @@ mod tests {
             "codex-cli",
         ] {
             assert_eq!(release_of(kept), kept, "{kept}");
+        }
+    }
+
+    /// Every `--version` shape a harness in the rows prints, measured, reads as its release.
+    #[test]
+    fn a_version_is_read_out_of_every_measured_shape() {
+        for (raw, want) in [
+            ("0.147.0\n", "0.147.0"),
+            (" 1.49.0\n", "1.49.0"),
+            ("codex-cli 0.147.0\n", "0.147.0"),
+            ("2.1.223 (Claude Code)\n", "2.1.223"),
+            ("opencode v2.2.6\n", "2.2.6"),
+            ("v1.17.3", "1.17.3"),
+            (
+                "GitHub Copilot CLI 1.0.83.\nRun 'copilot update' to check for updates.\n",
+                "1.0.83",
+            ),
+            ("2026.10.16-e3cb207\n", "2026.10.16"),
+            ("tool (v0.3.1)\n", "0.3.1"),
+        ] {
+            assert_eq!(version_in(raw), Some(want), "{raw:?}");
+        }
+    }
+
+    /// Output naming no release is not read as one: a stub, a truncation, a pre-release.
+    #[test]
+    fn output_with_no_release_in_it_reads_as_none() {
+        for raw in [
+            "",
+            "\n",
+            "stub\n",
+            "usage: codex [options]\n",
+            "version unknown\n",
+            "v\n",
+            "1.\n",
+            "1.2.\n",
+            "0.146",
+            "1.2.3.4",
+            "abc.def.ghi",
+            "1.2.x",
+            "vv1.2.3",
+            "1.2.3-beta.1\n",
+            "v1.2.3-rc.2\n",
+            "0.0.0-20261016",
+        ] {
+            assert_eq!(version_in(raw), None, "{raw:?}");
         }
     }
     use crate::adapter::harness_spec;

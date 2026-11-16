@@ -1948,31 +1948,10 @@ fn keyed_version(read: Option<&str>) -> &str {
     read.unwrap_or("")
 }
 
-/// The first `major.minor.patch` in a `--version` line.
-///
-/// A scan rather than "the whole first line", because the binaries do not agree on the shape:
-/// some print a bare `0.147.0` and some prefix it with their own name. `advertised` compares this
-/// numerically, so a value it cannot parse must not reach it.
-///
-/// One trailing full stop is stripped from each token before its shape is judged, generically:
-/// copilot prints its version as a sentence (`GitHub Copilot CLI 1.0.83.`), and until this strip
-/// the doctor read that as `version undetermined`. A single stop, not every trailing stop, so a
-/// truncated `1.2.` still reads as the truncation it is. A trailing commit id is dropped
-/// ([`marion_harness::probe::release_of`]: Cursor's `2026.10.16-e3cb207`), and a pre-release is
-/// not read at all.
+/// The release a `--version` output names, owned: [`marion_harness::probe::version_in`], the one
+/// reading every version gate makes, so the doctor and the gates cannot disagree on a shape.
 pub fn version_token(out: &str) -> Option<String> {
-    out.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
-        .map(|t| t.trim_start_matches('v'))
-        .map(|t| t.strip_suffix('.').unwrap_or(t))
-        .map(marion_harness::probe::release_of)
-        .find(|t| {
-            let mut parts = t.split('.');
-            let ok = |maybe: Option<&str>| {
-                maybe.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            };
-            ok(parts.next()) && ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
-        })
-        .map(str::to_string)
+    marion_harness::probe::version_in(out).map(str::to_string)
 }
 
 /// First executable match on `$PATH`, with §7.7's symlink resolution applied.
