@@ -1349,6 +1349,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             })),
             next(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -1377,6 +1378,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             })),
             next(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -2100,6 +2102,7 @@ mod tests {
                     trust: Default::default(),
                     run: None,
                     base: None,
+                    report_schema: None,
                 }),
             ),
             record(
@@ -2201,6 +2204,7 @@ mod tests {
                     trust: Default::default(),
                     run: None,
                     base: None,
+                    report_schema: None,
                 }),
             ),
             at(
@@ -2430,6 +2434,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             }),
         )];
         if let Some(observation) = change {
@@ -2731,6 +2736,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         })
     }
 
@@ -3054,6 +3060,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             })
         };
         let opened = RecordKind::RaceOpened(RaceOpened {
@@ -3139,6 +3146,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             })
         };
         let decided = |step: u8, round: u8, verdict: StepVerdict, nodes: &[&str]| {
@@ -3240,6 +3248,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             })
         };
         let early = RecordKind::StateChanged(StateChanged {
@@ -3372,6 +3381,7 @@ mod tests {
                 trust: Default::default(),
                 run: None,
                 base: None,
+                report_schema: None,
             });
             let records: Vec<JournalRecord> = std::iter::once(intent)
                 .chain(kinds)

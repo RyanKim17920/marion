@@ -73,6 +73,7 @@ pub fn a_finished_node(
         trust: Default::default(),
         run: None,
         base: None,
+        report_schema: None,
     }));
     next(RecordKind::Spawned(Spawned {
         repo_config_held: Default::default(),

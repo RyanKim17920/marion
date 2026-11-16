@@ -256,6 +256,7 @@ mod tests {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         })
     }
 

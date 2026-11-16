@@ -837,6 +837,7 @@ fn a_running_node(path: &Path, agent: &str, pid: i32) {
             trust: Default::default(),
             run: None,
             base: None,
+            report_schema: None,
         }),
     );
     seed(
