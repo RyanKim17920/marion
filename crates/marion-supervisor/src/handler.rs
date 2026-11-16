@@ -238,7 +238,8 @@ pub struct NodeHandle {
 enum Ending {
     /// Neither has happened yet.
     Running,
-    /// A kill claimed the node first: its thread records the cancellation and no `Exited`.
+    /// A kill claimed the node first: its thread records the cancellation and no `Exited`. A kill
+    /// always signals, so its process ends by marion's `SIGKILL`.
     KillRequested { gone: bool },
     /// A graceful cancel claimed the node first, on behalf of `by`: its running turn is being
     /// ended by the row's abort. Its thread records the cancellation and no `Exited`, as for a
@@ -248,11 +249,19 @@ enum Ending {
         /// A `node/kill` asked for this node while it was being cancelled: the cancel stops
         /// waiting out its grace and kills what is left.
         escalated: bool,
+        /// The cancel decided to `SIGKILL` what was left of the node ([`Ending::claim_signal`]),
+        /// so its end is that signal, whatever the thread then reads off the exit.
+        signalled: bool,
         gone: bool,
     },
     /// The thread saw its process end first and records the exit it observed.
     ProcessEnded,
 }
+
+pub(crate) use crate::run::MarionEnd;
+
+/// The signal every marion kill sends (`kill::kill_process_tree`), as the journal records it.
+pub(crate) const SIGKILL: i32 = 9;
 
 impl Ending {
     /// **A kill's claim** on a node whose thread is still running. `false` where the thread saw
@@ -276,6 +285,7 @@ impl Ending {
                 *self = Ending::CancelRequested {
                     by: by.clone(),
                     escalated: false,
+                    signalled: false,
                     gone: false,
                 };
                 true
@@ -283,6 +293,25 @@ impl Ending {
             Ending::KillRequested { .. }
             | Ending::CancelRequested { .. }
             | Ending::ProcessEnded => false,
+        }
+    }
+
+    /// **A cancel about to `SIGKILL` what is left of its node**: `true`, and recorded, unless the
+    /// thread already saw the process end — then there is nothing to signal.
+    fn claim_signal(&mut self) -> bool {
+        match self {
+            Ending::CancelRequested {
+                gone: false,
+                signalled,
+                ..
+            } => {
+                *signalled = true;
+                true
+            }
+            Ending::KillRequested { gone } => !*gone,
+            Ending::CancelRequested { gone: true, .. } | Ending::Running | Ending::ProcessEnded => {
+                false
+            }
         }
     }
 
@@ -344,12 +373,25 @@ impl Ending {
         }
     }
 
-    /// Who ended the node, if marion did. A kill is always the operator's.
-    fn ended_by(&self) -> Option<marion_core::journal::CancelBy> {
+    /// How marion ended the node, if it did. A kill is always the operator's, and always signals.
+    fn marion_end(&self) -> Option<MarionEnd> {
         match self {
-            Ending::KillRequested { .. } => Some(marion_core::journal::CancelBy::Operator),
-            Ending::CancelRequested { by, .. } => Some(by.clone()),
+            Ending::KillRequested { .. } => Some(MarionEnd::Ended {
+                by: marion_core::journal::CancelBy::Operator,
+                signal: Some(SIGKILL),
+            }),
+            Ending::CancelRequested { by, signalled, .. } => Some(MarionEnd::Ended {
+                by: by.clone(),
+                signal: signalled.then_some(SIGKILL),
+            }),
             Ending::Running | Ending::ProcessEnded => None,
+        }
+    }
+
+    /// Who ended the node, if marion did.
+    fn ended_by(&self) -> Option<marion_core::journal::CancelBy> {
+        match self.marion_end()? {
+            MarionEnd::Ended { by, .. } => Some(by),
         }
     }
 }

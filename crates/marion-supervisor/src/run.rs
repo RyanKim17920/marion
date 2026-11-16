@@ -1794,6 +1794,11 @@ pub trait SpawnObserver: Sync {
     fn process_ended(&self, _agent_id: &AgentId) -> bool {
         false
     }
+    /// **How marion ended the node** — who for, and the signal it sent — settling nothing: what
+    /// the contract says of the end. `None` for a node marion did not end.
+    fn marion_end(&self, _agent_id: &AgentId) -> Option<MarionEnd> {
+        None
+    }
     /// **Who marion ended the node for** — an operator's kill, or a cancel and who asked for it —
     /// **without** settling anything: the check between one launch attempt and the next (a key
     /// rotation), where [`Self::process_ended`]'s answer would make the next attempt unkillable,
@@ -3333,8 +3338,12 @@ pub fn run_spawn_watched(
     // `died_before_gate` and the live set — written onto the completion before it reaches disk.
     gated.apply(&mut contract);
     landed.apply(&mut contract);
-    if ended_by_kill {
-        record_cancelled(&mut contract, observer.ended_by(&agent_id).as_ref());
+    // How marion ended it, read once and matched whole: the contract says what the journal does.
+    match observer.marion_end(&agent_id) {
+        Some(MarionEnd::Ended { by, signal }) if ended_by_kill => {
+            record_cancelled(&mut contract, &by, signal)
+        }
+        Some(MarionEnd::Ended { .. }) | None => {}
     }
     // **What the node spent, from the stream as it was recorded** — every generation's, added —
     // into the contract, and into the journal's one record of it, before the terminal records.
@@ -3452,16 +3461,41 @@ fn record_review(
     }
 }
 
-fn record_cancelled(contract: &mut TaskContract, by: Option<&marion_core::journal::CancelBy>) {
+/// **How marion ended a node**, as its thread writes it into the contract: one value read under the
+/// nodes lock, so the contract and the cancel's `KillConfirmed` say the same thing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarionEnd {
+    /// Marion ended it for `by`. `signal` is the signal marion sent, where it sent one: then that
+    /// signal is the node's end, not the exit the thread happened to read.
+    Ended {
+        by: marion_core::journal::CancelBy,
+        signal: Option<i32>,
+    },
+}
+
+fn record_cancelled(
+    contract: &mut TaskContract,
+    by: &marion_core::journal::CancelBy,
+    signal: Option<i32>,
+) {
     if let Some(completion) = contract.completion.as_mut() {
         completion.status = ExitStatus::Cancelled;
+        // **The end is the signal marion sent, where it sent one**, as its `KillConfirmed` says:
+        // what the thread read off the exit raced that signal (a codex child read "exited with
+        // code 0" under a SIGKILL the journal recorded).
+        if let Some(signal) = signal {
+            completion.exit.code = None;
+            completion.exit.signal = Some(signal);
+            completion.exit.description =
+                format!("marion sent SIGKILL (signal {signal}) to end its process");
+        }
         // A budget that stopped the run is its cause, for a parent to read without parsing words.
-        if let Some(marion_core::journal::CancelBy::Budget {
+        if let marion_core::journal::CancelBy::Budget {
             owner,
             scope,
             spent,
             limit,
-        }) = by
+        } = by
         {
             completion.failure_cause = Some(marion_core::contract::FailureCause::Budget {
                 owner: owner.clone(),
@@ -3470,10 +3504,7 @@ fn record_cancelled(contract: &mut TaskContract, by: Option<&marion_core::journa
                 limit: *limit,
             });
         }
-        let by = by
-            .cloned()
-            .unwrap_or(marion_core::journal::CancelBy::Operator);
-        completion.exit.description = ended_on_cancel("node", &by, &completion.exit.description);
+        completion.exit.description = ended_on_cancel("node", by, &completion.exit.description);
     }
 }
 

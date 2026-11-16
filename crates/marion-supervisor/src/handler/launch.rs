@@ -370,6 +370,10 @@ impl crate::run::SpawnObserver for NodeOwner {
     fn ended_by(&self, agent_id: &AgentId) -> Option<marion_core::journal::CancelBy> {
         self.handle.ended_by(agent_id)
     }
+
+    fn marion_end(&self, agent_id: &AgentId) -> Option<crate::run::MarionEnd> {
+        self.handle.marion_end(agent_id)
+    }
 }
 
 /// **The uid half of what authorizes an operator-only call** (a root, a resume, an operator's

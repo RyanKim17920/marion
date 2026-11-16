@@ -286,7 +286,9 @@ impl RegistryHandle {
     /// Kill a node still running at the end of its level's grace. `false` — nothing signalled —
     /// for an owned node whose process ended at the last moment: its pid may already be reaped.
     fn kill_straggler(&self, m: &Member) -> Result<bool, RpcError> {
-        if m.owned && self.process_gone(&m.agent_id) {
+        // Decided under the nodes lock with the thread's own reading of the end, so the contract
+        // it writes names this signal exactly when the `KillConfirmed` below does.
+        if m.owned && !self.claim_signal(&m.agent_id) {
             return Ok(false);
         }
         let pid = m.pid.expect("the freeze refused a member with no pid");
@@ -612,6 +614,13 @@ mod tests {
         assert_eq!(r.state, NodeState::Exited(ExitStatus::Cancelled));
         assert_eq!(ended(&r), [("root".to_string(), false)]);
         assert!(lock(&fx.runtime.killed).is_empty(), "nothing was signalled");
+        assert_eq!(
+            fx.handle.marion_end(&id("root")),
+            Some(crate::run::MarionEnd::Ended {
+                by: CancelBy::Operator,
+                signal: None,
+            })
+        );
         assert_eq!(*lock(&fx.aborted), [id("root")]);
         assert_eq!(
             fx.trail(),
@@ -692,6 +701,14 @@ mod tests {
         );
         assert_eq!(ended(&r), [("root".to_string(), true)]);
         assert_eq!(*lock(&fx.runtime.killed), [id("root")]);
+        // The thread's contract reads the same end as the journal: marion's signal, for whom.
+        assert_eq!(
+            fx.handle.marion_end(&id("root")),
+            Some(crate::run::MarionEnd::Ended {
+                by: CancelBy::Operator,
+                signal: Some(9),
+            })
+        );
         let node = fx.node("root");
         assert_eq!(node.exit.as_ref().unwrap().signal, Some(9));
         assert!(node.cancel.unwrap().forced);

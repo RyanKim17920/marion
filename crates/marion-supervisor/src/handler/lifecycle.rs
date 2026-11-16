@@ -72,6 +72,7 @@ impl RegistryHandle {
     }
 
     /// The node's thread has seen its process end.
+    #[cfg(test)]
     pub(super) fn process_gone(&self, agent_id: &AgentId) -> bool {
         lock(&self.nodes)
             .get(agent_id)
@@ -183,6 +184,19 @@ impl RegistryHandle {
         let by_marion = node.ending.process_ended();
         self.ended.notify_all();
         by_marion
+    }
+
+    /// **How marion ended the node**, settling nothing: what its thread writes into the contract.
+    pub(crate) fn marion_end(&self, agent_id: &AgentId) -> Option<super::MarionEnd> {
+        lock(&self.nodes).get(agent_id)?.ending.marion_end()
+    }
+
+    /// **A cancel about to `SIGKILL` what is left of an owned node**: `false` where its thread
+    /// already saw the process end, so nothing is signalled ([`Ending::claim_signal`]).
+    pub(super) fn claim_signal(&self, agent_id: &AgentId) -> bool {
+        lock(&self.nodes)
+            .get_mut(agent_id)
+            .is_some_and(|n| n.ending.claim_signal())
     }
 
     /// **A native root this supervisor claimed has reached its end**, and its table entry says so.
