@@ -412,12 +412,10 @@ fn drive(root: &Node, child: &Node) -> JournalEvidence {
     // `dir` drops here: the scratch guard removes it whether these assertions pass or panic.
 }
 
-/// **Every claim this file makes about one root/child pairing.**
-///
-/// Identical in substance to the claude→codex test below, which stays written out longhand as the
-/// worked example; this is that same argument applied to a pairing named by the table. The one that
-/// cannot be made by any single-process test is the writer-identity assertion at the end.
-fn assert_pairing(root: &Node, child: &Node) {
+/// Both programs on `PATH` at a release the version gate admits, asserted by name before a run
+/// drives them: an absent or unadmitted binary fails here, naming itself, never later as a
+/// journal symptom.
+fn require_real(root: &Node, child: &Node) {
     for n in [root, child] {
         assert!(
             on_path(n.program),
@@ -426,6 +424,15 @@ fn assert_pairing(root: &Node, child: &Node) {
             n.program
         );
     }
+}
+
+/// **Every claim this file makes about one root/child pairing.**
+///
+/// Identical in substance to the claude→codex test below, which stays written out longhand as the
+/// worked example; this is that same argument applied to a pairing named by the table. The one that
+/// cannot be made by any single-process test is the writer-identity assertion at the end.
+fn assert_pairing(root: &Node, child: &Node) {
+    require_real(root, child);
     let label = format!("{} root → {} child", root.agent_type, child.agent_type);
     let ev = drive(root, child);
 
@@ -1090,6 +1097,7 @@ fn p_opencode_root_journals_an_opencode_child_into_one_supervisors_journal() {
 /// No claude cell: the installed binary is ahead of the fixture pin on this machine.
 #[test]
 fn a_real_run_journals_the_harness_session_id_for_every_node() {
+    require_real(&CODEX, &OPENCODE);
     let ev = drive(&CODEX, &OPENCODE);
     let replay = ev.replay.as_ref().unwrap_or_else(|| {
         panic!(
