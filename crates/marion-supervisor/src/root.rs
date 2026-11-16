@@ -1602,6 +1602,7 @@ fn launch_inner(
         for key in node.invocation.credential_values() {
             es.scrub_key(&key);
         }
+        es.asked_for(node.invocation.model.as_deref());
         es.publishing_to(&node.agent_id, node.spending.clone())
     });
     if let Some(es) = &events {

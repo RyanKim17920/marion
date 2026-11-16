@@ -185,6 +185,7 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
         1,
         2,
         RecordKind::UsageRecorded(marion_core::journal::UsageRecorded {
+            model: Some("claude-sonnet-4-6".into()),
             agent_id: id("child"),
             usage,
             turns: vec![],
@@ -206,6 +207,7 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
     );
     let spending = crate::spending::Spending::default();
     let live = crate::spending::Spent {
+        model: Some("claude-haiku-4-5".into()),
         usage: Some(marion_core::contract::TokenUsage {
             input: 7,
             ..Default::default()
@@ -215,6 +217,10 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
     spending.publish(&id("child"), live);
     let running = node_of(&[intent.clone(), recorded.clone()], "child");
     assert_eq!(spending.shown_total(&running), Some(127));
+    // Each run at its own model's rates: 90 in, 20 out and 10 cache reads on sonnet ($3, $15,
+    // $0.30 a million), 7 in on haiku ($1 a million), each rounded up to a millionth.
+    let usd = marion_core::price::Usd::from_micros;
+    assert_eq!(spending.shown_cost(&running), Some(usd(270 + 300 + 3 + 7)));
     let records = [intent, recorded, ended];
     let n = node_of(&records, "child");
     assert_eq!(
@@ -222,6 +228,7 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
         Some(120),
         "the stale live run is not added"
     );
+    assert_eq!(spending.shown_cost(&n), Some(usd(270 + 300 + 3)));
     spending.forget_ended(&replay_of(&records));
     assert_eq!(spending.get(&id("child")), None);
     assert_eq!(
@@ -6846,6 +6853,7 @@ mod owns_nodes {
         fx.handle.spending.publish(
             &n,
             crate::spending::Spent {
+                model: None,
                 usage: Some(marion_core::contract::TokenUsage {
                     input: 85,
                     ..Default::default()

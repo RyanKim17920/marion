@@ -84,6 +84,7 @@ fn ended(agent: &str) -> RecordKind {
 
 fn spent(agent: &str, tokens: u64) -> RecordKind {
     RecordKind::UsageRecorded(UsageRecorded {
+        model: None,
         agent_id: id(agent),
         usage: TokenUsage {
             input: tokens,

@@ -2812,6 +2812,7 @@ mod tests {
     ) -> marion_core::proto::model::NodeSummary {
         use marion_core::contract::AgentId;
         marion_core::proto::model::NodeSummary {
+            spent_usd: None,
             run: None,
             widened: vec![],
             budget: None,

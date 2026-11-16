@@ -614,6 +614,7 @@ struct Recorder {
 
 fn a_node() -> NodeSummary {
     NodeSummary {
+        spent_usd: None,
         run: None,
         widened: vec![],
         budget: None,

@@ -846,6 +846,11 @@ pub struct UsageRecorded {
     /// harness's units are not turns. Absent on the wire when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<u64>,
+    /// The model the run's tokens are priced at ([`crate::price`]): the one its stream named, else
+    /// the one its launch asked for. Absent where neither said, and the run is then priced at the
+    /// table's fallback rate — never as free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// See [`RecordKind::SessionObserved`].

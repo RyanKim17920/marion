@@ -433,6 +433,7 @@ mod tests {
 
     fn node() -> NodeSummary {
         NodeSummary {
+            spent_usd: None,
             run: None,
             widened: vec![],
             budget: None,

@@ -15,6 +15,7 @@
 
 use marion_core::contract::{AgentId, TokenUsage, add_usage_claims};
 use marion_core::journal::MAX_RECORDED_TURNS;
+use marion_core::price::{Cost, Usd};
 use marion_core::registry::{Replay, ReplayedNode};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -26,14 +27,23 @@ pub struct Spent {
     pub usage: Option<TokenUsage>,
     /// Oldest first, the latest [`MAX_RECORDED_TURNS`].
     pub turns: Vec<u64>,
+    /// The model the spend is priced at ([`marion_core::price`]): the run's, as its stream named
+    /// it or its launch asked for it. `None` where neither said, or for a sum of recorded runs.
+    pub model: Option<String>,
 }
 
 impl Spent {
+    /// What this spend cost: its tokens priced at its model ([`marion_core::price::cost`]).
+    pub fn cost(&self) -> Cost {
+        marion_core::price::cost(self.model.as_deref(), self.usage.as_ref())
+    }
+
     /// What the journal recorded for `node`: every run that has ended, added.
     pub fn recorded(node: &ReplayedNode) -> Spent {
         Spent {
             usage: node.usage,
             turns: node.turns.clone(),
+            model: None,
         }
     }
 }
@@ -50,6 +60,7 @@ pub fn shown(exited: bool, recorded: &Spent, live: Option<&Spent>) -> Spent {
             Spent {
                 usage: add_usage_claims(recorded.usage, live.usage),
                 turns,
+                model: live.model.clone(),
             }
         }
     }
@@ -154,6 +165,24 @@ impl Spending {
         add_usage_claims(node.usage, live).map(|u| u.total())
     }
 
+    /// What `node` has cost, as a row carries it: every run the journal recorded, priced at each
+    /// run's model, and while it runs the run in progress on top. `None` where nothing claimed any
+    /// spend.
+    pub fn shown_cost(&self, node: &ReplayedNode) -> Option<Usd> {
+        let live = if node.state.is_exited() {
+            None
+        } else {
+            self.lock()
+                .get(&node.agent_id)
+                .filter(|s| s.usage.is_some())
+                .map(Spent::cost)
+        };
+        match (node.usage, live) {
+            (None, None) => None,
+            (_, live) => Some(node.cost.plus(live.unwrap_or_default()).usd),
+        }
+    }
+
     /// Drop the runs whose node has ended on `tree`: the journal holds their figure now. A run the
     /// tree does not know yet (its intent not yet followed) is kept.
     pub fn forget_ended(&self, tree: &Replay) {
@@ -195,6 +224,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let s = Spending::default().enforcing(book, tx);
         let spent = |n| Spent {
+            model: None,
             usage: Some(tokens(n)),
             turns: vec![],
         };
@@ -223,10 +253,12 @@ mod tests {
     #[test]
     fn a_view_adds_the_run_in_progress_to_the_recorded_runs_only_while_the_node_runs() {
         let recorded = Spent {
+            model: None,
             usage: Some(tokens(100)),
             turns: vec![100],
         };
         let live = Spent {
+            model: None,
             usage: Some(tokens(7)),
             turns: vec![3, 4],
         };
@@ -238,6 +270,7 @@ mod tests {
         assert_eq!(shown(false, &Spent::default(), None), Spent::default());
 
         let long = Spent {
+            model: None,
             usage: None,
             turns: vec![1; MAX_RECORDED_TURNS],
         };

@@ -190,6 +190,9 @@ pub struct ReplayedNode {
     /// Each turn's spend across those runs, oldest first, the latest
     /// [`crate::journal::MAX_RECORDED_TURNS`]: what a sparkline draws for an ended node.
     pub turns: Vec<u64>,
+    /// What those runs cost: each run's tokens priced at the model its record names
+    /// ([`crate::price`]). Zero, with no basis, while no run has recorded one.
+    pub cost: crate::price::Cost,
     /// **This process lifetime was cancelled**: who asked, and whether marion had to kill it
     /// after its grace ([`CancelView::forced`]). `None` for a node never cancelled; a resume
     /// clears it with the rest of the lifetime.
@@ -250,6 +253,7 @@ impl ReplayedNode {
             spawned_ts: None,
             usage: None,
             turns: Vec::new(),
+            cost: Default::default(),
             cancel: None,
         }
     }
@@ -501,6 +505,9 @@ impl ReplayedNode {
     /// window as bounded as each record's.
     fn fold_usage_recorded(&mut self, u: crate::journal::UsageRecorded) {
         self.usage = crate::contract::add_usage_claims(self.usage, Some(u.usage));
+        self.cost = self
+            .cost
+            .plus(crate::price::cost(u.model.as_deref(), Some(&u.usage)));
         self.turns.extend(u.turns);
         let over = self
             .turns
@@ -2740,6 +2747,49 @@ mod tests {
         })
     }
 
+    /// **Each run is priced at the model its record names, and a node's cost is their sum** — so a
+    /// resumed node's earlier runs count what they cost, and a record that names no model is
+    /// priced at the fallback rate and marks the sum as an estimate.
+    #[test]
+    fn a_nodes_cost_on_replay_prices_each_run_at_its_own_model() {
+        use crate::price::{Basis, Usd};
+        let run = |model: Option<&str>, output| {
+            RecordKind::UsageRecorded(crate::journal::UsageRecorded {
+                model: model.map(str::to_string),
+                agent_id: id("a-1"),
+                usage: crate::contract::TokenUsage {
+                    output,
+                    ..Default::default()
+                },
+                turns: vec![],
+            })
+        };
+        let with_model = run(Some("claude-haiku-4-5"), 1_000_000);
+        assert!(
+            serde_json::to_string(&with_model)
+                .unwrap()
+                .contains(r#""model":"claude-haiku-4-5""#)
+        );
+        let mut bytes = Vec::new();
+        for (seq, kind) in [
+            intent(),
+            with_model,
+            run(Some("claude-sonnet-4-6"), 1_000_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bytes.extend(encode(&record(seq as u64, kind)).unwrap());
+        }
+        let node = replay(&bytes).get(&id("a-1")).unwrap().clone();
+        assert_eq!(node.cost.usd, Usd::from_micros(5_000_000 + 15_000_000));
+        assert_eq!(node.cost.basis, Some(Basis::Listed));
+
+        bytes.extend(encode(&record(3, run(None, 1))).unwrap());
+        let node = replay(&bytes).get(&id("a-1")).unwrap().clone();
+        assert_eq!(node.cost.basis, Some(Basis::Fallback));
+    }
+
     /// **A run's usage is one record, and a node's runs add on replay.** The record pins its wire
     /// shape, rides the timer, and names its node; replayed, a node with two runs (a resume) carries
     /// their sum, a node that never recorded one carries `None` rather than zero, and a journal
@@ -2749,6 +2799,7 @@ mod tests {
     fn usage_records_round_trip_and_a_nodes_runs_add_on_replay() {
         let spent = |input, output| {
             RecordKind::UsageRecorded(crate::journal::UsageRecorded {
+                model: None,
                 agent_id: id("a-1"),
                 usage: crate::contract::TokenUsage {
                     input,

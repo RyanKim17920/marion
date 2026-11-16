@@ -391,6 +391,7 @@ pub fn record_usage(project: &ProjectDir, agent_id: &AgentId, spent: crate::spen
                 agent_id: agent_id.clone(),
                 usage,
                 turns: spent.turns,
+                model: spent.model,
             }),
         );
     }

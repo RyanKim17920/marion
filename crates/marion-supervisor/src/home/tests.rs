@@ -11,6 +11,7 @@ use marion_tui::home::{Footer, Ink, ProfileRow, SetupLine};
 
 fn node(id: &str, parent: Option<&str>, state: NodeState) -> NodeSummary {
     NodeSummary {
+        spent_usd: None,
         run: None,
         widened: vec![],
         budget: None,

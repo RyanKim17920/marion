@@ -108,6 +108,7 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
     let depth =
         u8::try_from(intent.depth).map_err(|_| Unprojectable::DepthOutOfRange(intent.depth))?;
     Ok(NodeSummary {
+        spent_usd: None,
         // The run its intent recorded: its spawn's, or its parent's, inherited.
         run: intent.run.clone(),
         widened: node.widened.clone(),
@@ -403,6 +404,7 @@ pub(crate) fn summarize_spent(
 ) -> Result<NodeSummary, Unprojectable> {
     let mut s = summarize(n, pane)?;
     s.tokens = spending.shown_total(n);
+    s.spent_usd = spending.shown_cost(n);
     Ok(s)
 }
 

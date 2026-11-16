@@ -44,6 +44,7 @@ fn node(
     state: NodeState,
 ) -> NodeSummary {
     NodeSummary {
+        spent_usd: None,
         run: None,
         widened: vec![],
         budget: None,
