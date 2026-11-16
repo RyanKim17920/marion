@@ -167,27 +167,10 @@ pub fn run(
 /// listening), then watch it to its close and print its scoreboard — or, with `--detach`, return
 /// once it is open. The exit code is the run's outcome.
 fn run_workflow(args: &WorkflowArgs, repo: &Path, state: &Path) -> Result<ExitCode, ExitCode> {
-    use marion_supervisor::{courier, detach, socket};
-    let base_url = super::endpoint(&args.backend)?;
-    let key = socket::project_root(repo);
-    let sock = socket::socket_paths(state, &key, socket::own_uid());
-    let project = marion_core::paths::ProjectDir::new(state, &key);
-    let launch = detach::Launch {
-        program: super::supervisor_binary(),
-        state_dir: state.to_path_buf(),
-        project_root: key,
-        idle_grace: super::RUN_IDLE_GRACE,
-        auth: args.backend.auth(),
-        base_url,
-    };
+    use marion_supervisor::{courier, socket};
+    let project = marion_core::paths::ProjectDir::new(state, &socket::project_root(repo));
     // Held for as long as this command waits, so the supervisor has a client until the run ends.
-    let _held = detach::ensure_supervisor(&sock, &launch).map_err(|e| {
-        err!(
-            "{}",
-            super::supervisor_unreachable(sock.socket(), &e.to_string())
-        );
-        ExitCode::FAILURE
-    })?;
+    let (sock, _held) = super::held_supervisor(repo, state, &args.backend)?;
     let opened = courier::workflow_run(
         &sock,
         marion_core::proto::params::WorkflowRunParams {

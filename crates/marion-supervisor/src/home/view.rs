@@ -842,7 +842,7 @@ fn help(home: &Home) -> HelpView {
 
 /// The widest a row of command words is drawn on help: what is left of a column beside the key
 /// at 80 columns, where help lays out two.
-const COMMAND_ROW: usize = 26;
+const COMMAND_ROW: usize = 27;
 
 /// The `:` line's commands as help rows: their words, packed into as few rows as fit, after a
 /// `:` — `marion --help` says what each does, and the `:` line's note says it as one is typed.

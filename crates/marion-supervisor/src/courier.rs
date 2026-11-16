@@ -816,6 +816,73 @@ pub fn workflow_cancel(
     }
 }
 
+/// **Open a run** — `run/open`: one token budget and wall clock its members share. A refusal is
+/// the supervisor's sentence, carried verbatim.
+pub fn run_open(
+    sock: &SocketPaths,
+    params: marion_core::proto::params::RunOpenParams,
+) -> Result<marion_core::proto::result::RunOpenResult, SpawnError> {
+    match Conn::dial(sock)?.ask(
+        Call::RunOpen(params),
+        READ_ANSWER_BOUND,
+        &format!(
+            "it did not answer `run/open` within {} s; the journal says whether the run opened",
+            READ_ANSWER_BOUND.as_secs()
+        ),
+    )? {
+        MethodResult::RunOpen(r) => Ok(r),
+        _ => Err(unreachable(
+            sock.socket(),
+            "it answered `run/open` with a result marion cannot read",
+        )),
+    }
+}
+
+/// **One run's state, spend and members** — `run/get`.
+pub fn run_get(
+    sock: &SocketPaths,
+    run_id: &marion_core::runs::RunId,
+) -> Result<marion_core::proto::result::RunGetResult, SpawnError> {
+    match Conn::dial(sock)?.ask(
+        Call::RunGet(marion_core::proto::params::RunGetParams {
+            run_id: run_id.clone(),
+        }),
+        READ_ANSWER_BOUND,
+        &format!(
+            "it did not answer `run/get` within {} s",
+            READ_ANSWER_BOUND.as_secs()
+        ),
+    )? {
+        MethodResult::RunGet(r) => Ok(r),
+        _ => Err(unreachable(
+            sock.socket(),
+            "it answered `run/get` with a result marion cannot read",
+        )),
+    }
+}
+
+/// **End a run** — `run/cancel`. Answers once each live member has ended (or, with `force`, been
+/// killed); a refusal is the supervisor's sentence, carried verbatim.
+pub fn run_cancel(
+    sock: &SocketPaths,
+    params: marion_core::proto::params::RunCancelParams,
+) -> Result<marion_core::proto::result::RunCancelResult, SpawnError> {
+    match Conn::dial(sock)?.ask(
+        Call::RunCancel(params),
+        CANCEL_ANSWER_BOUND,
+        &format!(
+            "it did not answer `run/cancel` within {} s; the journal says what it ended",
+            CANCEL_ANSWER_BOUND.as_secs()
+        ),
+    )? {
+        MethodResult::RunCancel(r) => Ok(r),
+        _ => Err(unreachable(
+            sock.socket(),
+            "it answered `run/cancel` with a result marion cannot read",
+        )),
+    }
+}
+
 /// What [`await_workflow`] found.
 pub enum WorkflowDelivered {
     /// The run closed and this is its scoreboard, read from `workflows/<id>/result.json`.

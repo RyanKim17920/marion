@@ -37,6 +37,8 @@ mod cli;
 mod harness;
 #[path = "marion/race.rs"]
 mod race;
+#[path = "marion/runs.rs"]
+mod runs;
 #[path = "marion/search.rs"]
 mod search;
 #[path = "marion/workflow.rs"]
@@ -358,6 +360,32 @@ fn endpoint(backend: &Backend) -> Result<Option<String>, ExitCode> {
         err!("marion: {e}");
         ExitCode::FAILURE
     })
+}
+
+/// **This project's supervisor, started where none is listening**, for a command whose answer
+/// only a supervisor has (`workflow run`, `runs`): its socket, and the connection that keeps it
+/// from idling out while the command waits. A refusal has printed its sentence.
+fn held_supervisor(
+    repo: &Path,
+    state: &Path,
+    backend: &Backend,
+) -> Result<(socket::SocketPaths, detach::Ensured), ExitCode> {
+    let base_url = endpoint(backend)?;
+    let key = socket::project_root(repo);
+    let sock = socket::socket_paths(state, &key, socket::own_uid());
+    let launch = detach::Launch {
+        program: supervisor_binary(),
+        state_dir: state.to_path_buf(),
+        project_root: key,
+        idle_grace: RUN_IDLE_GRACE,
+        auth: backend.auth(),
+        base_url,
+    };
+    let held = detach::ensure_supervisor(&sock, &launch).map_err(|e| {
+        err!("{}", supervisor_unreachable(sock.socket(), &e.to_string()));
+        ExitCode::FAILURE
+    })?;
+    Ok((sock, held))
 }
 
 /// Send `node/resume` and read its answer. The error is the whole sentence to print, `marion: `
@@ -3977,7 +4005,7 @@ mod tests {
         for v in cli::VERBS {
             assert_eq!(cli::verb(v.name).map(|found| found.name), Some(v.name));
         }
-        assert_eq!(cli::VERBS.len(), 22, "a command was added or dropped");
+        assert_eq!(cli::VERBS.len(), 23, "a command was added or dropped");
         assert_eq!(cli::verb("list").map(|v| v.name), Some("ls"));
         assert_eq!(cli::verb("tree").map(|v| v.name), Some("ls"));
         assert!(cli::verb("bogus").is_none());
@@ -4100,8 +4128,9 @@ mod tests {
             );
         }
         assert!(!cli::top_help().contains('§'));
-        // One screen: a 24-row terminal with a few rows of scrollback above it.
-        assert!(cli::top_help().lines().count() <= 32);
+        // One screen: a 24-row terminal with a few rows of scrollback above it. One row per
+        // command, so a command added is a row here.
+        assert!(cli::top_help().lines().count() <= 33);
     }
 
     /// **`--help` is a request for help anywhere before `--`, and a word after it.** So `marion
