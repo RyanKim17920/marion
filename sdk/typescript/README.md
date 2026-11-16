@@ -61,7 +61,7 @@ the operator with the key in `<state>/operator.key`. The state directory follows
 | `steer(target, text)` / `cancel(target)` | Message a running node; cancel a node and its subtree |
 | `status(target)` / `list()` | One node's row, or every row in the tree |
 | `events({ signal })` | The supervisor's notifications as an async iterator; narrow with `eventIs` |
-| `run({ budgetTokens, timeoutSecs, label })` | Open a run (operator only); `await using` cancels it on leaving the block |
+| `run({ budgetUsd, timeoutSecs, label })` | Open a run (operator only); `await using` cancels it on leaving the block |
 | `runStatus(run)` / `cancelRun(run)` | A run's state, spend and members; cancel all of it |
 | `listRuns()` | Every run the project has opened, oldest first, with its state, spend and member count (operator only) |
 | `land(target, onto, { mode })` | Land an ended node's branch onto a branch (operator only) |

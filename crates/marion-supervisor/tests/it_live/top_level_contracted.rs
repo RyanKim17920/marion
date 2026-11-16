@@ -145,7 +145,7 @@ fn operator_params(repo: &std::path::Path) -> AgentSpawnParams {
         profile: None,
         candidates: vec![],
         race: None,
-        budget_tokens: None,
+        budget_usd: None,
     }
 }
 

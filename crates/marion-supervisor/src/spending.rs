@@ -114,7 +114,7 @@ impl Spending {
     /// thread, each time a frame moves the figure: a short lock, no I/O.
     pub fn publish(&self, id: &AgentId, spent: Spent) {
         use std::sync::atomic::Ordering::SeqCst;
-        let total = spent.usage.map_or(0, |u| u.total());
+        let cost = spent.cost();
         if self.lock().insert(id.clone(), spent.clone()).as_ref() != Some(&spent) {
             self.version.fetch_add(1, SeqCst);
             if !self.unannounced.swap(true, SeqCst)
@@ -123,7 +123,7 @@ impl Spending {
                 wake.notify();
             }
             if let Some((book, crossed)) = &self.budgets {
-                for c in book.observe(id, total) {
+                for c in book.observe(id, cost) {
                     // Acted on off this reader thread; a dropped receiver is a supervisor exiting.
                     let _ = crossed.send(c);
                 }
@@ -206,8 +206,9 @@ impl Spending {
 mod tests {
     use super::*;
 
-    /// **A figure that moves is checked against the budgets, and only a move is**: the line it
-    /// crosses is sent once, and publishing the same figure again sends nothing.
+    /// **A figure that moves is priced and checked against the budgets, and only a move is**: the
+    /// line it crosses is sent once, and publishing the same figure again sends nothing. Haiku 4.5
+    /// input is $1 a million, a millionth of a dollar a token.
     #[test]
     fn a_published_figure_that_crosses_a_budget_line_sends_the_crossing() {
         let book = std::sync::Arc::new(crate::budget::BudgetBook::default());
@@ -216,15 +217,15 @@ mod tests {
             &id,
             None,
             Some(marion_core::budget::Budget {
-                tokens: Some(100),
+                usd: Some(Usd::from_micros(100)),
                 ..Default::default()
             }),
-            0,
+            Cost::default(),
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let s = Spending::default().enforcing(book, tx);
         let spent = |n| Spent {
-            model: None,
+            model: Some("claude-haiku-4-5".into()),
             usage: Some(tokens(n)),
             turns: vec![],
         };
@@ -235,7 +236,10 @@ mod tests {
         let c = rx.try_recv().expect("the limit crossed");
         assert_eq!(
             (c.level, c.spent),
-            (marion_core::budget::BudgetLevel::Stop, 120)
+            (
+                marion_core::budget::BudgetLevel::Stop,
+                Usd::from_micros(120)
+            )
         );
         assert!(rx.try_recv().is_err(), "once");
     }

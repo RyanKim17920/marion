@@ -816,7 +816,7 @@ pub fn workflow_cancel(
     }
 }
 
-/// **Open a run** — `run/open`: one token budget and wall clock its members share. A refusal is
+/// **Open a run** — `run/open`: one dollar budget and wall clock its members share. A refusal is
 /// the supervisor's sentence, carried verbatim.
 pub fn run_open(
     sock: &SocketPaths,
@@ -1172,7 +1172,7 @@ mod tests {
             AgentSpawnParams {
                 report_schema: None,
                 wider_children: None,
-                budget_tokens: None,
+                budget_usd: None,
                 review_of: None,
                 run: None,
                 base: None,

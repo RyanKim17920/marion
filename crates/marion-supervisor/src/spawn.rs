@@ -45,12 +45,11 @@ pub enum SpawnError {
     Json(#[from] serde_json::Error),
     #[error("unknown agent type {0}")]
     UnknownAgentType(String),
-    /// A token budget on a node whose harness's stream reports no spend: marion could not count
-    /// it, so it refuses rather than run a budget that would never trip. Refused before the node
-    /// exists.
+    /// A budget on a node whose harness's stream reports no spend: marion could not price it, so
+    /// it refuses rather than run a budget that would never trip. Refused before the node exists.
     #[error(
-        "spawn refused: this node would run under a token budget, and {harness}'s stream reports \
-         no token counts marion can read, so the budget could never be enforced. Spawn it outside \
+        "spawn refused: this node would run under a budget, and {harness}'s stream reports no \
+         token counts marion can price, so the budget could never be enforced. Spawn it outside \
          any budgeted tree, or on a harness that reports token usage."
     )]
     BudgetUnenforceable {

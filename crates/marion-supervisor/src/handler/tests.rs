@@ -6778,7 +6778,7 @@ mod owns_nodes {
         AgentSpawnParams {
             report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
             run: None,
             base: None,
@@ -6845,15 +6845,16 @@ mod owns_nodes {
             &n,
             None,
             Some(marion_core::budget::Budget {
-                tokens: Some(100),
+                usd: Some(marion_core::price::Usd::from_micros(100)),
                 ..Default::default()
             }),
-            0,
+            Default::default(),
         );
+        // 85 input tokens on Haiku 4.5, a dollar a million: 85 millionths, past the 80% line.
         fx.handle.spending.publish(
             &n,
             crate::spending::Spent {
-                model: None,
+                model: Some("claude-haiku-4-5".into()),
                 usage: Some(marion_core::contract::TokenUsage {
                     input: 85,
                     ..Default::default()
@@ -7002,10 +7003,10 @@ mod owns_nodes {
             "owns-budget-snapshot",
             vec![intent("root", None, "claude", 0)],
         );
-        let row = |tokens: u64| {
+        let row = |usd: u64| {
             format!(
                 "[[agent]]\nname = \"capped\"\nharness = \"codex\"\ndescription = \"x\"\n\
-                 budget = {{ tokens = {tokens} }}\n"
+                 budget = {{ usd = {usd} }}\n"
             )
         };
         let file = fx.repo.join(crate::run::AGENT_TYPES_FILE);
@@ -7020,7 +7021,11 @@ mod owns_nodes {
             .handle
             .child_budget(&fx.repo, "capped", None, Some(&id("root")), None)
             .expect("the snapshot's row states a budget");
-        assert_eq!(budget.tokens, Some(100), "{budget:?}");
+        assert_eq!(
+            budget.usd,
+            Some(marion_core::price::Usd::from_micros(100_000_000)),
+            "{budget:?}"
+        );
     }
 
     /// **`notify/configure` turns a running supervisor's notices off and on**: a node that

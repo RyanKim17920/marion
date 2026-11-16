@@ -79,25 +79,25 @@ write. `writable_scope` narrows what a writable child may change.
 | `cancel(target)` | Cancel a node and its subtree |
 | `status(target)` / `list()` | One node's row, or every row in the tree |
 | `events()` | The supervisor's events, as an async iterator |
-| `run(budget_tokens=, timeout_secs=, label=)` | Async context manager: a run for the block (operator only) |
+| `run(budget_usd=, timeout_secs=, label=)` | Async context manager: a run for the block (operator only) |
 | `run_status(run)` / `cancel_run(run)` | A run's state, spend and members; cancel all of it |
 | `land(target, onto, mode="ff")` | Land an ended node's branch onto a branch (operator only) |
 
 ## Runs, bases and landing
 
-A run is one token budget and one wall clock shared by every node spawned into it, and by
+A run is one dollar budget and one wall clock shared by every node spawned into it, and by
 everything below those nodes. The supervisor narrows each member's budget and clock to what the
 run has left, the same way it narrows a child's to its parent's. When the budget or the clock is
 spent, the supervisor cancels the run's live nodes and closes it. The run is journaled, so a
 supervisor restart keeps the run and what it has left.
 
 ```python
-async with m.run(budget_tokens=2_000_000, timeout_secs=3600) as run:
+async with m.run(budget_usd=20, timeout_secs=3600) as run:
     a = await run.agent("codex", "add the parser", base="integration", verification=["make test"])
     await run.land(a, "integration")                  # fast-forward only
     b = await run.spawn("codex", "use the parser", base="integration")
     first, contract = await run.wait_any([b])
-    print((await run.status()).spent_tokens)
+    print((await run.status()).spent_usd)
 # Leaving the block cancels anything still running in the run and closes it.
 ```
 

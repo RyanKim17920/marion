@@ -441,7 +441,7 @@ pub struct SpawnIntent {
     /// not a review is byte-identical to what the previous build wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_of: Option<AgentId>,
-    /// **The node's token budget, as resolved at spawn** ([`crate::budget`]) — its tree limit
+    /// **The node's dollar budget, as resolved at spawn** ([`crate::budget`]) — its tree limit
     /// already narrowed to what its nearest budgeted ancestor had left. Recorded so a restart
     /// enforces the budget the node was spawned under.
     ///
@@ -586,7 +586,7 @@ pub struct WorkflowOpened {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<crate::encoding::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
     /// Each step's id, in order: what a view names a step by. Ids only — never a prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_ids: Vec<String>,
@@ -630,7 +630,7 @@ pub struct RunOpened {
     pub label: Option<String>,
     /// Tokens the run's members and everything below them may spend together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
     /// When the run's wall clock ends, where it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<crate::encoding::SystemTime>,
@@ -798,12 +798,15 @@ pub enum CancelBy {
     /// The cancel of run `run_id` ([`crate::runs`]), whose member the node was: the operator's
     /// `run/cancel`, or the run's spent budget.
     Run { run_id: crate::runs::RunId },
-    /// `owner`'s budget on `scope` was spent: `spent` tokens against a limit of `limit`.
+    /// `owner`'s budget on `scope` was spent: `spent` dollars against a limit of `limit`, priced
+    /// on `basis` — [`crate::price::Basis::Fallback`] where some of it was a model with no price
+    /// row, so the figure is an estimate.
     Budget {
         owner: AgentId,
         scope: crate::budget::BudgetScope,
-        spent: u64,
-        limit: u64,
+        spent: crate::price::Usd,
+        limit: crate::price::Usd,
+        basis: crate::price::Basis,
     },
 }
 
@@ -821,10 +824,12 @@ impl CancelBy {
                 scope,
                 spent,
                 limit,
+                basis,
             } => format!(
-                "the {} budget of {}: {spent} tokens spent against a limit of {limit}",
+                "the {} budget of {}: {spent} spent against a limit of {limit}{}",
                 scope.word(),
-                owner.0
+                owner.0,
+                basis.note()
             ),
         }
     }
@@ -940,8 +945,10 @@ pub struct BudgetCrossed {
     pub agent_id: AgentId,
     pub scope: crate::budget::BudgetScope,
     pub level: crate::budget::BudgetLevel,
-    pub spent: u64,
-    pub limit: u64,
+    pub spent: crate::price::Usd,
+    pub limit: crate::price::Usd,
+    /// How the spend was priced ([`crate::price::Basis`]).
+    pub basis: crate::price::Basis,
 }
 
 /// See [`RecordKind::ProfileFailover`].
@@ -1050,8 +1057,8 @@ pub enum MessageSource {
     /// Marion itself, warning the recipient that its budget's warn line is crossed.
     BudgetWarning {
         scope: crate::budget::BudgetScope,
-        spent: u64,
-        limit: u64,
+        spent: crate::price::Usd,
+        limit: crate::price::Usd,
     },
     /// Marion itself, announcing that a race the recipient backgrounded was decided, and which
     /// seat's node won (none where no seat passed).
@@ -1376,8 +1383,8 @@ mod tests {
             RecordKind::SupervisorExited(SupervisorExited {}),
             RecordKind::SpawnIntent(SpawnIntent {
                 budget: Some(crate::budget::Budget {
-                    tokens: Some(50_000),
-                    tree_tokens: Some(200_000),
+                    usd: Some(crate::price::Usd::from_micros(500_000)),
+                    tree_usd: Some(crate::price::Usd::from_micros(2_000_000)),
                     warn_pct: 90,
                 }),
                 ..match intent() {
@@ -1389,8 +1396,9 @@ mod tests {
                 agent_id: AgentId("a-1".into()),
                 scope: crate::budget::BudgetScope::Tree,
                 level: crate::budget::BudgetLevel::Stop,
-                spent: 200_512,
-                limit: 200_000,
+                spent: crate::price::Usd::from_micros(2_000_512),
+                limit: crate::price::Usd::from_micros(2_000_000),
+                basis: crate::price::Basis::Fallback,
             }),
             RecordKind::CancelRequested(CancelRequested {
                 agent_id: AgentId("a-2".into()),
@@ -1398,8 +1406,9 @@ mod tests {
                 by: CancelBy::Budget {
                     owner: AgentId("a-1".into()),
                     scope: crate::budget::BudgetScope::Tree,
-                    spent: 200_512,
-                    limit: 200_000,
+                    spent: crate::price::Usd::from_micros(2_000_512),
+                    limit: crate::price::Usd::from_micros(2_000_000),
+                    basis: crate::price::Basis::Fallback,
                 },
                 verb: "none".into(),
                 grace: crate::encoding::Millis(std::time::Duration::ZERO),
@@ -2191,7 +2200,7 @@ mod tests {
             requester: AgentId(crate::workflow::OPERATOR.into()),
             base: Some("f".repeat(40)),
             deadline: None,
-            budget_tokens: Some(2_000_000),
+            budget_usd: Some(crate::price::Usd::from_micros(2_000_000)),
             step_ids: vec![],
         });
         let wf_decided = RecordKind::WorkflowStepDecided(WorkflowStepDecided {

@@ -667,11 +667,12 @@ mod tests {
         fx.honours("root", Duration::from_millis(20));
         fx.honours("child", Duration::from_millis(20));
         let crossing = |level| crate::budget::Crossing {
+            basis: marion_core::price::Basis::Listed,
             owner: id("root"),
             scope: BudgetScope::Tree,
             level,
-            spent: 1_050,
-            limit: 1_000,
+            spent: marion_core::price::Usd::from_micros(1_050),
+            limit: marion_core::price::Usd::from_micros(1_000),
         };
 
         fx.handle.budget_crossed(crossing(BudgetLevel::Warn));
@@ -692,10 +693,11 @@ mod tests {
         assert_eq!(
             fx.node("root").cancel.map(|c| c.by),
             Some(CancelBy::Budget {
+                basis: marion_core::price::Basis::Listed,
                 owner: id("root"),
                 scope: BudgetScope::Tree,
-                spent: 1_050,
-                limit: 1_000,
+                spent: marion_core::price::Usd::from_micros(1_050),
+                limit: marion_core::price::Usd::from_micros(1_000),
             })
         );
     }
@@ -737,17 +739,19 @@ mod tests {
         });
         assert!(fx.handle.inboxes.attach_port(&id("root"), port));
         let by = CancelBy::Budget {
+            basis: marion_core::price::Basis::Listed,
             owner: id("root"),
             scope: BudgetScope::Node,
-            spent: 106_701,
-            limit: 80_000,
+            spent: marion_core::price::Usd::from_micros(106_701),
+            limit: marion_core::price::Usd::from_micros(80_000),
         };
         fx.handle.budget_crossed(crate::budget::Crossing {
+            basis: marion_core::price::Basis::Listed,
             owner: id("root"),
             scope: BudgetScope::Node,
             level: BudgetLevel::Stop,
-            spent: 106_701,
-            limit: 80_000,
+            spent: marion_core::price::Usd::from_micros(106_701),
+            limit: marion_core::price::Usd::from_micros(80_000),
         });
         assert_eq!(
             fx.trail(),

@@ -178,7 +178,7 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
                 name: head.map(|h| h.name.clone()).unwrap_or_default(),
                 steps: head.map_or(0, |h| h.steps),
                 step_id: head.map(|h| h.step_id.clone()).unwrap_or_default(),
-                budget_tokens: head.and_then(|h| h.budget_tokens),
+                budget_usd: head.and_then(|h| h.budget_usd),
             }
         }),
     })

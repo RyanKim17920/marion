@@ -219,7 +219,7 @@ class Client:
         verification: Optional[Sequence[str]] = None,
         acceptance_criteria: Optional[Sequence[str]] = None,
         timeout_secs: Optional[int] = None,
-        budget_tokens: Optional[int] = None,
+        budget_usd: Optional[float] = None,
         isolation: Optional[str] = None,
         base: Optional[str] = None,
         run: Optional[Union[str, "Run"]] = None,
@@ -264,8 +264,8 @@ class Client:
             params["acceptance_criteria"] = list(acceptance_criteria)
         if timeout_secs is not None:
             params["timeout_secs"] = timeout_secs
-        if budget_tokens is not None:
-            params["budget_tokens"] = budget_tokens
+        if budget_usd is not None:
+            params["budget_usd"] = budget_usd
         if isolation is not None:
             params["isolation"] = isolation
         if base is not None:
@@ -328,15 +328,15 @@ class Client:
     async def open_run(
         self,
         *,
-        budget_tokens: Optional[int] = None,
+        budget_usd: Optional[float] = None,
         timeout_secs: Optional[int] = None,
         label: Optional[str] = None,
     ) -> "Run":
-        """Open a run: one token budget and one wall clock that every node spawned into it, and
+        """Open a run: one dollar budget and one wall clock that every node spawned into it, and
         everything below those, shares. The operator's alone. Prefer :meth:`run`, which ends it."""
         params: dict[str, Any] = {}
-        if budget_tokens is not None:
-            params["budget_tokens"] = budget_tokens
+        if budget_usd is not None:
+            params["budget_usd"] = budget_usd
         if timeout_secs is not None:
             params["timeout_secs"] = timeout_secs
         if label is not None:
@@ -348,14 +348,14 @@ class Client:
     async def run(
         self,
         *,
-        budget_tokens: Optional[int] = None,
+        budget_usd: Optional[float] = None,
         timeout_secs: Optional[int] = None,
         label: Optional[str] = None,
     ) -> AsyncIterator["Run"]:
-        """``async with client.run(budget_tokens=..., timeout_secs=...) as run:``: a run for the
+        """``async with client.run(budget_usd=..., timeout_secs=...) as run:``: a run for the
         block. On leaving it, however it is left, the run is cancelled: any member still running
         is cancelled (keeping the work it committed) and the run closes."""
-        opened = await self.open_run(budget_tokens=budget_tokens, timeout_secs=timeout_secs, label=label)
+        opened = await self.open_run(budget_usd=budget_usd, timeout_secs=timeout_secs, label=label)
         try:
             yield opened
         finally:

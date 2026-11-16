@@ -567,12 +567,12 @@ pub struct AgentSpawnParams {
     /// it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// **The new node's tree token budget**: tokens it and everything it spawns may spend
-    /// together ([`crate::budget`]). Replaces its agent type's tree limit, and is narrowed to what
+    /// **The new node's tree budget**: US dollars it and everything it spawns may spend together
+    /// ([`crate::budget`]), its tokens priced at each model's rates. Replaces its agent type's tree limit, and is narrowed to what
     /// the caller's nearest budgeted ancestor has left, so it can never grant more than the tree
     /// above has. Skipped on the wire when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
     /// **A review of an ended node**: the spawn becomes a read-only reviewer of that node's work,
     /// placed under it in the tree, shown its task, report, verification and diff, and asked for
     /// findings. `prompt` is then marion's own review prompt, and a caller's is ignored in favour
@@ -581,7 +581,7 @@ pub struct AgentSpawnParams {
     /// so every other frame is byte for byte what it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_of: Option<crate::contract::AgentId>,
-    /// **The run the new node joins** ([`crate::runs`]): it shares the run's token budget and wall
+    /// **The run the new node joins** ([`crate::runs`]): it shares the run's dollar budget and wall
     /// clock, and `run/cancel` ends it. Only the operator names a run for a node it starts; a node's
     /// children are in its own run already, so a node may name only that one. Skipped on the wire
     /// when absent.
@@ -603,14 +603,14 @@ pub struct AgentSpawnParams {
     pub report_schema: Option<serde_json::Value>,
 }
 
-/// `run/open` — **open a run**: a group of nodes sharing `budget_tokens` (what its members and
+/// `run/open` — **open a run**: a group of nodes sharing `budget_usd` (what its members and
 /// everything below them may spend together) and `timeout_secs` (its wall clock, under which each
 /// member's own is clamped). The operator's alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunOpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// A name for the operator's own reading; at most 120 characters.
@@ -828,7 +828,7 @@ mod tests {
         rt!(AgentSpawnParams {
             report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
             run: None,
             base: None,
@@ -854,7 +854,7 @@ mod tests {
         rt!(AgentSpawnParams {
             report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
             run: None,
             base: None,
@@ -976,7 +976,7 @@ mod tests {
             serde_json::to_string(&AgentSpawnParams {
                 report_schema: None,
                 wider_children: None,
-                budget_tokens: None,
+                budget_usd: None,
                 review_of: None,
                 run: None,
                 base: None,
@@ -1006,7 +1006,7 @@ mod tests {
             serde_json::to_string(&AgentSpawnParams {
                 report_schema: None,
                 wider_children: None,
-                budget_tokens: None,
+                budget_usd: None,
                 review_of: None,
                 run: None,
                 base: None,

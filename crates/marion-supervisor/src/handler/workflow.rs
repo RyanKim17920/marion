@@ -86,7 +86,7 @@ impl RegistryHandle {
             requester: AgentId(marion_core::workflow::OPERATOR.into()),
             base: crate::spawn::head_commit(crate::run::tree_of(&env, &p.repo)).map(|o| o.0),
             deadline,
-            budget_tokens: wf.budget.tokens,
+            budget_usd: wf.budget.usd,
             step_ids: wf.steps.iter().map(|s| s.id.clone()).collect(),
         }))
         .map_err(|e| {
@@ -377,7 +377,7 @@ impl RegistryHandle {
         &self,
         repo: &std::path::Path,
         agent_type: &str,
-        allowance: Option<u64>,
+        allowance: Option<marion_core::price::Usd>,
     ) -> Option<marion_core::budget::Budget> {
         marion_core::budget::resolve(
             self.child_budget(repo, agent_type, None, None, None),
@@ -481,7 +481,7 @@ impl RegistryHandle {
             let p = marion_core::proto::params::AgentSpawnParams {
                 report_schema: None,
                 wider_children: None,
-                budget_tokens: limits.tokens,
+                budget_usd: limits.usd,
                 review_of: None,
                 run: None,
                 base: None,
@@ -556,7 +556,7 @@ impl RegistryHandle {
         for (part, agent) in agents.iter().enumerate() {
             let req = crate::run::SpawnRequest {
                 report_schema: report_schema.clone(),
-                budget: self.step_budget(&spec.repo, &agent.agent_type, limits.tokens),
+                budget: self.step_budget(&spec.repo, &agent.agent_type, limits.usd),
                 review: None,
                 agent_type: agent.agent_type.clone(),
                 prompt: text.clone(),
@@ -684,7 +684,7 @@ impl RegistryHandle {
                 };
                 crate::run::SpawnRequest {
                     report_schema: None,
-                    budget: self.step_budget(&spec.repo, &agent_type, limits.tokens),
+                    budget: self.step_budget(&spec.repo, &agent_type, limits.usd),
                     prompt: crate::review::prompt(&reviewed.review, &reviewed.contract),
                     review: Some(reviewed.review),
                     agent_type,
@@ -733,7 +733,7 @@ impl RegistryHandle {
                 let findings = crate::workflow::findings_text(&rev_contract).unwrap_or_default();
                 crate::run::SpawnRequest {
                     report_schema: None,
-                    budget: self.step_budget(&spec.repo, &intent.agent_type, limits.tokens),
+                    budget: self.step_budget(&spec.repo, &intent.agent_type, limits.usd),
                     review: None,
                     agent_type: intent.agent_type.clone(),
                     prompt: fix_prompt(&findings, &work_contract.instructions.value),
@@ -870,7 +870,7 @@ fn land(
 /// What each of a step's next nodes is given: its part of the step's token allowance, and its
 /// wall clock.
 struct Limits {
-    tokens: Option<u64>,
+    usd: Option<marion_core::price::Usd>,
     timeout_secs: u64,
 }
 
@@ -886,14 +886,14 @@ fn limits(
     let def = &values.spec.workflow.steps[step];
     let opened = values.run.opened.as_ref();
     let allowance = marion_core::workflow::step_allowance(
-        opened.and_then(|o| o.budget_tokens),
+        opened.and_then(|o| o.budget_usd),
         def,
         values.committed(Some(step)),
         values.committed(None),
     );
-    let tokens = marion_core::workflow::per_node(allowance, nodes);
-    if tokens == Some(0) {
-        return Err("the run's token budget has nothing left for it".into());
+    let usd = marion_core::workflow::per_node(allowance, nodes);
+    if usd == Some(marion_core::price::Usd::ZERO) {
+        return Err("the run's budget has nothing left for it".into());
     }
     let own = def.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS);
     let timeout_secs = match opened.and_then(|o| o.deadline) {
@@ -909,10 +909,7 @@ fn limits(
             own.min(left)
         }
     };
-    Ok(Limits {
-        tokens,
-        timeout_secs,
-    })
+    Ok(Limits { usd, timeout_secs })
 }
 
 /// **The fixer's task**: the grounded findings, fenced as another agent's words, and the task the
@@ -952,7 +949,7 @@ mod tests {
     const TWO: &str = r#"
 schema = 1
 name = "w"
-budget = { tokens = 1000 }
+budget = { usd = 0.001 }
 
 [[step]]
 id = "ask"
@@ -969,11 +966,14 @@ timeout = "10m"
 "#;
 
     fn limits_of(fx: &Fx, step: usize, nodes: usize) -> Result<(Option<u64>, u64), String> {
-        fx.read(|v| limits(v, step, nodes).map(|l| (l.tokens, l.timeout_secs)))
+        fx.read(|v| {
+            limits(v, step, nodes)
+                .map(|l| (l.usd.map(marion_core::price::Usd::micros), l.timeout_secs))
+        })
     }
 
     /// **Each node gets an even part of what the run has left, and its step's own clock**; a
-    /// step with no timeout gets the spawn default, and a run with no budget no token limit.
+    /// step with no timeout gets the spawn default, and a run with no budget no dollar limit.
     #[test]
     fn limits_split_the_runs_budget_and_keep_the_steps_clock() {
         let mut fx = Fx::new("wf-limits", TWO);
@@ -990,7 +990,7 @@ timeout = "10m"
             Ok((Some(600), 600)),
             "what an earlier step spent is gone"
         );
-        fx.opened.budget_tokens = None;
+        fx.opened.budget_usd = None;
         assert_eq!(limits_of(&fx, 1, 1), Ok((None, 600)));
     }
 
@@ -1002,7 +1002,7 @@ timeout = "10m"
         fx.usage("a", 1000);
         fx.exit("a");
         let why = limits_of(&fx, 1, 1).unwrap_err();
-        assert!(why.contains("token budget"), "{why}");
+        assert!(why.contains("budget has nothing left"), "{why}");
 
         let mut fx = Fx::new("wf-limits-late", TWO);
         fx.opened.deadline = Some(marion_core::encoding::SystemTime(

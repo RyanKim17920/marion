@@ -152,7 +152,7 @@ class SpawnAndWait(unittest.IsolatedAsyncioTestCase):
                     verification=["make test"],
                     acceptance_criteria=["the tests pass"],
                     timeout_secs=900,
-                    budget_tokens=200_000,
+                    budget_usd=0.2,
                 )
                 self.assertEqual(handle, marion.Handle(CHILD, "impl", TASK, "Running"))
                 contract = await client.wait(handle)
@@ -215,7 +215,7 @@ class SpawnAndWait(unittest.IsolatedAsyncioTestCase):
                     verification=["make test"],
                     acceptance_criteria=["the tests pass"],
                     timeout_secs=900,
-                    budget_tokens=200_000,
+                    budget_usd=0.2,
                     output=sent["report_schema"],
                 )
                 as_type = await client.agent("impl", "plan the change as tasks", output=Plan)
@@ -459,7 +459,7 @@ class Runs(unittest.IsolatedAsyncioTestCase):
         }
         async with FakeSupervisor(handlers) as fake:
             async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
-                async with client.run(budget_tokens=2_000_000, timeout_secs=3600, label="fan-out") as run:
+                async with client.run(budget_usd=2.0, timeout_secs=3600, label="fan-out") as run:
                     self.assertEqual(run.run_id, RUN)
                     self.assertEqual(fake.of("run/cancel"), [], "open while the block runs")
                     await run.spawn(
@@ -470,7 +470,7 @@ class Runs(unittest.IsolatedAsyncioTestCase):
                         verification=["make test"],
                         acceptance_criteria=["the tests pass"],
                         timeout_secs=900,
-                        budget_tokens=200_000,
+                        budget_usd=0.2,
                         base="integration",
                     )
                     status = await run.status()
@@ -487,8 +487,8 @@ class Runs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled["params"], golden("run_cancel_request")["params"])
 
         self.assertEqual((status.run_id, status.state, status.label), (RUN, "open", "fan-out"))
-        self.assertEqual((status.budget_tokens, status.spent_tokens), (2_000_000, 1540))
-        self.assertEqual(status.remaining_tokens, 2_000_000 - 1540)
+        self.assertEqual((status.budget_usd, status.spent_usd), (2.0, 0.00154))
+        self.assertEqual(status.remaining_usd, 2.0 - 0.00154)
         self.assertEqual([(n.agent_id, n.exit_status) for n in status.nodes], [(CHILD, "Ok")])
         self.assertEqual([n.run for n in status.nodes], [RUN], "a member's row names its run")
 
@@ -499,10 +499,10 @@ class Runs(unittest.IsolatedAsyncioTestCase):
         (asked,) = fake.of("run/list")
         self.assertEqual(asked["params"], golden("run_list_request")["params"])
         self.assertEqual(
-            [(r.run_id, r.state, r.label, r.budget_tokens, r.spent_tokens, r.nodes) for r in runs],
-            [(RUN, "open", "fan-out", 2_000_000, 1540, 1)],
+            [(r.run_id, r.state, r.label, r.budget_usd, r.spent_usd, r.nodes) for r in runs],
+            [(RUN, "open", "fan-out", 2.0, 0.00154, 1)],
         )
-        self.assertEqual(runs[0].remaining_tokens, 2_000_000 - 1540)
+        self.assertEqual(runs[0].remaining_usd, 2.0 - 0.00154)
         self.assertIsInstance(runs[0], marion.RunSummary)
 
     async def test_a_run_block_cancels_its_run_when_the_block_raises(self) -> None:

@@ -1080,7 +1080,7 @@ fn step_nodes_carry_their_share_of_the_runs_budget_and_wall() {
         "budgeted",
         r#"schema = 1
 name = "budgeted"
-budget = { tokens = 1000, wall = "10m" }
+budget = { usd = 10, wall = "10m" }
 
 [[step]]
 id = "a"
@@ -1101,7 +1101,7 @@ id = "c"
 kind = "agent"
 on = "claude"
 prompt = "CAPMARK"
-tokens = 100
+usd = 1
 "#,
     );
     let result = bed.run_to_close("budgeted", &[]);
@@ -1112,26 +1112,29 @@ tokens = 100
         result.scoreboard()
     );
     let journal = records(&bed.project.journal());
-    let mut caps: Vec<(u8, Option<u64>, Option<u64>)> = journal
+    let mut caps: Vec<(u8, Option<marion_core::price::Usd>, Option<u64>)> = journal
         .iter()
         .filter_map(|k| match k {
             RecordKind::SpawnIntent(i) => i
                 .workflow
                 .as_ref()
-                .map(|s| (s.step, i.budget.and_then(|b| b.tree_tokens), i.timeout_secs)),
+                .map(|s| (s.step, i.budget.and_then(|b| b.tree_usd), i.timeout_secs)),
             _ => None,
         })
         .collect();
     caps.sort();
-    let tokens: Vec<_> = caps.iter().map(|(s, t, _)| (*s, *t)).collect();
+    let dollars: Vec<_> = caps
+        .iter()
+        .map(|(s, t, _)| (*s, t.map(marion_core::price::Usd::micros)))
+        .collect();
     // The canned claude spends nothing, so each allowance is the whole of what is left.
     assert_eq!(
-        tokens,
+        dollars,
         [
-            (0, Some(300)),
-            (1, Some(500)),
-            (1, Some(500)),
-            (2, Some(100))
+            (0, Some(3_000_000)),
+            (1, Some(3_500_000)),
+            (1, Some(3_500_000)),
+            (2, Some(1_000_000))
         ]
     );
     assert!(

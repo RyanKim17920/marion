@@ -72,7 +72,7 @@ pub enum Method {
     WorkflowRun,
     /// Stop a workflow run (`marion workflow cancel`).
     WorkflowCancel,
-    /// Open a run: nodes sharing one token budget and wall clock.
+    /// Open a run: nodes sharing one dollar budget and wall clock.
     RunOpen,
     /// A run's state, members and spend.
     RunGet,
@@ -625,7 +625,7 @@ mod tests {
                 Call::AgentSpawn(AgentSpawnParams {
                     report_schema: None,
                     wider_children: None,
-                    budget_tokens: None,
+                    budget_usd: None,
                     review_of: None,
                     run: None,
                     base: None,
@@ -746,7 +746,7 @@ mod tests {
             ),
             (
                 Call::RunOpen(RunOpenParams {
-                    budget_tokens: Some(1_000_000),
+                    budget_usd: Some(crate::price::Usd::from_micros(1_000_000)),
                     timeout_secs: Some(3_600),
                     label: Some("fan-out".into()),
                 }),
@@ -763,8 +763,8 @@ mod tests {
                     run_id: crate::runs::RunId("r-1".into()),
                     state: crate::runs::RunState::Open,
                     label: None,
-                    budget_tokens: Some(1_000_000),
-                    spent_tokens: 1_234,
+                    budget_usd: Some(crate::price::Usd::from_micros(1_000_000)),
+                    spent_usd: crate::price::Usd::from_micros(1_234),
                     deadline: None,
                     nodes: vec![node()],
                 }),
@@ -776,8 +776,8 @@ mod tests {
                         run_id: crate::runs::RunId("r-1".into()),
                         state: crate::runs::RunState::Open,
                         label: Some("fan-out".into()),
-                        budget_tokens: Some(1_000_000),
-                        spent_tokens: 1_234,
+                        budget_usd: Some(crate::price::Usd::from_micros(1_000_000)),
+                        spent_usd: crate::price::Usd::from_micros(1_234),
                         deadline: None,
                         nodes: 1,
                     }],

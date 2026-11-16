@@ -287,6 +287,7 @@ impl Walk<'_> {
         };
         let own = Own {
             tokens: usage.map(|u| u.total()),
+            usd: usage.map(|_| node.cost.usd),
             changed: changed.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
             live: !node.state.is_exited() && node.reap_state == ReapState::Live,
             started,

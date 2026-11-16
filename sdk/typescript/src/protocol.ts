@@ -66,7 +66,7 @@ export type FailureCause =
   | { RateLimit: { line: string } }
   | { Auth: { line: string } }
   | { Outage: { line: string } }
-  | { Budget: { owner: AgentId; scope: unknown; spent: number; limit: number } };
+  | { Budget: { owner: AgentId; scope: unknown; spent: number; limit: number; basis: "listed" | "fallback" } };
 
 export type Workspace = { Worktree: { path: string; branch: string } } | { SharedCwd: { path: string } };
 
@@ -327,7 +327,7 @@ export interface AgentSpawnParams {
   isolation?: Isolation | null;
   allow_concurrent_writes?: boolean | null;
   profile?: string;
-  budget_tokens?: number;
+  budget_usd?: number;
   review_of?: AgentId;
   run?: RunId;
   base?: string;
@@ -498,8 +498,8 @@ export interface RunGetResult {
   run_id: RunId;
   state: RunState;
   label?: string;
-  budget_tokens?: number;
-  spent_tokens: number;
+  budget_usd?: number;
+  spent_usd: number;
   deadline?: Timestamp;
   nodes: NodeSummary[];
 }
@@ -513,14 +513,14 @@ export interface RunSummary {
   run_id: RunId;
   state: RunState;
   label?: string;
-  budget_tokens?: number;
-  spent_tokens: number;
+  budget_usd?: number;
+  spent_usd: number;
   deadline?: Timestamp;
   nodes: number;
 }
 
 export interface RunOpenParams {
-  budget_tokens?: number;
+  budget_usd?: number;
   timeout_secs?: number;
   label?: string;
 }
@@ -644,7 +644,7 @@ export type EventName = keyof Events;
 export const METHOD_FIELDS = {
   "agent/spawn": {
     params: [
-      "acceptance_criteria", "agent_type", "allow_concurrent_writes", "base", "budget_tokens",
+      "acceptance_criteria", "agent_type", "allow_concurrent_writes", "base", "budget_usd",
       "caller", "candidates", "isolation", "model", "native_launch", "no_change_record",
       "notify_parent", "pane", "profile", "prompt", "race", "repo", "report_schema", "review_of",
       "run", "timeout_secs", "verification", "wider_children", "writable_scope",
@@ -680,10 +680,10 @@ export const METHOD_FIELDS = {
   "run/cancel": { params: ["force", "run_id"], result: ["nodes", "run_id"] },
   "run/get": {
     params: ["run_id"],
-    result: ["budget_tokens", "deadline", "label", "nodes", "run_id", "spent_tokens", "state"],
+    result: ["budget_usd", "deadline", "label", "nodes", "run_id", "spent_usd", "state"],
   },
   "run/list": { params: [], result: ["runs"] },
-  "run/open": { params: ["budget_tokens", "label", "timeout_secs"], result: ["deadline", "run_id"] },
+  "run/open": { params: ["budget_usd", "label", "timeout_secs"], result: ["deadline", "run_id"] },
   "session/hello": { params: ["node", "operator", "protocol"], result: ["principal", "protocol"] },
   "session/quit": { params: ["disposition"], result: ["outcome"] },
   "tree/subscribe": { params: [], result: ["nodes", "read_point"] },

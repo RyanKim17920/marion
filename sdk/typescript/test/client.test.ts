@@ -128,7 +128,7 @@ describe("spawn and wait", () => {
       verification: ["make test"],
       acceptanceCriteria: ["the tests pass"],
       timeoutSecs: 900,
-      budgetTokens: 200_000,
+      budgetUsd: 0.2,
     });
     assert.deepEqual(handle, { agentId: CHILD, agentType: "impl", taskId: TASK, state: "Running", note: null, output: null });
     const contract = await client.wait(handle);
@@ -255,7 +255,7 @@ describe("typed reports", () => {
       verification: ["make test"],
       acceptanceCriteria: ["the tests pass"],
       timeoutSecs: 900,
-      budgetTokens: 200_000,
+      budgetUsd: 0.2,
       output: {
         type: "object",
         properties: {
@@ -400,7 +400,7 @@ describe("runs", () => {
     await using client = await marion.connect(fake.connectOptions);
     let status: marion.RunStatus;
     {
-      await using run = await client.run({ budgetTokens: 2_000_000, timeoutSecs: 3600, label: "fan-out" });
+      await using run = await client.run({ budgetUsd: 2, timeoutSecs: 3600, label: "fan-out" });
       assert.equal(run.runId, RUN);
       assert.deepEqual(fake.of("run/cancel"), [], "open while the block runs");
       await run.spawn("impl", "add a flag to the CLI", {
@@ -409,7 +409,7 @@ describe("runs", () => {
         verification: ["make test"],
         acceptanceCriteria: ["the tests pass"],
         timeoutSecs: 900,
-        budgetTokens: 200_000,
+        budgetUsd: 0.2,
         base: "integration",
       });
       status = await run.status();
@@ -421,8 +421,8 @@ describe("runs", () => {
     assert.deepEqual(fake.of("run/cancel").map((r) => r["params"]), [golden("run_cancel_request")["params"]]);
 
     assert.deepEqual([status.runId, status.state, status.label], [RUN, "open", "fan-out"]);
-    assert.deepEqual([status.budgetTokens, status.spentTokens], [2_000_000, 1540]);
-    assert.equal(status.remainingTokens, 2_000_000 - 1540);
+    assert.deepEqual([status.budgetUsd, status.spentUsd], [2, 0.00154]);
+    assert.equal(status.remainingUsd, 2 - 0.00154);
     assert.deepEqual(
       status.nodes.map((n) => [n.agentId, n.exitStatus]),
       [[CHILD, "Ok"]],
@@ -443,21 +443,21 @@ describe("runs", () => {
       [golden("run_list_request")["params"]],
     );
     assert.deepEqual(
-      runs.map((r) => [r.runId, r.state, r.label, r.budgetTokens, r.spentTokens, r.deadline, r.nodes]),
-      [[RUN, "open", "fan-out", 2_000_000, 1540, "2026-09-21T14:13:20.000Z", 1]],
+      runs.map((r) => [r.runId, r.state, r.label, r.budgetUsd, r.spentUsd, r.deadline, r.nodes]),
+      [[RUN, "open", "fan-out", 2, 0.00154, "2026-09-21T14:13:20.000Z", 1]],
     );
-    assert.equal(runs[0]?.remainingTokens, 2_000_000 - 1540);
+    assert.equal(runs[0]?.remainingUsd, 2 - 0.00154);
   });
 
   test("listRuns reads a run without a budget, label or deadline", async () => {
-    const bare = { run_id: RUN, state: "closed", spent_tokens: 7, nodes: 0 };
+    const bare = { run_id: RUN, state: "closed", spent_usd: 7, nodes: 0 };
     await using fake = await FakeSupervisor.start({
       "run/list": (session, request) => session.send({ ...answer("run_list_ok", request), result: { runs: [bare] } }),
     });
     await using client = await marion.connect(fake.connectOptions);
     const runs = await client.listRuns();
     assert.deepEqual(
-      runs.map((r) => [r.state, r.label, r.budgetTokens, r.remainingTokens, r.deadline, r.spentTokens]),
+      runs.map((r) => [r.state, r.label, r.budgetUsd, r.remainingUsd, r.deadline, r.spentUsd]),
       [["closed", null, null, null, null, 7]],
     );
   });

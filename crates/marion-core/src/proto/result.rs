@@ -531,9 +531,9 @@ pub struct RunGetResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
     /// Tokens its members and everything below them have spent.
-    pub spent_tokens: u64,
+    pub spent_usd: crate::price::Usd,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<crate::encoding::SystemTime>,
     /// Every member, its members' descendants included, in spawn order.
@@ -554,9 +554,9 @@ pub struct RunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
     /// Tokens its members and everything below them have spent, as `run/get` sums them.
-    pub spent_tokens: u64,
+    pub spent_usd: crate::price::Usd,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<crate::encoding::SystemTime>,
     /// Its members, their descendants included.

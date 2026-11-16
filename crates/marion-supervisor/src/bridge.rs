@@ -427,10 +427,11 @@ fn tools_describing(agent_type_description: &str, workflow_names: &str) -> Value
                     // neither is a `name` nothing reads.
                     "isolation": {"type": "string", "enum": ["worktree", "shared-cwd"]},
                     "timeout_secs": {"type": "integer"},
-                    "budget_tokens": {
-                        "type": "integer",
-                        "description": "A cap on the tokens this child and everything it spawns \
-                                        may spend together. Reached, it is stopped with its work \
+                    "budget_usd": {
+                        "type": "number",
+                        "description": "A cap, in US dollars, on what this child and everything \
+                                        it spawns may spend together, each token priced at its \
+                                        model's rate. Reached, it is stopped with its work \
                                         kept; it can never exceed what your own budget has \
                                         left. The wall clock is timeout_secs."
                     },

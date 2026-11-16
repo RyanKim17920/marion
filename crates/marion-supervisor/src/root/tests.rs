@@ -2884,14 +2884,14 @@ fn a_cancelled_roots_ending_names_the_cancel_it_was_ended_for() {
         other => panic!("{other:?}"),
     };
     let budget = ending(&CancelBy::Budget {
+        basis: marion_core::price::Basis::Listed,
         owner: marion_core::contract::AgentId("root".into()),
         scope: marion_core::budget::BudgetScope::Tree,
-        spent: 70_843,
-        limit: 60_000,
+        spent: marion_core::price::Usd::from_micros(7_084_300),
+        limit: marion_core::price::Usd::from_micros(6_000_000),
     });
     assert!(
-        budget
-            .contains("the tree token budget of root: 70843 tokens spent against a limit of 60000"),
+        budget.contains("the tree budget of root: $7.08 spent against a limit of $6.00"),
         "{budget}"
     );
     assert!(!budget.contains("operator"), "{budget}");

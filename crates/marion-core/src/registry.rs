@@ -754,14 +754,14 @@ impl Changes {
 }
 
 /// **A step node's run, as a view heads it**: the run's name, how many steps it has, the node's own
-/// step's id, and the run's token budget — copied off the run's opening record onto each node it
+/// step's id, and the run's dollar budget — copied off the run's opening record onto each node it
 /// launched, so a node's summary can carry them without a second lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowHead {
     pub name: String,
     pub steps: u8,
     pub step_id: String,
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
 }
 
 /// A workflow run, as the journal knows it: that it opened, which nodes ran each step, how each
@@ -1159,7 +1159,7 @@ impl Replay {
                         .get(usize::from(seat.step))
                         .cloned()
                         .unwrap_or_default(),
-                    budget_tokens: opened.budget_tokens,
+                    budget_usd: opened.budget_usd,
                 })
             }),
             _ => None,
@@ -3220,7 +3220,7 @@ mod tests {
                     requester: id(crate::workflow::OPERATOR),
                     base: Some("c0ffee".into()),
                     deadline: None,
-                    budget_tokens: Some(1000),
+                    budget_usd: Some(crate::price::Usd::from_micros(1000)),
                     step_ids: vec!["plan".into(), "gate".into()],
                 }),
             ),

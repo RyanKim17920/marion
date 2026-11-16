@@ -509,7 +509,7 @@ fn abort_note(row: &marion_harness::spec::HarnessSpec) -> String {
 fn agent_notes(agent: &acp::Agent) -> Vec<String> {
     agent
         .unreported_usage
-        .map(|why| format!("usage: none over ACP — {why}; a token budget on it is refused"))
+        .map(|why| format!("usage: none over ACP — {why}; a budget on it is refused"))
         .into_iter()
         .chain(
             agent
@@ -521,7 +521,7 @@ fn agent_notes(agent: &acp::Agent) -> Vec<String> {
 }
 
 /// The requests the row's usage figure leaves out (`UsageRule::uncounted`), for an operator
-/// setting a token budget on it: a budget reads that figure alone. `None` where it counts them all.
+/// setting a budget on it: a budget prices that figure alone. `None` where it counts them all.
 fn usage_note(row: &marion_harness::spec::HarnessSpec) -> Option<String> {
     let rule = row.stream?.usage.as_ref()?;
     rule.uncounted.map(|n| format!("usage leaves out: {n}"))
@@ -3214,7 +3214,7 @@ mod tests {
         let notes = agent_notes(&acp::CURSOR);
         assert!(
             notes[0].starts_with("usage: none over ACP")
-                && notes[0].ends_with("a token budget on it is refused"),
+                && notes[0].ends_with("a budget on it is refused"),
             "{notes:?}"
         );
         assert_eq!(notes.len(), 1 + acp::CURSOR.residuals.len(), "{notes:?}");

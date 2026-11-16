@@ -296,6 +296,19 @@ pub fn switch(flag: &str, inline: Option<&str>) -> Result<bool, Exit> {
     }
 }
 
+/// **A dollar amount above zero for `flag`** (`2.50`, `$2.50`), or the refusal naming it — the
+/// one reading of every `--budget-usd`.
+pub fn dollars(flag: &str, n: &str) -> Result<marion_core::price::Usd, Exit> {
+    n.parse::<marion_core::price::Usd>()
+        .ok()
+        .filter(|u| *u > marion_core::price::Usd::ZERO)
+        .ok_or_else(|| {
+            Exit::Usage(format!(
+                "{flag} takes a positive amount of US dollars (like 2.50), not `{n}`"
+            ))
+        })
+}
+
 pub fn unknown(flag: &str) -> Exit {
     Exit::Usage(format!("unknown option {flag}"))
 }
@@ -464,14 +477,15 @@ fn run_help() -> String {
          \x20 --model <name>       the model; `openrouter:<model>` runs on a key from `marion key add`\n\
          \x20 --timeout <secs>     stop the agent after this many seconds (default: its type's)\n\
          \x20 --profile <name>     which of your logins to use (see `marion profile`)\n\
-         \x20 --budget-tokens <n>  stop it and everything it starts once they spend n tokens,\n\
-         \x20                      cache reads and writes counted in full beside input and output\n\
+         \x20 --budget-usd <n>     stop it and everything it starts once they spend n US dollars,\n\
+         \x20                      each token priced at its model's rate (cache reads cheaply);\n\
+         \x20                      on a subscription login it is an API-equivalent estimate\n\
          \x20 --worktree          run it in its own worktree on a marion/ branch, with a record of\n\
          \x20                      what it did, instead of in your checkout\n\
          \x20 --verify <command>   a check run in its worktree when it ends; exit 0 passes, and\n\
          \x20                      the run fails otherwise (implies --worktree; repeatable)\n\
-         \x20 --run <id>           join a run from `marion runs open`: share its token budget and\n\
-         \x20                      wall clock, and end with it (implies --worktree)\n\
+         \x20 --run <id>           join a run from `marion runs open`: share its dollar budget\n\
+         \x20                      and wall clock, and end with it (implies --worktree)\n\
          \x20 --base <ref>         cut its worktree from this branch, tag or commit instead of\n\
          \x20                      HEAD (implies --worktree)\n\
          \x20 --report-schema <file>  a JSON Schema its report's data must match; the data is\n\
@@ -514,7 +528,7 @@ fn race_help() -> String {
          \x20 --prune              delete the losers' branches once a winner is decided\n\
          \x20 --timeout <secs>     stop each seat after this many seconds (default: its type's)\n\
          \x20 --run <id>           every seat joins a run from `marion runs open`: they share its\n\
-         \x20                      token budget and wall clock, and end with it\n\
+         \x20                      dollar budget and wall clock, and end with it\n\
          \x20 --detach             start the race and return; `marion ls` watches it\n\
          {PLACE_HELP}\n\
          \n\
@@ -596,21 +610,24 @@ fn workflow_help() -> String {
 
 fn runs_help() -> String {
     format!(
-        "usage: marion runs open [--budget-tokens <n>] [--timeout <secs>] [--label <text>] |\n\
+        "usage: marion runs open [--budget-usd <n>] [--timeout <secs>] [--label <text>] |\n\
          \x20                  list | get <run id> | cancel <run id> [--force]\n\
          \n\
-         A run is one token budget and one wall clock shared by every agent started into it with\n\
-         `marion run --run <id>`, and by everything those agents start. Each gets no more than\n\
-         the run has left. When the budget or the clock is spent, its running agents are\n\
-         cancelled, keeping their work, and the run closes. A token budget counts input,\n\
-         output, cache-read and cache-write tokens, each in full.\n\
+         A run is one dollar budget and one wall clock shared by every agent started into it\n\
+         with `marion run --run <id>`, and by everything those agents start. Each gets no more\n\
+         than the run has left. When the budget or the clock is spent, its running agents are\n\
+         cancelled, keeping their work, and the run closes. A budget counts input, output,\n\
+         cache-read and cache-write tokens, each at its model's rate; a model with no price row\n\
+         is counted at the dearest listed rate, and says so. On a subscription login the\n\
+         figure is an API-equivalent estimate, not a bill.\n\
          \n\
-         \x20 open          open a run and print its id; --budget-tokens caps what its agents\n\
-         \x20               spend together, --timeout is its wall clock in seconds, --label a\n\
-         \x20               name for your own reading\n\
-         \x20 list          every run this project has opened, oldest first: its id, state, tokens\n\
-         \x20               spent against its budget, how many agents are in it, and its label\n\
-         \x20 get <id>      its state (open, cancelling, closed), label, tokens spent against its\n\
+         \x20 open          open a run and print its id; --budget-usd caps the US dollars its\n\
+         \x20               agents spend together, --timeout is its wall clock in seconds,\n\
+         \x20               --label a name for your own reading\n\
+         \x20 list          every run this project has opened, oldest first: its id, state,\n\
+         \x20               dollars spent against its budget, how many agents are in it, and its\n\
+         \x20               label\n\
+         \x20 get <id>      its state (open, cancelling, closed), label, dollars spent against its\n\
          \x20               budget, deadline, and every agent in it\n\
          \x20 cancel <id>   cancel its running agents, keeping their work, and close it; --force\n\
          \x20               kills them now\n\

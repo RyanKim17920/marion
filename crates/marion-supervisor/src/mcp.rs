@@ -642,13 +642,14 @@ fn spawn_params(
         // refuses one it cannot hold a report to.
         report_schema: args.get("report_schema").filter(|s| !s.is_null()).cloned(),
         wider_children: None,
-        // The child's tree budget, as the caller stated it; the supervisor narrows it to what the
-        // caller's tree has left, so a node can never grant more than it was given. Declared flat,
-        // as the wire names it; the nested `budget: {tokens}` it replaced is still read.
-        budget_tokens: args["budget_tokens"]
-            .as_u64()
-            .or_else(|| args["budget"]["tokens"].as_u64())
-            .filter(|n| *n > 0),
+        // The child's tree budget in US dollars, as the caller stated it; the supervisor narrows it
+        // to what the caller's tree has left, so a node can never grant more than it was given.
+        // Declared flat, as the wire names it; a nested `budget: {usd}` is read too.
+        budget_usd: args["budget_usd"]
+            .as_f64()
+            .or_else(|| args["budget"]["usd"].as_f64())
+            .and_then(marion_core::price::Usd::from_dollars)
+            .filter(|u| *u > marion_core::price::Usd::ZERO),
         // A parent asking for its child's review: the same spawn, the supervisor decides the rest.
         review_of: args["review_of"]
             .as_str()
@@ -3149,21 +3150,26 @@ mod tests {
         );
     }
 
-    /// **The budget is declared flat and the nested spelling it replaced is still read**; a zero
-    /// is no cap, either way.
+    /// **The budget is US dollars, declared flat or nested**; a zero, a negative or a token count
+    /// is no cap.
     #[test]
     fn a_budget_is_read_flat_or_nested_and_zero_is_no_cap() {
-        let budget =
-            |args: serde_json::Value| spawn_params("codex", &args, None, None).budget_tokens;
+        let budget = |args: serde_json::Value| spawn_params("codex", &args, None, None).budget_usd;
+        let usd = marion_core::price::Usd::from_micros;
         assert_eq!(
-            budget(serde_json::json!({"budget_tokens": 5000})),
-            Some(5000)
+            budget(serde_json::json!({"budget_usd": 2.5})),
+            Some(usd(2_500_000))
         );
+        assert_eq!(
+            budget(serde_json::json!({"budget": {"usd": 7}})),
+            Some(usd(7_000_000))
+        );
+        assert_eq!(budget(serde_json::json!({"budget_usd": 0})), None);
+        assert_eq!(budget(serde_json::json!({"budget_usd": -1})), None);
         assert_eq!(
             budget(serde_json::json!({"budget": {"tokens": 7000}})),
-            Some(7000)
+            None
         );
-        assert_eq!(budget(serde_json::json!({"budget_tokens": 0})), None);
         assert_eq!(budget(serde_json::json!({"prompt": "go"})), None);
     }
 

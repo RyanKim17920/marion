@@ -25,6 +25,8 @@ use marion_core::proto::NodeSummary;
 pub struct Own {
     /// Every token its runs spent, where its harness said; `None` is no claim.
     pub tokens: Option<u64>,
+    /// What those tokens cost ([`marion_core::price`]); `None` exactly where `tokens` is.
+    pub usd: Option<marion_core::price::Usd>,
     /// How many paths its landed work changed, where marion recorded it.
     pub changed: Option<u32>,
     /// Whether it has not reached a terminal state.
@@ -40,6 +42,7 @@ impl Own {
         let live = !n.state.is_exited() && !n.reap_state.is_terminal_for_gating();
         Own {
             tokens: n.tokens,
+            usd: n.spent_usd,
             changed: n.changed,
             live,
             started: n.started_at,
@@ -53,6 +56,9 @@ impl Own {
 pub struct Totals {
     /// Tokens claimed, summed, saturating: the counters are foreign data.
     pub tokens: u64,
+    /// What the claimed tokens cost, in US dollars.
+    #[serde(default)]
+    pub usd: marion_core::price::Usd,
     /// How many nodes claimed any tokens.
     pub claimed: u32,
     /// Changed paths, summed across nodes (see the module doc for the double count).
@@ -68,6 +74,7 @@ impl Totals {
     pub fn of(own: &Own) -> Totals {
         Totals {
             tokens: own.tokens.unwrap_or(0),
+            usd: own.usd.unwrap_or_default(),
             claimed: u32::from(own.tokens.is_some()),
             changed: own.changed.unwrap_or(0),
             nodes: 1,
@@ -80,6 +87,7 @@ impl Totals {
     /// `self` with `other` added: counts summed, the earlier start and the later end kept.
     pub fn add(&mut self, other: &Totals) {
         self.tokens = self.tokens.saturating_add(other.tokens);
+        self.usd = self.usd.saturating_add(other.usd);
         self.claimed = self.claimed.saturating_add(other.claimed);
         self.changed = self.changed.saturating_add(other.changed);
         self.nodes = self.nodes.saturating_add(other.nodes);
@@ -216,13 +224,16 @@ impl Rollup {
     }
 }
 
-/// **A node's tree budget against its subtree's spend**: `(spent, limit, over the warn line)`,
-/// where the node carries a tree limit and some node of its subtree reported a figure.
-pub fn budget_of(node: &NodeSummary, totals: &Totals) -> Option<(u64, u64, bool)> {
+/// **A node's tree budget against its subtree's spend**: `(spent, limit, over the warn line)` in
+/// US dollars, where the node carries a tree limit.
+pub fn budget_of(
+    node: &NodeSummary,
+    totals: &Totals,
+) -> Option<(marion_core::price::Usd, marion_core::price::Usd, bool)> {
     let budget = node.budget?;
-    let limit = budget.tree_tokens?;
-    let warn_at = limit.saturating_mul(u64::from(budget.warn_pct)) / 100;
-    Some((totals.tokens, limit, totals.tokens >= warn_at))
+    let limit = budget.tree_usd?;
+    let warn_at = limit.micros().saturating_mul(u64::from(budget.warn_pct)) / 100;
+    Some((totals.usd, limit, totals.usd.micros() >= warn_at))
 }
 
 #[cfg(test)]
@@ -327,7 +338,8 @@ mod tests {
 
         fn node(id: &str, parent: Option<&str>, tokens: Option<u64>, changed: u32) -> NodeSummary {
             NodeSummary {
-                spent_usd: None,
+                // A token's worth a millionth of a dollar, so the figures read alike.
+                spent_usd: tokens.map(marion_core::price::Usd::from_micros),
                 run: None,
                 agent_id: AgentId(id.into()),
                 parent_id: parent.map(|p| AgentId(p.into())),
@@ -407,14 +419,15 @@ mod tests {
         #[test]
         fn a_tree_budget_is_measured_against_the_subtrees_spend() {
             let mut root = node("root", None, Some(700), 0);
+            let u = marion_core::price::Usd::from_micros;
             root.budget = Some(marion_core::budget::Budget {
-                tree_tokens: Some(1_000),
+                tree_usd: Some(u(1_000)),
                 ..Default::default()
             });
             let nodes = vec![root.clone(), node("kid", Some("root"), Some(200), 0)];
             let r = Rollup::build(&nodes);
             let t = r.get(&root.agent_id).unwrap();
-            assert_eq!(budget_of(&root, t), Some((900, 1_000, true)));
+            assert_eq!(budget_of(&root, t), Some((u(900), u(1_000), true)));
             assert_eq!(
                 budget_of(&nodes[1], r.get(&nodes[1].agent_id).unwrap()),
                 None

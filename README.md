@@ -14,7 +14,7 @@ merged) goes here. Do not put a screen tour here. -->
 
 A child commits to its own `marion/` branch and hands back a contract: the commit, the output of
 its checks, and any write outside its declared scope. marion never merges for you. The supervisor,
-not the prompt, enforces the limits: delegation depth (3 by default), a token budget shared by the
+not the prompt, enforces the limits: delegation depth (3 by default), a dollar budget shared by the
 whole tree, a child never getting more authority than its parent, timeouts that kill the node's
 whole process tree, and cancel and resume. `marion resume <id>` brings a root back under the same
 id and harness session even after the supervisor was killed with `kill -9`.
@@ -62,7 +62,7 @@ class Verdict:
     findings: list[str]
 
 async def main() -> None:
-    async with marion.connect() as m, m.run(budget_tokens=1_000_000, timeout_secs=3600) as run:
+    async with marion.connect() as m, m.run(budget_usd=20, timeout_secs=3600) as run:
         api = await run.spawn("codex", "Add a /health endpoint", base="integration", verification=["cargo test"])
         docs = await run.spawn("claude", "Document /health in README.md", base="integration")
         _, done = await run.wait_any([api, docs])

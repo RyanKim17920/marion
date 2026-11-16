@@ -260,8 +260,8 @@ pub struct AgentType {
     /// Ceiling only. `spawn` may narrow it and never widen it (§5.4).
     pub scope_ceiling: Vec<Glob>,
     pub timeout: Duration,
-    /// The token budget every node of this type is spawned under (`.marion/agents.toml`'s
-    /// `budget = { tokens = …, tree_tokens = …, warn_pct = … }`, [`crate::budget`]). `None` — every
+    /// The dollar budget every node of this type is spawned under (`.marion/agents.toml`'s
+    /// `budget = { usd = …, tree_usd = …, warn_pct = … }`, [`crate::budget`]). `None` — every
     /// built-in — is no budget of its own; a `spawn` may still state a tree limit, and an
     /// ancestor's tree budget still narrows it.
     pub budget: Option<crate::budget::Budget>,
@@ -1846,24 +1846,25 @@ prompt_prefix = "You are a code reviewer. Do not modify files.\n\n"
         }
     }
 
-    /// **A row states its type's token budget**, and a key the budget does not have — a price —
-    /// is refused rather than ignored.
+    /// **A row states its type's dollar budget**, and a key the budget does not have — a token
+    /// count — is refused rather than ignored.
     #[test]
-    fn a_row_states_a_token_budget_and_nothing_but_tokens() {
+    fn a_row_states_a_dollar_budget_and_nothing_but_dollars() {
         let types = AgentTypes::parse(
             "[[agent]]\nname = \"capped\"\nharness = \"codex\"\ndescription = \"x\"\n\
-             budget = { tokens = 50000, tree_tokens = 200000, warn_pct = 90 }\n",
+             budget = { usd = 2.5, tree_usd = 20, warn_pct = 90 }\n",
         )
         .expect("a budgeted row parses");
         let b = types.resolve("capped").unwrap().budget.unwrap();
+        let usd = crate::price::Usd::from_micros;
         assert_eq!(
-            (b.tokens, b.tree_tokens, b.warn_pct),
-            (Some(50_000), Some(200_000), 90)
+            (b.usd, b.tree_usd, b.warn_pct),
+            (Some(usd(2_500_000)), Some(usd(20_000_000)), 90)
         );
         assert!(
             AgentTypes::parse(
-                "[[agent]]\nname = \"priced\"\nharness = \"codex\"\ndescription = \"x\"\n\
-                 budget = { usd = 5 }\n",
+                "[[agent]]\nname = \"counted\"\nharness = \"codex\"\ndescription = \"x\"\n\
+                 budget = { tokens = 50000 }\n",
             )
             .is_err()
         );

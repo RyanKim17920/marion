@@ -1,4 +1,4 @@
-//! **Runs**: a group of nodes the operator opened to share one token budget and one wall clock
+//! **Runs**: a group of nodes the operator opened to share one dollar budget and one wall clock
 //! (`run/open`), spawned into it by name (`agent/spawn`'s `run`), cancelled together
 //! (`run/cancel`) and read together (`run/get`).
 //!

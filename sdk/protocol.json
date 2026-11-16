@@ -108,7 +108,7 @@
           "agent_type",
           "allow_concurrent_writes",
           "base",
-          "budget_tokens",
+          "budget_usd",
           "caller",
           "candidates",
           "isolation",
@@ -397,12 +397,12 @@
       },
       "result": {
         "fields": [
-          "budget_tokens",
+          "budget_usd",
           "deadline",
           "label",
           "nodes",
           "run_id",
-          "spent_tokens",
+          "spent_usd",
           "state"
         ]
       }
@@ -420,7 +420,7 @@
     "run/open": {
       "params": {
         "fields": [
-          "budget_tokens",
+          "budget_usd",
           "label",
           "timeout_secs"
         ]

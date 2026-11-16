@@ -1012,7 +1012,7 @@ pub(super) fn root_spec_from_spawn(
         os_sandbox: env.os_sandbox,
         wider_children: p.wider_children.unwrap_or(false),
         // A root has no ancestor to narrow it: its type's budget and the tree limit it was run with.
-        budget: marion_core::budget::resolve(agent_type.budget, p.budget_tokens, None),
+        budget: marion_core::budget::resolve(agent_type.budget, p.budget_usd, None),
         agent_type: p.agent_type.clone(),
         prompt: p.prompt.clone(),
         native_launch: p.native_launch.as_deref().cloned(),
@@ -1370,7 +1370,7 @@ impl RegistryHandle {
         let budget = self.child_budget(
             &repo,
             &p.agent_type,
-            p.budget_tokens,
+            p.budget_usd,
             Some(&caller_id.agent_id),
             None,
         );
@@ -1424,7 +1424,7 @@ impl RegistryHandle {
         // A member of a run is given no more than the run has left, and no longer than its clock:
         // the run stands to it as a parent does.
         let run = p.run.as_ref();
-        let budget = self.child_budget(&repo, &p.agent_type, p.budget_tokens, None, run);
+        let budget = self.child_budget(&repo, &p.agent_type, p.budget_usd, None, run);
         let wall = self.run_wall_secs(p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS), run)?;
         let mut req = child_request(
             p,
@@ -1684,7 +1684,7 @@ impl RegistryHandle {
                     self.child_budget(
                         &repo,
                         &candidate.agent_type,
-                        p.budget_tokens,
+                        p.budget_usd,
                         caller_id.map(|c| &c.agent_id),
                         run.as_ref(),
                     ),

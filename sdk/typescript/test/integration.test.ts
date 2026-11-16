@@ -338,7 +338,7 @@ describe("against a real supervisor", { skip: skipReason(), timeout: 10 * 60_000
     let landedA: marion.Landed;
     let refused: unknown;
     {
-      await using fan = await m.run({ budgetTokens: 1_000_000, timeoutSecs: 300, label: "sdk-it" });
+      await using fan = await m.run({ budgetUsd: 20, timeoutSecs: 300, label: "sdk-it" });
       runId = fan.runId;
       const ended = await fan.agent("codex", task("a"), {
         base: "integration",
@@ -390,13 +390,13 @@ describe("against a real supervisor", { skip: skipReason(), timeout: 10 * 60_000
     assert.equal(landedFiles.length, 3, landedFiles.join(" ")); // lib, a and one of b or c
     assert.ok(landedFiles.includes("src/a.txt"));
     assert.equal(status.state, "open");
-    assert.equal(status.budgetTokens, 1_000_000);
+    assert.equal(status.budgetUsd, 20);
     assert.deepEqual(new Set(status.nodes.map((n) => n.agentId)), new Set([a.agentId, first.agentId, second.agentId]));
     assert.ok(status.nodes.every((n) => n.run === runId), "each member's row names its run");
     assert.equal(closed.state, "closed", "leaving the block closes the run");
     assert.deepEqual(
-      listed.map((r) => [r.state, r.label, r.budgetTokens, r.spentTokens, r.nodes]),
-      [["closed", "sdk-it", 1_000_000, closed.spentTokens, closed.nodes.length]],
+      listed.map((r) => [r.state, r.label, r.budgetUsd, r.spentUsd, r.nodes]),
+      [["closed", "sdk-it", 20, closed.spentUsd, closed.nodes.length]],
       "run/list reads the run as run/get does",
     );
     assert.equal(bed.git("rev-parse", "HEAD"), start, "the operator's checkout is untouched");

@@ -144,6 +144,20 @@ pub enum Basis {
     Fallback,
 }
 
+impl Basis {
+    /// What a figure priced on this basis adds to the sentence that states it: nothing for a
+    /// listed price, and for a fallback one that it is an estimate, and why.
+    pub fn note(self) -> &'static str {
+        match self {
+            Basis::Listed => "",
+            Basis::Fallback => {
+                "; an estimate: a model with no price row was counted at the fallback rate, the \
+                 dearest listed"
+            }
+        }
+    }
+}
+
 /// What some tokens cost, and how they were priced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cost {

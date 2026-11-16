@@ -221,13 +221,15 @@ pub enum FailureCause {
     Auth { line: String },
     /// The vendor is overloaded or erroring (`overloaded_error`, a 529, a 5xx).
     Outage { line: String },
-    /// marion stopped the run: `owner`'s token budget on `scope` was spent ([`crate::budget`]).
+    /// marion stopped the run: `owner`'s dollar budget on `scope` was spent ([`crate::budget`]).
     /// Never retried, relaunched or failed over — the budget is the operator's decision.
     Budget {
         owner: AgentId,
         scope: crate::budget::BudgetScope,
-        spent: u64,
-        limit: u64,
+        spent: crate::price::Usd,
+        limit: crate::price::Usd,
+        /// How the spend was priced: a fallback-priced figure is an estimate, and says so.
+        basis: crate::price::Basis,
     },
 }
 
@@ -258,10 +260,12 @@ impl FailureCause {
                 scope,
                 spent,
                 limit,
+                basis,
                 ..
             } => format!(
-                "{} budget spent: {spent} of {limit} ({BUDGET_COUNTS})",
-                scope.word()
+                "{} budget spent: {spent} of {limit} ({BUDGET_COUNTS}){}",
+                scope.word(),
+                basis.note()
             ),
         }
     }
@@ -515,11 +519,11 @@ pub fn merge_command(branch: &str) -> String {
     format!("git merge --no-ff -- {}", crate::text::shell_quote(branch))
 }
 
-/// **What a token budget counts, in words**: [`TokenUsage::total`], every counter at full weight.
-/// One spelling for a budget stop's reason and the help, so neither can drift from the other or
-/// from `total`. A codex task that spent 52k input and 1.4k output also read 423k cached tokens,
-/// and a reader who saw only the first two could not tell why a 150k budget stopped it.
-pub const BUDGET_COUNTS: &str = "input, output, cache-read and cache-write tokens, each in full";
+/// **What a budget counts, in words**: every counter [`TokenUsage::total`] adds, each priced at
+/// its own rate for the model that ran ([`crate::price`]). One spelling for a budget stop's reason
+/// and the help, so neither can drift from the other or from the price table.
+pub const BUDGET_COUNTS: &str =
+    "input, output, cache-read and cache-write tokens, each at its model's rate";
 
 /// The tokens one node's run spent, as its harness's own stream reported them.
 ///
@@ -677,20 +681,22 @@ mod tests {
     };
 
     /// **A budget stop says what it counted.** The words name every counter [`TokenUsage::total`]
-    /// adds, so a reader can see that cache reads are in the figure.
+    /// adds and that each is priced, so a reader can see that cache reads are in the figure at
+    /// their own rate.
     #[test]
     fn a_budget_stop_names_what_the_budget_counts() {
         let words = FailureCause::Budget {
             owner: AgentId("a".into()),
             scope: crate::budget::BudgetScope::Node,
-            spent: 183_000,
-            limit: 150_000,
+            spent: crate::price::Usd::from_micros(3_100_000),
+            limit: crate::price::Usd::from_micros(3_000_000),
+            basis: crate::price::Basis::Listed,
         }
         .words();
         assert_eq!(
             words,
-            "token budget spent: 183000 of 150000 (input, output, cache-read and cache-write \
-             tokens, each in full)"
+            "own budget spent: $3.10 of $3.00 (input, output, cache-read and cache-write tokens, \
+             each at its model's rate)"
         );
         let all = TokenUsage {
             input: 1,
