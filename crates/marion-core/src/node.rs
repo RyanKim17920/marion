@@ -79,7 +79,11 @@ impl NodeState {
     pub fn exit_status(self) -> Option<ExitStatus> {
         match self {
             NodeState::Exited(s) => Some(s),
-            _ => None,
+            NodeState::Spawning
+            | NodeState::Ready
+            | NodeState::Running
+            | NodeState::Idle
+            | NodeState::Blocked(_) => None,
         }
     }
 }

@@ -388,7 +388,14 @@ fn arrival(delivery: TurnDelivery, state: NodeState) -> &'static str {
             "at once: it is held between turns for its descendants, and this message is its next \
              turn"
         }
-        _ => delivery.arrival(),
+        NodeState::Blocked(
+            BlockReason::Permission | BlockReason::Elicitation | BlockReason::BootDialog,
+        )
+        | NodeState::Spawning
+        | NodeState::Ready
+        | NodeState::Running
+        | NodeState::Idle
+        | NodeState::Exited(_) => delivery.arrival(),
     }
 }
 

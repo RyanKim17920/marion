@@ -2128,7 +2128,7 @@ fn status_line(id: &AgentId, nodes: &[marion_core::proto::NodeSummary]) -> Strin
             NodeState::Blocked(_) => blocked += 1,
             NodeState::Exited(ExitStatus::Ok) => done += 1,
             NodeState::Exited(_) => failed += 1,
-            _ => {}
+            NodeState::Spawning | NodeState::Ready | NodeState::Running | NodeState::Idle => {}
         }
     }
     // A blocked node is not exited, so `running` counts it; it is moved to its own column here.
