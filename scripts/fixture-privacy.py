@@ -65,10 +65,17 @@ BUILTINS = {
     # Code's bundled `claude-api` skill names it in its description. An operator's MCP server of the
     # same name is not what those captures carry.
     "computer-use",
+    # marion's own term for itself (its crate, its socket, the `"supervisor"` keys its captures
+    # write): an operator's skill of that name cannot be told apart from it in a marion capture.
+    "supervisor",
 }
 # Names that are also ordinary words or harness built-ins, so a match in prose proves nothing.
+# Reviewed: an entry is added only for a dictionary word or a harness's own name that a committed
+# fixture uses as such, with the finding that showed it. An installed name listed here still
+# matches as an exact quoted string (`"correct"`), the shape it takes in a skill or tool list.
 COMMON = BUILTINS | {
     "handoff", "incident", "synced", "design-sync", "codex-cli", "browser", "context-management",
+    "correct", "orchestrate",
 }
 
 
