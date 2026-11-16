@@ -708,7 +708,7 @@ pub struct Agent {
     pub reasoning: Option<Reasoning>,
     /// **Why this agent's `session/prompt` answers carry no usage at all**, or `None` for an agent
     /// read under [`USAGE`]. Where it is `Some` the agent is read under no usage rule
-    /// ([`Binding::usage`]): its figure is not a claim of zero, and a token budget on it is
+    /// ([`Binding::usage`]): its figure is not a claim of zero, and a budget on it is
     /// refused, since a budget that could never trip is not one.
     pub unreported_usage: Option<&'static str>,
     /// Where this agent's no-self-update switch comes from, applied to every launch of it

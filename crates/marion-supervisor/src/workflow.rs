@@ -411,24 +411,27 @@ impl RunValues<'_> {
         (state, earned, acts)
     }
 
-    /// **What the run has committed of its token budget**, or `step`'s part of it: what each node
-    /// that ended spent, and for each node still running the whole allowance it was given (or its
-    /// spend so far, if more, or with none).
-    pub fn committed(&self, step: Option<usize>) -> u64 {
+    /// **What the run has committed of its budget**, or `step`'s part of it: what each node that
+    /// ended spent, and for each node still running the whole allowance it was given (or its spend
+    /// so far, if more, or with none).
+    pub fn committed(&self, step: Option<usize>) -> marion_core::price::Usd {
         self.run
             .nodes
             .iter()
             .filter(|(seat, _)| step.is_none_or(|s| usize::from(seat.step) == s))
             .filter_map(|(_, id)| self.node(id))
             .map(|n| {
-                let spent = n.usage.map_or(0, |u| u.total());
-                let held = n.intent.as_ref().and_then(|i| i.budget?.tree_tokens);
+                let spent = n.cost.usd;
+                let held = n.intent.as_ref().and_then(|i| i.budget?.tree_usd);
                 match held {
                     Some(held) if !ended(n) => held.max(spent),
                     _ => spent,
                 }
             })
-            .fold(0, u64::saturating_add)
+            .fold(
+                marion_core::price::Usd::ZERO,
+                marion_core::price::Usd::saturating_add,
+            )
     }
 
     /// **Why step `step` did not pass**, in the words of its first node that did not succeed: its
@@ -647,7 +650,7 @@ pub(crate) mod tests {
                 requester: id(marion_core::workflow::OPERATOR),
                 base: Some("base0".into()),
                 deadline: None,
-                budget_tokens: workflow.budget.tokens,
+                budget_usd: workflow.budget.usd,
                 step_ids: workflow.steps.iter().map(|s| s.id.clone()).collect(),
             };
             let spec = Spec {
@@ -668,15 +671,9 @@ pub(crate) mod tests {
             }
         }
 
-        /// A node in `step`'s seat `(round, part)`, its task `t-<agent>`, holding `tree_tokens`.
-        pub fn seat(
-            &mut self,
-            agent: &str,
-            step: u8,
-            round: u8,
-            part: u8,
-            tree_tokens: Option<u64>,
-        ) {
+        /// A node in `step`'s seat `(round, part)`, its task `t-<agent>`, holding `tree_usd`
+        /// millionths of a dollar.
+        pub fn seat(&mut self, agent: &str, step: u8, round: u8, part: u8, tree_usd: Option<u64>) {
             self.records.push(RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: id(agent),
                 parent_id: None,
@@ -688,8 +685,8 @@ pub(crate) mod tests {
                 verification: vec![],
                 review_of: None,
                 race: None,
-                budget: tree_tokens.map(|t| marion_core::budget::Budget {
-                    tree_tokens: Some(t),
+                budget: tree_usd.map(|t| marion_core::budget::Budget {
+                    tree_usd: Some(marion_core::price::Usd::from_micros(t)),
                     ..Default::default()
                 }),
                 workflow: Some(WorkflowSeat {
@@ -721,13 +718,15 @@ pub(crate) mod tests {
             }));
         }
 
-        pub fn usage(&mut self, agent: &str, output: u64) {
+        /// A run of `agent` that cost `micros` millionths of a dollar: as many input tokens on
+        /// Haiku 4.5, whose input is a dollar a million.
+        pub fn usage(&mut self, agent: &str, micros: u64) {
             self.records.push(RecordKind::UsageRecorded(UsageRecorded {
-                model: None,
+                model: Some("claude-haiku-4-5".into()),
                 agent_id: id(agent),
                 usage: TokenUsage {
-                    input: 0,
-                    output,
+                    input: micros,
+                    output: 0,
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: None,
@@ -1208,17 +1207,24 @@ verify = ["true"]
         fx.usage("i", 200);
         fx.seat("free", 1, 0, 1, None);
         fx.usage("free", 7);
-        assert_eq!(fx.read(|v| v.committed(Some(0))), 300, "ended: its spend");
+        assert_eq!(
+            fx.read(|v| v.committed(Some(0))),
+            marion_core::price::Usd::from_micros(300),
+            "ended: its spend"
+        );
         assert_eq!(
             fx.read(|v| v.committed(Some(1))),
-            5_007,
+            marion_core::price::Usd::from_micros(5_007),
             "running: its allowance; no allowance: its spend"
         );
-        assert_eq!(fx.read(|v| v.committed(None)), 5_307);
+        assert_eq!(
+            fx.read(|v| v.committed(None)),
+            marion_core::price::Usd::from_micros(5_307)
+        );
         fx.usage("i", 6_000);
         assert_eq!(
             fx.read(|v| v.committed(Some(1))),
-            6_207,
+            marion_core::price::Usd::from_micros(6_207),
             "a spend past the allowance counts whole"
         );
     }

@@ -51,7 +51,7 @@ pub enum NoticeKind {
     Finished,
     /// Ended failed, unreported or killed, or orphaned.
     Failed,
-    /// Ended on a limit: its wall clock, or its token budget.
+    /// Ended on a limit: its wall clock, or its dollar budget.
     Limit,
 }
 
@@ -885,10 +885,11 @@ mod tests {
         node.state = NodeState::Exited(ExitStatus::Cancelled);
         node.cancel = Some(marion_core::registry::CancelView {
             by: CancelBy::Budget {
+                basis: marion_core::price::Basis::Listed,
                 owner: AgentId("r".into()),
                 scope: marion_core::budget::BudgetScope::Tree,
-                spent: 2,
-                limit: 1,
+                spent: marion_core::price::Usd::from_micros(2),
+                limit: marion_core::price::Usd::from_micros(1),
             },
             forced: false,
             verb: "none".into(),

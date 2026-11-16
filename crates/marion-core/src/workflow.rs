@@ -10,7 +10,7 @@
 //! schema = 1
 //! name = "ship"
 //! inputs = ["task"]
-//! budget = { tokens = 2_000_000, wall = "45m" }
+//! budget = { usd = 20, wall = "45m" }
 //! [[step]]
 //! id = "plan"
 //! kind = "agent"
@@ -39,6 +39,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+
+use crate::price::Usd;
 
 use crate::agent_type::is_valid_name;
 use crate::ids::{RAND_BYTES, uuid_v7};
@@ -111,8 +113,9 @@ pub struct RawWorkflow {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawBudget {
+    /// US dollars the run's nodes may spend together ([`crate::budget`]).
     #[serde(default)]
-    pub tokens: Option<u64>,
+    pub usd: Option<Usd>,
     /// A duration: whole units of `s`, `m` or `h`, joined (`"45m"`, `"1h30m"`).
     #[serde(default)]
     pub wall: Option<String>,
@@ -153,10 +156,10 @@ pub struct RawStep {
     pub first: Option<bool>,
     #[serde(default)]
     pub prune: Option<bool>,
-    /// This step's own token cap.
+    /// This step's own cap, in US dollars.
     #[serde(default)]
-    pub tokens: Option<u64>,
-    /// This step's share of the workflow's token budget, in `(0, 1]`.
+    pub usd: Option<Usd>,
+    /// This step's share of the workflow's dollar budget, in `(0, 1]`.
     #[serde(default)]
     pub share: Option<f64>,
     /// This step's own wall clock, a duration as [`RawBudget::wall`] spells one.
@@ -181,7 +184,7 @@ pub struct Workflow {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowBudget {
-    pub tokens: Option<u64>,
+    pub usd: Option<Usd>,
     pub wall_secs: Option<u64>,
 }
 
@@ -190,7 +193,7 @@ pub struct Step {
     pub id: String,
     pub kind: StepKind,
     pub when: Option<When>,
-    pub tokens: Option<u64>,
+    pub usd: Option<Usd>,
     pub share: Option<f64>,
     pub timeout_secs: Option<u64>,
 }
@@ -625,9 +628,9 @@ pub fn check(raw: RawWorkflow) -> Result<Workflow, WorkflowError> {
     let budget = match &raw.budget {
         None => WorkflowBudget::default(),
         Some(b) => WorkflowBudget {
-            tokens: match b.tokens {
-                Some(0) => return Err(err("budget.tokens", "a budget of 0 tokens runs nothing")),
-                t => t,
+            usd: match b.usd {
+                Some(Usd::ZERO) => return Err(err("budget.usd", "a budget of $0 runs nothing")),
+                u => u,
             },
             wall_secs: b
                 .wall
@@ -688,15 +691,15 @@ pub fn check(raw: RawWorkflow) -> Result<Workflow, WorkflowError> {
                     .ok_or_else(|| err(at("timeout"), format!("`{t}` is not a duration")))
             })
             .transpose()?;
-        if rs.tokens == Some(0) {
-            return Err(err(at("tokens"), "a cap of 0 tokens runs nothing"));
+        if rs.usd == Some(Usd::ZERO) {
+            return Err(err(at("usd"), "a cap of $0 runs nothing"));
         }
         index.insert(rs.id.clone(), i);
         steps.push(Step {
             id: rs.id.clone(),
             kind,
             when,
-            tokens: rs.tokens,
+            usd: rs.usd,
             share,
             timeout_secs,
         });
@@ -709,7 +712,7 @@ pub fn check(raw: RawWorkflow) -> Result<Workflow, WorkflowError> {
     })
 }
 
-/// The keys a kind reads, beyond those every step has (`id`, `kind`, `when`, `tokens`, `share`,
+/// The keys a kind reads, beyond those every step has (`id`, `kind`, `when`, `usd`, `share`,
 /// `timeout`). Any other key set on a step of this kind is refused by name.
 fn keys_of(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
@@ -1178,20 +1181,20 @@ impl WorkflowResult {
 /// of the run's `total`, less what the step has already `step_committed`, and of what the run has
 /// left once everything it has `run_committed` is counted. Committed is spent by nodes that ended
 /// plus held by nodes still running, each holding its whole allowance, so two steps can never be
-/// promised the same tokens. `None` where nothing limits the step; `Some(0)` is a step that cannot
-/// run.
+/// promised the same dollars. `None` where nothing limits the step; `Some(Usd::ZERO)` is a step
+/// that cannot run.
 pub fn step_allowance(
-    total: Option<u64>,
+    total: Option<Usd>,
     step: &Step,
-    step_committed: u64,
-    run_committed: u64,
-) -> Option<u64> {
+    step_committed: Usd,
+    run_committed: Usd,
+) -> Option<Usd> {
     let shared = step
         .share
         .zip(total)
-        // A share is at most 1, so the product fits where the total does.
-        .map(|(share, total)| (total as f64 * share) as u64);
-    let own = [step.tokens, shared]
+        // A share is at most 1, so the rounded product fits where the total does.
+        .map(|(share, total)| Usd::from_micros((total.micros() as f64 * share).round() as u64));
+    let own = [step.usd, shared]
         .into_iter()
         .flatten()
         .min()
@@ -1201,8 +1204,9 @@ pub fn step_allowance(
 }
 
 /// An allowance split evenly across a step's `nodes`, each getting the floor.
-pub fn per_node(allowance: Option<u64>, nodes: usize) -> Option<u64> {
-    allowance.map(|a| a / u64::try_from(nodes.max(1)).unwrap_or(u64::MAX))
+pub fn per_node(allowance: Option<Usd>, nodes: usize) -> Option<Usd> {
+    allowance
+        .map(|a| Usd::from_micros(a.micros() / u64::try_from(nodes.max(1)).unwrap_or(u64::MAX)))
 }
 
 #[cfg(test)]
@@ -1213,7 +1217,7 @@ mod tests {
 schema = 1
 name = "ship"
 inputs = ["task"]
-budget = { tokens = 2_000_000, wall = "45m" }
+budget = { usd = 20, wall = "45m" }
 
 [[step]]
 id = "plan"
@@ -1261,7 +1265,7 @@ mode = "ff"
     fn the_design_example_parses_into_its_steps() {
         let wf = parse(SHIP).unwrap();
         assert_eq!(wf.name, "ship");
-        assert_eq!(wf.budget.tokens, Some(2_000_000));
+        assert_eq!(wf.budget.usd, Some(Usd::from_micros(20_000_000)));
         assert_eq!(wf.budget.wall_secs, Some(45 * 60));
         let kinds: Vec<&str> = wf.steps.iter().map(|s| s.kind.word()).collect();
         assert_eq!(kinds, ["agent", "race", "review", "agent", "land"]);
@@ -1724,50 +1728,57 @@ mode = "ff"
     /// nothing.
     #[test]
     fn a_steps_allowance_is_the_least_of_its_cap_its_share_and_what_is_left() {
-        let step = |tokens, share| Step {
+        let u = Usd::from_micros;
+        let step = |usd: Option<u64>, share| Step {
             id: "s".into(),
             kind: StepKind::Land {
                 of: 0,
                 mode: LandMode::Branch,
             },
             when: None,
-            tokens,
+            usd: usd.map(u),
             share,
             timeout_secs: None,
         };
-        let total = Some(100_000);
+        let total = Some(u(100_000));
         assert_eq!(
-            step_allowance(total, &step(None, None), 0, 30_000),
-            Some(70_000)
+            step_allowance(total, &step(None, None), u(0), u(30_000)),
+            Some(u(70_000))
         );
         assert_eq!(
-            step_allowance(total, &step(None, Some(0.3)), 0, 0),
-            Some(30_000)
+            step_allowance(total, &step(None, Some(0.3)), u(0), u(0)),
+            Some(u(30_000))
         );
         assert_eq!(
-            step_allowance(total, &step(Some(20_000), Some(0.3)), 0, 0),
-            Some(20_000),
+            step_allowance(total, &step(Some(20_000), Some(0.3)), u(0), u(0)),
+            Some(u(20_000)),
             "the cap is below the share"
         );
         assert_eq!(
-            step_allowance(total, &step(None, Some(0.3)), 10_000, 10_000),
-            Some(20_000),
+            step_allowance(total, &step(None, Some(0.3)), u(10_000), u(10_000)),
+            Some(u(20_000)),
             "a later round has what the step has not committed"
         );
         assert_eq!(
-            step_allowance(total, &step(None, Some(0.5)), 0, 80_000),
-            Some(20_000),
+            step_allowance(total, &step(None, Some(0.5)), u(0), u(80_000)),
+            Some(u(20_000)),
             "the run's remainder binds"
         );
         assert_eq!(
-            step_allowance(total, &step(None, None), 0, 150_000),
-            Some(0)
+            step_allowance(total, &step(None, None), u(0), u(150_000)),
+            Some(u(0))
         );
-        assert_eq!(step_allowance(None, &step(None, Some(0.5)), 0, 0), None);
-        assert_eq!(step_allowance(None, &step(Some(5), None), 9, 9), Some(0));
-        assert_eq!(per_node(Some(1001), 2), Some(500));
+        assert_eq!(
+            step_allowance(None, &step(None, Some(0.5)), u(0), u(0)),
+            None
+        );
+        assert_eq!(
+            step_allowance(None, &step(Some(5), None), u(9), u(9)),
+            Some(u(0))
+        );
+        assert_eq!(per_node(Some(u(1001)), 2), Some(u(500)));
         assert_eq!(per_node(None, 3), None);
-        assert_eq!(per_node(Some(7), 0), Some(7));
+        assert_eq!(per_node(Some(u(7)), 0), Some(u(7)));
     }
 
     /// **The red-team's forged verify command is refused at load**, named by where it sits, and a

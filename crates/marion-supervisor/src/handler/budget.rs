@@ -1,4 +1,4 @@
-//! **Token budgets, acted on** ([`crate::budget`]): each node is registered with the budget its
+//! **Dollar budgets, acted on** ([`crate::budget`]): each node is registered with the budget its
 //! intent recorded when its process starts, and each line its spend crosses is journaled and
 //! acted on — the warn line tells the owner once, the limit cancels the owner and everything below
 //! it the way `node/cancel` does, keeping the work each committed.
@@ -32,7 +32,7 @@ impl RegistryHandle {
                 }
             });
         if let Err(e) = spawned {
-            eprintln!("marion: no thread to enforce token budgets, so none will be: {e}");
+            eprintln!("marion: no thread to enforce budgets, so none will be: {e}");
         }
     }
 
@@ -50,7 +50,7 @@ impl RegistryHandle {
                         .cloned()
                         .or_else(|| run.map(marion_core::runs::RunId::budget_key)),
                     n.intent.as_ref().and_then(|i| i.budget),
-                    n.usage.map_or(0, |u| u.total()),
+                    n.cost,
                 )
             })
         });
@@ -68,7 +68,7 @@ impl RegistryHandle {
         &self,
         repo: &std::path::Path,
         agent_type: &str,
-        asked: Option<u64>,
+        asked: Option<marion_core::price::Usd>,
         parent: Option<&AgentId>,
         run: Option<&marion_core::runs::RunId>,
     ) -> Option<marion_core::budget::Budget> {
@@ -176,6 +176,7 @@ impl RegistryHandle {
             level: c.level,
             spent: c.spent,
             limit: c.limit,
+            basis: c.basis,
         });
         if let Err(e) = self.journal_append(record) {
             eprintln!(
@@ -192,6 +193,7 @@ impl RegistryHandle {
                     scope: c.scope,
                     spent: c.spent,
                     limit: c.limit,
+                    basis: c.basis,
                 };
                 if let Err(e) = self.cancel_tree(&c.owner, by) {
                     eprintln!(
@@ -220,7 +222,7 @@ impl RegistryHandle {
         if announcement_route(delivery) != AnnouncementRoute::Inbox {
             return;
         }
-        let text = crate::inbox::budget_warning_text(c.scope, c.spent, c.limit);
+        let text = crate::inbox::budget_warning_text(c.scope, c.spent, c.limit, c.basis);
         let source = Source::BudgetWarning {
             scope: c.scope,
             spent: c.spent,
@@ -331,21 +333,29 @@ mod tests {
         ));
         let h = RegistryHandle::new(live);
         let root = AgentId("root".into());
+        let usd = marion_core::price::Usd::from_micros;
         let tree = Budget {
-            tree_tokens: Some(1_000),
+            tree_usd: Some(usd(1_000)),
             ..Budget::default()
         };
-        h.budgets.register(&root, None, Some(tree), 0);
-        h.budgets.observe(&root, 700);
+        h.budgets
+            .register(&root, None, Some(tree), Default::default());
+        h.budgets.observe(
+            &root,
+            marion_core::price::Cost {
+                usd: usd(700),
+                basis: Some(marion_core::price::Basis::Listed),
+            },
+        );
         let b = h
-            .child_budget(&dir, "codex", Some(5_000), Some(&root), None)
+            .child_budget(&dir, "codex", Some(usd(5_000)), Some(&root), None)
             .unwrap();
-        assert_eq!(b.tree_tokens, Some(300), "5000 asked, 300 left above");
+        assert_eq!(b.tree_usd, Some(usd(300)), "5000 asked, 300 left above");
         assert_eq!(
             h.child_budget(&dir, "codex", None, Some(&root), None)
                 .unwrap()
-                .tree_tokens,
-            Some(300),
+                .tree_usd,
+            Some(usd(300)),
             "an unasked child inherits the remainder"
         );
         assert_eq!(

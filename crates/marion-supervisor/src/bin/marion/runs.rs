@@ -1,4 +1,4 @@
-//! **`marion runs`**: a run is one token budget and one wall clock shared by every agent started
+//! **`marion runs`**: a run is one dollar budget and one wall clock shared by every agent started
 //! into it (`marion run --run <id>`) and everything below those agents — `open` one, `list` them
 //! all, `get` one's state, spend and members, `cancel` one.
 
@@ -18,8 +18,8 @@ pub struct RunsArgs {
     pub verb: String,
     /// `get`'s and `cancel`'s run id.
     pub run_id: Option<String>,
-    /// `open --budget-tokens <n>`.
-    pub budget_tokens: Option<u64>,
+    /// `open --budget-usd <n>`.
+    pub budget_usd: Option<marion_core::price::Usd>,
     /// `open --timeout <secs>`.
     pub timeout_secs: Option<u64>,
     /// `open --label <text>`.
@@ -51,11 +51,10 @@ pub fn parse(argv: &[String]) -> Result<RunsArgs, Exit> {
         match word {
             Word::Flag(f, v) if args.place.take(f, v, &mut words)? => {}
             Word::Flag(f, v) if args.backend.take(f, v, &mut words)? => {}
-            Word::Flag("--budget-tokens", v) => {
-                let n = words.value("--budget-tokens", v)?;
-                args.budget_tokens =
-                    Some(positive("--budget-tokens", &n, "a positive whole number")?);
-                given.push(("--budget-tokens", "open"));
+            Word::Flag("--budget-usd", v) => {
+                let n = words.value("--budget-usd", v)?;
+                args.budget_usd = Some(cli::dollars("--budget-usd", &n)?);
+                given.push(("--budget-usd", "open"));
             }
             Word::Flag("--timeout", v) => {
                 let n = words.value("--timeout", v)?;
@@ -77,9 +76,7 @@ pub fn parse(argv: &[String]) -> Result<RunsArgs, Exit> {
         }
     }
     let usage = match args.verb.as_str() {
-        "open" => {
-            "usage: marion runs open [--budget-tokens <n>] [--timeout <secs>] [--label <text>]"
-        }
+        "open" => "usage: marion runs open [--budget-usd <n>] [--timeout <secs>] [--label <text>]",
         "list" => "usage: marion runs list",
         "get" => "usage: marion runs get <run id>",
         sub::CANCEL => "usage: marion runs cancel <run id> [--force]",
@@ -128,7 +125,7 @@ fn runs(args: &RunsArgs, repo: &Path, state: &Path) -> Result<ExitCode, ExitCode
             let opened = courier::run_open(
                 &sock,
                 RunOpenParams {
-                    budget_tokens: args.budget_tokens,
+                    budget_usd: args.budget_usd,
                     timeout_secs: args.timeout_secs,
                     label: args.label.clone(),
                 },
@@ -192,8 +189,8 @@ fn word<T: serde::Serialize>(v: &T) -> String {
         .unwrap_or_default()
 }
 
-/// Tokens spent against a budget, or against none.
-fn spend(spent: u64, budget: Option<u64>) -> String {
+/// Dollars spent against a budget, or against none.
+fn spend(spent: marion_core::price::Usd, budget: Option<marion_core::price::Usd>) -> String {
     match budget {
         Some(budget) => format!("{spent} of {budget}"),
         None => format!("{spent} (no budget)"),
@@ -203,10 +200,10 @@ fn spend(spent: u64, budget: Option<u64>) -> String {
 /// `runs list`'s line for one run: id, state, spend against its budget, members, label.
 pub fn list_line(run: &RunSummary) -> String {
     let mut line = format!(
-        "{}  {}  tokens {}  {} {}",
+        "{}  {}  spent {}  {} {}",
         run.run_id.0,
         word(&run.state),
-        spend(run.spent_tokens, run.budget_tokens),
+        spend(run.spent_usd, run.budget_usd),
         run.nodes,
         if run.nodes == 1 { "agent" } else { "agents" }
     );
@@ -223,7 +220,7 @@ pub fn describe(run: &RunGetResult) -> Vec<String> {
     if let Some(label) = &run.label {
         head.push_str(&format!("  {label}"));
     }
-    let tokens = format!("tokens    {}", spend(run.spent_tokens, run.budget_tokens));
+    let spent = format!("spent     {}", spend(run.spent_usd, run.budget_usd));
     let deadline = match &run.deadline {
         Some(d) => format!("deadline  {}", word(d)),
         None => "deadline  none".to_string(),
@@ -232,7 +229,7 @@ pub fn describe(run: &RunGetResult) -> Vec<String> {
         0 => "members   none".to_string(),
         n => format!("members   {n}"),
     };
-    let mut lines = vec![head, tokens, deadline, members];
+    let mut lines = vec![head, spent, deadline, members];
     lines.extend(
         run.nodes
             .iter()
@@ -244,6 +241,10 @@ pub fn describe(run: &RunGetResult) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usd(micros: u64) -> marion_core::price::Usd {
+        marion_core::price::Usd::from_micros(micros)
+    }
 
     fn argv(words: &[&str]) -> Vec<String> {
         std::iter::once("runs")
@@ -263,8 +264,8 @@ mod tests {
     fn open_takes_a_budget_a_timeout_and_a_label() {
         let a = parse(&argv(&[
             "open",
-            "--budget-tokens",
-            "50000",
+            "--budget-usd",
+            "$12.5",
             "--timeout=600",
             "--label",
             "dag build",
@@ -272,13 +273,14 @@ mod tests {
         .unwrap();
         assert_eq!(a.verb, "open");
         assert_eq!(
-            (a.budget_tokens, a.timeout_secs, a.label.as_deref()),
-            (Some(50000), Some(600), Some("dag build"))
+            (a.budget_usd, a.timeout_secs, a.label.as_deref()),
+            (Some(usd(12_500_000)), Some(600), Some("dag build"))
         );
         let bare = parse(&argv(&["open"])).unwrap();
-        assert_eq!((bare.budget_tokens, bare.timeout_secs), (None, None));
+        assert_eq!((bare.budget_usd, bare.timeout_secs), (None, None));
         assert!(usage(&["open", "r-1"]).contains("usage: marion runs open"));
-        assert!(usage(&["open", "--budget-tokens", "0"]).contains("positive"));
+        assert!(usage(&["open", "--budget-usd", "0"]).contains("positive"));
+        assert!(usage(&["open", "--budget-usd", "50k"]).contains("US dollars"));
         assert!(usage(&["open", "--timeout", "soon"]).contains("whole seconds"));
     }
 
@@ -291,25 +293,25 @@ mod tests {
             run_id: RunId("r-1".into()),
             state: marion_core::runs::RunState::Open,
             label: Some("dag build".into()),
-            budget_tokens: Some(50000),
-            spent_tokens: 1200,
+            budget_usd: Some(usd(50_000_000)),
+            spent_usd: usd(1_200_000),
             deadline: None,
             nodes: 2,
         };
         assert_eq!(
             list_line(&run),
-            "r-1  open  tokens 1200 of 50000  2 agents  dag build"
+            "r-1  open  spent $1.20 of $50.00  2 agents  dag build"
         );
         let bare = RunSummary {
             label: None,
-            budget_tokens: None,
+            budget_usd: None,
             nodes: 1,
             state: marion_core::runs::RunState::Closed,
             ..run
         };
         assert_eq!(
             list_line(&bare),
-            "r-1  closed  tokens 1200 (no budget)  1 agent"
+            "r-1  closed  spent $1.20 (no budget)  1 agent"
         );
     }
 
@@ -344,8 +346,8 @@ mod tests {
             run_id: RunId("r-1".into()),
             state: marion_core::runs::RunState::Open,
             label: Some("dag build".into()),
-            budget_tokens: Some(50000),
-            spent_tokens: 1200,
+            budget_usd: Some(usd(50_000_000)),
+            spent_usd: usd(1_200_000),
             deadline: Some(marion_core::encoding::SystemTime::from_unix_millis(0)),
             nodes: vec![],
         };
@@ -353,14 +355,14 @@ mod tests {
             describe(&run),
             [
                 "run r-1  open  dag build",
-                "tokens    1200 of 50000",
+                "spent     $1.20 of $50.00",
                 "deadline  1970-01-01T00:00:00.000Z",
                 "members   none",
             ]
         );
         let bare = RunGetResult {
             label: None,
-            budget_tokens: None,
+            budget_usd: None,
             deadline: None,
             state: marion_core::runs::RunState::Closed,
             ..run
@@ -369,7 +371,7 @@ mod tests {
             describe(&bare)[..3],
             [
                 "run r-1  closed",
-                "tokens    1200 (no budget)",
+                "spent     $1.20 (no budget)",
                 "deadline  none"
             ]
         );

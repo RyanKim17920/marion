@@ -15,6 +15,19 @@ use marion_core::workflow::LandMode;
 
 const OPERATOR: ConnId = ConnId(501);
 
+/// `n` millionths of a dollar: every figure in these tests.
+fn usd(n: u64) -> marion_core::price::Usd {
+    marion_core::price::Usd::from_micros(n)
+}
+
+/// A live spend of `n` millionths, at a listed price.
+fn cost(n: u64) -> marion_core::price::Cost {
+    marion_core::price::Cost {
+        usd: usd(n),
+        basis: Some(marion_core::price::Basis::Listed),
+    }
+}
+
 fn operator(fx: &Owning) {
     hello_operator(fx, OPERATOR).expect("the operator's hello");
 }
@@ -24,7 +37,7 @@ fn open(fx: &Owning, budget: Option<u64>, timeout: Option<u64>) -> RunId {
         fx,
         OPERATOR,
         Call::RunOpen(RunOpenParams {
-            budget_tokens: budget,
+            budget_usd: budget.map(usd),
             timeout_secs: timeout,
             label: Some("fan-out".into()),
         }),
@@ -82,12 +95,14 @@ fn ended(agent: &str) -> RecordKind {
     })
 }
 
-fn spent(agent: &str, tokens: u64) -> RecordKind {
+/// A run of `agent` that cost `micros` millionths of a dollar: as many input tokens on Haiku 4.5,
+/// a dollar a million.
+fn spent(agent: &str, micros: u64) -> RecordKind {
     RecordKind::UsageRecorded(UsageRecorded {
-        model: None,
+        model: Some("claude-haiku-4-5".into()),
         agent_id: id(agent),
         usage: TokenUsage {
-            input: tokens,
+            input: micros,
             output: 0,
             cache_read: 0,
             cache_write: 0,
@@ -114,9 +129,9 @@ fn two_members_share_a_runs_budget_and_its_limit_ends_the_run() {
     let key = run.budget_key();
     assert_eq!(
         fx.handle
-            .child_budget(&fx.repo, "codex", Some(5_000), None, Some(&run))
-            .and_then(|b| b.tree_tokens),
-        Some(1_000),
+            .child_budget(&fx.repo, "codex", Some(usd(5_000)), None, Some(&run))
+            .and_then(|b| b.tree_usd),
+        Some(usd(1_000)),
         "a member is given no more than the run has"
     );
     journal(&fx, member("a", None, &run));
@@ -125,25 +140,30 @@ fn two_members_share_a_runs_budget_and_its_limit_ends_the_run() {
     for m in ["a", "b", "a-child"] {
         fx.handle.register_budget(&id(m));
     }
-    assert!(fx.handle.budgets.observe(&id("a"), 300).is_empty());
-    assert!(fx.handle.budgets.observe(&id("a-child"), 300).is_empty());
-    assert_eq!(fx.handle.budgets.remaining_tree(&key), Some(400));
+    assert!(fx.handle.budgets.observe(&id("a"), cost(300)).is_empty());
+    assert!(
+        fx.handle
+            .budgets
+            .observe(&id("a-child"), cost(300))
+            .is_empty()
+    );
+    assert_eq!(fx.handle.budgets.remaining_tree(&key), Some(usd(400)));
     assert_eq!(
         fx.handle
-            .child_budget(&fx.repo, "codex", Some(5_000), None, Some(&run))
-            .and_then(|b| b.tree_tokens),
-        Some(400),
+            .child_budget(&fx.repo, "codex", Some(usd(5_000)), None, Some(&run))
+            .and_then(|b| b.tree_usd),
+        Some(usd(400)),
         "the next member is given what the first one's tree left"
     );
     assert_eq!(
         fx.handle.budgets.remaining_tree(&id("b")),
-        Some(400),
+        Some(usd(400)),
         "a member's child is clamped to the run's remainder through its parent"
     );
     // Both members ended, so the run's end cancels nobody.
     journal(&fx, ended("a-child"));
     journal(&fx, ended("a"));
-    let crossed = fx.handle.budgets.observe(&id("b"), 450);
+    let crossed = fx.handle.budgets.observe(&id("b"), cost(450));
     let stop = crossed
         .iter()
         .find(|c| c.level == BudgetLevel::Stop)
@@ -233,15 +253,15 @@ fn run_list_lists_every_run_with_its_state_and_spend() {
         (
             runs[0].state,
             runs[0].label.as_deref(),
-            runs[0].budget_tokens,
-            runs[0].spent_tokens,
+            runs[0].budget_usd,
+            runs[0].spent_usd,
             runs[0].nodes
         ),
         (
             RunState::Open,
             Some("fan-out"),
-            Some(1_000),
-            got.spent_tokens,
+            Some(usd(1_000)),
+            got.spent_usd,
             2
         )
     );
@@ -263,7 +283,7 @@ fn a_restart_keeps_an_open_run_and_its_remaining_budget() {
         RecordKind::RunOpened(RunOpened {
             run_id: run.clone(),
             label: None,
-            budget_tokens: Some(1_000),
+            budget_usd: Some(usd(1_000)),
             deadline: None,
         })
     };
@@ -287,12 +307,12 @@ fn a_restart_keeps_an_open_run_and_its_remaining_budget() {
     operator(&fx);
     assert_eq!(
         fx.handle.budgets.remaining_tree(&open_run.budget_key()),
-        Some(450),
+        Some(usd(450)),
         "1,000 less the 550 its members recorded"
     );
     let got = get(&fx, &open_run);
-    assert_eq!((got.state, got.spent_tokens), (RunState::Open, 550));
-    assert_eq!(got.budget_tokens, Some(1_000));
+    assert_eq!((got.state, got.spent_usd), (RunState::Open, usd(550)));
+    assert_eq!(got.budget_usd, Some(usd(1_000)));
     assert_eq!(
         get(&fx, &stopping).state,
         RunState::Closed,
@@ -302,7 +322,7 @@ fn a_restart_keeps_an_open_run_and_its_remaining_budget() {
     fx.handle.register_budget(&id("a"));
     assert_eq!(
         fx.handle.budgets.remaining_tree(&open_run.budget_key()),
-        Some(450)
+        Some(usd(450))
     );
 }
 
@@ -315,7 +335,7 @@ fn a_members_wall_clock_is_clamped_to_what_is_left_of_its_runs() {
         vec![RecordKind::RunOpened(RunOpened {
             run_id: past.clone(),
             label: None,
-            budget_tokens: None,
+            budget_usd: None,
             deadline: Some(SystemTime::from_unix_millis(1_000)),
         })],
     );
@@ -374,10 +394,10 @@ fn a_run_that_could_run_nothing_is_refused() {
     for (p, field) in [
         (
             RunOpenParams {
-                budget_tokens: Some(0),
+                budget_usd: Some(usd(0)),
                 ..Default::default()
             },
-            "budget_tokens",
+            "budget_usd",
         ),
         (
             RunOpenParams {

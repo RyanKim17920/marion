@@ -29,7 +29,7 @@ marion run <agent-type> --prompt <text>   # watch it to the end in this terminal
 marion run codex --prompt "…" --detach    # return once the root has started
 marion run claude --prompt "…" --pane     # run in a terminal marion owns; attach to it later
 marion run claude --prompt "…" --model haiku --timeout 600
-marion run codex --prompt "…" --budget-tokens 200000   # cancel the tree past 200k tokens
+marion run codex --prompt "…" --budget-usd 5        # cancel the tree past $5 of spend
 marion run codex --prompt "…" --verify "cargo test"     # in its own worktree, checked at the end
 marion race --prompt "…" --on claude,codex --verify "cargo test"  # keep the seat that passes
 marion ls                                 # the home screen; in a pipe, list's lines
@@ -59,15 +59,15 @@ and exits with the checks' verdict; the branch it names is the one to merge.
 `--base <ref>` cuts that worktree from a branch, tag or commit instead of `HEAD`, and `--run <id>`
 makes the agent a member of a run; either implies `--worktree`.
 
-A run is one token budget and one wall clock shared by every agent started into it and everything
+A run is one dollar budget and one wall clock shared by every agent started into it and everything
 those agents start (see [runs](#driving-marion-from-your-own-code) for the rules):
 
 ```sh
-marion runs open --budget-tokens 500000 --timeout 3600 --label "dag build"   # prints the run id
+marion runs open --budget-usd 20 --timeout 3600 --label "dag build"   # prints the run id
 marion run codex --run <run id> --base integration --prompt "…"   # an agent in the run
 marion race --run <run id> --on claude,codex --verify "cargo test" --prompt "…"   # every seat in it
-marion runs list                  # every run: id, state, tokens spent of the budget, members, label
-marion runs get <run id>          # state, label, tokens spent of the budget, deadline, members
+marion runs list                  # every run: id, state, dollars spent of the budget, members, label
+marion runs get <run id>          # state, label, dollars spent of the budget, deadline, members
 marion runs cancel <run id>       # cancel its agents, keeping their work, and close it; --force kills
 marion merge <id> --onto integration     # land a member that passed its checks on a branch
 ```
@@ -95,18 +95,22 @@ tree, confirms it is gone and records the run as timed out. A permission the nod
 no rule decides is refused at once, since marion has nobody to ask.
 
 A child's own clock never runs past what is left of its parent's, or its root's where the root
-has a wall clock. `--budget-tokens <n>` caps the tokens a root and everything it spawns may spend
-together; at 80% the root is told to wrap up, and at the limit marion cancels the tree and keeps
-the work each node committed. A node that had already reported when the limit hit keeps its
-result: its contract records its own status and evidence, not a cancel, and notes the overrun.
-A child's `spawn` may state a smaller `budget.tokens`, never a
-larger one, and an agent type may carry its own:
-`budget = { tokens = 50000, tree_tokens = 200000, warn_pct = 80 }` in `.marion/agents.toml`.
-Budgets are tokens only, and are refused on a harness whose stream reports no usage. A token
-budget counts every token the harness reports, each in full: input, output, cache reads and cache
-writes. Cache reads are often most of it (a small codex task: 52k input, 1.4k output, 423k cache
-reads), so size a budget from a run's total, not its input and output. A stop says what it
-counted, and an ended agent's preview and `marion ls <id>` show each part.
+has a wall clock. `--budget-usd <n>` caps, in US dollars, what a root and everything it spawns
+may spend together; at 80% the root is told to wrap up, and at the limit marion cancels the tree
+and keeps the work each node committed. A node that had already reported when the limit hit keeps
+its result: its contract records its own status and evidence, not a cancel, and notes the overrun.
+A child's `spawn` may state a smaller `budget_usd`, never a larger one, and an agent type may
+carry its own: `budget = { usd = 2, tree_usd = 10, warn_pct = 80 }` in `.marion/agents.toml`.
+
+A budget is priced, not counted: marion prices the input, output, cache-read and cache-write
+tokens the harness reports, each at its model's rate from a price table built into marion, so a
+cache read costs a fraction of an input token and cache-heavy harnesses no longer burn a budget on
+cheap reads. marion prices tokens itself rather than trusting a harness's own cost figure, so
+every harness is measured by one rule. A model with no row in the table is priced at the dearest
+listed rate, never as free, and a stop or warning that rests on such a guess says so. On a
+subscription login the figure is an API-equivalent estimate, not what you are billed. Budgets are
+refused on a harness whose stream reports no usage. A stop says what it counted, and an ended
+agent's preview and `marion ls <id>` show the tokens and what they cost.
 
 **Desktop notifications** are off until you run `marion notify on`. Then the supervisor tells
 you when a node needs you, fails, hits a limit or a root finishes, through `osascript` on macOS or
@@ -235,7 +239,7 @@ what that does not cover.
 
 For a fan-out that your code drives, the supervisor has three more primitives:
 
-- **Runs** (`run/open`, `run/get`, `run/cancel`, and `run` on `agent/spawn`). A run is one token
+- **Runs** (`run/open`, `run/get`, `run/cancel`, and `run` on `agent/spawn`). A run is one dollar
   budget and one wall clock shared by every node spawned into it and everything below those nodes.
   Each member gets no more than the run has left, the same narrowing a child gets from its parent.
   When the budget or the clock is spent, the run's live nodes are cancelled and the run closes.
@@ -399,7 +403,7 @@ repository, or your own in `~/.config/marion/workflows/` (yours wins when both d
 schema = 1
 name = "ship"
 inputs = ["task"]
-budget = { tokens = 2_000_000, wall = "45m" }
+budget = { usd = 20, wall = "45m" }
 
 [[step]]
 id = "plan"
@@ -455,7 +459,7 @@ is cut at the commit of the last step before it that did. `{input.X}` is an inpu
 left, handed to the next agent marked as another agent's output. `when = "build:failed"` runs a step
 only if an earlier one ended that way; a step that fails with nothing gated on it ends the run.
 
-`budget` bounds the whole run. Each step's agents get the least of the step's own `tokens`, its
+`budget` bounds the whole run. Each step's agents get the least of the step's own `usd` cap, its
 `share` of the total, and what the run has left, split evenly among the agents it starts at once; an
 agent that spends its part is cancelled like any over-budget agent. No step's `timeout` outlives the
 run's `wall`.
@@ -470,7 +474,7 @@ marion workflow cancel <run id>           # start nothing more, cancel what runs
 ```
 
 In the home screen a run is one header row over its steps, `workflow ship · 3/4 gate r2`, with its
-tokens and its clock in the row's columns and its spend against its budget in the preview. Each
+tokens and its clock in the row's columns and its dollar spend against its budget in the preview. Each
 step's agent
 says its step, a race step's seats sit under the race's own header, and Enter on the run's header
 goes to the step running now. From an MCP client, `marion mcp` offers a `workflow` tool listing the
@@ -959,18 +963,18 @@ so a command spelled that way is neither held nor guarded.
 Cursor's CLI is held the same way: by id, as `agent acp` or `cursor-agent acp`, or by any path to
 either. `agent` is a common name, and before launch the program name and its `acp` argument are
 all marion can see, so any `agent acp` is taken for Cursor's: held, refused in an untrusted
-repository with Cursor's config, and refused a token budget. `agent` without `acp` is not. To
+repository with Cursor's config, and refused a budget. `agent` without `acp` is not. To
 run another tool called `agent` over ACP, start it under another name (a wrapper script or a
 link). Once Cursor's hold lifts, `marion-supervisor doctor --acp-command "agent acp"` will also say
 when the binary behind the name answers `initialize` as some other agent, which Cursor's does not.
 Once the hold lifts it runs on your own login — `agent login`, `CURSOR_API_KEY` or
 `CURSOR_AUTH_TOKEN` — and marion never sends the `authenticate` request that would open Cursor's
-browser login. Cursor reports no token usage over ACP, so a token budget on it is refused. An
+browser login. Cursor reports no token usage over ACP, so a budget on it is refused. An
 untrusted repository holding `.cursor/hooks.json`, `.cursor/mcp.json` or a `.claude/settings`
 file refuses its launch, because Cursor runs them without asking.
 
 auggie is held by every route too. Once the hold lifts it runs on your own `auggie login`, with
-its auto-update off (`AUGMENT_DISABLE_AUTO_UPDATE=1`), and a token budget on it is refused,
+its auto-update off (`AUGMENT_DISABLE_AUTO_UPDATE=1`), and a budget on it is refused,
 since it reports no token usage over ACP. An untrusted repository holding
 `.augment/settings.json`, `.augment/settings.local.json` or `.mcp.json` refuses its launch.
 

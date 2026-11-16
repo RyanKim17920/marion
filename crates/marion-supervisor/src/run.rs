@@ -227,7 +227,7 @@ pub struct SpawnRequest {
     /// `profiles.toml`'s `[default]` — a spawn's own choice, or, on a resume, the profile the
     /// node's session was recorded under. `None` resolves as `profiles::resolve` says.
     pub profile: Option<String>,
-    /// **The node's token budget, resolved** by the caller ([`marion_core::budget::resolve`]) —
+    /// **The node's dollar budget, resolved** by the caller ([`marion_core::budget::resolve`]) —
     /// or, on a resume, the budget its intent recorded. Journaled on the intent.
     pub budget: Option<marion_core::budget::Budget>,
     /// **A review, or ordinary work** — `Some` makes this child a reviewer of an ended node
@@ -2058,7 +2058,7 @@ pub const RUN_FLAGS: &[(&str, bool)] = &[
     ("--model", true),
     ("--timeout", true),
     ("--profile", true),
-    ("--budget-tokens", true),
+    ("--budget-usd", true),
     ("--worktree", false),
     ("--verify", true),
     ("--run", true),
@@ -3591,6 +3591,7 @@ fn record_cancelled(
             scope,
             spent,
             limit,
+            basis,
         } = by
         {
             completion.failure_cause = Some(marion_core::contract::FailureCause::Budget {
@@ -3598,6 +3599,7 @@ fn record_cancelled(
                 scope: *scope,
                 spent: *spent,
                 limit: *limit,
+                basis: *basis,
             });
         }
         completion.exit.description = ended_on_cancel("node", by, &completion.exit.description);

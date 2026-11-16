@@ -343,8 +343,8 @@ pub fn describe(workflow: &Workflow) -> Vec<String> {
         lines.push(format!("inputs: {}", workflow.inputs.join(", ")));
     }
     let mut budget = Vec::new();
-    if let Some(t) = workflow.budget.tokens {
-        budget.push(format!("{t} tokens"));
+    if let Some(usd) = workflow.budget.usd {
+        budget.push(usd.to_string());
     }
     if let Some(w) = workflow.budget.wall_secs {
         budget.push(format!("{w} s"));

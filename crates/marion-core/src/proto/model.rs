@@ -133,7 +133,7 @@ pub struct NodeSummary {
     /// over a subtree. `None` for a node with no contract yet, and from an older supervisor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<u32>,
-    /// **The node's token budget** as its intent recorded it ([`crate::budget`]) — what Watch
+    /// **The node's dollar budget** as its intent recorded it ([`crate::budget`]) — what Watch
     /// measures its subtree's spend against. `None` for an unbudgeted node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<crate::budget::Budget>,
@@ -210,9 +210,9 @@ pub struct WorkflowBadge {
     pub steps: u8,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_id: String,
-    /// The run's token budget, where it has one.
+    /// The run's dollar budget, where it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
 }
 
 fn is_zero(n: &u8) -> bool {

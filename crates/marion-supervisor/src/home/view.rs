@@ -347,12 +347,9 @@ fn preview(home: &Home, now: std::time::SystemTime) -> Option<Preview> {
         let s = workflow_summary(run, &w.nodes, now);
         let mut facts = Vec::new();
         if let Some(b) = s.budget {
-            let spent = s.tokens.unwrap_or(0);
+            let spent = s.spent.unwrap_or_default();
             let ink = if spent >= b { Ink::Warn } else { Ink::Plain };
-            facts.push(vec![(
-                format!("budget {} of {}", tokens(spent), tokens(b)),
-                ink,
-            )]);
+            facts.push(vec![(format!("budget {spent} of {b}"), ink)]);
         }
         return Some(Preview {
             who: format!("workflow {}", short_id(run)),
@@ -478,8 +475,8 @@ fn stream(home: &Home) -> Vec<StreamLine> {
         .collect()
 }
 
-/// **A parent's subtree, in one line**: its tokens, files, agents and how many run, and its tree
-/// budget where it has one — whether it is past the budget's warn line beside it. `None` for a
+/// **A parent's subtree, in one line**: its tokens and what they cost, files, agents and how many
+/// run, and its tree budget in dollars where it has one — whether it is past the budget's warn line beside it. `None` for a
 /// leaf without a budget, whose figures are its own row's.
 fn subtree_line(
     home: &Home,
@@ -492,7 +489,7 @@ fn subtree_line(
         return None;
     }
     let mut parts = vec![if t.claimed > 0 {
-        format!("{} tokens", tokens(t.tokens))
+        format!("{} tokens {}", tokens(t.tokens), t.usd)
     } else {
         "tokens not reported".to_string()
     }];
@@ -504,7 +501,7 @@ fn subtree_line(
     parts.push(format!("{} agents, {} running", t.nodes, t.live));
     let over = budget.is_some_and(|(_, _, over)| over);
     if let Some((spent, limit, _)) = budget {
-        parts.push(format!("budget {} of {}", tokens(spent), tokens(limit)));
+        parts.push(format!("budget {spent} of {limit}"));
     }
     Some((parts.join("  "), over))
 }

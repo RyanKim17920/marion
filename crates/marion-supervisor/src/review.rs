@@ -198,7 +198,7 @@ pub fn request(
         marion_core::proto::params::AgentSpawnParams {
             report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: Some(target.clone()),
             run: None,
             base: None,

@@ -91,7 +91,7 @@ fn review_params(target: &str, repo: &std::path::Path) -> AgentSpawnParams {
     AgentSpawnParams {
         report_schema: None,
         wider_children: None,
-        budget_tokens: None,
+        budget_usd: None,
         review_of: Some(AgentId(target.into())),
         run: None,
         base: None,

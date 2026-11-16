@@ -427,23 +427,23 @@ class Cancelled:
 @dataclass(frozen=True)
 class RunStatus:
     """A run as ``run/get`` reports it: ``state`` is ``"open"``, ``"cancelling"`` or ``"closed"``;
-    ``spent_tokens`` is what its members have used against ``budget_tokens``; ``nodes`` are its
-    members, in spawn order."""
+    ``spent_usd`` is what its members have used against ``budget_usd``, both in US dollars (an
+    API-equivalent estimate on a subscription login); ``nodes`` are its members, in spawn order."""
 
     run_id: str
     state: str
     label: Optional[str]
-    budget_tokens: Optional[int]
-    spent_tokens: int
+    budget_usd: Optional[float]
+    spent_usd: float
     deadline: Optional[str]
     nodes: list[NodeStatus]
     raw: Mapping[str, Any] = field(repr=False)
 
     @property
-    def remaining_tokens(self) -> Optional[int]:
-        if self.budget_tokens is None:
+    def remaining_usd(self) -> Optional[float]:
+        if self.budget_usd is None:
             return None
-        return max(self.budget_tokens - self.spent_tokens, 0)
+        return max(self.budget_usd - self.spent_usd, 0.0)
 
     @classmethod
     def from_wire(cls, v: Mapping[str, Any]) -> "RunStatus":
@@ -451,8 +451,8 @@ class RunStatus:
             run_id=str(v.get("run_id", "")),
             state=str(v.get("state", "")),
             label=v.get("label"),
-            budget_tokens=v.get("budget_tokens"),
-            spent_tokens=int(v.get("spent_tokens", 0)),
+            budget_usd=v.get("budget_usd"),
+            spent_usd=float(v.get("spent_usd", 0)),
             deadline=v.get("deadline"),
             nodes=[NodeStatus.from_wire(n) for n in v.get("nodes", [])],
             raw=v,
@@ -467,17 +467,17 @@ class RunSummary:
     run_id: str
     state: str
     label: Optional[str]
-    budget_tokens: Optional[int]
-    spent_tokens: int
+    budget_usd: Optional[float]
+    spent_usd: float
     deadline: Optional[str]
     nodes: int
     raw: Mapping[str, Any] = field(repr=False)
 
     @property
-    def remaining_tokens(self) -> Optional[int]:
-        if self.budget_tokens is None:
+    def remaining_usd(self) -> Optional[float]:
+        if self.budget_usd is None:
             return None
-        return max(self.budget_tokens - self.spent_tokens, 0)
+        return max(self.budget_usd - self.spent_usd, 0.0)
 
     @classmethod
     def from_wire(cls, v: Mapping[str, Any]) -> "RunSummary":
@@ -485,8 +485,8 @@ class RunSummary:
             run_id=str(v.get("run_id", "")),
             state=str(v.get("state", "")),
             label=v.get("label"),
-            budget_tokens=v.get("budget_tokens"),
-            spent_tokens=int(v.get("spent_tokens", 0)),
+            budget_usd=v.get("budget_usd"),
+            spent_usd=float(v.get("spent_usd", 0)),
             deadline=v.get("deadline"),
             nodes=int(v.get("nodes", 0)),
             raw=v,

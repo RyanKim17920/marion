@@ -348,7 +348,7 @@ class AgainstARealSupervisor(unittest.TestCase):
 
         async def run() -> dict[str, object]:
             async with marion.connect(self.repo, state_dir=self.state) as m:
-                async with m.run(budget_tokens=1_000_000, timeout_secs=300, label="sdk-it") as fan:
+                async with m.run(budget_usd=20, timeout_secs=300, label="sdk-it") as fan:
                     a = await fan.agent("codex", task("a"), base="integration",
                                         verification=["test -f src/a.txt"], timeout_secs=90)
                     assert isinstance(a, marion.Contract), a
@@ -402,7 +402,7 @@ class AgainstARealSupervisor(unittest.TestCase):
         status, closed = seen["status"], seen["closed"]
         assert isinstance(status, marion.RunStatus) and isinstance(closed, marion.RunStatus)
         self.assertEqual(status.state, "open")
-        self.assertEqual(status.budget_tokens, 1_000_000)
+        self.assertEqual(status.budget_usd, 20)
         self.assertEqual(
             {n.agent_id for n in status.nodes}, {a.agent_id, first.agent_id, second.agent_id}
         )

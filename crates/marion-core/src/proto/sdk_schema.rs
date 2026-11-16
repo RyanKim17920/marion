@@ -379,7 +379,7 @@ fn spawn_params(agent_type: &str, prompt: &str) -> AgentSpawnParams {
     AgentSpawnParams {
         report_schema: None,
         wider_children: None,
-        budget_tokens: Some(200_000),
+        budget_usd: Some(crate::price::Usd::from_micros(200_000)),
         review_of: None,
         run: None,
         base: None,
@@ -586,7 +586,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
     review.writable_scope = vec![];
     review.verification = vec![];
     review.acceptance_criteria = vec![];
-    review.budget_tokens = None;
+    review.budget_usd = None;
     // The operator spawning a writable member into a run, cut from an integration branch.
     let mut run_spawn = spawn_params("impl", "add a flag to the CLI");
     run_spawn.caller = None;
@@ -872,7 +872,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             request(
                 9,
                 Call::RunOpen(RunOpenParams {
-                    budget_tokens: Some(2_000_000),
+                    budget_usd: Some(crate::price::Usd::from_micros(2_000_000)),
                     timeout_secs: Some(3_600),
                     label: Some("fan-out".into()),
                 }),
@@ -909,8 +909,8 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     run_id: crate::runs::RunId(RUN.into()),
                     state: crate::runs::RunState::Open,
                     label: Some("fan-out".into()),
-                    budget_tokens: Some(2_000_000),
-                    spent_tokens: 1_540,
+                    budget_usd: Some(crate::price::Usd::from_micros(2_000_000)),
+                    spent_usd: crate::price::Usd::from_micros(1_540),
                     deadline: Some(ts()),
                     nodes: vec![NodeSummary {
                         run: Some(crate::runs::RunId(RUN.into())),
@@ -932,8 +932,8 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         run_id: crate::runs::RunId(RUN.into()),
                         state: crate::runs::RunState::Open,
                         label: Some("fan-out".into()),
-                        budget_tokens: Some(2_000_000),
-                        spent_tokens: 1_540,
+                        budget_usd: Some(crate::price::Usd::from_micros(2_000_000)),
+                        spent_usd: crate::price::Usd::from_micros(1_540),
                         deadline: Some(ts()),
                         nodes: 1,
                     }],

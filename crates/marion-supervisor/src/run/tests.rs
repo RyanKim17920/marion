@@ -875,7 +875,7 @@ fn a_run_that_leaves_early_still_journals_what_its_stream_said_it_spent() {
 #[test]
 fn a_budget_is_refused_where_marion_cannot_count_the_spend() {
     let budget = marion_core::budget::Budget {
-        tree_tokens: Some(1_000),
+        tree_usd: Some(marion_core::price::Usd::from_micros(1_000)),
         ..Default::default()
     };
     let uncounted = marion_core::harness::Harness::ALL
@@ -4370,10 +4370,11 @@ fn a_budget_stop_after_the_report_keeps_the_result_and_says_the_overrun() {
     record_overrun(
         &mut contract,
         &marion_core::journal::CancelBy::Budget {
+            basis: marion_core::price::Basis::Listed,
             owner: AgentId("child".into()),
             scope: marion_core::budget::BudgetScope::Node,
-            spent: 106_701,
-            limit: 80_000,
+            spent: marion_core::price::Usd::from_micros(106_701),
+            limit: marion_core::price::Usd::from_micros(80_000),
         },
     );
     let completion = contract.completion.expect("a completion");
@@ -4382,7 +4383,10 @@ fn a_budget_stop_after_the_report_keeps_the_result_and_says_the_overrun() {
     assert_eq!(completion.failure_cause, None);
     assert!(
         completion.exit.description.contains("overrun")
-            && completion.exit.description.contains("106701"),
+            && completion
+                .exit
+                .description
+                .contains("$0.11 spent against a limit of $0.08"),
         "{}",
         completion.exit.description
     );

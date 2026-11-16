@@ -70,7 +70,7 @@ export interface SpawnOptions<S extends ReportSchema | undefined = undefined> {
   verification?: readonly string[];
   acceptanceCriteria?: readonly string[];
   timeoutSecs?: number;
-  budgetTokens?: number;
+  budgetUsd?: number;
   /** Default: a worktree. `"shared-cwd"` runs the node in the caller's directory instead; for
    * the operator that is a root in the repository's own checkout, with no contract. */
   isolation?: Isolation;
@@ -90,7 +90,7 @@ export interface ReviewOptions<S extends ReportSchema | undefined = undefined> {
 }
 
 export interface RunOptions {
-  budgetTokens?: number;
+  budgetUsd?: number;
   timeoutSecs?: number;
   label?: string;
 }
@@ -464,7 +464,7 @@ export class Client implements AsyncDisposable {
     if (options.verification !== undefined) params.verification = [...options.verification];
     if (options.acceptanceCriteria !== undefined) params.acceptance_criteria = [...options.acceptanceCriteria];
     if (options.timeoutSecs !== undefined) params.timeout_secs = options.timeoutSecs;
-    if (options.budgetTokens !== undefined) params.budget_tokens = options.budgetTokens;
+    if (options.budgetUsd !== undefined) params.budget_usd = options.budgetUsd;
     if (isolation !== undefined) params.isolation = isolation;
     if (options.base !== undefined) params.base = options.base;
     if (options.run !== undefined) params.run = runIdOf(options.run);
@@ -518,7 +518,7 @@ export class Client implements AsyncDisposable {
   // -----------------------------------------------------------------------------------------------
 
   /**
-   * Open a run: one token budget and one wall clock that every node spawned into it, and
+   * Open a run: one dollar budget and one wall clock that every node spawned into it, and
    * everything below those, shares. The operator's alone.
    *
    * `await using run = await client.run({...})` cancels the run when the block is left, however
@@ -527,7 +527,7 @@ export class Client implements AsyncDisposable {
    */
   async run(options: RunOptions = {}): Promise<Run> {
     const params: wire.RunOpenParams = {};
-    if (options.budgetTokens !== undefined) params.budget_tokens = options.budgetTokens;
+    if (options.budgetUsd !== undefined) params.budget_usd = options.budgetUsd;
     if (options.timeoutSecs !== undefined) params.timeout_secs = options.timeoutSecs;
     if (options.label !== undefined) params.label = options.label;
     const result = await this.call("run/open", params);

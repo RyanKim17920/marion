@@ -376,8 +376,8 @@ pub enum Source {
     /// Marion itself: the recipient's spend crossed its budget's warn line ([`crate::budget`]).
     BudgetWarning {
         scope: marion_core::budget::BudgetScope,
-        spent: u64,
-        limit: u64,
+        spent: marion_core::price::Usd,
+        limit: marion_core::price::Usd,
     },
     /// Marion itself: a race the recipient backgrounded was decided. The text is the decision as
     /// a `wait` on the race would return it.
@@ -524,18 +524,20 @@ pub const REPORT_REQUEST: &str = "marion: your turn ended without a call to mari
 /// **marion's warning that a node's budget is nearly spent** — what its next turn reads.
 pub fn budget_warning_text(
     scope: marion_core::budget::BudgetScope,
-    spent: u64,
-    limit: u64,
+    spent: marion_core::price::Usd,
+    limit: marion_core::price::Usd,
+    basis: marion_core::price::Basis,
 ) -> String {
     let whose = match scope {
-        marion_core::budget::BudgetScope::Node => "your token budget",
+        marion_core::budget::BudgetScope::Node => "your budget",
         marion_core::budget::BudgetScope::Tree => {
-            "the token budget you share with the agents you spawned"
+            "the budget you share with the agents you spawned"
         }
     };
     format!(
-        "marion: {spent} of {limit} tokens of {whose} are spent. At {limit} marion stops you and \
-         everything below you, keeping the work you committed: wrap up, commit, and report now."
+        "marion: {spent} of the {limit} of {whose} is spent{}. At {limit} marion stops you and \
+         everything below you, keeping the work you committed: wrap up, commit, and report now.",
+        basis.note()
     )
 }
 

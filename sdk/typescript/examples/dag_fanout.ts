@@ -70,7 +70,7 @@ async function main(goal: string): Promise<void> {
   const landed = new Map<string, string>();
   let spent: number;
   {
-    await using run = await m.run({ budgetTokens: 2_000_000, timeoutSecs: 3600, label: "dag fan-out" });
+    await using run = await m.run({ budgetUsd: 20, timeoutSecs: 3600, label: "dag fan-out" });
     const planned = await run.agent("claude-orchestrator", prompt(goal), { output: plan });
     if (planned.kind !== "contract" || !planned.passed || planned.data === null) {
       throw new Error(`the planner did not pass: ${planned.status}`);
@@ -114,7 +114,7 @@ async function main(goal: string): Promise<void> {
         await start(id);
       }
     }
-    spent = (await run.status()).spentTokens;
+    spent = (await run.status()).spentUsd;
   }
   console.log(`${INTEGRATION} holds every task (${spent} tokens); merge it when ready.`);
   for (const [id, branch] of landed) console.log(`  ${id}: ${branch}`);

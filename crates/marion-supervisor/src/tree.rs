@@ -145,7 +145,7 @@ pub fn workflow_of_row(id: &str) -> Option<&str> {
 
 /// **A workflow run, summed from its step nodes** — the header row's facts, as a race's are from
 /// its seats: the run's name and step count, the step it is on (and the review round), which node
-/// that is, its tokens against its budget, its clock, and how it closed.
+/// that is, its spend against its budget in dollars, its clock, and how it closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowSummary {
     pub name: String,
@@ -155,7 +155,8 @@ pub struct WorkflowSummary {
     /// The node the run is on: the latest step's running node, else its last.
     pub current_node: Option<String>,
     pub tokens: Option<u64>,
-    pub budget: Option<u64>,
+    pub spent: Option<marion_core::price::Usd>,
+    pub budget: Option<marion_core::price::Usd>,
     /// From the first step's start to now, or to the last end once closed.
     pub elapsed_secs: Option<u64>,
     pub closed: Option<marion_core::workflow::Outcome>,
@@ -208,7 +209,13 @@ impl WorkflowSummary {
                 .iter()
                 .filter_map(|(n, _)| n.tokens)
                 .fold(None, |sum: Option<u64>, t| Some(sum.unwrap_or(0) + t)),
-            budget: first.and_then(|b| b.budget_tokens),
+            spent: steps.iter().filter_map(|(n, _)| n.spent_usd).fold(
+                None,
+                |sum: Option<marion_core::price::Usd>, t| {
+                    Some(sum.unwrap_or_default().saturating_add(t))
+                },
+            ),
+            budget: first.and_then(|b| b.budget_usd),
             elapsed_secs: started
                 .zip(until)
                 .and_then(|(s, u)| u.duration_since(s).ok())
@@ -217,10 +224,10 @@ impl WorkflowSummary {
         }
     }
 
-    /// The header row's label: `workflow ship · 3/4 gate r2 · Σ1.4M/2M · 12m04s`, or how it closed
-    /// in place of the step once it has.
+    /// The header row's label: `workflow ship · 3/4 gate r2 · Σ$1.40/$20.00 · 12m04s`, or how it
+    /// closed in place of the step once it has.
     pub fn label(&self) -> String {
-        use marion_tui::home::text::{elapsed, tokens};
+        use marion_tui::home::text::elapsed;
         let mut parts = vec![format!("workflow {}", self.name)];
         match (self.closed, &self.current) {
             (Some(outcome), _) => parts.push(outcome.word().to_string()),
@@ -233,9 +240,9 @@ impl WorkflowSummary {
             }
             (None, None) => parts.push("starting".into()),
         }
-        match (self.tokens, self.budget) {
-            (t, Some(b)) => parts.push(format!("Σ{}/{}", tokens(t.unwrap_or(0)), tokens(b))),
-            (Some(t), None) => parts.push(format!("Σ{}", tokens(t))),
+        match (self.spent, self.budget) {
+            (t, Some(b)) => parts.push(format!("Σ{}/{b}", t.unwrap_or_default())),
+            (Some(t), None) => parts.push(format!("Σ{t}")),
             (None, None) => {}
         }
         if let Some(secs) = self.elapsed_secs {
@@ -568,13 +575,14 @@ fn line_of(
     line
 }
 
-/// **A subtree in the words `marion ls` prints**: `Σ1.3M 14f 12m04s 6 nodes (2 running)` — tokens
-/// where some node reported them, files its contracts changed, wall clock, and nodes.
+/// **A subtree in the words `marion ls` prints**: `Σ1.3M $4.20 14f 12m04s 6 nodes (2 running)` —
+/// tokens and what they cost where some node reported them, files its contracts changed, wall
+/// clock, and nodes.
 pub fn subtree_words(t: &crate::rollup::Totals) -> String {
     use marion_tui::home::text::{elapsed, tokens};
     let mut words = Vec::new();
     if t.claimed > 0 {
-        words.push(format!("Σ{}", tokens(t.tokens)));
+        words.push(format!("Σ{} {}", tokens(t.tokens), t.usd));
     }
     words.push(format!("{}f", t.changed));
     if let Some(wall) = t.wall_to(std::time::SystemTime::now()) {

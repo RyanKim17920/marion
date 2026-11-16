@@ -41,11 +41,8 @@ impl RegistryHandle {
             ));
         }
         let refuse = |field: &str, why: &str| RpcError::refused(field, why, "run");
-        if p.budget_tokens == Some(0) {
-            return Err(refuse(
-                "budget_tokens",
-                "a run of 0 tokens could run nothing",
-            ));
+        if p.budget_usd == Some(marion_core::price::Usd::ZERO) {
+            return Err(refuse("budget_usd", "a run of $0 could run nothing"));
         }
         if p.timeout_secs == Some(0) {
             return Err(refuse(
@@ -76,7 +73,7 @@ impl RegistryHandle {
         self.journal_now(RecordKind::RunOpened(RunOpened {
             run_id: run_id.clone(),
             label: p.label.clone(),
-            budget_tokens: p.budget_tokens,
+            budget_usd: p.budget_usd,
             deadline,
         }))
         .map_err(|e| {
@@ -84,17 +81,18 @@ impl RegistryHandle {
                 "marion could not journal the run, so none was opened: {e}"
             ))
         })?;
-        self.book_run(&run_id, p.budget_tokens);
+        self.book_run(&run_id, p.budget_usd);
         Ok(RunOpenResult { run_id, deadline })
     }
 
     /// The run's own entry in the budget book: no parent, its limit as a tree limit.
-    fn book_run(&self, run_id: &RunId, budget_tokens: Option<u64>) {
-        let budget = budget_tokens.map(|t| Budget {
-            tree_tokens: Some(t),
+    fn book_run(&self, run_id: &RunId, budget_usd: Option<marion_core::price::Usd>) {
+        let budget = budget_usd.map(|t| Budget {
+            tree_usd: Some(t),
             ..Budget::default()
         });
-        self.budgets.register(&run_id.budget_key(), None, budget, 0);
+        self.budgets
+            .register(&run_id.budget_key(), None, budget, Default::default());
     }
 
     /// The run as the journal has it, opened: `NotFound` otherwise.
@@ -141,8 +139,8 @@ impl RegistryHandle {
                         run_id: r.run_id,
                         state: r.state,
                         label: r.label,
-                        budget_tokens: r.budget_tokens,
-                        spent_tokens: r.spent_tokens,
+                        budget_usd: r.budget_usd,
+                        spent_usd: r.spent_usd,
                         deadline: r.deadline,
                     }
                 })
@@ -156,7 +154,7 @@ impl RegistryHandle {
         let opened = run.opened.clone().unwrap_or_else(|| RunOpened {
             run_id: run.run_id.clone(),
             label: None,
-            budget_tokens: None,
+            budget_usd: None,
             deadline: None,
         });
         let nodes = self.live.read(|r| {
@@ -169,13 +167,16 @@ impl RegistryHandle {
                 })
                 .collect::<Vec<_>>()
         });
-        let spent_tokens = nodes.iter().filter_map(|n| n.tokens).sum();
+        let spent_usd = nodes.iter().filter_map(|n| n.spent_usd).fold(
+            marion_core::price::Usd::ZERO,
+            marion_core::price::Usd::saturating_add,
+        );
         RunGetResult {
             run_id: run.run_id,
             state: run.state,
             label: opened.label,
-            budget_tokens: opened.budget_tokens,
-            spent_tokens,
+            budget_usd: opened.budget_usd,
+            spent_usd,
             deadline: opened.deadline,
             nodes,
         }
@@ -440,10 +441,7 @@ impl RegistryHandle {
         for run in runs {
             match run.state {
                 RunState::Open => {
-                    self.book_run(
-                        &run.run_id,
-                        run.opened.as_ref().and_then(|o| o.budget_tokens),
-                    );
+                    self.book_run(&run.run_id, run.opened.as_ref().and_then(|o| o.budget_usd));
                     for id in &run.nodes {
                         self.register_budget(id);
                     }

@@ -18,6 +18,10 @@
 # that still blocks gets exactly one replan and rebuild, reviewed again; if that review also
 # blocks, nothing handles it and the run fails. Nothing loops.
 #
+# To cap what the whole run may spend, add budget = { usd = 10 } at the top of your copy: US
+# dollars, each token priced at its model's rate (an API-equivalent estimate on a subscription
+# login).
+#
 # The coder is told to run the project's own checks. To make them a hard gate, add
 # verify = ["<your test command>"] to build and rebuild in your copy.
 

@@ -684,7 +684,7 @@ mod steer;
 mod cancel;
 
 mod broadcast;
-/// Token budgets: register each node's, and act on a line its spend crosses.
+/// Dollar budgets: register each node's, and act on a line its spend crosses.
 mod budget;
 mod delivery;
 /// Landing a finished node's branch: `node/land`.

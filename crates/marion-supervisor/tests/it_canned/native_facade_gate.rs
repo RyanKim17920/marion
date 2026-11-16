@@ -145,7 +145,7 @@ impl Bed {
         AgentSpawnParams {
             report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
             run: None,
             base: None,

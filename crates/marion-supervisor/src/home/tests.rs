@@ -1687,14 +1687,17 @@ fn an_endpoint_node_shows_its_provider_and_model() {
 fn a_parents_preview_shows_its_subtree_against_its_budget() {
     let mut h = home();
     let mut root = node("root", None, NodeState::Running);
+    let usd = marion_core::price::Usd::from_micros;
     root.tokens = Some(1_000);
+    root.spent_usd = Some(usd(1_000_000));
     root.changed = Some(2);
     root.budget = Some(marion_core::budget::Budget {
-        tree_tokens: Some(1_500),
+        tree_usd: Some(usd(1_500_000)),
         ..Default::default()
     });
     let mut child = node("child", Some("root"), NodeState::Exited(ExitStatus::Ok));
     child.tokens = Some(400);
+    child.spent_usd = Some(usd(400_000));
     child.changed = Some(3);
     h.set_nodes(vec![root, child]);
     h.select("root");
@@ -1703,9 +1706,9 @@ fn a_parents_preview_shows_its_subtree_against_its_budget() {
         .find(|(t, _)| t.contains("agents,"))
         .expect("a subtree line");
     assert!(
-        subtree.0.starts_with("1.4k tokens  5 files")
+        subtree.0.starts_with("1.4k tokens $1.40  5 files")
             && subtree.0.contains("2 agents, 1 running")
-            && subtree.0.ends_with("budget 1.4k of 1.5k"),
+            && subtree.0.ends_with("budget $1.40 of $1.50"),
         "{}",
         subtree.0
     );
@@ -1839,9 +1842,10 @@ fn step(
             name: "ship".into(),
             steps: 4,
             step_id: step_id.into(),
-            budget_tokens: Some(2_000_000),
+            budget_usd: Some(marion_core::price::Usd::from_micros(2_000_000)),
         }),
         tokens: Some(tokens),
+        spent_usd: Some(marion_core::price::Usd::from_micros(tokens)),
         ..node(id, None, state)
     }
 }
@@ -1882,7 +1886,7 @@ fn a_workflow_is_one_header_row_over_its_steps() {
     assert!(row(&f, "gate2").title.ends_with("step gate r2"));
     h.watch.tree.select(&header);
     assert!(
-        facts(&h).iter().any(|(t, _)| t == "budget 1.4M of 2M"),
+        facts(&h).iter().any(|(t, _)| t == "budget $1.40 of $2.00"),
         "{:?}",
         facts(&h)
     );

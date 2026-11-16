@@ -317,8 +317,8 @@ pub struct RootSpec {
     /// children with more authority than their own, each one journaled. Or-ed with their user-level config
     /// when the root starts ([`crate::user_config`]); nothing in the repository can set it.
     pub wider_children: bool,
-    /// **The root's token budget, resolved** — its type's, with the tree limit `marion run
-    /// --budget-tokens` states — or on a resume the budget its intent recorded.
+    /// **The root's dollar budget, resolved** — its type's, with the tree limit `marion run
+    /// --budget-usd` states — or on a resume the budget its intent recorded.
     pub budget: Option<marion_core::budget::Budget>,
 }
 
