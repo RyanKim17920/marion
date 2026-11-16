@@ -540,9 +540,15 @@ writes for the test fixture, and [`run-report.html`](examples/run-report.html) i
 An agent type is a launch spec, not a persona: harness, model, tools, isolation, prompt,
 profile. A plain harness name (`claude`, `codex`, `opencode`, …) is that harness's implementer
 with `read` and `write`; `<harness>-impl` is kept as an alias on every row except pi.
-`<harness>-orchestrator` is the read-only planner, on the harnesses where marion can withhold
-writes (not codex, opencode or cline). `acp-<row>` types reach the ACP agents below. `marion run --help` lists
-every built-in type; a repository adds its own in `.marion/agents.toml`.
+`<harness>-orchestrator` is the built-in read-only planner, on claude, copilot, goose, qwen, agy
+and pi. `acp-<row>` types reach the ACP agents below. `marion run --help` lists every built-in
+type; a repository adds its own in `.marion/agents.toml`.
+
+A type whose `tools` are `read` alone, like a workflow step with `read_only = true`, is launched
+read-only on every harness: its row's read-only switch is applied (codex's `read-only` sandbox,
+opencode's config `permission` block, the tool list elsewhere) and the node keeps `read` and
+nothing else. Where a row has no switch that refuses a write, such a launch (a reviewer you
+named explicitly excepted) is refused by name rather than run writable.
 
 Delegation stops at depth 3 (the root is depth 0): `max_depth` is a field of every agent type,
 3 by default, and `.marion/agents.toml` does not set it yet. A node cannot exit while one of its
