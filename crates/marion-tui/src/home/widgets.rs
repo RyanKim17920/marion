@@ -202,7 +202,10 @@ impl Widget for FooterLine<'_> {
                 lr(head, right, w)
             }
             (Footer::Confirm { question, command }, _) => {
-                let right = vec![span("y", self.theme.key()), span(" / any key ", dim())];
+                let right = vec![
+                    span("y", self.theme.key()),
+                    span(" yes  any other key no ", dim()),
+                ];
                 lr(
                     vec![
                         Span::raw(" "),
@@ -298,6 +301,17 @@ mod tests {
         assert!(!refused.contains("opus"), "{refused}");
         let at = refused.find(why).unwrap() as u16;
         assert_eq!(buf[(at, 0)].fg, warn().fg.unwrap());
+    }
+
+    /// The confirm line says what each answer does: `y` is yes, and every other key, no.
+    #[test]
+    fn the_confirm_line_says_y_is_yes_and_any_other_key_no() {
+        let confirm = Footer::Confirm {
+            question: "cancel codex a1f0?".into(),
+            command: "marion cancel a1f0".into(),
+        };
+        let (text, _) = footer_row(&confirm, None, 80);
+        assert!(text.ends_with("y yes  any other key no"), "{text}");
     }
 
     #[test]

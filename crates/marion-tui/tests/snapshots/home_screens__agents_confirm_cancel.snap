@@ -35,11 +35,11 @@ expression: "report(&screen(Body::Agents(&v), footer), 120, 32)"
                                                                         │
                                                                         │
                                                                         │
- cancel codex a1f0?  $ marion cancel 01a093dc-a1f0                                                          y / any key
+ cancel codex a1f0?  $ marion cancel 01a093dc-a1f0                                              y yes  any other key no
 --- styles ---
   273  Style::new().fg(Color::Reset).bg(Color::Reset)  "shiptheratelimiterwireth"
    31  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marioncodex91cdcancelcod"
-  299  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-api2running2"
+  308  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-api2running2"
     1  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "y"
    18  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "implementthebucket"
    17  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "└●codexgpt-52m88k"
