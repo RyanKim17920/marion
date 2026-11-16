@@ -1368,6 +1368,8 @@ fn probe_launch(
         .map_err(|e| format!("could not create the probe's working dir: {e}"))?;
     spec.config_dir = agent;
     spec.cwd = work.clone();
+    // Compiled against the installed release, as a node's launch is.
+    spec.extra.release = crate::run::launch_release(adapter);
     let ctx = SpawnCtx {
         repo: work,
         ..probe_ctx()

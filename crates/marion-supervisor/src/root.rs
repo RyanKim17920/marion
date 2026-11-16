@@ -954,6 +954,7 @@ pub fn prepare_watched(
             profile_dir: profiles.dir(0),
             env_passthrough: crate::child_env::passthrough(&agent_type.name)
                 .map_err(|e| RootError::Run(SpawnError::EnvFile(e)))?,
+            release: crate::run::launch_release(adapter.as_ref()),
             ..Extras::default()
         },
     );

@@ -1109,6 +1109,17 @@ pub(crate) fn harness_version(program: &str, harness: marion_core::harness::Harn
     harness_version_within(program, harness, HARNESS_VERSION_TIMEOUT)
 }
 
+/// **The release a launch is compiled against** ([`marion_harness::adapter::Extras::release`]):
+/// the row's program's [`harness_version`], asked only of a row that renders a token some releases
+/// take and others refuse ([`marion_harness::spec::Arg::FromRelease`]), and `None` for every other
+/// row and wherever the probe did not answer — so such a token is then left out. The same cached
+/// probe the audit record reads, so the release compiled against is the one recorded.
+pub fn launch_release(adapter: &dyn marion_harness::HarnessAdapter) -> Option<String> {
+    let spec = adapter.spec();
+    let program = spec.program.filter(|_| spec.reads_release())?;
+    Some(harness_version(program, adapter.harness())).filter(|v| v != "unknown")
+}
+
 /// [`harness_version`] under `bound` rather than [`HARNESS_VERSION_TIMEOUT`]. The bound is a
 /// parameter so a test of what the probe carries or caches is not also a test of how fast the
 /// machine schedules a shell: under a loaded machine a fake `--version` can miss a 5 s bound,
@@ -3914,6 +3925,7 @@ pub fn child_launch_spec(
             acp_agent: agent_type.acp_agent.clone(),
             // The type's ACP session mode; any non-ACP adapter refuses a launch carrying one.
             approval_mode: agent_type.approval_mode.clone(),
+            release: launch_release(adapter),
             ..Extras::default()
         },
     }
