@@ -24,6 +24,7 @@ pub mod proto;
 pub mod provider;
 pub mod race;
 pub mod registry;
+pub mod report_schema;
 pub mod review;
 pub mod root_change;
 pub mod runs;
