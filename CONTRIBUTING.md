@@ -83,9 +83,11 @@ gated test naming the harness, the version and why; `marion doctor` says the sam
 
 `.github/workflows/canary.yml` does this every night on a macOS runner and needs no hand: it
 installs the newest release of every harness (npm, and Homebrew for goose; no logins), runs the
-battery on each unlisted one, runs the whole suite strict, and, only after a wholly green run,
-opens one pull request adding every release the battery admitted to its row's `verified` list
-(`scripts/admit-harness.sh`). An npm release is listed only once its publish is seven days old,
+battery on each unlisted one, runs the whole suite strict, and opens one pull request adding
+every release the battery admitted to its row's `verified` list (`scripts/admit-harness.sh`).
+Each harness is judged alone: a release that fails its basic tests fails every test that drives
+it and stays unlisted, while the others are still listed, as long as every failing test is the
+gate refusing such a release (`scripts/canary-refusals.sh`); any other failure lists nothing. An npm release is listed only once its publish is seven days old,
 and never at or below a listed version. The pull request auto-merges where `main` has required
 status checks and otherwise waits for a person; CI on it does not drive the harnesses, so those
 checks are the gate, not CI. Any red result (a regressed conformance
