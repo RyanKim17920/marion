@@ -1590,6 +1590,42 @@ fn an_ended_agents_preview_shows_its_tokens_and_the_diff_it_landed() {
     assert_eq!(lines[2], "marion/t-1  +84 -12  3 files");
 }
 
+/// **The preview's spend adds up to the total a budget counts**: cache reads and writes are
+/// named beside input and output where a harness reported them. A codex child showed `52.1k in
+/// 1.4k out` beside `476k tokens`, and the 423k of cache reads between them was nowhere.
+#[test]
+fn an_ended_agents_preview_names_its_cache_tokens() {
+    let mut h = home();
+    h.set_nodes(vec![node("a", None, NodeState::Exited(ExitStatus::Ok))]);
+    h.absorb_detail(
+        AgentId("a".into()),
+        NodeDetail {
+            usage: Some(marion_core::contract::TokenUsage {
+                input: 10,
+                output: 5,
+                cache_read: 400,
+                cache_write: 7,
+                reasoning: None,
+            }),
+            completion: Some(CompletionSummary {
+                status: ExitStatus::Ok,
+                narrative: None,
+                branch: None,
+                commit: None,
+                changed_paths: 0,
+                exit: String::new(),
+                diff: None,
+            }),
+            ..Default::default()
+        },
+    );
+    let lines: Vec<String> = facts(&h).into_iter().map(|(t, _)| t).collect();
+    assert!(
+        lines[0].ends_with("  10 in  5 out  400 cached  7 cache written"),
+        "{lines:?}"
+    );
+}
+
 /// **A node a trusted repository's config was held back from says so in its preview**, dim, and
 /// one with nothing held back says nothing about it.
 #[test]

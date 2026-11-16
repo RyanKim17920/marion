@@ -427,10 +427,16 @@ fn ended_facts(n: &NodeSummary, d: &NodeDetail) -> Vec<Vec<(String, Ink)>> {
     };
     let mut first = vec![(format!("{}{ran}", c.status.word()), ink)];
     if let Some(u) = d.usage {
-        first.push((
-            format!("  {} in  {} out", tokens(u.input), tokens(u.output)),
-            Ink::Dim,
-        ));
+        // Every counter the total and a budget count, so the parts add up to the `tokens` figure
+        // beside it: a codex run of 52k in and 1.4k out showed 476k tokens, the rest cache reads.
+        let mut spent = format!("  {} in  {} out", tokens(u.input), tokens(u.output));
+        if u.cache_read > 0 {
+            spent.push_str(&format!("  {} cached", tokens(u.cache_read)));
+        }
+        if u.cache_write > 0 {
+            spent.push_str(&format!("  {} cache written", tokens(u.cache_write)));
+        }
+        first.push((spent, Ink::Dim));
     }
     let mut facts = vec![first];
     if let Some(line) = c.narrative.as_deref().and_then(|t| t.lines().next()) {
