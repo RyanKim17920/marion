@@ -401,6 +401,61 @@ fn a_run_that_could_run_nothing_is_refused() {
     }
 }
 
+/// **A race joins a run**: its `run` is decided once before the race is written, so a race naming
+/// a run that takes no member, or one that does not exist, is refused by `run` with no race
+/// journaled, and a race in an open run goes past it (here to its unknown seat types, so nothing
+/// launches).
+#[test]
+fn a_race_joins_a_run_and_a_closed_run_refuses_the_whole_race() {
+    let fx = owning("runs-race", vec![]);
+    operator(&fx);
+    let race_in = |run: &RunId| {
+        let mut p = params(None, 60);
+        p.repo = Some(fx.repo.clone());
+        p.isolation = Some(Isolation::Worktree);
+        p.agent_type = String::new();
+        p.candidates = vec!["no-such-a".into(), "no-such-b".into()];
+        p.verification = vec!["true".into()];
+        p.run = Some(run.clone());
+        call_on(&fx, OPERATOR, Call::AgentSpawn(p)).expect_err("no seat type exists")
+    };
+    let subject = |e: &RpcError| e.data.as_ref().and_then(|d| d.subject.clone());
+
+    let open_run = open(&fx, None, Some(100));
+    let past_run = race_in(&open_run);
+    assert_eq!(
+        subject(&past_run).as_deref(),
+        Some("candidates"),
+        "an open run takes the race: {}",
+        past_run.message
+    );
+
+    cancel(&fx, &open_run).unwrap();
+    let closed = race_in(&open_run);
+    assert_eq!(
+        subject(&closed).as_deref(),
+        Some("run"),
+        "{}",
+        closed.message
+    );
+    assert!(
+        closed.message.contains("takes no new member"),
+        "{}",
+        closed.message
+    );
+    let unknown = race_in(&RunId("nope".into()));
+    assert!(
+        unknown.message.contains("no run `nope`"),
+        "{}",
+        unknown.message
+    );
+    let races = super::journal_records(&fx.project.journal())
+        .into_iter()
+        .filter(|r| matches!(r.kind, RecordKind::RaceOpened(_)))
+        .count();
+    assert_eq!(races, 0, "nothing refused was written as a race");
+}
+
 /// The operator's contracted spawn into `repo`, naming `base`.
 fn based(fx: &Owning, base: &str) -> AgentSpawnParams {
     let mut p = params(None, 60);
@@ -412,7 +467,7 @@ fn based(fx: &Owning, base: &str) -> AgentSpawnParams {
 
 /// **A `base` that is not a commit-ish of this repository is refused before anything starts**: an
 /// option, a revision expression, a name with no commit, and a base where none applies (a review,
-/// a `shared-cwd` root, a race), and a `run` on a race or a root.
+/// a `shared-cwd` root, a race), and a `run` on a root.
 #[test]
 fn a_base_that_is_not_a_commit_of_this_repository_is_refused() {
     let fx = owning("runs-base-refused", vec![]);

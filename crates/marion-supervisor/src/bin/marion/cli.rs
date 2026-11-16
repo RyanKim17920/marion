@@ -512,6 +512,8 @@ fn race_help() -> String {
          \x20 --first              take the first seat that passes and stop the others\n\
          \x20 --prune              delete the losers' branches once a winner is decided\n\
          \x20 --timeout <secs>     stop each seat after this many seconds (default: its type's)\n\
+         \x20 --run <id>           every seat joins a run from `marion runs open`: they share its\n\
+         \x20                      token budget and wall clock, and end with it\n\
          \x20 --detach             start the race and return; `marion ls` watches it\n\
          {PLACE_HELP}\n\
          \n\
