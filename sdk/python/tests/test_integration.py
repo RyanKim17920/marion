@@ -190,7 +190,9 @@ class AgainstARealSupervisor(unittest.TestCase):
         async def run() -> tuple[marion.RootEnded, list[marion.NodeStatus]]:
             async with marion.connect(self.repo, state_dir=self.state) as m:
                 self.assertEqual(m.wire.state, marion.ConnectionState.READY)
-                root = await m.spawn("codex", f"{ROOT_MARK}: run the driver", timeout_secs=150)
+                root = await m.spawn(
+                    "codex", f"{ROOT_MARK}: run the driver", timeout_secs=150, isolation="shared-cwd"
+                )
                 ended = await m.wait(root, timeout=180)
                 self.assertIsInstance(ended, marion.RootEnded)
                 assert isinstance(ended, marion.RootEnded)
@@ -213,6 +215,21 @@ class AgainstARealSupervisor(unittest.TestCase):
         by_id = {r.agent_id: r for r in rows}
         self.assertEqual(by_id[seen["agent_id"]].parent_id, ended.agent_id)
         self.assertEqual(by_id[seen["agent_id"]].depth, by_id[ended.agent_id].depth + 1)
+
+    def test_an_operators_spawn_is_a_contracted_node_in_its_own_worktree(self) -> None:
+        async def run() -> marion.Contract:
+            async with marion.connect(self.repo, state_dir=self.state) as m:
+                node = await m.spawn("codex", f"{CHILD_MARK}: write src/child.txt",
+                                     verification=["test -f src/child.txt"], timeout_secs=90)
+                ended = await m.wait(node, timeout=120)
+                assert isinstance(ended, marion.Contract), ended
+                return ended
+
+        contract = asyncio.run(run())
+        self.assertTrue(contract.branch, "an operator's contracted node has a branch")
+        self.assertEqual(contract.changed_paths, ["src/child.txt"])
+        self.assertEqual([v.passed for v in contract.verification], [True])
+        self.assertFalse((self.repo / "src" / "child.txt").exists(), "the operator's checkout is untouched")
 
 
 if __name__ == "__main__":

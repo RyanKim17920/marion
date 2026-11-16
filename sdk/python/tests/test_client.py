@@ -176,9 +176,30 @@ class SpawnAndWait(unittest.IsolatedAsyncioTestCase):
         async with FakeSupervisor({"agent/spawn": spawn}) as fake:
             async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
                 await client.spawn("impl", "do it")
-        (spawned,) = fake.of("agent/spawn")
-        self.assertEqual(spawned["params"]["repo"], str(fake.dir.resolve()))
-        self.assertNotIn("caller", spawned["params"])
+                await client.spawn("impl", "do it here", isolation="shared-cwd")
+        contracted, root = fake.of("agent/spawn")
+        for spawned in (contracted, root):
+            self.assertEqual(spawned["params"]["repo"], str(fake.dir.resolve()))
+            self.assertNotIn("caller", spawned["params"])
+        # A worktree and a contract unless asked otherwise; a root is asked for by saying nothing,
+        # since the supervisor refuses `isolation` on one.
+        self.assertEqual(contracted["params"]["isolation"], "worktree")
+        self.assertNotIn("isolation", root["params"])
+
+    async def test_a_nodes_spawn_leaves_isolation_to_the_supervisor(self) -> None:
+        async def spawn(session: Session, request: dict[str, Any]) -> None:
+            await session.send(answer("spawn_ok", request))
+
+        async with FakeSupervisor({"session/hello": hello_node, "agent/spawn": spawn}) as fake:
+            async with marion.connect(
+                fake.dir, state_dir=fake.state, socket_path=fake.socket,
+                agent_id=ROOT, token_file=fake.token_file,
+            ) as client:
+                await client.spawn("impl", "do it")
+                await client.spawn("impl", "do it here", isolation="shared-cwd")
+        default, shared = fake.of("agent/spawn")
+        self.assertNotIn("isolation", default["params"])
+        self.assertEqual(shared["params"]["isolation"], "shared-cwd")
 
     async def test_a_node_that_ended_before_the_wait_is_answered_from_its_replay(self) -> None:
         async def attach(session: Session, request: dict[str, Any]) -> None:
