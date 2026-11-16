@@ -262,7 +262,7 @@ impl RegistryHandle {
     /// rather than membership.
     pub(super) fn mark_finished(&self, agent_id: &AgentId, outcome: NodeOutcome) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.outcome = Some(outcome);
+            node.finish(outcome);
         }
         self.ended.notify_all();
         // §5.7's second guard just moved; nothing else would wake the accept loop to re-read it.
@@ -287,7 +287,7 @@ impl RegistryHandle {
     /// ([`Self::owned_running`], [`Self::owned_nodes`]) answer the rest. The sentence is marion's
     /// own for a root and the spawn path's for a child; neither is derived from an exit code.
     pub fn owned_failure(&self, agent_id: &AgentId) -> Option<String> {
-        match lock(&self.nodes).get(agent_id)?.outcome.as_ref()? {
+        match lock(&self.nodes).get(agent_id)?.outcome()? {
             NodeOutcome::Child(r) => r.as_ref().as_ref().err().map(|e| e.to_string()),
             NodeOutcome::Root(r) => r.as_ref().err().cloned(),
         }
@@ -348,8 +348,7 @@ impl RegistryHandle {
     pub(super) fn join_finished_nodes(&self) {
         let joins: Vec<_> = lock(&self.nodes)
             .values_mut()
-            .filter(|n| !n.running())
-            .filter_map(|n| n.join.take())
+            .filter_map(NodeHandle::take_finished_join)
             .collect();
         for j in joins {
             // A panicking node's thread is not this supervisor's failure to report at exit — the
