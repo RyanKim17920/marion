@@ -74,9 +74,14 @@ impl RegistryHandle {
 
     /// A journal failure after [`Self::claim_cancel`]: hand the node's end back, so its thread
     /// records its own exit rather than wait for a cancel that will never confirm it.
+    ///
+    /// **Not once its process has ended**: the thread was told then that the cancel ended it and
+    /// writes no `Exited`, so the end stays the cancel's — handing it back would let a `node/kill`
+    /// claim the node and signal a pid already reaped.
     pub(super) fn unclaim_cancel(&self, agent_id: &AgentId) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id)
             && matches!(node.ending, Ending::CancelRequested(_))
+            && !node.process_gone
         {
             node.ending = Ending::Running;
         }
