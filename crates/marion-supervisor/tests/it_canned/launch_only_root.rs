@@ -1169,7 +1169,17 @@ fn an_opencode_roots_stream_is_recorded_while_it_is_still_running() {
          live:\n{recorded}"
     );
     let events = events_file(&state).expect("an events file");
-    let prompt = std::fs::read_to_string(events.with_file_name("prompt.txt"))
+    // `<project>/prompts/<id>.txt`, outside the agent dir `<project>/agents/<id>/` the node writes.
+    let agent_dir = events.parent().unwrap();
+    let kept = agent_dir
+        .parent()
+        .unwrap()
+        .with_file_name("prompts")
+        .join(format!(
+            "{}.txt",
+            agent_dir.file_name().unwrap().to_string_lossy()
+        ));
+    let prompt = std::fs::read_to_string(kept)
         .expect("a root keeps the prompt it was launched with, for a watcher to show");
     assert!(prompt.contains("Delegate the task."), "{prompt}");
     let final_record = std::fs::read_to_string(&events).unwrap();

@@ -8,7 +8,7 @@
 //! The rebuild holds the digest's lock exclusive, waiting at most [`LOCK_WAIT`] for it. It
 //! removes `runs.stale` *before* it reads the journal, so a line an appender drops while the
 //! rebuild runs leaves a marker this rebuild does not clear and the next search rebuilds again.
-//! It replays the journal, reads each ended run's contract (or a root's `prompt.txt` and
+//! It replays the journal, reads each ended run's contract (or a root's kept task and
 //! `root-change.json`) through [`open`], writes the lines oldest-ended first to a staging file
 //! in the same private dir, and renames it into place.
 //!
@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Skipped;
 use super::digest::{Place, RootFacts, Run, VERSION};
-use super::open::{Kind, Refusal, read_agent_file, task_leaf};
+use super::open::{Kind, Refusal, read_agent_file, read_kept_file, task_leaf};
 use crate::export::scrub::Scrubber;
 
 /// How long a rebuild waits for another to finish before it says one is running.
@@ -167,9 +167,11 @@ fn run_of(
         Err(Refusal::Missing) => Ok(None),
         Err(why) => Err(why),
     };
-    let prompt = optional("prompt.txt", Kind::Prompt)?
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
+    let prompt = match read_kept_file(&project.prompt(&node.agent_id), Kind::Prompt) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(Refusal::Missing) => String::new(),
+        Err(why) => return Err(why),
+    };
     let change: Option<RootChange> = match optional("root-change.json", Kind::RootChange)? {
         Some(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| Refusal::Unparsable)?),
         None => None,
@@ -543,9 +545,11 @@ mod tests {
         let mut kinds = vec![intent(ROOT, None, None)];
         kinds.extend(ended(ROOT));
         journal(&project, kinds);
-        let dir = project.agent(&AgentId(ROOT.into()));
-        std::fs::create_dir_all(dir.path()).unwrap();
-        crate::node_detail::persist_prompt(&dir, "wire the limiter into ci");
+        crate::node_detail::persist_prompt(
+            &project,
+            &AgentId(ROOT.into()),
+            "wire the limiter into ci",
+        );
         assert_eq!(
             rebuild(&project, Some(Path::new("/r/.git"))).unwrap().runs,
             1

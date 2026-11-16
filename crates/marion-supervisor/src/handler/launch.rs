@@ -2973,8 +2973,9 @@ impl RegistryHandle {
         let prompt = match &session {
             Some(_) => prompt.to_string(),
             None => {
-                let agent_dir = env.project_dir.agent(&node.agent_id);
-                let task = std::fs::read_to_string(agent_dir.prompt()).map_err(|_| {
+                // Kept where the node cannot write it: the task it was given, not one it rewrote.
+                let task = crate::node_detail::kept_prompt(&env.project_dir, &node.agent_id)
+                    .ok_or_else(|| {
                     RpcError::refused(
                         "agent_id",
                         format!(
