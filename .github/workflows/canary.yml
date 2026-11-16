@@ -149,7 +149,10 @@ jobs:
       # runner's state dir, keyed on the exact binary, and the strict gate below admits a release
       # on it. A cell that passed on the verified release and does not now fails this step; the
       # failure is held until the matrix has run, so one regressed harness does not hide what the
-      # others did.
+      # others did. The transcripts go to the runner's temp dir, never the checkout: the step below
+      # runs the suite against the committed fixtures, and a battery writing into
+      # tests/fixtures/conformance rewrote the transcripts and matrix the suite's own tests read
+      # (cline 3.0.74's new 429 transcript failed `every_rows_measured_provider_errors_...`).
       - name: Conformance on the unlisted releases
         id: conformance
         if: steps.drift.outputs.pairs != ''
@@ -164,6 +167,7 @@ jobs:
           # shellcheck disable=SC2086
           programs=$(printf '%s\n' $PAIRS | awk 'NR % 2 == 1' | paste -sd, -)
           MARION_CONFORMANCE="$programs" MARION_CONFORMANCE_BASELINE="$RUNNER_TEMP/verified-matrix.json" \
+            MARION_CONFORMANCE_OUT="$RUNNER_TEMP/conformance" \
             cargo test -p marion-supervisor --test conformance -- battery --nocapture 2>&1 | tee conformance.log
 
       - name: Releases the basic tests admitted
@@ -237,6 +241,14 @@ jobs:
             admitted-versions.txt
             matrix.log
             issue.md
+          if-no-files-found: ignore
+      # The battery's transcripts and matrix: what a person reads to see why a release was held.
+      - name: Keep the conformance transcripts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: canary-conformance
+          path: ${{ runner.temp }}/conformance
           if-no-files-found: ignore
 
   # Lists the releases the basic tests admitted in their rows, opens (or updates) one pull request
