@@ -746,7 +746,12 @@ mod tests {
             .resolve("codex-impl")
             .unwrap();
         let sent = task_of(
-            &crate::run::child_prompt(&ty, "plan it", Some(&schema)),
+            &crate::run::child_prompt(
+                &ty,
+                "plan it",
+                marion_core::contract::Isolation::Worktree,
+                Some(&schema),
+            ),
             Vec::new(),
             Vec::new(),
         );

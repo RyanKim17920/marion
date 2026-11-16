@@ -294,8 +294,9 @@ fn a_repositorys_command_runs_only_while_its_exact_bytes_are_allowed() {
         assert_eq!(
             contract.instructions.value,
             format!(
-                "Review only.\n\ndo the task\n\n{}",
-                marion_supervisor::bridge::REPORT_INSTRUCTION
+                "Review only.\n\ndo the task\n\n{} {}",
+                marion_supervisor::bridge::REPORT_INSTRUCTION,
+                marion_supervisor::bridge::WORKTREE_COMMIT_INSTRUCTION
             )
         );
     }

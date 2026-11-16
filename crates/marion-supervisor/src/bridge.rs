@@ -679,6 +679,17 @@ pub const REPORT_INSTRUCTION: &str = "When you have finished, call the `report` 
      MCP server exactly once, with a one-sentence `narrative` of what you did. Your final message is \
      not returned to whoever delegated this task; only that report is.";
 
+/// **What a worktree child is told after [`REPORT_INSTRUCTION`]: marion commits, the child does
+/// not.** A child's worktree is linked: marion's OS sandbox grants its admin dir
+/// (`.git/worktrees/<name>/`, index and HEAD) but never the repository's shared objects, refs,
+/// hooks or config ([`marion_harness::adapter::Extras::git_admin_dir`]), and a harness's own
+/// sandbox may grant less, so a child's own `git add`/`git commit` fails. A codex child that tried
+/// relayed "my commit was blocked by index.lock" beside a contract recording the commit marion
+/// made for it (docs/guide.md, "Where a child's work lands"). Saying so up front means it never
+/// tries.
+pub const WORKTREE_COMMIT_INSTRUCTION: &str = "Leave your changes uncommitted: do not run `git \
+     add` or `git commit`. marion commits everything you changed onto your branch when you report.";
+
 /// **What a child asked for a typed report is told after [`REPORT_INSTRUCTION`]**: that `report`
 /// takes `data` too, the schema it must match, and that marion checks it. Written against the
 /// server's tool like that instruction, so it is the same text on every harness.

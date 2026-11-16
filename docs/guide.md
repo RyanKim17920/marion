@@ -340,7 +340,9 @@ named for the node's short id and the first words of its task (`marion/433f-add-
 where that name is taken, `marion/<task_id>`). Branches made by earlier versions keep their
 `marion/<task_id>` names, and resume finds either kind from the contract. When it finishes, marion commits everything it changed onto that branch
 (authored as your configured git user, or `marion <marion@localhost>` if none is set, with hooks
-and signing skipped), removes the worktree directory, and keeps the branch. The contract records
+and signing skipped), removes the worktree directory, and keeps the branch. The child's task
+says so and tells it not to run `git add` or `git commit` itself: its sandbox never lets it
+write the repository's shared objects, refs, hooks or config under `.git/`. The contract records
 the branch and commit (`completion.branch`, `completion.commit`), and `marion run` prints them
 under the child's line. marion never merges into your branch:
 
