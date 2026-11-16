@@ -85,6 +85,8 @@ pub mod notify;
 pub mod pane;
 pub mod params;
 pub mod result;
+#[cfg(test)]
+mod sdk_schema;
 
 pub use envelope::{
     ClientNotification, Frame, JsonRpcVersion, Notification, Outcome, Request, RequestId, Response,

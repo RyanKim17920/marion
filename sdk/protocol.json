@@ -1,0 +1,777 @@
+{
+  "client_notifications": [
+    "node/pane-write",
+    "node/resize",
+    "node/pane-ready"
+  ],
+  "contract": "TaskContract",
+  "errors": {
+    "framing": {
+      "invalid_params": -32602,
+      "invalid_request": -32600,
+      "method_not_found": -32601,
+      "parse_error": -32700
+    },
+    "kinds": [
+      {
+        "code": -32001,
+        "kind": "Refused"
+      },
+      {
+        "code": -32002,
+        "kind": "Unsupported"
+      },
+      {
+        "code": -32003,
+        "kind": "NotFound"
+      },
+      {
+        "code": -32004,
+        "kind": "Conflict"
+      },
+      {
+        "code": -32005,
+        "kind": "Unimplemented"
+      },
+      {
+        "code": -32603,
+        "kind": "Internal"
+      }
+    ]
+  },
+  "events": {
+    "elicitation/request": {
+      "fields": [
+        "agent_id",
+        "request",
+        "request_id",
+        "ts"
+      ]
+    },
+    "node/event": {
+      "fields": [
+        "agent_id",
+        "agent_seq",
+        "payload",
+        "provenance",
+        "src_seq",
+        "ts"
+      ]
+    },
+    "node/pane-frame": {
+      "fields": [
+        "(PaneFrameV1)"
+      ]
+    },
+    "node/state": {
+      "fields": [
+        "agent_id",
+        "reap_state",
+        "state",
+        "ts"
+      ]
+    },
+    "notify/notice": {
+      "fields": [
+        "body",
+        "ring",
+        "title"
+      ]
+    },
+    "permission/request": {
+      "fields": [
+        "agent_id",
+        "input",
+        "request_id",
+        "tool_name",
+        "ts"
+      ]
+    },
+    "supervisor/exiting": {
+      "fields": [
+        "held_by",
+        "ts"
+      ]
+    },
+    "tree/node-added": {
+      "fields": [
+        "node",
+        "ts"
+      ]
+    }
+  },
+  "methods": {
+    "agent/spawn": {
+      "params": {
+        "fields": [
+          "acceptance_criteria",
+          "agent_type",
+          "allow_concurrent_writes",
+          "budget_tokens",
+          "caller",
+          "candidates",
+          "isolation",
+          "model",
+          "native_launch",
+          "no_change_record",
+          "notify_parent",
+          "pane",
+          "profile",
+          "prompt",
+          "race",
+          "repo",
+          "review_of",
+          "timeout_secs",
+          "verification",
+          "wider_children",
+          "writable_scope"
+        ]
+      },
+      "result": {
+        "fields": [
+          "agent_id",
+          "note",
+          "race",
+          "state",
+          "task_id"
+        ]
+      }
+    },
+    "doctor/run": {
+      "params": {
+        "fields": [
+          "harness",
+          "mode"
+        ]
+      },
+      "result": {
+        "fields": [
+          "reports"
+        ]
+      }
+    },
+    "elicitation/reply": {
+      "params": {
+        "fields": [
+          "request_id",
+          "response"
+        ]
+      },
+      "result": {
+        "fields": [
+          "outcome"
+        ]
+      }
+    },
+    "node/attach": {
+      "params": {
+        "fields": [
+          "agent_id",
+          "pane_stream"
+        ]
+      },
+      "result": {
+        "fields": [
+          "mode",
+          "node",
+          "pane"
+        ]
+      }
+    },
+    "node/cancel": {
+      "params": {
+        "fields": [
+          "agent_id",
+          "caller"
+        ]
+      },
+      "result": {
+        "fields": [
+          "nodes",
+          "state"
+        ]
+      }
+    },
+    "node/collected": {
+      "params": {
+        "fields": [
+          "agent_id",
+          "caller"
+        ]
+      },
+      "result": {
+        "fields": [
+          "withdrawn"
+        ]
+      }
+    },
+    "node/detach": {
+      "params": {
+        "fields": [
+          "agent_id"
+        ]
+      },
+      "result": {
+        "fields": [
+          "reap_state",
+          "state"
+        ]
+      }
+    },
+    "node/get": {
+      "params": {
+        "fields": [
+          "activity",
+          "agent_id",
+          "contract"
+        ]
+      },
+      "result": {
+        "fields": [
+          "contract",
+          "detail",
+          "node"
+        ]
+      }
+    },
+    "node/kill": {
+      "params": {
+        "fields": [
+          "agent_id"
+        ]
+      },
+      "result": {
+        "fields": [
+          "state"
+        ]
+      }
+    },
+    "node/prompt": {
+      "params": {
+        "fields": [
+          "agent_id",
+          "text"
+        ]
+      },
+      "result": {
+        "fields": [
+          "arrives",
+          "delivered_as",
+          "message_id",
+          "queued",
+          "resumed",
+          "state"
+        ]
+      }
+    },
+    "node/rename": {
+      "params": {
+        "fields": [
+          "agent_id",
+          "name"
+        ]
+      },
+      "result": {
+        "fields": [
+          "name",
+          "previous_name"
+        ]
+      }
+    },
+    "node/resume": {
+      "params": {
+        "fields": [
+          "agent_id",
+          "prompt"
+        ]
+      },
+      "result": {
+        "fields": [
+          "agent_id",
+          "spawn_generation",
+          "state"
+        ]
+      }
+    },
+    "node/steer": {
+      "params": {
+        "fields": [
+          "agent_id",
+          "caller",
+          "text"
+        ]
+      },
+      "result": {
+        "fields": [
+          "arrives",
+          "delivered_as",
+          "message_id",
+          "queued",
+          "resumed",
+          "state"
+        ]
+      }
+    },
+    "notify/claim": {
+      "params": {
+        "fields": []
+      },
+      "result": {
+        "fields": [
+          "head",
+          "terminal"
+        ]
+      }
+    },
+    "notify/configure": {
+      "params": {
+        "fields": [
+          "enabled"
+        ]
+      },
+      "result": {
+        "fields": [
+          "enabled"
+        ]
+      }
+    },
+    "permission/reply": {
+      "params": {
+        "fields": [
+          "decision",
+          "request_id"
+        ]
+      },
+      "result": {
+        "fields": [
+          "outcome"
+        ]
+      }
+    },
+    "policy/set": {
+      "params": null,
+      "result": null
+    },
+    "session/hello": {
+      "params": {
+        "fields": [
+          "node",
+          "operator",
+          "protocol"
+        ]
+      },
+      "result": {
+        "fields": [
+          "principal",
+          "protocol"
+        ]
+      }
+    },
+    "session/quit": {
+      "params": {
+        "fields": [
+          "disposition"
+        ]
+      },
+      "result": {
+        "fields": [
+          "outcome"
+        ]
+      }
+    },
+    "tree/subscribe": {
+      "params": {
+        "fields": []
+      },
+      "result": {
+        "fields": [
+          "nodes",
+          "read_point"
+        ]
+      }
+    },
+    "workflow/cancel": {
+      "params": {
+        "fields": [
+          "force",
+          "wf_id"
+        ]
+      },
+      "result": {
+        "fields": [
+          "nodes",
+          "wf_id"
+        ]
+      }
+    },
+    "workflow/run": {
+      "params": {
+        "fields": [
+          "inputs",
+          "name",
+          "repo"
+        ]
+      },
+      "result": {
+        "fields": [
+          "name",
+          "steps",
+          "wf_id"
+        ]
+      }
+    }
+  },
+  "protocol": 1,
+  "rules": [
+    "params reject unknown fields; results and notifications tolerate them",
+    "a change that keeps the protocol number is additive: new methods, new optional params, new result fields, new events, new error data",
+    "a client states the protocol it speaks in session/hello; any other number is refused as Unsupported with subject \"protocol\""
+  ],
+  "transport": "JSON-RPC 2.0, one frame per newline-terminated line (NDJSON), over the supervisor's unix socket. The first call on a connection is session/hello.",
+  "types": {
+    "AttachMode": {
+      "variants": [
+        "ResubscribeFrom",
+        "ReplayOnly",
+        "ReplayResumable",
+        "PaneOnly"
+      ]
+    },
+    "BlockReason": {
+      "variants": [
+        "Descendants",
+        "Permission",
+        "Elicitation",
+        "BootDialog"
+      ]
+    },
+    "CancelledNode": {
+      "fields": [
+        "agent_id",
+        "forced"
+      ]
+    },
+    "Capped": {
+      "fields": [
+        "original_bytes",
+        "truncated",
+        "value"
+      ]
+    },
+    "ChildRef": {
+      "fields": [
+        "credential",
+        "credential_failover",
+        "harness",
+        "model",
+        "provider",
+        "route",
+        "version"
+      ]
+    },
+    "Command": {
+      "fields": [
+        "args",
+        "cwd",
+        "program",
+        "timeout"
+      ]
+    },
+    "CommandOutcome": {
+      "fields": [
+        "command",
+        "duration",
+        "exit_code",
+        "stderr",
+        "stdout",
+        "timed_out"
+      ]
+    },
+    "Completion": {
+      "fields": [
+        "acceptance_criteria_omitted",
+        "branch",
+        "changed_paths",
+        "changed_paths_omitted",
+        "commit",
+        "died_before_gate",
+        "diff",
+        "evidence",
+        "evidence_omitted",
+        "exit",
+        "failure_cause",
+        "findings",
+        "held_to_timeout",
+        "live_descendants_at_report",
+        "narrative",
+        "narrative_synthesized",
+        "reported_early",
+        "result_commits",
+        "result_commits_omitted",
+        "review",
+        "scope_enforced",
+        "scope_violations",
+        "scope_violations_omitted",
+        "status",
+        "usage",
+        "verification_containment"
+      ]
+    },
+    "CompletionSummary": {
+      "fields": [
+        "branch",
+        "changed_paths",
+        "commit",
+        "diff",
+        "exit",
+        "narrative",
+        "status"
+      ]
+    },
+    "CredentialFailover": {
+      "fields": [
+        "cause",
+        "from",
+        "to"
+      ]
+    },
+    "Delivery": {
+      "variants": [
+        "Prompt",
+        "Steer"
+      ]
+    },
+    "ErrorData": {
+      "fields": [
+        "kind",
+        "spec",
+        "subject"
+      ]
+    },
+    "ExitStatus": {
+      "variants": [
+        "Ok",
+        "Failed",
+        "Cancelled",
+        "Unreported",
+        "TimedOut",
+        "Killed"
+      ]
+    },
+    "FailureCause": {
+      "variants": [
+        "UsageLimit",
+        "RateLimit",
+        "Auth",
+        "Outage",
+        "Budget"
+      ]
+    },
+    "FailureKind": {
+      "variants": [
+        "Refused",
+        "Unsupported",
+        "NotFound",
+        "Conflict",
+        "Unimplemented",
+        "Internal"
+      ]
+    },
+    "Isolation": {
+      "variants": [
+        "worktree",
+        "shared-cwd"
+      ]
+    },
+    "Lifecycle": {
+      "variants": [
+        "Opened",
+        "Exited",
+        "Aborted"
+      ]
+    },
+    "NodeDetail": {
+      "fields": [
+        "completion",
+        "failure",
+        "messages",
+        "repo_config_held",
+        "repo_config_unverified",
+        "stream",
+        "task",
+        "turns",
+        "usage",
+        "workspace"
+      ]
+    },
+    "NodeState": {
+      "variants": [
+        "Spawning",
+        "Ready",
+        "Running",
+        "Idle",
+        "Blocked",
+        "Exited"
+      ]
+    },
+    "NodeSummary": {
+      "fields": [
+        "agent_id",
+        "agent_type",
+        "attention",
+        "budget",
+        "cancel",
+        "changed",
+        "depth",
+        "ended_at",
+        "endpoint",
+        "harness",
+        "harness_version",
+        "name",
+        "pane",
+        "parent_id",
+        "race",
+        "reap_state",
+        "review",
+        "review_of",
+        "started_at",
+        "state",
+        "timeout",
+        "tokens",
+        "widened",
+        "workflow"
+      ]
+    },
+    "PaneFrameV1": {
+      "fields": [
+        "agent_id",
+        "frame",
+        "seq",
+        "version"
+      ]
+    },
+    "Payload": {
+      "variants": [
+        "Lifecycle",
+        "Vendor",
+        "Raw",
+        "Normalized",
+        "Oversized",
+        "Withheld"
+      ]
+    },
+    "ProcessExit": {
+      "fields": [
+        "code",
+        "description",
+        "signal"
+      ]
+    },
+    "Provenance": {
+      "fields": [
+        "authoritative",
+        "completeness",
+        "observed_live",
+        "source",
+        "source_id",
+        "transformation"
+      ]
+    },
+    "ReapState": {
+      "variants": [
+        "Live",
+        "ReapedIdle",
+        "Orphaned"
+      ]
+    },
+    "ReplayPoint": {
+      "fields": [
+        "records",
+        "src_seq"
+      ]
+    },
+    "RepoIdentity": {
+      "fields": [
+        "git_common_dir",
+        "head_branch"
+      ]
+    },
+    "RpcError": {
+      "fields": [
+        "code",
+        "data",
+        "message"
+      ]
+    },
+    "SessionPrincipal": {
+      "variants": [
+        "operator",
+        "node"
+      ]
+    },
+    "SpawnCaller": {
+      "fields": [
+        "agent_id",
+        "node_token"
+      ]
+    },
+    "TaskContract": {
+      "fields": [
+        "acceptance_criteria",
+        "allowed_tools",
+        "base_commit",
+        "child",
+        "completion",
+        "instructions",
+        "repo",
+        "repo_config_held",
+        "repo_config_unverified",
+        "requester",
+        "scope_ceiling",
+        "scope_requested",
+        "task_id",
+        "timeout",
+        "timestamps",
+        "verification",
+        "workspace"
+      ]
+    },
+    "TaskSent": {
+      "fields": [
+        "acceptance",
+        "appended",
+        "prompt",
+        "verification"
+      ]
+    },
+    "TaskTimestamps": {
+      "fields": [
+        "exited",
+        "first_output",
+        "reported",
+        "spawned"
+      ]
+    },
+    "TokenUsage": {
+      "fields": [
+        "cache_read",
+        "cache_write",
+        "input",
+        "output",
+        "reasoning"
+      ]
+    },
+    "VerificationContainment": {
+      "variants": [
+        "sandboxed",
+        "uncontained"
+      ]
+    },
+    "Workspace": {
+      "variants": [
+        "Worktree",
+        "SharedCwd"
+      ]
+    }
+  }
+}
