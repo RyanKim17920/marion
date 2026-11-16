@@ -240,7 +240,7 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
         Some(marion_core::price::Basis::Fallback)
     );
     assert_eq!(
-        crate::handler::summarize_spent(&running, false, &spending)
+        crate::handler::summary::summarize_spent(&running, false, &spending)
             .map(|s| s.spent_basis)
             .ok(),
         Some(Some(marion_core::price::Basis::Fallback))
