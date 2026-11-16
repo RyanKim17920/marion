@@ -1060,7 +1060,7 @@ mod tests {
 
     use crate::auth::Auth;
     use crate::invocation::Invocation;
-    use crate::spec::{Fields, Shape, render};
+    use crate::spec::{Fields, Release, Shape, render};
 
     fn model() -> ModelRef {
         ModelRef::parse("canned/canned-1").unwrap()
@@ -1078,7 +1078,7 @@ mod tests {
             model: Some(model().qualified()),
             title: Some("marion-019f-child".into()),
             // The argv reads the release (`Arg::FromRelease`): the newest listed one.
-            release: SPEC.verified.last().map(|v| v.to_string()),
+            release: Release::Known(SPEC.verified.last().unwrap().to_string()),
             ..Fields::default()
         }
     }
@@ -1142,7 +1142,7 @@ mod tests {
     #[test]
     fn a_canned_node_reaches_no_operator_skill_root_on_2x() {
         let inv = compile_run(&Fields {
-            release: Some("2.2.6".into()),
+            release: Release::Known("2.2.6".into()),
             ..spec()
         });
         let var = |k: &str| inv.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
@@ -1213,29 +1213,24 @@ mod tests {
     /// `--log-level` takes only upper case; 2.2.6 refuses `--pure` (`Unrecognized flag`) and the
     /// upper-case `ERROR` (`Invalid value for flag --log-level`). So the logging and plugin
     /// switches ride the variables both read, and the one flag only 2.x takes is rendered only
-    /// for a 2.x release, never for 1.x. A launch whose release nobody read is refused, never run
-    /// without the flag: on a 2.x install that would attach it to the operator's service.
+    /// for a 2.x release, never for 1.x. A launch whose release nobody read renders without it
+    /// and is refused at the launch gate, never run: on a 2.x install that would attach it to the
+    /// operator's service.
     #[test]
     fn a_launch_carries_no_flag_one_major_refuses() {
         let at = |release: Option<&str>, f: Fields| {
             compile_run(&Fields {
-                release: release.map(str::to_string),
+                release: release.map_or(Release::Unread, |r| Release::Known(r.into())),
                 ..f
             })
         };
+        assert_eq!(
+            SPEC.launchable_at(&Release::Unread),
+            Err(crate::spec::Refusal::UnreadRelease)
+        );
         for f in [spec(), live_spec()] {
-            assert_eq!(
-                render(
-                    &SPEC,
-                    Shape::Headless,
-                    &Fields {
-                        release: None,
-                        ..f.clone()
-                    }
-                ),
-                Err(crate::spec::Refusal::UnreadRelease)
-            );
             for release in [
+                None,
                 Some("1.18.33"),
                 Some("1.19.5"),
                 Some("2.2.6"),
@@ -1269,7 +1264,7 @@ mod tests {
     fn a_2x_node_runs_a_private_server_under_every_auth() {
         for f in [spec(), live_spec()] {
             let args = compile_run(&Fields {
-                release: Some("2.2.6".into()),
+                release: Release::Known("2.2.6".into()),
                 resume: Some("ses_abc".into()),
                 ..f
             })
@@ -1791,25 +1786,25 @@ mod tests {
     #[test]
     fn the_session_listing_runs_standalone_on_2x_like_the_node() {
         let lookup = STREAM.session.as_ref().unwrap().by_title.as_ref().unwrap();
-        let listing = |release: Option<&str>| {
+        let listing = |release: &str| {
             crate::spec::render_argv(
                 &SPEC,
                 lookup.argv,
                 &Fields {
-                    release: release.map(str::to_string),
+                    release: Release::Known(release.into()),
                     ..spec()
                 },
             )
         };
         assert_eq!(
-            listing(Some("2.2.6")).unwrap(),
+            listing("2.2.6"),
             ["--standalone", "session", "list", "--format", "json"]
         );
+        assert_eq!(listing("1.19.5"), ["session", "list", "--format", "json"]);
         assert_eq!(
-            listing(Some("1.19.5")).unwrap(),
-            ["session", "list", "--format", "json"]
+            crate::spec::release_gate(lookup.argv, &Release::Unread),
+            Err(crate::spec::Refusal::UnreadRelease)
         );
-        assert_eq!(listing(None), Err(crate::spec::Refusal::UnreadRelease));
     }
 
     #[test]

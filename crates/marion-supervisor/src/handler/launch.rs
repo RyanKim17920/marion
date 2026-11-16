@@ -2648,16 +2648,18 @@ impl RegistryHandle {
         let spec = marion_harness::adapter::harness_spec(harness);
         let (vars, args) = marion_harness::probe::ProbeSwitch::bare(spec).ok()?;
         let cwd = resumable_root_cwd(&env.project_root);
+        // The listing is the installed release's, as the node's launch was: a release nobody read
+        // lists nothing rather than reaching the operator's own service.
+        let release = crate::run::launch_release(adapter.as_ref());
+        marion_harness::spec::release_gate(lookup.argv, &release).ok()?;
         let fields = marion_harness::spec::Fields {
             cwd: cwd.clone(),
             config_dir: env.project_dir.agent(&node.agent_id).config_dir(),
             auth: env.auth,
-            // The listing is the installed release's, as the node's launch was: a release nobody
-            // read lists nothing rather than reaching the operator's own service.
-            release: crate::run::launch_release(adapter.as_ref()),
+            release,
             ..Default::default()
         };
-        let listing_args = marion_harness::spec::render_argv(spec, lookup.argv, &fields).ok()?;
+        let listing_args = marion_harness::spec::render_argv(spec, lookup.argv, &fields);
         let set: Vec<(String, String)> = marion_harness::spec::render_env(spec.env, &fields)
             .into_iter()
             .chain(vars)

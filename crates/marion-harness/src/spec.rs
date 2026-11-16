@@ -571,8 +571,18 @@ impl HarnessSpec {
     pub fn reads_release(&self) -> bool {
         std::iter::once(self.argv)
             .chain(self.pane)
-            .flatten()
-            .any(|a| matches!(a, Arg::FromRelease(..)))
+            .any(release_scoped)
+    }
+
+    /// **Whether a process of this row may start at `release`** — the gate every real launch
+    /// passes before its process exists, and only there: [`Refusal::UnreadRelease`] where a shape
+    /// of the row reads the release and it is [`Release::Unread`]. A compile no process runs from
+    /// (doctor's launch-free steps, a command shown, a test's) needs no binary and is not asked.
+    pub fn launchable_at(&self, release: &Release) -> Result<(), Refusal> {
+        match release {
+            Release::Unread if self.reads_release() => Err(Refusal::UnreadRelease),
+            _ => Ok(()),
+        }
     }
 
     /// **The row's own refusal of `auth`** where it has no recipe for that mode
@@ -1424,10 +1434,10 @@ pub enum Arg {
     /// `--mcp-config` beside it either way.
     UnlessRepoMcpApproved(&'static str),
     /// A literal token on a launch of a release **at or after** the floor ([`Fields::release`]),
-    /// and nothing otherwise. A launch that carries no release is refused
-    /// ([`Refusal::UnreadRelease`]) rather than rendered without the token: whether the token is
-    /// owed is exactly what nobody read, and opencode 2.x run without its flag attaches to the
-    /// operator's service. For a flag a major
+    /// and nothing otherwise, nor at [`Release::Unread`]. An unread release renders but never
+    /// launches ([`HarnessSpec::launchable_at`], [`release_gate`]): whether the token is owed is
+    /// exactly what nobody read, and opencode 2.x run without its flag attaches to the operator's
+    /// service. For a flag a major
     /// release added and an earlier one refuses as an unknown argument: opencode 2.x's
     /// `--standalone`, which 1.x's strict parser rejects. A behaviour every listed release shares
     /// is spelled once, without this.
@@ -1520,6 +1530,31 @@ pub struct Axes {
     pub mode: Option<String>,
 }
 
+/// **The release a launch is compiled against**: what its program's `--version` answered, or that
+/// nobody read it. Explicit rather than an `Option` because the two cases are owed different
+/// things: a compile renders either (an [`Arg::FromRelease`] token only at a known release at or
+/// past its floor), and a real launch of a row that reads the release refuses
+/// [`Release::Unread`] before its process exists ([`HarnessSpec::launchable_at`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Release {
+    /// The release the program's `--version` answered.
+    Known(String),
+    /// Not read: the probe did not answer, or nothing launches from this compile (a doctor step,
+    /// a command shown, a test) and nobody asked.
+    #[default]
+    Unread,
+}
+
+impl Release {
+    /// The release read, where one was.
+    pub fn known(&self) -> Option<&str> {
+        match self {
+            Release::Known(r) => Some(r),
+            Release::Unread => None,
+        }
+    }
+}
+
 /// Everything a row reads. Built by the adapter's `fields` hook — seeded neutrally from the
 /// launch, then adjusted by whatever that harness has measured.
 ///
@@ -1540,10 +1575,9 @@ pub struct Fields {
     pub key_header: Option<KeyHeader>,
     /// The program, where the row's is `None`.
     pub program: Option<String>,
-    /// **The release of the program this launch runs**, as its `--version` answered
-    /// ([`crate::adapter::Extras::release`]); `None` where it was not asked or did not answer.
+    /// **The release of the program this launch runs** ([`crate::adapter::Extras::release`]).
     /// What [`Arg::FromRelease`] reads.
-    pub release: Option<String>,
+    pub release: Release,
     pub prompt: String,
     pub model: Option<String>,
     /// The ACP session mode the driver sets ([`Invocation::session_mode`]); never on argv.
@@ -1820,9 +1854,10 @@ pub enum Refusal {
     /// A live launch in an untrusted repository that rejects the tree's `.mcp.json` servers by
     /// name ([`Field::UntrustedSettings`]), where that file does not read as an object of servers.
     UnreadableRepoMcp,
-    /// The shape's argv depends on the installed release ([`Arg::FromRelease`]) and the launch
-    /// carries none: its `--version` did not answer. Rendered without the token, the launch would
-    /// run a release marion never read as if it were one without the flag.
+    /// A process whose argv depends on the installed release ([`Arg::FromRelease`]) about to start
+    /// at [`Release::Unread`]: its `--version` did not answer. Run without the token, it would run
+    /// a release marion never read as if it were one without the flag. Raised by the launch gate
+    /// ([`HarnessSpec::launchable_at`], [`release_gate`]), never by a render.
     UnreadRelease,
 }
 
@@ -1953,7 +1988,7 @@ fn render_arg(arg: Arg, spec: &HarnessSpec, f: &Fields) -> Vec<String> {
         Arg::Resume => arg_resume(spec, f),
         Arg::FromRelease(s, floor) => match f
             .release
-            .as_deref()
+            .known()
             .is_some_and(|r| crate::caps::at_least(r, floor))
         {
             true => vec![s.to_string()],
@@ -2056,19 +2091,25 @@ fn prompt_refusal(spec: &HarnessSpec, argv: &[Arg], prompt: &str) -> Option<Refu
     (first == '-' && !guarded).then_some(Refusal::FlagLikePrompt)
 }
 
-/// [`Refusal::UnreadRelease`] where `argv` depends on the release and `f` carries none.
-fn refuse_unread_release(argv: &[Arg], f: &Fields) -> Result<(), Refusal> {
-    if f.release.is_none() && argv.iter().any(|a| matches!(a, Arg::FromRelease(..))) {
-        return Err(Refusal::UnreadRelease);
-    }
-    Ok(())
+/// Whether `argv` renders a token only some releases take ([`Arg::FromRelease`]).
+fn release_scoped(argv: &[Arg]) -> bool {
+    argv.iter().any(|a| matches!(a, Arg::FromRelease(..)))
 }
 
-/// A row's auxiliary command line (a session listing, say) rendered as a launch's is, and refused
-/// as one is where it depends on a release `f` does not carry.
-pub fn render_argv(spec: &HarnessSpec, argv: &[Arg], f: &Fields) -> Result<Vec<String>, Refusal> {
-    refuse_unread_release(argv, f)?;
-    Ok(argv.iter().flat_map(|a| render_arg(*a, spec, f)).collect())
+/// **The launch gate for one command line**: [`Refusal::UnreadRelease`] where `argv` depends on
+/// the release and `release` is [`Release::Unread`]. For a row's auxiliary process (a session
+/// listing) what [`HarnessSpec::launchable_at`] is for its launch: asked before that process runs.
+pub fn release_gate(argv: &[Arg], release: &Release) -> Result<(), Refusal> {
+    match release {
+        Release::Unread if release_scoped(argv) => Err(Refusal::UnreadRelease),
+        _ => Ok(()),
+    }
+}
+
+/// A row's auxiliary command line (a session listing, say) rendered as a launch's is. A process
+/// started from it passes [`release_gate`] first.
+pub fn render_argv(spec: &HarnessSpec, argv: &[Arg], f: &Fields) -> Vec<String> {
+    argv.iter().flat_map(|a| render_arg(*a, spec, f)).collect()
 }
 
 /// argv + env for one shape of one row, or the [`Refusal`] the row states.
@@ -2081,7 +2122,6 @@ pub fn render(spec: &HarnessSpec, shape: Shape, f: &Fields) -> Result<Invocation
         Some(p) => p.to_string(),
         None => f.program.clone().ok_or(Refusal::NoProgram)?,
     };
-    refuse_unread_release(argv, f)?;
     // A thread channel resumes over the protocol, so its argv carries no resume and needs none.
     let resumes_on_argv = spec.resume.is_some() && argv.contains(&Arg::Resume);
     let resumes_on_channel = shape == Shape::Headless && spec.surfaces.rpc().is_some();
@@ -2873,13 +2913,62 @@ mod tests {
     /// `--` where the row's parser ends its options there (codex, claude, opencode, measured on
     /// their binaries), and refused otherwise — a parser with no `--` (pi 0.80.2 files `--` as an
     /// unknown flag), a row that does not say, or a prompt carried as a flag's value.
+    /// **An unread release renders, and only a launch of a row that reads one refuses it.** A
+    /// compile no process runs from (doctor's launch-free steps, a command shown, a test) needs no
+    /// binary: every row renders at [`Release::Unread`], leaving out each release-scoped token.
+    /// The launch gate refuses `Unread` exactly where a shape's argv carries such a token, admits
+    /// every row at a known release, and admits a row that reads no release at either.
+    #[test]
+    fn an_unread_release_renders_and_refuses_only_the_launch_of_a_row_that_reads_one() {
+        let mut reading = 0;
+        for h in Harness::ALL {
+            let row = crate::adapter::harness_spec(h);
+            let fields = Fields {
+                prompt: "do the task".into(),
+                program: Some("stand-in".into()),
+                model: Some("m/m".into()),
+                ..Fields::default()
+            };
+            for (shape, argv) in [(Shape::Headless, Some(row.argv)), (Shape::Pane, row.pane)] {
+                let Some(argv) = argv else { continue };
+                if let Ok(inv) = render(row, shape, &fields) {
+                    for a in argv {
+                        if let Arg::FromRelease(token, _) = a {
+                            assert!(!inv.args.iter().any(|t| t == token), "{h}: {:?}", inv.args);
+                        }
+                    }
+                }
+                assert_eq!(
+                    release_gate(argv, &Release::Unread).is_err(),
+                    release_scoped(argv),
+                    "{h} {shape:?}"
+                );
+            }
+            let known = Release::Known("999.0.0".into());
+            assert_eq!(row.launchable_at(&known), Ok(()), "{h}");
+            match row.reads_release() {
+                true => {
+                    reading += 1;
+                    assert_eq!(
+                        row.launchable_at(&Release::Unread),
+                        Err(Refusal::UnreadRelease),
+                        "{h}"
+                    );
+                }
+                false => assert_eq!(row.launchable_at(&Release::Unread), Ok(()), "{h}"),
+            }
+        }
+        assert!(
+            reading > 0,
+            "some row reads its release, or this proves nothing"
+        );
+    }
+
     #[test]
     fn a_prompt_beginning_with_a_dash_is_never_a_flag() {
         let claude = crate::adapter::harness_spec(Harness::ClaudeCode);
         let with = |p: &str| Fields {
             prompt: p.into(),
-            // Read by a row whose argv depends on the release installed (opencode's).
-            release: Some("1.18.33".into()),
             ..Fields::default()
         };
         let argv = |row: &HarnessSpec, shape, p: &str| render(row, shape, &with(p)).map(|i| i.args);

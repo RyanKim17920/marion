@@ -198,10 +198,10 @@ pub struct Extras {
     pub parent_tree: Option<PathBuf>,
     /// **The release of the program this launch runs**, as the supervisor's `--version` probe
     /// read it before compiling ([`spec::Fields::release`]): what a row's
-    /// [`spec::Arg::FromRelease`] is rendered against. `None` where nobody asked or the probe did
-    /// not answer, and then a row whose argv reads it refuses the launch
-    /// ([`spec::Refusal::UnreadRelease`]).
-    pub release: Option<String>,
+    /// [`spec::Arg::FromRelease`] is rendered against. [`spec::Release::Unread`] where nobody asked
+    /// or the probe did not answer: that compiles, and a real launch of a row that reads the
+    /// release refuses it before its process exists ([`launchable_at`]).
+    pub release: spec::Release,
 }
 
 /// What the agent type asked for, in marion's vocabulary. Nothing here is harness-native.
@@ -1201,6 +1201,25 @@ pub(crate) fn preconditions(
     }
 }
 
+/// **The launch gate on the release** ([`spec::HarnessSpec::launchable_at`]), in the adapter's
+/// error: asked by every real launch before its process exists, never by a compile. A row whose
+/// argv reads the release refuses [`spec::Release::Unread`] by its harness's name and the reason.
+pub fn launchable_at(row: &spec::HarnessSpec, release: &spec::Release) -> Result<(), HarnessError> {
+    row.launchable_at(release)
+        .map_err(|_| unread_release(row.harness))
+}
+
+/// [`spec::Refusal::UnreadRelease`]'s sentence.
+pub fn unread_release(harness: Harness) -> HarnessError {
+    HarnessError::MissingInput {
+        harness,
+        what: "its `--version` did not answer (is it installed and on PATH?), and this launch's \
+               command line depends on the release installed (a flag one major takes and another \
+               refuses); marion launches no release it could not read. Check that the program \
+               runs, then retry",
+    }
+}
+
 /// **A launch refused in an untrusted repository holding `paths`**, its harness's own config that
 /// can run commands and that nothing keeps out — of any node where `any_auth`, else of one on the
 /// operator's login. A built-in row's ([`spec::Refusal::UntrustedRepoConfig`]) and an ACP agent's
@@ -1393,12 +1412,7 @@ fn render_row(
         spec::Refusal::UntrustedRepoConfig { any_auth } => {
             untrusted_repo_config(row.harness, row.repo_config, any_auth)
         }
-        spec::Refusal::UnreadRelease => HarnessError::MissingInput {
-            harness: row.harness,
-            what: "its `--version` did not answer, and this launch's command line depends on the \
-                   release installed (a flag one major takes and another refuses); marion \
-                   launches no release it could not read. Check that the program runs, then retry",
-        },
+        spec::Refusal::UnreadRelease => unread_release(row.harness),
         spec::Refusal::UnreadableRepoMcp => HarnessError::Unspellable {
             harness: row.harness,
             what: "this repository's .mcp.json does not read as an object of servers, so marion \
@@ -2557,10 +2571,37 @@ mod tests {
             api_key: Some("sk-fake".into()),
             // A launch reads its release (`Arg::FromRelease`); the newest listed one.
             extra: Extras {
-                release: crate::opencode::SPEC.verified.last().map(|v| v.to_string()),
+                release: newest_listed(&crate::opencode::SPEC),
                 ..base.extra.clone()
             },
             ..base
+        }
+    }
+
+    /// The row's newest listed release, as a launch that read it would carry.
+    fn newest_listed(row: &spec::HarnessSpec) -> spec::Release {
+        spec::Release::Known(row.verified.last().expect("a listed release").to_string())
+    }
+
+    /// **The release gate's refusal names the harness and the reason**, for a row whose argv reads
+    /// the release, and only at an unread one; a row that reads none launches at either.
+    #[test]
+    fn the_release_gate_names_the_harness_and_why() {
+        for h in Harness::ALL {
+            let row = harness_spec(h);
+            let known = spec::Release::Known("999.0.0".into());
+            assert!(launchable_at(row, &known).is_ok(), "{h}");
+            match launchable_at(row, &spec::Release::Unread) {
+                Ok(()) => assert!(!row.reads_release(), "{h}"),
+                Err(e) => {
+                    assert!(row.reads_release(), "{h}");
+                    let said = e.to_string();
+                    assert!(
+                        said.starts_with(&h.to_string()) && said.contains("`--version`"),
+                        "{said}"
+                    );
+                }
+            }
         }
     }
 

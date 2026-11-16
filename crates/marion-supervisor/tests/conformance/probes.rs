@@ -2086,7 +2086,7 @@ pub fn p_flags(c: &mut Ctx<'_>) -> Outcome {
     // The release the canned launch below is compiled against, so a flag only some releases
     // take is asked of exactly the launches that render it.
     let release = marion_supervisor::run::launch_release(c.t.adapter.as_ref());
-    let surfaces = match marion_harness::probe::flag_surfaces(c.t.spec, release.as_deref()) {
+    let surfaces = match marion_harness::probe::flag_surfaces(c.t.spec, release.known()) {
         Ok(s) if s.is_empty() => {
             return Outcome::unsupported(P, "the row's argv renders no literal flag");
         }
@@ -2282,8 +2282,7 @@ mod tests {
         for (selector, built) in target::all() {
             let Ok(t) = built else { continue };
             let release = marion_supervisor::run::launch_release(t.adapter.as_ref());
-            let Ok(surfaces) = marion_harness::probe::flag_surfaces(t.spec, release.as_deref())
-            else {
+            let Ok(surfaces) = marion_harness::probe::flag_surfaces(t.spec, release.known()) else {
                 continue;
             };
             if t.acp_agent().is_some() || surfaces.is_empty() {

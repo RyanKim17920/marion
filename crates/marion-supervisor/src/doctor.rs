@@ -1368,8 +1368,10 @@ fn probe_launch(
         .map_err(|e| format!("could not create the probe's working dir: {e}"))?;
     spec.config_dir = agent;
     spec.cwd = work.clone();
-    // Compiled against the installed release, as a node's launch is.
+    // Compiled against the installed release, and held to its gate, as a node's launch is.
     spec.extra.release = crate::run::launch_release(adapter);
+    marion_harness::adapter::launchable_at(adapter.spec(), &spec.extra.release)
+        .map_err(|e| e.to_string())?;
     let ctx = SpawnCtx {
         repo: work,
         ..probe_ctx()
@@ -2036,12 +2038,11 @@ fn probe_spec(
 /// allowlist at all (s25 item 16), so a probe that carried none would print marion's own omission
 /// as a finding about the operator's binary.
 ///
-/// Compiled against the row's newest listed release, for a row whose argv reads one: the steps
-/// that launch nothing read only the program and the declaration route off it, and a launch the
-/// probe runs is compiled against the installed release instead ([`probe_launch`]).
+/// Compiled at an unread release: the steps that launch nothing read only the program and the
+/// declaration route off it and need no binary, and a launch the probe runs is compiled against
+/// the installed release and held to its gate instead ([`probe_launch`]).
 fn child_shaped(adapter: &dyn HarnessAdapter, mut spec: LaunchSpec) -> LaunchSpec {
     spec.allowed_tools = vec![adapter.marion_tool_name("report")];
-    spec.extra.release = adapter.spec().verified.last().map(|v| v.to_string());
     spec
 }
 
