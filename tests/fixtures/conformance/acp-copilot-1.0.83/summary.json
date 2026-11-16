@@ -1,6 +1,6 @@
 {
   "result": {
-    "fixtures": "acp-copilot-unknown",
+    "fixtures": "acp-copilot-1.0.83",
     "probes": {
       "P-activity": {
         "expected": "",
@@ -19,6 +19,16 @@
         "observed": "marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured",
         "reason": "marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured",
         "status": "UNSUPPORTED"
+      },
+      "P-flags": {
+        "expected": "every literal flag the row renders is named by its command's `--help`, or was already absent from a listed release's",
+        "observed": "every flag is named by its help",
+        "status": "PASS"
+      },
+      "P-handshake": {
+        "expected": "initialize answers protocol v1 as the row's agent, with a release where the row reads it there; session/new with marion's declaration and the exit at stdin EOF are recorded; no capability the verified release had is dropped",
+        "observed": "Copilot 1.0.83; capabilities exits-at-eof, loadSession, mcp.http, mcp.sse, prompt.embeddedContext, prompt.image, protocol:1, session.close, session.list; session/new refused: Authentication required (code -32000); exit 0 at stdin EOF; no verified release's set to hold it to",
+        "status": "PASS"
       },
       "P-interrupt": {
         "expected": "",
@@ -62,14 +72,19 @@
         "reason": "the row has no pane shape (`pane: None`)",
         "status": "UNSUPPORTED"
       },
-      "P-version": {
+      "P-untrusted-mcp": {
         "expected": "",
-        "observed": "marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured",
-        "reason": "marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured",
+        "observed": "the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh",
+        "reason": "the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh",
         "status": "UNSUPPORTED"
+      },
+      "P-version": {
+        "expected": "a version is read, and the row's no-self-update switch is in the compiled launch",
+        "observed": "Copilot 1.0.83 (listed in the row's verified releases); no-self-update env COPILOT_AUTO_UPDATE=false carried; read on a scratch launch, the row having no canned one",
+        "status": "PASS"
       }
     },
-    "version": "unknown"
+    "version": "Copilot 1.0.83"
   },
   "row": "acp:copilot"
 }
