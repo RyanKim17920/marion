@@ -233,6 +233,44 @@ impl TurnFeed {
     pub fn folds(&self) -> bool {
         self.mid_turn == MidTurn::Fold
     }
+
+    /// **The decision at a typed-turn driver's turn boundary**, the one every such lane takes, in
+    /// this order: §7.6's grace turn is queued if `since` (the stretch since the last turn was
+    /// delivered) holds no report and `time_left` ([`Self::ask_for_report`]); then `carried` — a
+    /// message the lane already holds for the next turn — or else the inbox's next, taken or
+    /// sealed in one step; an empty inbox still owed a background child's end holds — unless
+    /// `reported` (asked only then, as it reads the node's whole stream) says the node concluded.
+    pub fn boundary(
+        &self,
+        carried: Option<Message>,
+        since: &str,
+        time_left: bool,
+        reported: impl FnOnce() -> bool,
+    ) -> Boundary {
+        self.ask_for_report(since, time_left);
+        let next = match carried {
+            Some(m) => Some(m),
+            None => self.source.take_or_seal(),
+        };
+        match next {
+            Some(m) => Boundary::Deliver(m),
+            None if self.source.held() && !reported() => Boundary::Hold,
+            None => Boundary::End,
+        }
+    }
+}
+
+/// What a typed-turn driver does at a turn boundary ([`TurnFeed::boundary`]).
+#[derive(Debug)]
+pub enum Boundary {
+    /// Write this message as the node's next turn.
+    Deliver(Message),
+    /// Nothing waits, and a background child's end is still owed to a node that has not reported:
+    /// wait for the node's port, then decide again.
+    Hold,
+    /// The node takes no more turns: its inbox sealed, or it reported, which concludes it however
+    /// much it is owed (§7.6's reported-early exemption).
+    End,
 }
 
 impl std::fmt::Debug for TurnFeed {
@@ -990,6 +1028,89 @@ pub(crate) mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    /// **The boundary decision, over every input that moves it.** Each row: a message queued,
+    /// a debt owed, a message the lane carries, whether the feed reads reports, whether the
+    /// stretch since the last turn holds one, time left, and whether the whole stream reported —
+    /// then the decision, whether the inbox sealed, and whether the stream was read whole.
+    #[test]
+    fn the_boundary_decides_deliver_hold_or_end_from_the_inbox_and_the_stream() {
+        #[derive(Debug, PartialEq)]
+        enum Want {
+            Deliver(&'static str),
+            Hold,
+            End,
+        }
+        #[rustfmt::skip]
+        let rows: &[(&str, [bool; 7], Want, [bool; 2])] = &[
+            // (name, [queued, owed, carry, reads, since, time_left, whole], want, [sealed, read])
+            ("queued is next", [true, false, false, false, false, true, false], Want::Deliver("queued"), [false, false]),
+            ("empty and owed nothing", [false, false, false, false, false, true, false], Want::End, [true, false]),
+            ("owed and unreported holds", [false, true, false, false, false, true, false], Want::Hold, [false, true]),
+            ("owed but reported ends", [false, true, false, false, false, true, true], Want::End, [false, true]),
+            ("carried beats queued", [true, false, true, false, false, true, false], Want::Deliver("carried"), [false, false]),
+            ("unreported is asked", [false, false, false, true, false, true, false], Want::Deliver(REPORT_REQUEST), [false, false]),
+            ("no time, no ask", [false, false, false, true, false, false, false], Want::End, [true, false]),
+            ("reported, no ask", [false, false, false, true, true, true, false], Want::End, [true, false]),
+            ("owed: no ask, hold", [false, true, false, true, false, true, false], Want::Hold, [false, true]),
+        ];
+        for (name, inputs, want, outputs) in rows {
+            let [queued, owed, carry, reads, since, time_left, whole] = *inputs;
+            let [sealed, read] = *outputs;
+            let (inboxes, _) = recording();
+            let inboxes = Arc::new(inboxes);
+            let a = id("a");
+            inboxes.open(&a);
+            if queued {
+                inboxes
+                    .enqueue(&a, TYPED, Source::Operator, "queued".into())
+                    .unwrap();
+            }
+            if owed {
+                assert!(inboxes.owe(&a));
+            }
+            let mut feed = TurnFeed::new(
+                Arc::new(BoundInbox::new(Arc::clone(&inboxes), a.clone())),
+                TYPED,
+            );
+            if reads {
+                feed = feed.reading_reports(Arc::new(|s: &str| s.contains("REPORTED")));
+            }
+            let carried = carry.then(|| Message {
+                id: "m-carried".into(),
+                source: Source::Operator,
+                text: "carried".into(),
+                queued_at: SystemTime::now(),
+            });
+            let mut asked = false;
+            let got = feed.boundary(
+                carried,
+                if since { "REPORTED" } else { "nothing" },
+                time_left,
+                || {
+                    asked = true;
+                    whole
+                },
+            );
+            let got = match got {
+                Boundary::Deliver(m) if m.text == "queued" => Want::Deliver("queued"),
+                Boundary::Deliver(m) if m.text == "carried" => Want::Deliver("carried"),
+                Boundary::Deliver(m) if m.text == REPORT_REQUEST => Want::Deliver(REPORT_REQUEST),
+                Boundary::Deliver(m) => panic!("{name}: delivered {m:?}"),
+                Boundary::Hold => Want::Hold,
+                Boundary::End => Want::End,
+            };
+            assert_eq!(&got, want, "{name}");
+            let accepts = inboxes
+                .enqueue(&a, TYPED, Source::Operator, "late".into())
+                .is_ok();
+            assert_eq!(!accepts, sealed, "{name}: sealed");
+            assert_eq!(asked, read, "{name}: the whole stream read");
+            if carry && queued {
+                assert_eq!(inboxes.queued(&a), 2, "{name}: the queued message stays");
+            }
+        }
     }
 
     /// Messages come out in the order they went in, each once.
