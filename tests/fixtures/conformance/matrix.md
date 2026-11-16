@@ -2,24 +2,24 @@
 
 Written by `crates/marion-supervisor/tests/conformance` (`scripts/conformance.sh`). Every run is $0: marion's canned provider on loopback, scratch homes, no login. `n/a` is UNSUPPORTED, with the reason (from the row) below. Per-probe transcripts are in each harness's directory.
 
-| harness | version | P-version | P-launch | P-tools | P-activity | P-approval | P-midturn | P-interrupt | P-resume | P-lifecycle | P-errors | P-tui | P-untrusted-mcp |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| acp:claude-acp | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - |
-| acp:cline | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - |
-| acp:codex-acp | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - |
-| acp:copilot | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - |
-| acp:goose | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - |
-| acp:opencode | OpenCode 1.19.3 | PASS | PASS | PASS | **FAIL** | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - |
-| acp:qwen | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - |
-| agy | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - |
-| claude-code | 2.1.308 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS |
-| cline | 3.0.66 | PASS | PASS | **FAIL** | PASS | PASS | n/a | PASS | n/a | **FAIL** | **FAIL** | n/a | - |
-| codex | 0.163.0 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | - |
-| copilot | 1.0.89 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | **FAIL** | PASS | n/a | - |
-| goose | 1.55.0 | PASS | PASS | PASS | PASS | n/a | n/a | PASS | n/a | PASS | PASS | n/a | - |
-| opencode | 1.19.3 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | n/a | - |
-| pi | 0.99.1 | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - |
-| qwen | 0.24.7 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | **FAIL** | n/a | - |
+| harness | version | P-version | P-launch | P-tools | P-activity | P-approval | P-midturn | P-interrupt | P-resume | P-lifecycle | P-errors | P-tui | P-untrusted-mcp | P-flags |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| acp:claude-acp | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
+| acp:cline | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
+| acp:codex-acp | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
+| acp:copilot | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
+| acp:goose | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
+| acp:opencode | OpenCode 1.19.3 | PASS | PASS | PASS | **FAIL** | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - | - |
+| acp:qwen | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
+| agy | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
+| claude-code | 2.1.308 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | - |
+| cline | 3.0.66 | PASS | PASS | **FAIL** | PASS | PASS | n/a | PASS | n/a | **FAIL** | **FAIL** | n/a | - | - |
+| codex | 0.163.0 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | - | - |
+| copilot | 1.0.89 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | **FAIL** | PASS | n/a | - | - |
+| goose | 1.55.0 | PASS | PASS | PASS | PASS | n/a | n/a | PASS | n/a | PASS | PASS | n/a | - | - |
+| opencode | 1.19.3 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | n/a | - | - |
+| pi | 0.99.1 | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - | - |
+| qwen | 0.24.7 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | **FAIL** | n/a | - | - |
 
 ## Findings per cell
 
