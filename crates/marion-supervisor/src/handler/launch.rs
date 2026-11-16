@@ -592,20 +592,15 @@ fn resumed_report_schema(node: &ReplayedNode) -> Result<Option<ReportSchema>, Rp
     })
 }
 
-/// **What `run` and `base` do not combine with**: a race (its seats are cut and budgeted together
-/// by the race, which takes neither yet), a review's `base` (a reviewer is cut at the work it
-/// reads), a `shared-cwd` node's `base` (it has no worktree to cut), and a root (the operator's own
-/// session in its checkout, which joins no run and is cut from nothing). Refused by name rather
-/// than dropped.
+/// **What `run` and `base` do not combine with**: a race's `base` (its seats are cut together by
+/// the race, which takes none yet), a review's `base` (a reviewer is cut at the work it reads), a
+/// `shared-cwd` node's `base` (it has no worktree to cut), and a root (the operator's own session
+/// in its checkout, which joins no run and is cut from nothing). Refused by name rather than
+/// dropped. A race takes a `run`: every seat joins it ([`RegistryHandle::spawn_race`]).
 fn check_run_and_base(p: &marion_core::proto::params::AgentSpawnParams) -> Result<(), RpcError> {
     let racing = !p.candidates.is_empty() || p.race.is_some();
     let root = p.caller.is_none() && !racing && p.review_of.is_none() && !operator_contracted(p);
     let refused = [
-        (
-            "run",
-            p.run.is_some() && racing,
-            "a race takes no `run` yet",
-        ),
         (
             "base",
             p.base.is_some() && racing,
@@ -1572,6 +1567,9 @@ impl RegistryHandle {
 
         let decision = lock(&self.spawn_decision);
         self.live.refresh();
+        // The run every seat joins, decided once before the race is written: a run that takes no
+        // member refuses the race, not each seat in turn. Each seat's launch decides it again.
+        let run = self.run_to_join(p.run.as_ref(), caller_id.map(|c| &c.agent_id))?;
         // A node's race seats its children; the operator's seats contracted nodes of its own.
         let caller = match caller_id {
             Some(c) => {
@@ -1582,10 +1580,11 @@ impl RegistryHandle {
             None => None,
         };
         let asked = p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS);
-        // Every seat's clock, never past what is left of the caller's: refused before any seat.
+        // Every seat's clock, never past what is left of the caller's, or the run's for the
+        // operator's seats: refused before any seat.
         let wall = match caller_id {
             Some(c) => self.child_wall_secs(asked, &c.agent_id)?,
-            None => asked,
+            None => self.run_wall_secs(asked, run.as_ref())?,
         };
         let (types, file) = crate::run::agent_types_read(&repo)
             .map_err(|e| RpcError::refused("agent_type", e.to_string(), "§3.1"))?;
@@ -1685,7 +1684,7 @@ impl RegistryHandle {
                         &candidate.agent_type,
                         p.budget_tokens,
                         caller_id.map(|c| &c.agent_id),
-                        None,
+                        run.as_ref(),
                     ),
                     wall,
                 );

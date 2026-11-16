@@ -59,6 +59,7 @@ those agents start (see [runs](#driving-marion-from-your-own-code) for the rules
 ```sh
 marion runs open --budget-tokens 500000 --timeout 3600 --label "dag build"   # prints the run id
 marion run codex --run <run id> --base integration --prompt "…"   # an agent in the run
+marion race --run <run id> --on claude,codex --verify "cargo test" --prompt "…"   # every seat in it
 marion runs list                  # every run: id, state, tokens spent of the budget, members, label
 marion runs get <run id>          # state, label, tokens spent of the budget, deadline, members
 marion runs cancel <run id>       # cancel its agents, keeping their work, and close it; --force kills
