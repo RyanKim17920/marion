@@ -32,7 +32,7 @@ use serde_json::Value;
 use marion_harness::Invocation;
 use marion_harness::rpc_channel::{RpcChannel, Startup};
 
-use crate::inbox::{Message, TurnFeed};
+use crate::inbox::{Boundary, Message, TurnFeed};
 use crate::kill::kill_process_tree;
 use crate::rpc::{Peer, RpcRun, clip, excerpt};
 
@@ -486,29 +486,30 @@ impl Session<'_> {
             };
             // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
             let since = node.frames_since(node.last_turn_line);
-            feed.ask_for_report(&since, Instant::now() < self.deadline);
-            let msg = match carried.pop_front() {
-                Some(m) => m,
-                None => match feed.source.take_or_seal() {
-                    Some(m) => m,
-                    // Owed a background child's end: wait for the inbox, bounded by the wall clock —
-                    // unless the node reported, which concludes it (§7.6's reported-early exemption).
-                    None if feed.source.held() && !feed.reported(&node.frames_since(0)) => {
-                        if node
-                            .settle_until(self.deadline, |d| d.take_wake().then_some(()))
-                            .is_none()
-                        {
-                            return Ok(if exited(node) {
-                                End::Finished
-                            } else {
-                                End::TimedOut
-                            });
-                        }
-                        // Round again with nothing in flight: the boundary takes the message.
-                        continue;
+            let decided = feed.boundary(
+                carried.pop_front(),
+                &since,
+                Instant::now() < self.deadline,
+                || feed.reported(&node.frames_since(0)),
+            );
+            let msg = match decided {
+                Boundary::Deliver(m) => m,
+                // Owed a background child's end: wait for the inbox, bounded by the wall clock.
+                Boundary::Hold => {
+                    if node
+                        .settle_until(self.deadline, |d| d.take_wake().then_some(()))
+                        .is_none()
+                    {
+                        return Ok(if exited(node) {
+                            End::Finished
+                        } else {
+                            End::TimedOut
+                        });
                     }
-                    None => return Ok(End::Finished),
-                },
+                    // Round again with nothing in flight: the boundary takes the message.
+                    continue;
+                }
+                Boundary::End => return Ok(End::Finished),
             };
             let id = self.id();
             let text = crate::inbox::render(&msg);
