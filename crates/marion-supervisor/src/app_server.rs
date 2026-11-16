@@ -32,7 +32,7 @@ use serde_json::Value;
 use marion_harness::Invocation;
 use marion_harness::rpc_channel::{RpcChannel, Startup};
 
-use crate::inbox::{Boundary, Message, TurnFeed};
+use crate::inbox::{Boundary, Descendants, Message, TurnFeed};
 use crate::kill::kill_process_tree;
 use crate::rpc::{Peer, RpcRun, clip, excerpt};
 
@@ -499,16 +499,17 @@ impl Session<'_> {
             let Some(feed) = self.turns else {
                 return Ok(End::Finished);
             };
-            // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
+            // The shared rule, §7.6's grace turn included (`TurnFeed::boundary`).
             let since = node.frames_since(node.last_turn_line);
             let decided = feed.boundary(
                 carried.pop_front(),
-                &since,
+                feed.report_of(&since),
                 Instant::now() < self.deadline,
+                Descendants::AfterSession,
                 || feed.reported(&node.frames_since(0)),
             );
             let msg = match decided {
-                Boundary::Deliver(m) => m,
+                Boundary::Deliver(m) | Boundary::AskForReport(m) => m,
                 // Owed a background child's end: wait for the inbox, bounded by the wall clock.
                 Boundary::Hold => {
                     if node
@@ -523,6 +524,14 @@ impl Session<'_> {
                     }
                     // Round again with nothing in flight: the boundary takes the message.
                     continue;
+                }
+                // Idle at the clock with a turn waiting: no turn to interrupt. A steer that lost
+                // its race and still waits here is dropped like the inbox's.
+                Boundary::Expired => {
+                    for m in carried.drain(..) {
+                        feed.source.dropped(&m.id, crate::inbox::CLOCK_SPENT);
+                    }
+                    return Ok(End::TimedOut);
                 }
                 Boundary::End => return Ok(End::Finished),
             };

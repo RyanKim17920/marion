@@ -45,7 +45,7 @@ use marion_harness::spec::AbortVerb;
 use marion_harness::{ControlTransport, ExecutionSurfaces, surfaces::TypedKind};
 use serde_json::{Value, json};
 
-use crate::inbox::Boundary;
+use crate::inbox::{Boundary, Descendants};
 use crate::kill::{DRAIN_GRACE, kill_process_tree};
 use crate::run::Drain;
 
@@ -1135,7 +1135,7 @@ enum TurnPhase {
 /// still owed a background child's end is waited on (bounded by the wall clock's watchdog, whose
 /// kill ends stdout); and an empty inbox that seals ends the session. On a folding row a message
 /// queued mid-turn is written at once. A child's turn that ended without a report is asked once
-/// for it ([`crate::inbox::TurnFeed::ask_for_report`]) before the inbox may seal.
+/// for it before the inbox may seal ([`crate::inbox::TurnFeed::boundary`]).
 ///
 /// The phases and every move between them are [`TurnPhase`]'s, all in this one loop.
 fn drive(
@@ -1214,17 +1214,21 @@ fn drive(
                 let Some(feed) = feed else {
                     return Ok(());
                 };
-                // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
+                // The shared rule, §7.6's grace turn included (`TurnFeed::boundary`).
                 let time_left = abort_at.is_none_or(|at| Instant::now() < at);
                 let since = outcome
                     .stdout
                     .get(outcome.last_turn_at..)
                     .unwrap_or_default();
-                let decided = feed.boundary(None, since, time_left, || {
-                    concluded_by_report(feed, outcome, &mut concluded)
-                });
+                let decided = feed.boundary(
+                    None,
+                    feed.report_of(since),
+                    time_left,
+                    Descendants::AfterSession,
+                    || concluded_by_report(feed, outcome, &mut concluded),
+                );
                 match decided {
-                    Boundary::Deliver(msg) => {
+                    Boundary::Deliver(msg) | Boundary::AskForReport(msg) => {
                         if !deliver(stdin, spec, feed, &msg, false) {
                             return Ok(());
                         }
@@ -1232,6 +1236,12 @@ fn drive(
                         TurnPhase::InTurn { folded: false }
                     }
                     Boundary::Hold => TurnPhase::Held,
+                    // Idle at the clock with a turn waiting: no turn to abort, and closing stdin
+                    // ends the session.
+                    Boundary::Expired => {
+                        outcome.timed_out = true;
+                        return Ok(());
+                    }
                     Boundary::End => return Ok(()),
                 }
             }
@@ -2744,6 +2754,50 @@ exit 0"#,
         let vias: Vec<String> = fx.delivered().into_iter().map(|(_, via)| via).collect();
         assert_eq!(vias, ["stream-json:next-turn"], "asked exactly once");
         assert!(!extra.exists(), "asked a second time");
+        assert!(fx.sealed());
+    }
+
+    /// **A steer waiting at an unreported turn's end is taken first, and the report is asked for
+    /// only at a boundary with nothing waiting**: a node that reports in the steered turn is never
+    /// asked (the request used to be queued behind the steer and delivered after the report).
+    #[test]
+    fn a_waiting_steer_is_taken_before_the_report_is_asked_for() {
+        let dir = scratch("duplex-steer-before-ask");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (turn2, extra) = (dir.join("turn2"), dir.join("extra"));
+        let fx = fed(MidTurn::Queue);
+        let (_, steer) = fx.steer("also check the docs");
+        let feed = fx
+            .feed
+            .clone()
+            .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")));
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+read -r next
+printf '%s\n' "$next" > '{turn2}'
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"REPORTED"}}\n'
+read -r more && printf '%s\n' "$more" > '{extra}'
+exit 0"#,
+            turn2 = turn2.display(),
+            extra = extra.display()
+        );
+        let out = run_duplex(
+            SysCommand::new("sh").args(["-c", &script]),
+            &fed_spec(&marker, &feed, StdDuration::from_secs(20)),
+        )
+        .expect("the run returns");
+        assert_eq!(user_text(&turn2), steer, "the steer first");
+        assert_eq!(results(&out), ["one", "REPORTED"]);
+        assert!(!extra.exists(), "a node that reported was asked anyway");
+        let vias: Vec<String> = fx.delivered().into_iter().map(|(_, via)| via).collect();
+        assert_eq!(vias, ["stream-json:next-turn"], "only the steer");
         assert!(fx.sealed());
     }
 
