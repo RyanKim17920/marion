@@ -1126,9 +1126,18 @@ pub enum ReadOnly {
         value: &'static str,
         note: &'static str,
     },
-    /// A launch-wide environment variable — opencode's `OPENCODE_PERMISSION`.
+    /// A launch-wide environment variable, for a row file's harness that reads one.
     EnvVar {
         key: &'static str,
+        value: &'static str,
+        note: &'static str,
+    },
+    /// A JSON object merged under `key` in the configuration document the row's own code renders
+    /// for every read-only launch, on each route it declares through (a file it writes, an inline
+    /// variable) — opencode's `permission` block, which every listed major reads.
+    DeclarationKey {
+        key: &'static str,
+        /// The object, as JSON text.
         value: &'static str,
         note: &'static str,
     },
@@ -1144,6 +1153,7 @@ impl ReadOnly {
             ReadOnly::ToolsAxis { note, .. }
             | ReadOnly::Pair { note, .. }
             | ReadOnly::EnvVar { note, .. }
+            | ReadOnly::DeclarationKey { note, .. }
             | ReadOnly::ScopeOnly { note } => note,
         }
     }
@@ -1155,7 +1165,9 @@ impl ReadOnly {
     pub const fn blocks_writes(self) -> bool {
         match self {
             ReadOnly::ToolsAxis { verified, .. } => verified,
-            ReadOnly::Pair { .. } | ReadOnly::EnvVar { .. } => true,
+            ReadOnly::Pair { .. } | ReadOnly::EnvVar { .. } | ReadOnly::DeclarationKey { .. } => {
+                true
+            }
             ReadOnly::ScopeOnly { .. } => false,
         }
     }
@@ -1167,7 +1179,10 @@ impl ReadOnly {
     /// `sandbox_mode = "read-only"` (s38). A tools-axis switch is not: there the tool list is the
     /// switch, and its row must map `read` itself.
     pub const fn satisfies_read(self) -> bool {
-        matches!(self, ReadOnly::Pair { .. } | ReadOnly::EnvVar { .. })
+        matches!(
+            self,
+            ReadOnly::Pair { .. } | ReadOnly::EnvVar { .. } | ReadOnly::DeclarationKey { .. }
+        )
     }
 
     /// The shape's stable name, for the contract's record and the sweep that pins each row's.
@@ -1176,6 +1191,7 @@ impl ReadOnly {
             ReadOnly::ToolsAxis { .. } => "tools-axis",
             ReadOnly::Pair { .. } => "pair",
             ReadOnly::EnvVar { .. } => "env-var",
+            ReadOnly::DeclarationKey { .. } => "declaration-key",
             ReadOnly::ScopeOnly { .. } => "scope-only",
         }
     }

@@ -1,0 +1,2 @@
+requests: 2
+tools: ['glob', 'grep', 'question', 'read', 'skill', 'subagent', 'webfetch', 'websearch', 'execute']

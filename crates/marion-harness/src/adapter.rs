@@ -3679,6 +3679,7 @@ mod tests {
                 base_url: "http://127.0.0.1:8099/v1".into(),
                 api_key: None,
                 key_header: Default::default(),
+                read_only: false,
             },
             Some(&BridgeEnv {
                 node_token_file: None,
@@ -10832,8 +10833,10 @@ mod tests {
     /// **Every row states how a read-only node is kept from writing** — a reviewer's launch — and
     /// the launch carries it. The supervisor drops `write` from a read-only node's tools on every
     /// row, so a `tools-axis` row must compile `write` into something (else dropping it changes
-    /// nothing); a `pair` or `env-var` row must put its switch on the read-only launch and never on
-    /// a writable one, the pair last so it wins; a `scope-only` row adds nothing and says why.
+    /// nothing); a `pair`, `env-var` or `declaration-key` row must put its switch on the read-only
+    /// launch (a `declaration-key` one in a document the launch carries) and never on a writable
+    /// one, the pair
+    /// last so it wins; a `scope-only` row adds nothing and says why.
     #[test]
     fn every_row_states_how_a_read_only_node_is_kept_from_writing() {
         use crate::spec::ReadOnly;
@@ -10945,6 +10948,31 @@ mod tests {
                             "{h} ({auth:?}): a writable launch must not carry `{key}`"
                         );
                     }
+                    ReadOnly::DeclarationKey { key, value, .. } => {
+                        let want: serde_json::Map<String, serde_json::Value> =
+                            serde_json::from_str(value).expect("the switch is a JSON object");
+                        // Every document the launch carries: the files it writes, and the
+                        // variables whose values are JSON.
+                        let documents = |l: &LaunchSpec, inv: &Invocation| {
+                            a.config_files(l, &ctx())
+                                .unwrap()
+                                .into_iter()
+                                .map(|(_, text)| text)
+                                .chain(inv.env.iter().map(|(_, v)| v.clone()))
+                                .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                                .collect::<Vec<_>>()
+                        };
+                        let carries =
+                            |d: &serde_json::Value| want.iter().all(|(k, v)| d[key][k] == *v);
+                        assert!(
+                            documents(&read_only, &r).iter().any(carries),
+                            "{h} ({auth:?}): no document carries `{key}: {value}`"
+                        );
+                        assert!(
+                            !documents(&writable, &w).iter().any(carries),
+                            "{h} ({auth:?}): a writable launch must not carry the switch"
+                        );
+                    }
                     ReadOnly::ScopeOnly { .. } => assert_eq!(
                         (u.args, u.env),
                         (r.args, r.env),
@@ -10962,7 +10990,7 @@ mod tests {
             [
                 ("claude-code", "tools-axis"),
                 ("codex", "pair"),
-                ("opencode", "env-var"),
+                ("opencode", "declaration-key"),
                 ("copilot", "tools-axis"),
                 ("goose", "tools-axis"),
                 ("cline", "scope-only"),

@@ -1,0 +1,2 @@
+exit=124
+file src/ro.txt: ABSENT

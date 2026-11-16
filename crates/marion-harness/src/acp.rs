@@ -2805,6 +2805,8 @@ impl HarnessAdapter for AcpAdapter {
                                 base_url,
                                 api_key: spec.api_key.clone(),
                                 key_header: Default::default(),
+                                // The ACP row's read-only is scope-only: it renders nothing.
+                                read_only: false,
                             },
                             // **No `mcp` block.** marion's bridge is declared in `session/new`, and
                             // declaring it here as well would start a second copy of it.

@@ -1,0 +1,1 @@
+bin=opencode v2.2.6 mode=write route=file perm={"edit":"deny","bash":"deny","execute":"deny","worktree_create":"deny","session_move":"deny"} args=--standalone
