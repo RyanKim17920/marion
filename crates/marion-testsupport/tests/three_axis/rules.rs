@@ -532,3 +532,164 @@ fn a_raw_print_of_a_value_in_the_cli_is_flagged() {
         "a test may print what it likes"
     );
 }
+
+// ---- shape ------------------------------------------------------------------------------------
+
+/// Every shape finding for `files` (path, source) read as one workspace, as `rule@item`.
+fn shape_findings(files: &[(&str, &str)]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut shapes = Vec::new();
+    for (rel, src) in files {
+        let source = Source {
+            rel: rel.to_string(),
+            ast: syn::parse_file(src).expect("snippet parses"),
+            test_file: false,
+        };
+        let facts = FileFacts {
+            row_file: false,
+            secret_docs: false,
+        };
+        let (findings, shape) = scan::scan_with_shape(&source, &vocab(), facts);
+        found.extend(findings);
+        shapes.push((rel.to_string(), shape));
+    }
+    found.extend(crate::shape::phase_fields(&shapes));
+    found
+        .into_iter()
+        .filter(|f| f.axis == Axis::Shape)
+        .map(|f| format!("{}@{}", f.rule, f.item))
+        .collect()
+}
+
+fn shape(src: &str) -> Vec<String> {
+    shape_findings(&[("crates/x/src/lib.rs", src)])
+}
+
+const PHASED: &str = "struct Conn { open: bool, closed: bool, at: Option<Instant>, name: String }";
+
+#[test]
+fn a_struct_whose_phase_fields_its_methods_write_is_flagged() {
+    let src = format!(
+        "{PHASED}
+         impl Conn {{
+             fn close(&mut self) {{ self.open = false; self.closed |= true; self.at.take(); }}
+         }}"
+    );
+    assert_eq!(shape(&src), ["phase-fields@Conn"]);
+    // `mem::replace` and `.insert` are writes too, and the writer may be another struct's method
+    // in another file of the same crate.
+    let elsewhere = "impl Pool { fn f(&mut self) {
+        std::mem::replace(&mut self.conn.open, false);
+        std::mem::take(&mut self.conn.closed);
+        self.conn.at.insert(Instant::now());
+    } }";
+    assert_eq!(
+        shape_findings(&[
+            ("crates/x/src/conn.rs", PHASED),
+            ("crates/x/src/pool.rs", elsewhere)
+        ]),
+        ["phase-fields@Conn"]
+    );
+}
+
+#[test]
+fn a_struct_built_once_written_elsewhere_or_on_the_wire_is_not_flagged() {
+    let three_writes = "fn f(&mut self) { self.open = true; self.closed = true; self.at = None; }";
+    // Never written after construction: a config.
+    assert!(shape(PHASED).is_empty());
+    // Two writes are under the threshold.
+    assert!(
+        shape(&format!(
+            "{PHASED} impl Conn {{ fn f(&mut self) {{ self.open = true; self.closed = true; }} }}"
+        ))
+        .is_empty()
+    );
+    // A local being filled in before it is handed on is construction, not a phase.
+    assert!(
+        shape(&format!(
+            "{PHASED} fn build() -> Conn {{
+                let mut c = Conn::default(); c.open = true; c.closed = true; c.at = None; c
+            }}"
+        ))
+        .is_empty()
+    );
+    // A wire shape is exempt.
+    assert!(
+        shape(&format!(
+            "#[derive(Serialize)] {PHASED} impl Conn {{ {three_writes} }}"
+        ))
+        .is_empty()
+    );
+    // A write in another crate is not this crate's.
+    let other = format!("impl P {{ {three_writes} }}");
+    assert!(
+        shape_findings(&[
+            ("crates/x/src/lib.rs", PHASED),
+            ("crates/y/src/lib.rs", &other)
+        ])
+        .is_empty()
+    );
+    // Test code may hold what it likes.
+    assert!(
+        shape(&format!(
+            "#[cfg(test)] mod t {{ {PHASED} impl Conn {{ {three_writes} }} }}"
+        ))
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_wildcard_beside_a_lifecycle_enums_variants_is_flagged() {
+    for src in [
+        "fn f(s: NodeState) -> bool { match s { NodeState::Running => true, _ => false } }",
+        "fn f(p: PanePhase) { match p { PanePhase::Ready(r) => {}, _ => {} } }",
+        "fn f(e: Ending) { match e { Ending::Quit { .. } => {}, _ => {} } }",
+        "fn f(x: Option<Status>) { match x { Some(Status::Stopped) => {}, _ => {} } }",
+        "fn f(s: (NodeState, u8)) { match s { (NodeState::Idle, 1) => {}, _ => {} } }",
+    ] {
+        assert_eq!(shape(src), ["state-wildcard@f"], "{src}");
+    }
+}
+
+#[test]
+fn an_exhaustive_or_unrelated_match_is_not_flagged() {
+    for src in [
+        "fn f(s: NodeState) { match s { NodeState::Running => {}, NodeState::Idle => {} } }",
+        // Not a lifecycle enum's name.
+        "fn f(e: ExitStatus) { match e { ExitStatus::Ok => {}, _ => {} } }",
+        "fn f(m: Mode) { match m { Mode::Plain => {}, _ => {} } }",
+        // A guarded `_` is not a catch-all, and a named binding is the author's choice to read it.
+        "fn f(s: NodeState, b: bool) { match s { NodeState::Running => {}, _ if b => {}, x => {} } }",
+    ] {
+        assert!(shape(src).is_empty(), "{src}");
+    }
+    assert!(
+        shape("#[test] fn t(s: NodeState) { match s { NodeState::Running => {}, _ => {} } }")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_status_compared_or_matched_as_a_string_is_flagged() {
+    for src in [
+        r#"fn f(status: &str) -> bool { status == "ok" }"#,
+        r#"fn f(r: &Row) -> bool { "running" != r.state }"#,
+        r#"fn f(r: &Row) -> bool { r.status.as_str() == "ok" }"#,
+        r#"fn f(status: &str) -> u8 { match status { "ok" => 1, _ => 0 } }"#,
+    ] {
+        assert_eq!(shape(src), ["stringly-status@f"], "{src}");
+    }
+}
+
+#[test]
+fn parsing_wire_data_and_other_strings_are_not_stringly_status() {
+    for src in [
+        r#"fn parse_state(state: &str) -> bool { state == "ok" }"#,
+        r#"impl S { fn from_str(status: &str) -> u8 { match status { "ok" => 1, _ => 0 } } }"#,
+        r#"fn decode_frame(v: &V) -> bool { v.status == "done" }"#,
+        r#"fn f(kind: &str) -> bool { kind == "ok" }"#,
+        r#"fn f(s: S) -> bool { s.state == S::Ok }"#,
+    ] {
+        assert!(shape(src).is_empty(), "{src}");
+    }
+}

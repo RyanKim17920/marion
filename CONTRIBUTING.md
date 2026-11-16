@@ -130,9 +130,10 @@ cargo test --workspace --lib
 scripts/three-axis.sh
 ```
 
-## The three axes: generality, efficiency, security
+## The three axes: generality, efficiency, security (and shape)
 
-Every change is judged on three axes before it lands, and `scripts/three-axis.sh` automates the
+Every change is judged on three axes before it lands, plus the shape of its state, and
+`scripts/three-axis.sh` automates the
 part a syntax tree can answer. It runs `cargo test -p marion-testsupport --test three_axis`,
 which parses every shipped source file and fails on:
 
@@ -150,13 +151,21 @@ which parses every shipped source file and fails on:
   argv, or a credential-bearing file written without `mode(0o600)`; and any test that spells a
   login or device flow. Do instead: a secret type with a redacting `Debug`, env instead of argv,
   `OpenOptionsExt::mode(0o600)`, and a BLOCKED report naming the login command for the user.
+- **Shape** (no implicit state machines): a non-serde struct with three or more `bool`,
+  `Option<_>` or `Instant` fields that methods in the same crate write through `self` after
+  construction (`phase-fields`); a `_ =>` arm beside variants of an enum named `…State`,
+  `…Phase`, `Ending` or `Status` (`state-wildcard`); a `status`/`state` binding compared with or
+  matched against a string literal outside a parsing function (`stringly-status`). Do instead:
+  one explicit enum with the transitions as methods in one place (`NodeState` with
+  `Delivery::for_state`, the workflow's `StepState` with `Next`), matched exhaustively and
+  rendered to text only at the edge.
 
 The security axis also runs `scripts/fixture-privacy.py` over `tests/fixtures/` (and
 `scripts/conformance.sh` runs it on every capture): a home path, an email, or the name of a
 skill, plugin or MCP server installed on your machine in a committed capture fails it. Scrub with
 `--fix <tsv>` (same-length replacements) and record the pass in `tests/fixtures/REVIEW.md`.
 
-Known findings live in `checks/{generality,efficiency,security}.allow` as `path:item  reason`.
+Known findings live in `checks/{generality,efficiency,security,shape}.allow` as `path:item  reason`.
 The lists are a ratchet: a new finding fails the check, and so does an entry nothing matches any
 more, so a fix deletes its line in the same commit. Add an entry only with a reason a reviewer can
 check (a bounded deadline, a verified false positive, or the tracked wave that removes it).

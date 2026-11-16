@@ -1,5 +1,6 @@
 #!/bin/sh
-# marion's three-axis checks — harness generality, efficiency, security — with readable output.
+# marion's three-axis checks — harness generality, efficiency, security — and the shape axis (no
+# implicit state machines), with readable output.
 #
 # The checks are an ordinary integration test (crates/marion-testsupport/tests/three_axis/), so
 # `cargo test` and CI run them too; this script only runs that one target and prints each axis's
@@ -7,7 +8,7 @@
 # use if it truly must stay, and what to do instead. Allowlists live in checks/<axis>.allow and
 # only shrink: an entry nothing matches any more fails the check until its line is deleted.
 #
-# Usage: scripts/three-axis.sh [generality|efficiency|security]   (default: all three)
+# Usage: scripts/three-axis.sh [generality|efficiency|security|shape]   (default: all four)
 
 set -eu
 
@@ -15,9 +16,9 @@ cd "$(git rev-parse --show-toplevel)"
 
 filter=${1:-}
 case "$filter" in
-	"" | generality | efficiency | security) ;;
+	"" | generality | efficiency | security | shape) ;;
 	*)
-		printf 'usage: %s [generality|efficiency|security]\n' "$0" >&2
+		printf 'usage: %s [generality|efficiency|security|shape]\n' "$0" >&2
 		exit 2
 		;;
 esac
