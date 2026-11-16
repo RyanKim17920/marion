@@ -362,6 +362,65 @@ mod tests {
         assert_eq!(t.rate(Some("goopus")).1, Basis::Fallback);
     }
 
+    /// **A version spelled with a dot prices as the one spelled with a dash**: the vendor's CLI
+    /// dashes it, a router or another vendor's CLI dots it, and a row singling out a version that
+    /// missed the dotted spelling would price it at its family's rate, or at the fallback.
+    #[test]
+    fn a_dotted_version_is_priced_as_its_dashed_spelling() {
+        let t = PriceTable::builtin();
+        for (dashed, dotted) in [
+            ("claude-fable-5-2", "anthropic/claude-fable-5.2"),
+            ("claude-opus-5-5", "claude-opus-5.5"),
+            ("claude-opus-4-1", "anthropic/claude-opus-4.1"),
+            ("claude-sonnet-5-5", "claude-sonnet-5.5"),
+            ("claude-haiku-5-5", "claude-haiku-5.5"),
+            ("claude-haiku-4-5", "claude-haiku-4.5"),
+            ("claude-3-5-haiku-20241022", "anthropic/claude-3.5-haiku"),
+            ("claude-sonnet-4-5", "claude-3-7-sonnet-20250219"),
+        ] {
+            assert_eq!(t.rate(Some(dashed)), t.rate(Some(dotted)), "{dotted}");
+            assert_eq!(t.rate(Some(dotted)).1, Basis::Listed, "{dotted}");
+        }
+    }
+
+    /// **The models the committed captures name**, each priced as its family's row, or left to the
+    /// fallback by name: a family whose list price is not certain is not guessed. A new minor
+    /// version of a listed family (`gpt-5.6-sol`, `claude-fable-5.1`) matches its family's row.
+    #[test]
+    fn the_models_the_fixtures_name_are_listed_or_knowingly_left_to_the_fallback() {
+        let t = PriceTable::builtin();
+        for listed in [
+            "claude-opus-5-5",
+            "claude-opus-5-5[1m]",
+            "opus[1m]",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+            "anthropic/claude-fable-5.1",
+            "claude-haiku-4-5-20251001",
+            "sonnet",
+            "gpt-5.6-sol",
+            "gemini-2.5-flash",
+            "google/gemini-2.5-flash",
+        ] {
+            assert_eq!(t.rate(Some(listed)).1, Basis::Listed, "{listed}");
+        }
+        for unpriced in [
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gemini-3.1-flash-lite",
+            "google/gemini-3.5-flash",
+            "github-copilot/gemini-3.1-pro-preview",
+            "deepseek-v4-flash",
+            "mimo-v2.5",
+            "opencode/nemotron-3-ultra-free",
+            "marion-canned",
+            "canned-1",
+        ] {
+            assert_eq!(t.rate(Some(unpriced)).1, Basis::Fallback, "{unpriced}");
+        }
+    }
+
     #[test]
     fn a_glob_matches_stars_as_any_run_and_nothing_else() {
         assert!(glob("*a*b*", "xxaYYbzz"));

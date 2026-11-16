@@ -7,6 +7,11 @@
 # (`*sonnet-5-5*` above `*sonnet-5*`). A model no row matches is priced at `fallback`, and the
 # figure says so: it is never counted as free.
 #
+# A version is spelled with a dash by the vendor's own CLI (`claude-haiku-4-5`) and with a dot by a
+# router or another vendor's CLI (cline's `anthropic/claude-fable-5.1`, copilot's `claude-haiku-4.5`),
+# so a row that singles out a version names both spellings. A family's row ends in `*`, so a new
+# minor version of a known family matches its family's row until it has one of its own.
+#
 # Rates are the vendors' list API prices as of 2026-11 (input, output, cache read, cache write —
 # a 5-minute cache write where the vendor bills one; where it bills none, the input rate). On a
 # subscription login there is no per-token bill, and the figure is an API-equivalent estimate.
@@ -17,7 +22,7 @@ fallback = { input = 15.0, output = 75.0, cache_read = 1.5, cache_write = 18.75 
 # --- Anthropic ----------------------------------------------------------------------------------
 
 [[model]]
-patterns = ["*fable-5-2*", "*mythos-5-2*", "fable"]
+patterns = ["*fable-5-2*", "*fable-5.2*", "*mythos-5-2*", "*mythos-5.2*", "fable"]
 input = 8.0
 output = 40.0
 cache_read = 0.2
@@ -31,14 +36,14 @@ cache_read = 1.0
 cache_write = 12.5
 
 [[model]]
-patterns = ["*opus-5-5*", "opus", "opus[1m]"]
+patterns = ["*opus-5-5*", "*opus-5.5*", "opus", "opus[1m]"]
 input = 4.0
 output = 20.0
 cache_read = 0.2
 cache_write = 5.0
 
 [[model]]
-patterns = ["*opus-4-1*", "*opus-4-2025*", "*opus-4@*", "*claude-3-opus*"]
+patterns = ["*opus-4-1*", "*opus-4.1*", "*opus-4-2025*", "*opus-4@*", "*claude-3-opus*"]
 input = 15.0
 output = 75.0
 cache_read = 1.5
@@ -52,7 +57,7 @@ cache_read = 0.5
 cache_write = 6.25
 
 [[model]]
-patterns = ["*sonnet-5-5*", "sonnet", "sonnet[1m]"]
+patterns = ["*sonnet-5-5*", "*sonnet-5.5*", "sonnet", "sonnet[1m]"]
 input = 2.0
 output = 10.0
 cache_read = 0.1
@@ -66,28 +71,28 @@ cache_read = 0.2
 cache_write = 2.5
 
 [[model]]
-patterns = ["*sonnet-4*", "*sonnet-3*"]
+patterns = ["*sonnet-4*", "*sonnet-3*", "*claude-3-5-sonnet*", "*claude-3.5-sonnet*", "*claude-3-7-sonnet*", "*claude-3.7-sonnet*"]
 input = 3.0
 output = 15.0
 cache_read = 0.3
 cache_write = 3.75
 
 [[model]]
-patterns = ["*haiku-5-5*", "haiku"]
+patterns = ["*haiku-5-5*", "*haiku-5.5*", "haiku"]
 input = 0.1
 output = 0.5
 cache_read = 0.01
 cache_write = 0.125
 
 [[model]]
-patterns = ["*haiku-4-5*"]
+patterns = ["*haiku-4-5*", "*haiku-4.5*"]
 input = 1.0
 output = 5.0
 cache_read = 0.1
 cache_write = 1.25
 
 [[model]]
-patterns = ["*haiku-3-5*"]
+patterns = ["*haiku-3-5*", "*haiku-3.5*", "*claude-3-5-haiku*", "*claude-3.5-haiku*"]
 input = 0.8
 output = 4.0
 cache_read = 0.08
