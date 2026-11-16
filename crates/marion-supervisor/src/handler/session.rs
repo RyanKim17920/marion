@@ -101,7 +101,7 @@ impl RegistryHandle {
         let live: Vec<(AgentId, Option<i32>, Option<i32>)> = lock(&self.nodes)
             .iter()
             .filter(|(_, n)| n.running())
-            .map(|(id, n)| (id.clone(), n.pid, n.pgid))
+            .map(|(id, n)| (id.clone(), n.pid(), n.pgid()))
             .collect();
         let above = live.iter().find(|(_, pid_of, pgid_of)| {
             let pids: Vec<i32> = pid_of.iter().copied().collect();
@@ -137,7 +137,7 @@ impl RegistryHandle {
                 let roots: Vec<(crate::peer_tree::Root, AgentId)> = lock(&self.nodes)
                     .iter()
                     .filter(|(_, n)| n.running())
-                    .filter_map(|(id, n)| n.tree_root.map(|root| (root, id.clone())))
+                    .filter_map(|(id, n)| n.tree_root().map(|root| (root, id.clone())))
                     .collect();
                 let supervisor = std::process::id() as i32;
                 match peer.root_of(&roots, supervisor) {
@@ -240,7 +240,7 @@ impl RegistryHandle {
         let waited = self.rooted.wait_timeout_while(nodes, BOUND, |nodes| {
             nodes
                 .get(me)
-                .is_some_and(|n| n.running() && n.tree_root.is_none())
+                .is_some_and(|n| n.running() && n.tree_root().is_none())
         });
         drop(waited.unwrap_or_else(|e| e.into_inner()));
     }
