@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 use marion_core::AgentId;
 use marion_core::proto::params::SessionHelloParams;
 use marion_core::proto::result::{SessionHelloResult, SessionPrincipal};
-use marion_core::proto::{Call, RpcError};
+use marion_core::proto::{Call, PROTOCOL_VERSION, RpcError};
 use marion_core::secret::Secret;
 
 use super::steer::is_strict_ancestor;
@@ -54,6 +54,9 @@ impl RegistryHandle {
                 "§2",
             ));
         }
+        if let Some(theirs) = p.protocol.filter(|v| *v != PROTOCOL_VERSION) {
+            return Err(protocol_mismatch(theirs));
+        }
         let principal = match (&p.operator, &p.node) {
             (Some(key), None) => self.prove_operator_from(peer_pid, key)?,
             (None, Some(caller)) => match self.authenticate(caller) {
@@ -75,7 +78,10 @@ impl RegistryHandle {
         lock(&self.shared)
             .principals
             .insert(conn, principal.clone());
-        Ok(SessionHelloResult { principal })
+        Ok(SessionHelloResult {
+            principal,
+            protocol: Some(PROTOCOL_VERSION),
+        })
     }
 
     /// **Whether process `peer_pid`, presenting `key`, speaks for the operator**: the key in this
@@ -336,8 +342,23 @@ impl RegistryHandle {
         SessionHelloParams {
             operator: Some(self.operator_key.clone().expect("a key")),
             node: None,
+            protocol: None,
         }
     }
+}
+
+/// A client stating a protocol number this supervisor does not speak. `Unsupported`, not
+/// `Refused`: no retry on this connection or another can succeed until one side is upgraded.
+fn protocol_mismatch(theirs: u32) -> RpcError {
+    RpcError::unsupported(
+        "protocol",
+        format!(
+            "this client speaks marion protocol {theirs} and this supervisor speaks protocol \
+             {PROTOCOL_VERSION}, so it cannot serve this connection. Upgrade whichever side is \
+             older; `marion --version` names the supervisor's build."
+        ),
+        "§2",
+    )
 }
 
 fn operator_only(call: &Call) -> RpcError {

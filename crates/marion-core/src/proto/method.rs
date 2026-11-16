@@ -644,9 +644,11 @@ mod tests {
                         agent_id: agent("a"),
                         node_token: "tok".into(),
                     }),
+                    protocol: Some(crate::proto::PROTOCOL_VERSION),
                 }),
                 MethodResult::SessionHello(SessionHelloResult {
                     principal: SessionPrincipal::Node(agent("a")),
+                    protocol: Some(crate::proto::PROTOCOL_VERSION),
                 }),
             ),
             (
