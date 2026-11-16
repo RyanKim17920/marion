@@ -374,6 +374,172 @@ class Acting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(fake.of("session/hello")), 2)
 
 
+def replying(name: str) -> Any:
+    """A handler that answers every request with golden frame ``name``."""
+
+    async def handler(session: Session, request: dict[str, Any]) -> None:
+        await session.send(answer(name, request))
+
+    return handler
+
+
+RUN = golden("run_open_ok")["result"]["run_id"]
+
+
+class Runs(unittest.IsolatedAsyncioTestCase):
+    async def test_a_run_block_opens_spawns_into_and_cancels_the_run(self) -> None:
+        handlers = {
+            "run/open": replying("run_open_ok"),
+            "agent/spawn": replying("spawn_ok"),
+            "run/get": replying("run_get_ok"),
+            "run/cancel": replying("run_cancel_ok"),
+        }
+        async with FakeSupervisor(handlers) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                async with client.run(budget_tokens=2_000_000, timeout_secs=3600, label="fan-out") as run:
+                    self.assertEqual(run.run_id, RUN)
+                    self.assertEqual(fake.of("run/cancel"), [], "open while the block runs")
+                    await run.spawn(
+                        "impl",
+                        "add a flag to the CLI",
+                        model="fake-model",
+                        writable_scope=["src/**"],
+                        verification=["make test"],
+                        acceptance_criteria=["the tests pass"],
+                        timeout_secs=900,
+                        budget_tokens=200_000,
+                        base="integration",
+                    )
+                    status = await run.status()
+        (opened,) = fake.of("run/open")
+        self.assertEqual(opened["params"], golden("run_open_request")["params"])
+        (spawned,) = fake.of("agent/spawn")
+        sent = golden("run_spawn_request")["params"]
+        expected = {k: v for k, v in sent.items() if v is not None}
+        expected["repo"] = str(fake.dir.resolve())
+        self.assertEqual(spawned["params"], expected)
+        (asked,) = fake.of("run/get")
+        self.assertEqual(asked["params"], golden("run_get_request")["params"])
+        (cancelled,) = fake.of("run/cancel")
+        self.assertEqual(cancelled["params"], golden("run_cancel_request")["params"])
+
+        self.assertEqual((status.run_id, status.state, status.label), (RUN, "open", "fan-out"))
+        self.assertEqual((status.budget_tokens, status.spent_tokens), (2_000_000, 1540))
+        self.assertEqual(status.remaining_tokens, 2_000_000 - 1540)
+        self.assertEqual([(n.agent_id, n.exit_status) for n in status.nodes], [(CHILD, "Ok")])
+
+    async def test_a_run_block_cancels_its_run_when_the_block_raises(self) -> None:
+        handlers = {"run/open": replying("run_open_ok"), "run/cancel": replying("run_cancel_ok")}
+        async with FakeSupervisor(handlers) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                with self.assertRaises(ZeroDivisionError):
+                    async with client.run() as run:
+                        1 / 0
+        self.assertEqual(fake.of("run/open")[0]["params"], {})
+        (cancelled,) = fake.of("run/cancel")
+        self.assertEqual(cancelled["params"], {"run_id": run.run_id})
+
+    async def test_a_run_that_already_ended_leaves_its_block_quietly(self) -> None:
+        async def closed(session: Session, request: dict[str, Any]) -> None:
+            frame = answer("land_refused_unverified", request)
+            frame["error"]["message"] = "run is closed"
+            frame["error"]["data"]["subject"] = "run_id"
+            await session.send(frame)
+
+        handlers = {"run/open": replying("run_open_ok"), "run/cancel": closed}
+        async with FakeSupervisor(handlers) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                async with client.run():
+                    pass
+        self.assertEqual(len(fake.of("run/cancel")), 1)
+
+    async def test_a_forced_run_cancel_says_so(self) -> None:
+        async with FakeSupervisor({"run/cancel": replying("run_cancel_ok")}) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                ended = await client.cancel_run(RUN, force=True)
+        self.assertEqual(ended, [marion.Cancelled(OTHER, False)])
+        self.assertEqual(fake.of("run/cancel")[0]["params"], {"run_id": RUN, "force": True})
+
+    async def test_a_review_in_a_run_names_the_run(self) -> None:
+        async def attach(session: Session, request: dict[str, Any]) -> None:
+            await session.send(answer("attach_ok_live", request), golden("event_exited_ok"))
+
+        handlers = {
+            "run/open": replying("run_open_ok"),
+            "agent/spawn": replying("spawn_ok"),
+            "node/attach": attach,
+            "node/get": contract_ok,
+            "run/cancel": replying("run_cancel_ok"),
+        }
+        async with FakeSupervisor(handlers) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                async with client.run() as run:
+                    await run.review(CHILD, "reviewer")
+        (spawned,) = fake.of("agent/spawn")
+        self.assertEqual(spawned["params"]["review_of"], CHILD)
+        self.assertEqual(spawned["params"]["run"], RUN)
+
+
+class Landing(unittest.IsolatedAsyncioTestCase):
+    async def test_land_sends_the_node_the_branch_and_the_mode(self) -> None:
+        async with FakeSupervisor({"node/land": replying("land_ok")}) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                landed = await client.land(child(), "integration")
+        self.assertEqual(fake.of("node/land")[0]["params"], golden("land_request")["params"])
+        self.assertEqual(
+            landed,
+            marion.Landed(
+                agent_id=CHILD,
+                branch=f"marion/{TASK}",
+                commit="1" * 40,
+                onto="integration",
+                mode="ff",
+                landed=True,
+                note="fast-forwarded integration to 111111111111",
+            ),
+        )
+
+    async def test_a_node_that_did_not_pass_is_refused_landing(self) -> None:
+        async with FakeSupervisor({"node/land": replying("land_refused_unverified")}) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                with self.assertRaises(marion.Refused) as refused:
+                    await client.land(CHILD, "integration", mode="branch")
+        self.assertEqual(refused.exception.subject, "agent_id")
+        self.assertIn("did not pass its verification", refused.exception.message)
+        self.assertEqual(fake.of("node/land")[0]["params"]["mode"], "branch")
+
+
+class TooOld(unittest.IsolatedAsyncioTestCase):
+    async def test_a_supervisor_without_a_method_is_too_old_for_it(self) -> None:
+        async with FakeSupervisor({"run/open": replying("old_supervisor_unknown_method")}) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                with self.assertRaises(marion.SupervisorTooOld) as caught:
+                    await client.open_run()
+                self.assertIs(client.wire.state, ConnectionState.READY)
+        self.assertIsInstance(caught.exception, marion.Unsupported)
+        self.assertEqual(caught.exception.feature, "run/frobnicate")
+        self.assertTrue(caught.exception.message.startswith("supervisor too old for run/frobnicate"))
+
+    async def test_a_supervisor_refusing_a_param_by_name_is_too_old_for_it(self) -> None:
+        async with FakeSupervisor({"agent/spawn": replying("old_supervisor_unknown_param")}) as fake:
+            async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket) as client:
+                with self.assertRaises(marion.SupervisorTooOld) as caught:
+                    await client.spawn("impl", "do it", base="main")
+        self.assertEqual(caught.exception.feature, "`future_param` on agent/spawn")
+        self.assertEqual(caught.exception.code, -32602)
+        self.assertIn("supervisor too old for `future_param` on agent/spawn", str(caught.exception))
+
+    def test_other_framing_errors_are_not_mistaken_for_age(self) -> None:
+        from marion.types import error_from_wire
+
+        for error in (
+            {"code": -32602, "message": "agent/spawn: missing field `prompt`"},
+            {"code": -32601, "message": "the fake has no a/b"},
+            {"code": -32700, "message": "not JSON"},
+        ):
+            self.assertIs(type(error_from_wire(error)), marion.InvalidFrame, error)
+
+
 class Dropped(unittest.IsolatedAsyncioTestCase):
     async def test_a_dropped_connection_fails_the_wait_and_every_later_call(self) -> None:
         async def attach(session: Session, request: dict[str, Any]) -> None:

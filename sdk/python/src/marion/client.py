@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Iterable, Mapping, Optional, Sequence, Union
 
 from . import _paths
-from ._wire import Wire
+from ._wire import ConnectionState, Wire
 from .types import (
     Cancelled,
     Contract,
@@ -30,6 +30,7 @@ from .types import (
     Event,
     Handle,
     InvalidFrame,
+    Landed,
     MarionError,
     NodeAborted,
     NodeStatus,
@@ -37,6 +38,7 @@ from .types import (
     ProtocolMismatch,
     Refused,
     RootEnded,
+    RunStatus,
 )
 
 #: The protocol number this SDK speaks. It names breaking revisions only; see ``sdk/protocol.json``.
@@ -217,6 +219,8 @@ class Client:
         timeout_secs: Optional[int] = None,
         budget_tokens: Optional[int] = None,
         isolation: Optional[str] = None,
+        base: Optional[str] = None,
+        run: Optional[Union[str, "Run"]] = None,
     ) -> Handle:
         """Start a node and return as soon as its process exists.
 
@@ -226,6 +230,11 @@ class Client:
         instead; for the operator that is a root in the repository's own checkout, with no
         contract. Whether the node may write at all is its agent type's (a read-only type cannot),
         narrowed by ``writable_scope``.
+
+        ``base`` cuts the node's worktree from that branch, tag or commit of the repository instead
+        of the checkout's ``HEAD``. ``run`` makes it a member of a run (see :meth:`run`); a node's
+        children are in its run already. Either raises :class:`SupervisorTooOld` against a
+        supervisor that predates it.
         """
         if self._place.identity.caller() is None:
             # A spawn with no caller is a root unless it asks for a worktree, and the supervisor
@@ -250,6 +259,10 @@ class Client:
             params["budget_tokens"] = budget_tokens
         if isolation is not None:
             params["isolation"] = isolation
+        if base is not None:
+            params["base"] = base
+        if run is not None:
+            params["run"] = _run_id(run)
         return await self._spawn(agent_type, params)
 
     async def _spawn(self, agent_type: str, params: dict[str, Any]) -> Handle:
@@ -275,19 +288,91 @@ class Client:
         *,
         model: Optional[str] = None,
         timeout_secs: Optional[int] = None,
+        run: Optional[Union[str, "Run"]] = None,
     ) -> Ended:
         """Start a read-only reviewer of an ended node's work and wait for its findings.
 
         marion places the reviewer under the node it reviews, shows it that node's task, report,
         verification and diff, and writes its own prompt; the reviewer's ``findings`` are in its
-        contract.
+        contract. A reviewer is in the run of the node it reviews.
         """
         params: dict[str, Any] = {"agent_type": agent_type, "prompt": "", "review_of": _agent_id(target)}
         if model is not None:
             params["model"] = model
         if timeout_secs is not None:
             params["timeout_secs"] = timeout_secs
+        if run is not None:
+            params["run"] = _run_id(run)
         return await self.wait(await self._spawn(agent_type, params))
+
+    # -----------------------------------------------------------------------------------------
+    # Runs, and landing.
+    # -----------------------------------------------------------------------------------------
+
+    async def open_run(
+        self,
+        *,
+        budget_tokens: Optional[int] = None,
+        timeout_secs: Optional[int] = None,
+        label: Optional[str] = None,
+    ) -> "Run":
+        """Open a run: one token budget and one wall clock that every node spawned into it, and
+        everything below those, shares. The operator's alone. Prefer :meth:`run`, which ends it."""
+        params: dict[str, Any] = {}
+        if budget_tokens is not None:
+            params["budget_tokens"] = budget_tokens
+        if timeout_secs is not None:
+            params["timeout_secs"] = timeout_secs
+        if label is not None:
+            params["label"] = label
+        result = await self.wire.call("run/open", params)
+        return Run(self, str(result["run_id"]), result.get("deadline"))
+
+    @asynccontextmanager
+    async def run(
+        self,
+        *,
+        budget_tokens: Optional[int] = None,
+        timeout_secs: Optional[int] = None,
+        label: Optional[str] = None,
+    ) -> AsyncIterator["Run"]:
+        """``async with client.run(budget_tokens=..., timeout_secs=...) as run:``: a run for the
+        block. On leaving it, however it is left, the run is cancelled: any member still running
+        is cancelled (keeping the work it committed) and the run closes."""
+        opened = await self.open_run(budget_tokens=budget_tokens, timeout_secs=timeout_secs, label=label)
+        try:
+            yield opened
+        finally:
+            if self._wire is not None and self._wire.state is not ConnectionState.CLOSED:
+                try:
+                    await opened.cancel()
+                except Refused:
+                    pass  # It ended already: its budget or its clock ran out.
+
+    async def run_status(self, run: Union[str, "Run"]) -> RunStatus:
+        """A run's state, its spend against its budget, and its members."""
+        return RunStatus.from_wire(await self.wire.call("run/get", {"run_id": _run_id(run)}))
+
+    async def cancel_run(self, run: Union[str, "Run"], *, force: bool = False) -> builtins.list[Cancelled]:
+        """Cancel every live node in the run and close it; ``force`` kills them instead."""
+        params: dict[str, Any] = {"run_id": _run_id(run)}
+        if force:
+            params["force"] = True
+        result = await self.wire.call("run/cancel", params)
+        return [Cancelled(str(n["agent_id"]), bool(n.get("forced"))) for n in result.get("nodes", [])]
+
+    async def land(self, target: Target, onto: str, *, mode: str = "ff") -> Landed:
+        """Land an ended node's branch onto branch ``onto``. The operator's alone.
+
+        ``mode="ff"`` fast-forwards ``onto`` to the node's commit, and is refused where that would
+        need a merge; ``mode="branch"`` moves nothing and names the one command that merges it.
+        Either is refused for a node that did not pass its verification or whose branch moved off
+        the commit its contract records. marion never makes a merge commit and never forces.
+        """
+        result = await self.wire.call(
+            "node/land", {"agent_id": _agent_id(target), "onto": onto, "mode": mode}
+        )
+        return Landed.from_wire(result)
 
     # -----------------------------------------------------------------------------------------
     # Waiting.
@@ -401,10 +486,54 @@ class Client:
             self._queues.discard(queue)
 
 
+class Run:
+    """A run this connection opened: :meth:`Client.spawn`, :meth:`Client.agent` and
+    :meth:`Client.review` with the run filled in, and the client's waits, cancel and land beside
+    them, so a fan-out reads as one object."""
+
+    def __init__(self, client: Client, run_id: str, deadline: Optional[str]) -> None:
+        self.client = client
+        self.run_id = run_id
+        self.deadline = deadline
+
+    def __repr__(self) -> str:
+        return f"Run({self.run_id!r})"
+
+    async def spawn(self, agent_type: str, task: str, **spawn_args: Any) -> Handle:
+        return await self.client.spawn(agent_type, task, run=self, **spawn_args)
+
+    async def agent(self, agent_type: str, task: str, **spawn_args: Any) -> Ended:
+        return await self.client.wait(await self.spawn(agent_type, task, **spawn_args))
+
+    async def wait(self, handle: Handle, *, timeout: Optional[float] = None) -> Ended:
+        return await self.client.wait(handle, timeout=timeout)
+
+    async def wait_any(
+        self, handles: Iterable[Handle], *, timeout: Optional[float] = None
+    ) -> tuple[Handle, Ended]:
+        return await self.client.wait_any(handles, timeout=timeout)
+
+    async def review(self, target: Target, agent_type: str, **review_args: Any) -> Ended:
+        return await self.client.review(target, agent_type, run=self, **review_args)
+
+    async def land(self, target: Target, onto: str, *, mode: str = "ff") -> Landed:
+        return await self.client.land(target, onto, mode=mode)
+
+    async def status(self) -> RunStatus:
+        return await self.client.run_status(self)
+
+    async def cancel(self, *, force: bool = False) -> builtins.list[Cancelled]:
+        return await self.client.cancel_run(self, force=force)
+
+
 def _agent_id(target: Target) -> str:
     if isinstance(target, (Handle, Contract)):
         return target.agent_id
     return str(target)
+
+
+def _run_id(run: Union[str, Run]) -> str:
+    return run.run_id if isinstance(run, Run) else str(run)
 
 
 async def _open_wire(place: _Place, on_notification: Any, on_closed: Any) -> Wire:

@@ -7,6 +7,7 @@ does not name is still reachable.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
@@ -49,6 +50,22 @@ class ProtocolMismatch(Unsupported):
     """The supervisor speaks another protocol number than this SDK."""
 
 
+class SupervisorTooOld(Unsupported):
+    """The supervisor predates a method or field this SDK sent: it answered "no such method" or
+    "unknown field". ``feature`` names what it lacks; upgrading marion is the fix."""
+
+    feature: str
+
+    def __init__(self, feature: str, said: str, *, code: Optional[int] = None) -> None:
+        super().__init__(
+            f"supervisor too old for {feature}: upgrade marion to use it (the supervisor said: {said})",
+            code=code,
+            kind="Unsupported",
+            subject=feature,
+        )
+        self.feature = feature
+
+
 class NotFound(MarionError):
     """No such node, task or agent type."""
 
@@ -87,14 +104,37 @@ _KIND_CLASSES: dict[str, type[MarionError]] = {
 }
 
 
+#: How a supervisor names a method it does not have (JSON-RPC -32601).
+_NO_SUCH_METHOD = "no such method: "
+#: How a supervisor names a param it does not read: params refuse unknown fields (-32602).
+_UNKNOWN_FIELD = re.compile(r"unknown field `([^`]+)`")
+
+
+def _too_old(code: Any, message: str) -> Optional[SupervisorTooOld]:
+    """A supervisor older than this SDK refuses a newer method or param by name; that refusal, as
+    :class:`SupervisorTooOld`. The SDK only sends what it knows, so an unknown name is the
+    supervisor's age, never a typo."""
+    if code == -32601 and message.startswith(_NO_SUCH_METHOD):
+        return SupervisorTooOld(message[len(_NO_SUCH_METHOD) :].strip(), message, code=code)
+    found = _UNKNOWN_FIELD.search(message) if code == -32602 else None
+    if found is not None:
+        method = message.split(":", 1)[0] if ": unknown field" in message else "this call"
+        return SupervisorTooOld(f"`{found.group(1)}` on {method}", message, code=code)
+    return None
+
+
 def error_from_wire(error: Mapping[str, Any]) -> MarionError:
     """The exception for a JSON-RPC ``error`` object: by its ``data.kind`` where marion classified
-    it, as :class:`InvalidFrame` for JSON-RPC's own codes, else a plain :class:`MarionError`."""
+    it, as :class:`SupervisorTooOld` where an older supervisor named a method or field it lacks,
+    as :class:`InvalidFrame` for JSON-RPC's other codes, else a plain :class:`MarionError`."""
     message = str(error.get("message", "the supervisor refused without a message"))
     code = error.get("code")
     data = error.get("data") or {}
     kind = data.get("kind")
     subject = data.get("subject")
+    too_old = _too_old(code, message) if kind is None else None
+    if too_old is not None:
+        return too_old
     if kind == "Unsupported" and subject == "protocol":
         cls: type[MarionError] = ProtocolMismatch
     elif kind in _KIND_CLASSES:
@@ -226,6 +266,8 @@ class Contract:
     harness_version: str
     model: Optional[str]
     base_commit: Optional[str]
+    #: The ``base`` the spawn named (``base_commit`` is what it resolved to); ``None`` if none.
+    base_ref: Optional[str]
     workspace: Mapping[str, Any]
     instructions: str
     acceptance_criteria: list[str]
@@ -264,6 +306,7 @@ class Contract:
             harness_version=str(child.get("version", "")),
             model=child.get("model"),
             base_commit=v.get("base_commit"),
+            base_ref=v.get("base_ref"),
             workspace=v.get("workspace") or {},
             instructions=_capped(v.get("instructions")) or "",
             acceptance_criteria=[_capped(c) or "" for c in v.get("acceptance_criteria", [])],
@@ -355,6 +398,67 @@ class Cancelled:
 
     agent_id: str
     forced: bool
+
+
+@dataclass(frozen=True)
+class RunStatus:
+    """A run as ``run/get`` reports it: ``state`` is ``"open"``, ``"cancelling"`` or ``"closed"``;
+    ``spent_tokens`` is what its members have used against ``budget_tokens``; ``nodes`` are its
+    members, in spawn order."""
+
+    run_id: str
+    state: str
+    label: Optional[str]
+    budget_tokens: Optional[int]
+    spent_tokens: int
+    deadline: Optional[str]
+    nodes: list[NodeStatus]
+    raw: Mapping[str, Any] = field(repr=False)
+
+    @property
+    def remaining_tokens(self) -> Optional[int]:
+        if self.budget_tokens is None:
+            return None
+        return max(self.budget_tokens - self.spent_tokens, 0)
+
+    @classmethod
+    def from_wire(cls, v: Mapping[str, Any]) -> "RunStatus":
+        return cls(
+            run_id=str(v.get("run_id", "")),
+            state=str(v.get("state", "")),
+            label=v.get("label"),
+            budget_tokens=v.get("budget_tokens"),
+            spent_tokens=int(v.get("spent_tokens", 0)),
+            deadline=v.get("deadline"),
+            nodes=[NodeStatus.from_wire(n) for n in v.get("nodes", [])],
+            raw=v,
+        )
+
+
+@dataclass(frozen=True)
+class Landed:
+    """What ``node/land`` did. ``landed`` is ``True`` when ``onto`` now holds ``commit`` (``ff``);
+    in ``branch`` mode nothing moved and ``note`` is the one command that merges it."""
+
+    agent_id: str
+    branch: str
+    commit: str
+    onto: str
+    mode: str
+    landed: bool
+    note: str
+
+    @classmethod
+    def from_wire(cls, v: Mapping[str, Any]) -> "Landed":
+        return cls(
+            agent_id=str(v.get("agent_id", "")),
+            branch=str(v.get("branch", "")),
+            commit=str(v.get("commit", "")),
+            onto=str(v.get("onto", "")),
+            mode=str(v.get("mode", "")),
+            landed=bool(v.get("landed", False)),
+            note=str(v.get("note", "")),
+        )
 
 
 @dataclass(frozen=True)
