@@ -189,6 +189,19 @@ generation is per harness; see [Harness detail](#harness-detail).
   Exit 0 prints the queued message's id; exit 1 prints the supervisor's refusal (an ended node
   points at `marion resume`).
 
+**A child that ends a turn without reporting** is asked for its report once, by marion, as its
+next turn, on every harness whose row can take another turn: in the same session where the child
+keeps a typed channel (stream-json, ACP, app-server), and as a relaunch of its session where it
+runs once per turn. The order at each turn's end is the same everywhere. A message already
+waiting goes first, and the report is asked for only once nothing waits, so a node that reports
+after a steer is not asked. A node that backgrounded a child is held until that child's end
+arrives (its next turn) and asked only after it. A child that runs once per turn is also held
+while any descendant still runs. It is asked once, never twice, never after a cancel or a spent budget, and
+never past its own clock: a message that would start a turn after the clock is dropped and the
+node ends timed out. A child that still has not reported then, or whose harness cannot take
+another turn (one with no resume, or a relaunch whose output named no session), ends `Unreported`.
+A turn that ended on the harness's own failure (a usage limit, a refused login) is not asked.
+
 A message for a pane is typed in as a paste, and never while the pane shows a dialog or an
 approval prompt its harness's row names (codex's `Would you like to run the following command?`,
 claude's `Do you want to proceed?`): typed there, its Enter would answer it. The message waits
