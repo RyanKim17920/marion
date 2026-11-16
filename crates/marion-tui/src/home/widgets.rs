@@ -5,7 +5,7 @@
 //! `Line`s for the caller to place; none of them knows what a node or a harness is.
 
 use super::text::{clip, clip_left, fit, lr, pad, spans_width};
-use super::theme::{Theme, bold, dim, label};
+use super::theme::{Theme, bold, dim, label, warn};
 use super::{Footer, Hint};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -116,8 +116,8 @@ impl Widget for StatusLine<'_> {
 /// The footer line: the keys, a notice in their place, the input line or the confirm line.
 pub struct FooterLine<'a> {
     pub footer: &'a Footer,
-    /// What the last key did, or why it did nothing, shown in place of the keys until the next
-    /// key: a key that silently does nothing reads as broken.
+    /// What the last key did, or why it did nothing, shown in place of the keys (or of an open
+    /// line's note) until the next key: a key that silently does nothing reads as broken.
     pub notice: Option<&'a str>,
     pub theme: Theme,
 }
@@ -183,11 +183,15 @@ impl Widget for FooterLine<'_> {
                     text,
                     keys,
                 },
-                _,
+                notice,
             ) => {
                 let mut head = vec![Span::raw(" "), span(target.clone(), bold())];
-                if !note.is_empty() {
-                    head.push(span(format!(" {note}"), dim()));
+                // A refused enter keeps the line open; its reason takes the note's place, or the
+                // enter would look like it did nothing.
+                match notice {
+                    Some(n) => head.push(span(format!(" {n}"), warn())),
+                    None if !note.is_empty() => head.push(span(format!(" {note}"), dim())),
+                    None => {}
                 }
                 head.push(span(" › ", self.theme.key()));
                 let right = keys_that_fit(keys, w / 2, self.theme);
@@ -257,6 +261,43 @@ mod tests {
             "enter attach  ? more  "
         );
         assert_eq!(text(&keys_that_fit(&hints, 8, t)), "? more  ");
+    }
+
+    /// `footer` with `notice`, drawn on one row of `w` columns: its text, and the buffer.
+    fn footer_row(footer: &Footer, notice: Option<&str>, w: u16) -> (String, Buffer) {
+        let area = Rect::new(0, 0, w, 1);
+        let mut buf = Buffer::empty(area);
+        FooterLine {
+            footer,
+            notice,
+            theme: Theme::TRUECOLOR,
+        }
+        .render(area, &mut buf);
+        let text = (0..w).map(|x| buf[(x, 0)].symbol()).collect::<String>();
+        (text.trim_end().to_string(), buf)
+    }
+
+    /// A refused enter on an open line says why in the line's note slot, in the warn colour, and
+    /// the typed text stays; with no notice the note is the line's own, dim.
+    #[test]
+    fn a_refusal_on_an_open_line_shows_in_its_note_slot() {
+        let input = Footer::Input {
+            target: "new claude".into(),
+            note: "opus".into(),
+            text: "--pane --detach".into(),
+            keys: vec![Hint::new("enter", "run")],
+        };
+        let (plain, _) = footer_row(&input, None, 80);
+        assert!(plain.starts_with(" new claude opus › --pane --detach"), "{plain}");
+        let why = "--pane or --detach, not both";
+        let (refused, buf) = footer_row(&input, Some(why), 80);
+        assert!(
+            refused.starts_with(&format!(" new claude {why} › --pane --detach")),
+            "{refused}"
+        );
+        assert!(!refused.contains("opus"), "{refused}");
+        let at = refused.find(why).unwrap() as u16;
+        assert_eq!(buf[(at, 0)].fg, warn().fg.unwrap());
     }
 
     #[test]
