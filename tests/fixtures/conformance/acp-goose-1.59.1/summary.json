@@ -1,6 +1,6 @@
 {
   "result": {
-    "fixtures": "acp-goose-unknown",
+    "fixtures": "acp-goose-1.59.1",
     "probes": {
       "P-activity": {
         "expected": "",
@@ -19,6 +19,17 @@
         "observed": "marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured",
         "reason": "marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured",
         "status": "UNSUPPORTED"
+      },
+      "P-flags": {
+        "expected": "",
+        "observed": "the agent's argv renders no literal flag",
+        "reason": "the agent's argv renders no literal flag",
+        "status": "UNSUPPORTED"
+      },
+      "P-handshake": {
+        "expected": "initialize answers protocol v1 as the row's agent, with a release where the row reads it there; session/new with marion's declaration and the exit at stdin EOF are recorded; no capability the verified release had is dropped",
+        "observed": "goose 1.59.1; capabilities exits-at-eof, loadSession, mcp.http, prompt.embeddedContext, prompt.image, protocol:1, session.close, session.delete, session.list; session/new refused: Internal error (code -32603); exit 0 at stdin EOF; no verified release's set to hold it to",
+        "status": "PASS"
       },
       "P-interrupt": {
         "expected": "",
@@ -62,14 +73,19 @@
         "reason": "the row has no pane shape (`pane: None`)",
         "status": "UNSUPPORTED"
       },
-      "P-version": {
+      "P-untrusted-mcp": {
         "expected": "",
-        "observed": "marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured",
-        "reason": "marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured",
+        "observed": "the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh",
+        "reason": "the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh",
         "status": "UNSUPPORTED"
+      },
+      "P-version": {
+        "expected": "a version is read, and the row's no-self-update switch is in the compiled launch",
+        "observed": "goose 1.59.1 (not listed in the row's verified releases); binary never updates itself (1.49.0 never updates itself on `run`/`session`: no update check in the binary's strings, no `GOOSE_*` update variable; `goose update` is explicit only. 1.55.0 adds a git refresh of plugins installed with --auto-update; the binary still never updates itself); read on a scratch launch, the row having no canned one",
+        "status": "PASS"
       }
     },
-    "version": "unknown"
+    "version": "goose 1.59.1"
   },
   "row": "acp:goose"
 }

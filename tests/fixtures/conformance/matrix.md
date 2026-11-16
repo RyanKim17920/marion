@@ -2,24 +2,24 @@
 
 Written by `crates/marion-supervisor/tests/conformance` (`scripts/conformance.sh`). Every run is $0: marion's canned provider on loopback, scratch homes, no login. `n/a` is UNSUPPORTED, with the reason (from the row) below. Per-probe transcripts are in each harness's directory.
 
-| harness | version | P-version | P-launch | P-tools | P-activity | P-approval | P-midturn | P-interrupt | P-resume | P-lifecycle | P-errors | P-tui | P-untrusted-mcp | P-flags |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| acp:claude-acp | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
-| acp:cline | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
-| acp:codex-acp | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
-| acp:copilot | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
-| acp:goose | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
-| acp:opencode | OpenCode 1.19.3 | PASS | PASS | PASS | **FAIL** | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - | - |
-| acp:qwen | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
-| agy | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - |
-| claude-code | 2.1.308 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | - |
-| cline | 3.0.66 | PASS | PASS | **FAIL** | PASS | PASS | n/a | PASS | n/a | **FAIL** | **FAIL** | n/a | - | - |
-| codex | 0.163.0 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | - | - |
-| copilot | 1.0.89 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | **FAIL** | PASS | n/a | - | - |
-| goose | 1.55.0 | PASS | PASS | PASS | PASS | n/a | n/a | PASS | n/a | PASS | PASS | n/a | - | - |
-| opencode | 1.19.3 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | n/a | - | - |
-| pi | 0.99.1 | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - | - |
-| qwen | 0.24.7 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | **FAIL** | n/a | - | - |
+| harness | version | P-version | P-launch | P-tools | P-activity | P-approval | P-midturn | P-interrupt | P-resume | P-lifecycle | P-errors | P-tui | P-untrusted-mcp | P-flags | P-handshake |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| acp:claude-acp | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - | - |
+| acp:cline | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - | - |
+| acp:codex-acp | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - | - |
+| acp:copilot | Copilot 1.0.83 | PASS | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | PASS | PASS |
+| acp:goose | goose 1.59.1 | PASS | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | PASS |
+| acp:opencode | OpenCode 1.19.3 | PASS | PASS | PASS | **FAIL** | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - | - | - |
+| acp:qwen | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - | - |
+| agy | unknown | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | - | - | - |
+| claude-code | 2.1.308 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | - | - |
+| cline | 3.0.66 | PASS | PASS | **FAIL** | PASS | PASS | n/a | PASS | n/a | **FAIL** | **FAIL** | n/a | - | - | - |
+| codex | 0.163.0 | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | PASS | - | - | - |
+| copilot | 1.0.89 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | **FAIL** | PASS | n/a | - | - | - |
+| goose | 1.55.0 | PASS | PASS | PASS | PASS | n/a | n/a | PASS | n/a | PASS | PASS | n/a | - | - | - |
+| opencode | 1.19.3 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | n/a | - | - | - |
+| pi | 0.99.1 | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | PASS | PASS | n/a | - | - | - |
+| qwen | 0.24.7 | PASS | PASS | PASS | PASS | PASS | n/a | PASS | PASS | PASS | **FAIL** | n/a | - | - | - |
 
 ## Findings per cell
 
@@ -65,9 +65,9 @@ Written by `crates/marion-supervisor/tests/conformance` (`scripts/conformance.sh
 - **P-errors** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-tui** UNSUPPORTED: the row has no pane shape (`pane: None`)
 
-### acp:copilot unknown
+### acp:copilot Copilot 1.0.83
 
-- **P-version** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
+- **P-version** PASS: Copilot 1.0.83 (listed in the row's verified releases); no-self-update env COPILOT_AUTO_UPDATE=false carried; read on a scratch launch, the row having no canned one
 - **P-launch** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-tools** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-activity** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
@@ -78,10 +78,13 @@ Written by `crates/marion-supervisor/tests/conformance` (`scripts/conformance.sh
 - **P-lifecycle** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-errors** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-tui** UNSUPPORTED: the row has no pane shape (`pane: None`)
+- **P-untrusted-mcp** UNSUPPORTED: the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh
+- **P-flags** PASS: every flag is named by its help
+- **P-handshake** PASS: Copilot 1.0.83; capabilities exits-at-eof, loadSession, mcp.http, mcp.sse, prompt.embeddedContext, prompt.image, protocol:1, session.close, session.list; session/new refused: Authentication required (code -32000); exit 0 at stdin EOF; no verified release's set to hold it to
 
-### acp:goose unknown
+### acp:goose goose 1.59.1
 
-- **P-version** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
+- **P-version** PASS: goose 1.59.1 (not listed in the row's verified releases); binary never updates itself (1.49.0 never updates itself on `run`/`session`: no update check in the binary's strings, no `GOOSE_*` update variable; `goose update` is explicit only. 1.55.0 adds a git refresh of plugins installed with --auto-update; the binary still never updates itself); read on a scratch launch, the row having no canned one
 - **P-launch** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-tools** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-activity** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
@@ -92,6 +95,9 @@ Written by `crates/marion-supervisor/tests/conformance` (`scripts/conformance.sh
 - **P-lifecycle** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-errors** UNSUPPORTED: marion will not compile a canned launch: compile: acp: ACP names no provider, base URL or credential at any point in its handshake, and marion has never measured a way to point this particular agent at one. Run it without --canned, on your own login, or pick an agent whose canned recipe is measured
 - **P-tui** UNSUPPORTED: the row has no pane shape (`pane: None`)
+- **P-untrusted-mcp** UNSUPPORTED: the row carries no `Field::UntrustedSettings` overlay: a live node in an untrusted repository has no settings layer of the operator's to outweigh
+- **P-flags** UNSUPPORTED: the agent's argv renders no literal flag
+- **P-handshake** PASS: goose 1.59.1; capabilities exits-at-eof, loadSession, mcp.http, prompt.embeddedContext, prompt.image, protocol:1, session.close, session.delete, session.list; session/new refused: Internal error (code -32603); exit 0 at stdin EOF; no verified release's set to hold it to
 
 ### acp:opencode OpenCode 1.19.3
 
