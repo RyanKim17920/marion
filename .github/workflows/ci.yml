@@ -80,7 +80,8 @@ jobs:
       # The shell this repository runs outside cargo: shellcheck over scripts/ at warning and above
       # (style and info findings are advice), actionlint over every workflow with the same
       # shellcheck pass over each run block, the canary's release-cooldown rule against canned
-      # registry dates, and its refusal reading against canned test logs. actionlint is a pinned release, checked against its published digest.
+      # registry dates, its refusal reading against canned test logs, and its listing against
+      # scratch rows. actionlint is a pinned release, checked against its published digest.
       - name: Shell and workflow checks
         env:
           SHELLCHECK_OPTS: --severity=warning
@@ -88,6 +89,7 @@ jobs:
           shellcheck --severity=warning scripts/*.sh
           scripts/release-cooldown.test.sh
           scripts/canary-refusals.test.sh
+          scripts/admit-harness.test.sh
           scripts/fixture-privacy.test.sh
           curl -fsSL --max-time 60 -o "$RUNNER_TEMP/actionlint.tgz" \
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
