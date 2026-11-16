@@ -2028,9 +2028,7 @@ impl RegistryHandle {
         // deliberate rather than overlooked: the node is still claimed, so §5.7 still refuses to
         // exit while it runs, and the alternative — holding the handle somewhere keyed by nothing
         // — would be a second table to keep consistent with this one.
-        if let Some(node) = lock(&self.nodes).get_mut(&agent_id) {
-            node.join = Some(join);
-        }
+        self.file_join(&agent_id, join);
         match recv(deadline) {
             Ok(Progress::Started) => {}
             // The launch failed between the intent and the process: no worktree, a config that
@@ -2233,7 +2231,7 @@ impl RegistryHandle {
     /// keyed by nothing — would be a second table to keep consistent with this one.
     fn file_join(&self, agent_id: &AgentId, join: std::thread::JoinHandle<()>) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.join = Some(join);
+            node.file_join(join);
         }
     }
 
