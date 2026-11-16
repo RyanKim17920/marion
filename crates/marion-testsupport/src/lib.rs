@@ -308,8 +308,7 @@ pub fn pinned_version(program: &str) -> &'static str {
         .verified[0]
 }
 
-/// The first dotted-numeric token in `--version` output, e.g. `2.1.222` out of
-/// `2.1.222 (Claude Code)`.
+/// The release `--version` output names, e.g. `2.1.222` out of `2.1.222 (Claude Code)`.
 ///
 /// **Each of the five formats it differently, so this was measured rather than assumed** (darwin
 /// 25.5.0, 2026-08-04 for the first four and 2026-09-05 for copilot; all five print to *stdout*
@@ -326,27 +325,13 @@ pub fn pinned_version(program: &str) -> &'static str {
 /// | `qwen`     | `0.23.0` — bare (measured 2026-09-05)                                      |
 /// | `agy`      | `1.2.8` — bare (measured 2026-09-22)                                       |
 ///
-/// Three carry a name and two do not, and the name comes first where it is present — so the rule
-/// is "first token that is digits and dots", which skips `codex-cli` and `GitHub` (no leading
-/// digit) and takes `2.1.222` ahead of `(Claude`. Copilot ends its sentence with a full stop, so a
-/// **single trailing dot is stripped before the shape is judged** — `1.0.83.` reads as `1.0.83`,
-/// while a bare `1.` strips to `1`, which has no dot and is still rejected as the truncation it
-/// is. `None` is returned for output with no such token, and [`on_path`] turns that into a
-/// failure rather than into a match: a shape this cannot read is a binary this suite has not
-/// identified, which is the `launch_only_root.rs` stub case exactly.
+/// opencode 2.x prints `opencode v2.2.6`. The reading is [`marion_harness::probe::version_in`],
+/// the doctor's and the conformance battery's too, so a shape one reads the others cannot call
+/// unreadable. `None` is returned for output with no release in it, and [`on_path`] turns that
+/// into a failure rather than into a match: a shape this cannot read is a binary this suite has
+/// not identified, which is the `launch_only_root.rs` stub case exactly.
 fn parse_version(output: &str) -> Option<&str> {
-    // One complete predicate rather than a `find` plus a `filter`: the two-stage form rejects the
-    // *whole output* when its first candidate is a truncated `1.`, instead of reading on.
-    output
-        .split_whitespace()
-        .map(|tok| tok.strip_suffix('.').unwrap_or(tok))
-        .map(marion_harness::probe::release_of)
-        .find(|tok| {
-            tok.starts_with(|c: char| c.is_ascii_digit())
-                && !tok.ends_with('.')
-                && tok.contains('.')
-                && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
-        })
+    marion_harness::probe::version_in(output)
 }
 
 /// What the gate made of the `program` first on `PATH`.
@@ -1788,7 +1773,8 @@ mod tests {
             ("2.1.222 (Claude Code)\n", "2.1.222"), // claude
             ("codex-cli 0.146.0\n", "0.146.0"),     // codex
             ("3.0.61\n", "3.0.61"),                 // cline: bare
-            ("1.17.3\n", "1.17.3"),                 // opencode
+            ("1.17.3\n", "1.17.3"),                 // opencode 1.x
+            ("opencode v2.2.6\n", "2.2.6"),         // opencode 2.x: name, then a `v`
             // copilot: two lines, and the version ends the first sentence with a full stop.
             (
                 "GitHub Copilot CLI 1.0.83.\nRun 'copilot update' to check for updates.\n",
@@ -1875,7 +1861,7 @@ mod tests {
             "1.18.33",
             "2.1.3080 (Claude Code)",
             "0.146.1.2",
-            "v1.18.3",
+            "v1.18.30",
         ] {
             assert!(!reported_in(&accepted, other), "{other:?}");
         }
@@ -1887,6 +1873,8 @@ mod tests {
             "1.18.3\n",
             "GitHub Copilot CLI 1.0.83.\nRun 'copilot update' to check for updates.",
             "2026.10.16-e3cb207",
+            "v1.18.3",
+            "opencode v1.18.3",
         ] {
             assert!(reported_in(&accepted, shape), "{shape:?}");
         }
@@ -2056,6 +2044,34 @@ mod tests {
         record(&old.join("state"), "claude-code", "0.0.1", &bin, &[]);
         let e = refused(gate_at("claude", claude(), &path, &old.join("state")));
         assert!(e.contains("older than"), "{e}");
+    }
+
+    /// **An unlisted release is refused as that release, an unreadable output as unreadable.**
+    /// opencode 2.x prints `opencode v2.2.6`; the gate once could not read the `v` and blamed the
+    /// binary for printing nothing readable, which sent every reader of the failure the wrong way.
+    #[test]
+    fn a_v_prefixed_unlisted_release_is_refused_as_that_release_not_as_unreadable() {
+        let opencode = gated_row("opencode").expect("opencode is gated");
+        let dir = scratch("gate-v-prefix");
+        let (_, path) = fake(&dir, "opencode", "opencode v99.0.0");
+        match gate_at("opencode", opencode, &path, &dir.join("state")) {
+            Gate::Refused { found, diagnosis } => {
+                assert_eq!(found.as_deref(), Some("99.0.0"), "{diagnosis}");
+                assert!(diagnosis.contains("reports 99.0.0"), "{diagnosis}");
+                assert!(!diagnosis.contains("printed nothing"), "{diagnosis}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        let stub = scratch("gate-unreadable");
+        let (_, path) = fake(&stub, "opencode", "stub");
+        match gate_at("opencode", opencode, &path, &stub.join("state")) {
+            Gate::Refused { found, diagnosis } => {
+                assert_eq!(found, None, "{diagnosis}");
+                assert!(diagnosis.contains("printed nothing"), "{diagnosis}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     /// **A `--version` that never answers is cut off at the budget** and killed, rather than
