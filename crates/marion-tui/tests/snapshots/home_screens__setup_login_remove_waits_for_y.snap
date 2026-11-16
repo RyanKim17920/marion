@@ -33,11 +33,11 @@ expression: "report(&setup_screen(&v, input), 100, 30)"
 
 
 
- remove the login claude personal?  $ marion profile rm claude personal                 y / any key
+ remove the login claude personal?  $ marion profile rm claude personal     y yes  any other key no
 --- styles ---
    79  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkcodexcxqwenope"
    35  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marionremovetheloginclau"
-  348  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
+  357  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
     9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
     1  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "y"
    17  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "●personalloggedin"
