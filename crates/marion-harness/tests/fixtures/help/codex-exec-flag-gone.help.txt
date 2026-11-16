@@ -1,0 +1,26 @@
+Run Codex non-interactively
+
+Usage: codex exec [OPTIONS] [PROMPT]
+       codex exec [OPTIONS] <COMMAND> [ARGS]
+
+Options:
+  -c, --config <key=value>
+          Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`.
+
+  -m, --model <MODEL>
+          Model the agent should use
+
+  -C, --cd <DIR>
+          Tell the agent to use the specified directory as its working root
+
+      --output-schema <FILE>
+          Path to a JSON Schema file describing the model's final response shape
+
+      --jsonl
+          Print events to stdout as JSONL
+
+  -o, --output-last-message <FILE>
+          Specifies file where the last message from the agent should be written
+
+  -h, --help
+          Print help (see a summary with '-h')
