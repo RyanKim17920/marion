@@ -333,32 +333,40 @@ enum Open {
 #[derive(Debug)]
 pub struct StreamTranslator {
     model: String,
-    started: bool,
+    message: Message,
     next_block: usize,
     open: Option<Open>,
     finish: Option<String>,
     usage: Usage,
-    finished: bool,
+}
+
+/// Where the Anthropic message being written stands: `message_start` not yet sent, sent, or the
+/// message ended (`message_stop`, or an `error` event) and nothing more is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Message {
+    Unstarted,
+    Started,
+    Ended,
 }
 
 impl StreamTranslator {
     pub fn new(model: &str) -> StreamTranslator {
         StreamTranslator {
             model: model.to_string(),
-            started: false,
+            message: Message::Unstarted,
             next_block: 0,
             open: None,
             finish: None,
             usage: Usage::default(),
-            finished: false,
         }
     }
 
+    /// `message_start`, once, before anything else the message carries.
     fn start(&mut self, id: Option<&str>, out: &mut Vec<Event>) {
-        if self.started {
-            return;
+        match self.message {
+            Message::Unstarted => self.message = Message::Started,
+            Message::Started | Message::Ended => return,
         }
-        self.started = true;
         out.push(Event::new(
             "message_start",
             json!({"type": "message_start", "message": {
@@ -397,7 +405,7 @@ impl StreamTranslator {
     /// One `data:` payload of the provider's stream (`[DONE]` included).
     pub fn chunk(&mut self, data: &str) -> Vec<Event> {
         let mut out = Vec::new();
-        if self.finished {
+        if self.message == Message::Ended {
             return out;
         }
         if data.trim() == "[DONE]" {
@@ -408,7 +416,7 @@ impl StreamTranslator {
         };
         if let Some(e) = v.get("error") {
             self.start(None, &mut out);
-            self.finished = true;
+            self.message = Message::Ended;
             out.push(stream_error(e));
             return out;
         }
@@ -499,11 +507,11 @@ impl StreamTranslator {
     /// the stream, and whichever comes second adds nothing.
     pub fn finish(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
-        if self.finished {
+        if self.message == Message::Ended {
             return out;
         }
-        self.finished = true;
         self.start(None, &mut out);
+        self.message = Message::Ended;
         self.close(&mut out);
         out.push(Event::new(
             "message_delta",
@@ -883,6 +891,11 @@ data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]
         assert_eq!(evs.last().unwrap().name, "error");
         assert_eq!(evs.last().unwrap().data["error"]["message"], "overloaded");
         assert!(t.finish().is_empty(), "the error ended the stream");
+        assert!(
+            t.chunk("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"}}]}")
+                .is_empty(),
+            "and nothing is written after it"
+        );
         let mut c = Collected::default();
         evs.iter().for_each(|e| c.push(e));
         assert!(c.result().is_err());
