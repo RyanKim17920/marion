@@ -257,6 +257,46 @@ fn a_named_baseline_is_read_or_refused_and_never_silently_dropped() {
     );
 }
 
+/// **The nightly canary installs every adapter in the matrix whose handshake states its release**,
+/// from the package its row's install command names, under its release program: what the canary
+/// installs is row data held here, so a row added to the matrix is a row the canary runs. A twin
+/// row's agent is its row's binary, installed as that row; a pinned one is fetched at its pin.
+#[test]
+fn the_canary_installs_every_gated_adapter_in_the_matrix() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let canary = std::fs::read_to_string(root.join(".github/workflows/canary.yml")).unwrap();
+    let table: Vec<&str> = canary
+        .lines()
+        .skip_while(|l| l.trim() != "NPM_HARNESSES: >-")
+        .skip(1)
+        .take_while(|l| l.starts_with("    "))
+        .flat_map(str::split_whitespace)
+        .collect();
+    assert!(!table.is_empty(), "canary.yml has an NPM_HARNESSES table");
+    let matrix: Value =
+        serde_json::from_str(&std::fs::read_to_string(default_out().join("matrix.json")).unwrap())
+            .unwrap();
+    let mut checked = 0;
+    for (selector, built) in target::all() {
+        let Ok(t) = built else { continue };
+        let Some(agent) = t.acp_agent() else { continue };
+        let marion_harness::acp::Release::Handshake { program, verified } = agent.release else {
+            continue;
+        };
+        if verified.is_empty() || matrix["harnesses"].get(&selector).is_none() {
+            continue;
+        }
+        let package = agent
+            .install
+            .strip_prefix("npm i -g ")
+            .unwrap_or_else(|| panic!("{selector} installs from npm: {}", agent.install));
+        let entry = format!("{program}={package}");
+        assert!(table.contains(&entry.as_str()), "canary.yml lacks {entry}");
+        checked += 1;
+    }
+    assert!(checked > 0, "no gated adapter is in the matrix");
+}
+
 /// The operator's row files, then each `MARION_HARNESS_DIRS` directory's, into this process.
 fn load_row_files() {
     use marion_harness::row_file;

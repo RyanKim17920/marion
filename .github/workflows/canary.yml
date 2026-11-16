@@ -6,13 +6,16 @@
 # workflow looks first. Each night it:
 #
 #   1. installs the latest release of every harness that installs without a prompt or a login
-#      (seven from npm, goose from Homebrew) — no credentials of any kind are configured;
+#      (eight from npm, the codex-acp adapter among them, goose from Homebrew) — no credentials of
+#      any kind are configured;
 #   2. reports which installed releases their rows' `verified` lists do not name (the harness_drift
 #      example), and runs `marion-supervisor doctor --capabilities`;
 #   3. runs the conformance battery — the basic tests, $0 against marion's canned provider — on
 #      every unlisted release, judging each against the cells its newest verified release scored
 #      in the committed matrix. Each verdict is recorded for that exact binary, and
-#      `harness_drift --admitted` names the releases admitted;
+#      `harness_drift --admitted` names the releases admitted. A row with no canned route (an ACP
+#      adapter such as codex-acp) is judged on the probes that need no model at all: its release
+#      read off its `initialize` answer, its help, and P-handshake's capability set;
 #   4. runs the whole workspace suite STRICT: the gate passes a listed release, and an unlisted one
 #      only on its admitting conformance record, so a release whose basics fail fails every test
 #      that drives it, naming the harness, the version and the probes. MARION_CI_NO_HARNESSES stays
@@ -34,7 +37,7 @@
 # probes under spikes/ and the MILESTONES paragraphs a hand admission writes. Scheduled runs use
 # the default branch.
 #
-# Trust split. Steps 1-4 execute code this repository does not control: the newest release of eight
+# Trust split. Steps 1-4 execute code this repository does not control: the newest release of nine
 # third-party packages, straight from npm and Homebrew, plus whatever their install scripts run. So
 # they run in `run`, which holds a read-only token and keeps no credential in the checkout or its
 # environment; what leaves it is an artifact of plain files and two job outputs. Treat the
@@ -73,10 +76,13 @@ env:
   RUST_BACKTRACE: 1
   # `<program>=<npm package>` for every harness installed from npm: what `run` installs, and what
   # `admit` asks the registry about before it lists a release.
+  # An ACP adapter whose handshake states its release goes by its release program (its row's
+  # `acp::Release::Handshake`); the conformance target's
+  # `the_canary_installs_every_gated_adapter_in_the_matrix` holds this list to those rows.
   NPM_HARNESSES: >-
     claude=@anthropic-ai/claude-code codex=@openai/codex opencode=opencode-ai
     copilot=@github/copilot cline=cline qwen=@qwen-code/qwen-code
-    pi=@earendil-works/pi-coding-agent
+    pi=@earendil-works/pi-coding-agent codex-acp=@agentclientprotocol/codex-acp
   # A release is listed only once it is this many days old (its npm publish, or for a Homebrew
   # formula its upstream GitHub release): most hijacked releases are caught and pulled inside that
   # window.
@@ -303,7 +309,7 @@ jobs:
         run: |
           # `<harness> <version>` pairs and nothing else: they reach a commit message and a title,
           # and the script refuses a harness that is not a pinned program.
-          if ! [[ "$PAIRS" =~ ^[a-z]+\ [0-9]+(\.[0-9]+)+(\ [a-z]+\ [0-9]+(\.[0-9]+)+)*$ ]]; then
+          if ! [[ "$PAIRS" =~ ^[a-z][a-z-]*\ [0-9]+(\.[0-9]+)+(\ [a-z][a-z-]*\ [0-9]+(\.[0-9]+)+)*$ ]]; then
             echo "::error::admitted pairs from the run job are not <harness> <version> pairs"
             exit 1
           fi
