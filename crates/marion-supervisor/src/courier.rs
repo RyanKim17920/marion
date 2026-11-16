@@ -883,6 +883,30 @@ pub fn run_cancel(
     }
 }
 
+/// **Land an ended node's branch onto a branch, as the operator** — `node/land`. A refusal (a
+/// node that did not pass, a branch that moved, a land that would need a merge) is the
+/// supervisor's sentence, carried verbatim.
+pub fn node_land(
+    sock: &SocketPaths,
+    params: marion_core::proto::params::NodeLandParams,
+) -> Result<marion_core::proto::result::NodeLandResult, SpawnError> {
+    match Conn::dial(sock)?.ask(
+        Call::NodeLand(params),
+        READ_ANSWER_BOUND,
+        &format!(
+            "it did not answer `node/land` within {} s; `git log` on the branch says whether it \
+             moved",
+            READ_ANSWER_BOUND.as_secs()
+        ),
+    )? {
+        MethodResult::NodeLand(r) => Ok(r),
+        _ => Err(unreachable(
+            sock.socket(),
+            "it answered `node/land` with a result marion cannot read",
+        )),
+    }
+}
+
 /// What [`await_workflow`] found.
 pub enum WorkflowDelivered {
     /// The run closed and this is its scoreboard, read from `workflows/<id>/result.json`.
