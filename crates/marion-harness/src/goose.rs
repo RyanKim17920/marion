@@ -41,7 +41,7 @@ use marion_core::provider::Wire;
 use crate::adapter::{DataAdapter, Row, Serve};
 use crate::env_filter::LoginEnv;
 use crate::grammar::{
-    ActivityRule, CallShape, Cond, ErrorRule, Failure, Name, OnRefusedReport, Pairing,
+    ActivityRule, CallShape, Cond, ErrorRule, Failure, ModelName, Name, OnRefusedReport, Pairing,
     StreamGrammar, TextUnit, ToolUnit, UsageFold, UsageRule, Verdict, Where,
 };
 pub use crate::mcp_bridge::BridgeEnv;
@@ -426,8 +426,17 @@ pub const STREAM: StreamGrammar = StreamGrammar {
         },
     ],
     file_changes: None,
-    // No stream frame was measured naming the model (`s26`).
-    model: None,
+    // Each assistant `message` names the model goose asked its provider for, the configured
+    // default included, in `metadata.inference.requestedModel` — the `model` of the request the
+    // provider saw (`s26/goose-report.*`: `canned-1` in both; conformance 1.55.0 alike).
+    model: Some(ModelName {
+        at: Where {
+            frame: &[Cond::Eq("/type", "message")],
+            each: None,
+            unit: &[],
+        },
+        path: "/message/metadata/inference/requestedModel",
+    }),
     session: None,
     // The terminal `complete` frame (`s26/*.stdout.jsonl`) totals the run at the top level, with
     // `total_tokens` = input + output and the cache counters beside them. Its `input_tokens` is the

@@ -2343,6 +2343,12 @@ mod tests {
                 Some("gemini-2.5-flash"),
             ),
             (
+                Harness::Goose,
+                "conformance/goose-1.55.0/p-activity.jsonl",
+                Some(("marion-canned", "gpt-5-mini")),
+                Some("gpt-5-mini"),
+            ),
+            (
                 Harness::OpenCode,
                 "conformance/opencode-1.19.3/p-activity.jsonl",
                 None,
