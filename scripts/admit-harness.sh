@@ -5,8 +5,9 @@
 #   e.g.  scripts/admit-harness.sh claude 2.1.301 opencode 1.19.3
 #
 # Adds each <version> to the `verified` list of the row whose spec says `program: Some("<harness>")`
-# (crates/marion-harness/src/), then formats those files. It builds and runs nothing, and does not
-# commit.
+# (crates/marion-harness/src/), or of the ACP agent whose release its handshake states
+# (`Release::Handshake { program: "<harness>", verified: ... }`, e.g. codex-acp), then formats
+# those files. It builds and runs nothing, and does not commit.
 #
 # The evidence a release needs is the conformance battery's: `scripts/conformance.sh --harness
 # <row>` records whether it admits that exact binary, and the test gate (marion_testsupport::on_path)
@@ -24,12 +25,13 @@ usage() {
 
 rows_dir="$(cd "$(dirname "$0")/.." && pwd)/crates/marion-harness/src" || exit 1
 here=${rows_dir%/crates/marion-harness/src}
-row_of() { grep -l "program: Some(\"$1\")," "$rows_dir"/*.rs | head -n 1; }
+# A row's own program, or an ACP adapter's handshake release program (`program: "<h>",`).
+row_of() { grep -l -e "program: Some(\"$1\")," -e "program: \"$1\"," "$rows_dir"/*.rs | head -n 1; }
 
 # Validate every pair before touching anything.
 pairs=""
 while [ $# -ge 2 ]; do
-    case $1 in *[!a-z]*|'') usage;; esac
+    case $1 in *[!a-z-]*|''|-*) usage;; esac
     case $2 in *[!0-9.]*|''|*.|.*) usage;; esac
     [ -n "$(row_of "$1")" ] || { echo "no harness row runs $1 (in $rows_dir)" >&2; exit 2; }
     # One version per program: a run lists the one release it installed.
@@ -49,7 +51,7 @@ printf '%s' "$pairs" | while read -r h v; do
     row=$(row_of "$h")
     ADMIT_HARNESS=$h ADMIT_VERSION=$v perl -0pi -e '
         my ($h, $v) = ($ENV{ADMIT_HARNESS}, $ENV{ADMIT_VERSION});
-        s{(program: Some\("\Q$h\E"\),.*?verified: &\[)([^\]]*)\]}{
+        s{((?:program: Some\("\Q$h\E"\)|program: "\Q$h\E"),.*?verified: &\[)([^\]]*)\]}{
             my ($head, $list) = ($1, $2);
             my $cmp = sub {
                 my @a = split /\./, $_[0]; my @b = split /\./, $_[1];
