@@ -363,7 +363,7 @@ fn endpoint(backend: &Backend) -> Result<Option<String>, ExitCode> {
 }
 
 /// **This project's supervisor, started where none is listening**, for a command whose answer
-/// only a supervisor has (`workflow run`, `runs`): its socket, and the connection that keeps it
+/// only a supervisor has (`workflow run`, `runs`, `merge --onto`): its socket, and the connection that keeps it
 /// from idling out while the command waits. A refusal has printed its sentence.
 fn held_supervisor(
     repo: &Path,
@@ -626,16 +626,19 @@ fn shell_main(argv: &[String]) -> Result<ExitCode, Exit> {
 
 /// `diff`'s and `merge`'s words: `parse_attach`'s, plus `--at <commit>` (the commit a diff showed,
 /// which both refuse to go past) and, on `diff`, `--tip` (print only that commit: how the home
-/// screen learns which commit its `:diff` shows, so its `:merge` can pin it).
+/// screen learns which commit its `:diff` shows, so its `:merge` can pin it), and, on `merge`,
+/// `--onto <branch>` with its `--mode`: land through the supervisor's `node/land` instead.
 struct LandedArgs {
     attach: AttachArgs,
     at: Option<String>,
     tip: bool,
+    onto: Option<(String, marion_core::workflow::LandMode)>,
 }
 
 fn parse_landed(argv: &[String], what: &Landed) -> Result<LandedArgs, Exit> {
     let mut words = Words::after_verb(argv);
     let (mut target, mut place, mut at, mut tip) = (None, Place::default(), None, false);
+    let (mut onto, mut mode) = (None, None);
     while let Some(word) = words.next()? {
         match word {
             Word::Flag(f, v) if place.take(f, v, &mut words)? => {}
@@ -643,6 +646,21 @@ fn parse_landed(argv: &[String], what: &Landed) -> Result<LandedArgs, Exit> {
                 at = Some(words.value("--at", v)?);
             }
             Word::Flag("--tip", None) if matches!(what, Landed::Diff) => tip = true,
+            Word::Flag("--onto", v) if matches!(what, Landed::Merge) => {
+                onto = Some(words.value("--onto", v)?);
+            }
+            Word::Flag("--mode", v) if matches!(what, Landed::Merge) => {
+                use marion_core::workflow::LandMode;
+                mode = Some(match words.value("--mode", v)?.as_str() {
+                    "ff" => LandMode::Ff,
+                    "branch" => LandMode::Branch,
+                    other => {
+                        return Err(Exit::Usage(format!(
+                            "--mode takes ff or branch, not `{other}`"
+                        )));
+                    }
+                });
+            }
             Word::Flag(f, _) => return Err(cli::unknown(f)),
             Word::Plain(id) if target.is_none() => target = Some(id),
             Word::Plain(extra) => return Err(Exit::Usage(format!("unexpected `{extra}`"))),
@@ -655,6 +673,15 @@ fn parse_landed(argv: &[String], what: &Landed) -> Result<LandedArgs, Exit> {
         },
         at,
         tip,
+        onto: match (onto, mode) {
+            (Some(onto), mode) => Some((onto, mode.unwrap_or(marion_core::workflow::LandMode::Ff))),
+            (None, Some(_)) => {
+                return Err(Exit::Usage(
+                    "--mode is for --onto <branch>; a plain merge merges into your checkout".into(),
+                ));
+            }
+            (None, None) => None,
+        },
     })
 }
 
@@ -664,11 +691,12 @@ fn landed_main(argv: &[String], what: Landed) -> Result<ExitCode, Exit> {
         attach: args,
         at,
         tip,
+        onto,
     } = parse_landed(argv, &what)?;
     let Some((repo, state)) = resolve_project(&args.place) else {
         return Ok(ExitCode::FAILURE);
     };
-    let ran = node_detail(&args.agent_id, &repo, &state).and_then(|(_, _, d, _)| {
+    let ran = node_detail(&args.agent_id, &repo, &state).and_then(|(_, id, d, _)| {
         let branch = || {
             d.completion
                 .as_ref()
@@ -695,10 +723,32 @@ fn landed_main(argv: &[String], what: Landed) -> Result<ExitCode, Exit> {
                 );
                 Ok(())
             }
-            // A bare merge lands the tip as it is now, resolved once and printed, so what lands
-            // is one commit however the branch moves; `--at` lands only the commit reviewed.
             Landed::Merge => {
                 let branch = branch()?;
+                // `--onto`: the supervisor's `node/land`, which lands only a node that passed its
+                // checks and is still at its contract's commit; `--at` is checked here first, so
+                // a land, too, goes no further than the commit reviewed.
+                if let Some((onto, mode)) = onto {
+                    reviewed_tip(&repo, &branch, at.as_deref())
+                        .map_err(|e| format!("not landed: {e}"))?;
+                    let agent_id = id.ok_or("not landed: the supervisor names no such agent")?;
+                    let (sock, _held) = held_supervisor(&repo, &state, &Backend::from_env())
+                        .map_err(|_| "not landed".to_string())?;
+                    let landed = marion_supervisor::courier::node_land(
+                        &sock,
+                        marion_core::proto::params::NodeLandParams {
+                            agent_id,
+                            onto,
+                            mode,
+                        },
+                    )
+                    .map_err(|e| format!("not landed: {e}"))?;
+                    out!("marion: {}", landed.note);
+                    return Ok(());
+                }
+                // A bare merge lands the tip as it is now, resolved once and printed, so what
+                // lands is one commit however the branch moves; `--at` lands only the commit
+                // reviewed.
                 let commit = reviewed_tip(&repo, &branch, at.as_deref())
                     .map_err(|e| format!("not merged: {e}"))?;
                 run_status(branch_merge(&repo, &branch, &commit)?, "git merge")?;
@@ -5569,6 +5619,50 @@ mod tests {
                 matches!(&e, Err(Exit::Usage(m)) if m.contains(flag)),
                 "a root's {flag} beside a worktree is refused by name"
             );
+        }
+    }
+
+    /// **`merge --onto` lands through the supervisor**: `--mode` defaults to `ff`, takes only `ff`
+    /// or `branch`, and means nothing without `--onto`; `--at` still pins the commit; neither
+    /// flag is `diff`'s or `shell`'s.
+    #[test]
+    fn merge_onto_lands_on_a_branch_in_a_mode() {
+        use marion_core::workflow::LandMode;
+        let land = |w: &[&str]| parse_landed(&argv(w), &Landed::Merge);
+        let plain = land(&["merge", "ab12"]).unwrap();
+        assert!(
+            plain.onto.is_none(),
+            "a bare merge merges into the checkout"
+        );
+        let ff = land(&["merge", "ab12", "--onto", "integration"]).unwrap();
+        assert_eq!(ff.onto, Some(("integration".into(), LandMode::Ff)));
+        let branch = land(&[
+            "merge",
+            "ab12",
+            "--onto=main",
+            "--mode=branch",
+            "--at",
+            "c0ffee",
+        ])
+        .unwrap();
+        assert_eq!(branch.onto, Some(("main".into(), LandMode::Branch)));
+        assert_eq!(branch.at.as_deref(), Some("c0ffee"));
+        let why = |w: &[&str]| match land(w) {
+            Err(Exit::Usage(m)) => m,
+            other => panic!("{w:?} parsed: {:?}", other.map(|a| a.onto)),
+        };
+        assert!(
+            why(&["merge", "ab12", "--onto", "main", "--mode", "merge"]).contains("ff or branch")
+        );
+        assert!(why(&["merge", "ab12", "--mode", "ff"]).contains("--mode is for --onto"));
+        assert!(why(&["merge", "ab12", "--onto"]).contains("needs a value"));
+        for what in [Landed::Diff, Landed::Shell] {
+            for flag in ["--onto", "--mode"] {
+                assert!(matches!(
+                    parse_landed(&argv(&["x", "ab12", flag, "v"]), &what),
+                    Err(Exit::Usage(m)) if m.contains("unknown option")
+                ));
+            }
         }
     }
 
