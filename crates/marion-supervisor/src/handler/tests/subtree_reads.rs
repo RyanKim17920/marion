@@ -40,7 +40,7 @@ fn fixture(tag: &str) -> Owning {
             RecordKind::RunOpened(RunOpened {
                 run_id: run(),
                 label: None,
-                budget_tokens: Some(9_000),
+                budget_usd: Some(marion_core::price::Usd::from_micros(9_000)),
                 deadline: None,
             }),
             member("a", None, Some(run())),
@@ -185,11 +185,11 @@ fn reads_are_confined_to_the_callers_subtree() {
         let r = read(conn);
         assert_eq!(ids(&r.nodes), seen);
         assert_eq!(
-            (r.state, r.budget_tokens, r.spent_tokens, r.deadline),
+            (r.state, r.budget_usd, r.spent_usd, r.deadline),
             (
                 whole.state,
-                whole.budget_tokens,
-                whole.spent_tokens,
+                whole.budget_usd,
+                whole.spent_usd,
                 whole.deadline
             ),
             "the run's limits and spend are the ones that bind the node"
