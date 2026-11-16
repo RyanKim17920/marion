@@ -603,6 +603,13 @@ pub struct TaskContract {
     /// 40-hex value is a commit id a reader can look up, fail to find, and mistake for a pruned
     /// object rather than for an absence.
     pub base_commit: Option<Oid>,
+    /// **The ref the spawn named to cut the worktree from** (`agent/spawn`'s `base`), as the caller
+    /// spelled it; `base_commit` is the commit it resolved to. `None` where the spawn named none
+    /// and the worktree was cut from `HEAD`.
+    ///
+    /// **Additive**: absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     pub workspace: Workspace,
     pub instructions: Capped<String>,
     pub acceptance_criteria: Vec<Capped<String>>,

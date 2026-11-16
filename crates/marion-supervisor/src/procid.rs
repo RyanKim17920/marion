@@ -1039,6 +1039,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }),
             RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -1160,6 +1162,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }),
             RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -1242,6 +1246,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }),
         };
         tree.extend(format!("{}\n", serde_json::to_string(&rec).unwrap()).as_bytes());

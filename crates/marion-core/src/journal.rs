@@ -236,6 +236,14 @@ pub enum RecordKind {
     /// The operator asked a workflow run to stop: durable before any of its nodes is cancelled,
     /// so a restart launches nothing past it. About no one node.
     WorkflowCancelRequested(WorkflowCancelRequested),
+    /// A run opened ([`crate::runs`]): its budget and clock, before any member's `SpawnIntent`,
+    /// whose fsync makes it durable. About no one node.
+    RunOpened(RunOpened),
+    /// A run was asked to stop — by the operator or by its spent budget — durable before any of its
+    /// members is cancelled, so a restart admits no member past it. About no one node.
+    RunCancelRequested(RunCancelRequested),
+    /// A run ended: its cancel ended every live member. About no one node.
+    RunClosed(RunClosed),
     /// A node's spend crossed a line of its budget ([`crate::budget`]): the warn line, which tells
     /// the owner once, or the limit, which the [`Self::CancelRequested`] it precedes acts on. Not a
     /// barrier: the cancel that follows a `Stop` is.
@@ -316,11 +324,15 @@ impl RecordKind {
             | RecordKind::WorkflowOpened(_)
             | RecordKind::WorkflowStepDecided(_)
             | RecordKind::WorkflowClosed(_)
-            | RecordKind::WorkflowCancelRequested(_) => None,
+            | RecordKind::WorkflowCancelRequested(_)
+            | RecordKind::RunOpened(_)
+            | RecordKind::RunCancelRequested(_)
+            | RecordKind::RunClosed(_) => None,
         }
     }
 
-    /// A record about a run of many nodes rather than about one: a race's or a workflow's.
+    /// A record about a run of many nodes rather than about one: a race's, a workflow's or a
+    /// run's.
     pub fn is_group_record(&self) -> bool {
         matches!(
             self,
@@ -330,6 +342,9 @@ impl RecordKind {
                 | RecordKind::WorkflowStepDecided(_)
                 | RecordKind::WorkflowClosed(_)
                 | RecordKind::WorkflowCancelRequested(_)
+                | RecordKind::RunOpened(_)
+                | RecordKind::RunCancelRequested(_)
+                | RecordKind::RunClosed(_)
         )
     }
 }
@@ -436,6 +451,19 @@ pub struct SpawnIntent {
     /// to what the previous build wrote, and an older intent replays as recording none.
     #[serde(default, skip_serializing_if = "TrustRecord::is_empty")]
     pub trust: TrustRecord,
+    /// **The run this node is a member of** ([`crate::runs`]): the run its spawn named, or its
+    /// parent's. Recorded on the intent so a restart counts the node against the run's budget.
+    ///
+    /// **Additive**: absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::runs::RunId>,
+    /// **The ref its spawn named as the commit to cut its worktree from** (`agent/spawn`'s `base`),
+    /// as the caller spelled it; the commit it resolved to is the contract's `base_commit`.
+    /// Recorded so a resume's contract still says it.
+    ///
+    /// **Additive**: absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// **What a node's repository-config trust is held to, decided once for its tree and never
@@ -576,6 +604,36 @@ pub struct WorkflowClosed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowCancelRequested {
     pub wf_id: crate::workflow::WorkflowId,
+}
+
+/// See [`RecordKind::RunOpened`]. Never a prompt: a run holds no task of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOpened {
+    pub run_id: crate::runs::RunId,
+    /// The operator's own name for it, capped by the opening call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Tokens the run's members and everything below them may spend together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+    /// When the run's wall clock ends, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<crate::encoding::SystemTime>,
+}
+
+/// See [`RecordKind::RunCancelRequested`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCancelRequested {
+    pub run_id: crate::runs::RunId,
+    /// Why, where it was not the operator's call: the run's budget was spent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// See [`RecordKind::RunClosed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunClosed {
+    pub run_id: crate::runs::RunId,
 }
 
 /// §6.1 step 7's confirmation: the process exists.
@@ -722,6 +780,9 @@ pub enum CancelBy {
     Cascade { from: AgentId },
     /// The cancel of workflow run `wf_id`, whose step the node was running.
     Workflow { wf_id: crate::workflow::WorkflowId },
+    /// The cancel of run `run_id` ([`crate::runs`]), whose member the node was: the operator's
+    /// `run/cancel`, or the run's spent budget.
+    Run { run_id: crate::runs::RunId },
     /// `owner`'s budget on `scope` was spent: `spent` tokens against a limit of `limit`.
     Budget {
         owner: AgentId,
@@ -739,6 +800,7 @@ impl CancelBy {
             CancelBy::Node { caller } => format!("its ancestor {}", caller.0),
             CancelBy::Cascade { from } => format!("the cancel of its ancestor {}", from.0),
             CancelBy::Workflow { wf_id } => format!("the cancel of workflow run {}", wf_id.0),
+            CancelBy::Run { run_id } => format!("the cancel of run {}", run_id.0),
             CancelBy::Budget {
                 owner,
                 scope,
@@ -1121,6 +1183,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         })
     }
 
@@ -1348,6 +1412,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         };
         assert!(intent(None, None).is_root(), "the operator's own session");
         assert!(
@@ -1375,6 +1441,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         };
         let plain = serde_json::to_string(&RecordKind::SpawnIntent(intent.clone())).unwrap();
         assert!(!plain.contains("workflow"), "{plain}");
@@ -1413,6 +1481,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             })
             .is_barrier()
         );
@@ -1577,6 +1647,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(without)).unwrap(),
@@ -1599,6 +1671,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         };
         let line = serde_json::to_string(&RecordKind::SpawnIntent(with.clone())).unwrap();
         assert!(
@@ -1671,6 +1745,8 @@ mod tests {
             verification: vec![],
             race: None,
             workflow: None,
+            run: None,
+            base: None,
             trust: TrustRecord {
                 head: Some(crate::contract::Oid("c0ffee".into())),
                 checkout_root: None,
@@ -1710,6 +1786,8 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(intent(vec![]))).unwrap(),
@@ -1759,6 +1837,8 @@ mod tests {
             verification: vec![],
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(intent(None))).unwrap(),
@@ -2042,6 +2122,8 @@ mod tests {
             budget: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         };
         let line = serde_json::to_string(&RecordKind::SpawnIntent(seat.clone())).unwrap();
         assert!(line.contains(r#""race":{"race_id":"019f0000-0000-7000-8000-00000000000a","role":{"Candidate":3}}"#), "{line}");

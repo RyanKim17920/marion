@@ -124,6 +124,8 @@ fn operator_params(repo: &std::path::Path) -> AgentSpawnParams {
     AgentSpawnParams {
         wider_children: None,
         review_of: None,
+        run: None,
+        base: None,
         notify_parent: false,
         agent_type: "claude".into(),
         prompt: format!("{MARKER}: create the file the task needs, then report."),

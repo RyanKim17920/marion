@@ -120,6 +120,9 @@ fn request(repo: &std::path::Path) -> SpawnRequest {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 

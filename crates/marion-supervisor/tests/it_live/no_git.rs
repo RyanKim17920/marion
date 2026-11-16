@@ -117,6 +117,9 @@ fn request(fx: &Fixture, isolation: Isolation) -> SpawnRequest {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 

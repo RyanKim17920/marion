@@ -215,6 +215,9 @@ pub fn compile(
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let mut spec = child_launch_spec(
         &env,

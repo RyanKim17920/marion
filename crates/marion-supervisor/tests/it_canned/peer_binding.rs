@@ -150,6 +150,8 @@ impl Bed {
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: "codex".into(),
                 prompt: format!("{marker}: run the test's script, then hold until the gate opens"),

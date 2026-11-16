@@ -334,6 +334,9 @@ fn record_kinds(journal: &Path) -> Vec<&'static str> {
             RecordKind::WorkflowStepDecided(_) => "WorkflowStepDecided",
             RecordKind::WorkflowClosed(_) => "WorkflowClosed",
             RecordKind::WorkflowCancelRequested(_) => "WorkflowCancelRequested",
+            RecordKind::RunOpened(_) => "RunOpened",
+            RecordKind::RunCancelRequested(_) => "RunCancelRequested",
+            RecordKind::RunClosed(_) => "RunClosed",
             RecordKind::RetiredHarness(_) => "RetiredHarness",
         })
         .collect()
@@ -901,6 +904,9 @@ fn a_real_run_journals_every_node_it_creates_and_replay_reconstructs_the_tree() 
             RecordKind::WorkflowStepDecided(_) => "WorkflowStepDecided",
             RecordKind::WorkflowClosed(_) => "WorkflowClosed",
             RecordKind::WorkflowCancelRequested(_) => "WorkflowCancelRequested",
+            RecordKind::RunOpened(_) => "RunOpened",
+            RecordKind::RunCancelRequested(_) => "RunCancelRequested",
+            RecordKind::RunClosed(_) => "RunClosed",
             RecordKind::RetiredHarness(_) => "RetiredHarness",
         })
         .collect();
@@ -982,6 +988,9 @@ fn a_childs_denied_permission_is_journaled_and_replays_back_against_the_child() 
             race: None,
             read_only: false,
             workflow: None,
+            run: None,
+            base: None,
+            base_ref: None,
         },
         &TaskId("denial-1".into()),
         // One level above the bound, so the child lands at its type's `max_depth`: the one depth

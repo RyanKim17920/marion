@@ -400,6 +400,8 @@ impl NativeNodeJournal {
                 race: None,
                 workflow: None,
                 trust: trust.clone(),
+                run: None,
+                base: None,
             }))
     }
 

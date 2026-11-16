@@ -577,6 +577,64 @@ pub struct AgentSpawnParams {
     /// so every other frame is byte for byte what it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_of: Option<crate::contract::AgentId>,
+    /// **The run the new node joins** ([`crate::runs`]): it shares the run's token budget and wall
+    /// clock, and `run/cancel` ends it. Only the operator names a run for a node it starts; a node's
+    /// children are in its own run already, so a node may name only that one. Skipped on the wire
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::runs::RunId>,
+    /// **The commit-ish the new node's worktree is cut from**, in place of `HEAD`: a branch, a tag
+    /// or a commit id of this repository. Refused unless it resolves to a commit here; the commit
+    /// it named is the contract's `base_commit`, and the name its `base_ref`. Worktree only.
+    /// Skipped on the wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+/// `run/open` — **open a run**: a group of nodes sharing `budget_tokens` (what its members and
+/// everything below them may spend together) and `timeout_secs` (its wall clock, under which each
+/// member's own is clamped). The operator's alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOpenParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// A name for the operator's own reading; at most 120 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// `run/get` — **a run's state, members and spend**. The operator's alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunGetParams {
+    pub run_id: crate::runs::RunId,
+}
+
+/// `run/cancel` — **end a run**: it takes no member from now on, every live member is cancelled as
+/// `node/cancel` would (keeping the work each committed) — or with `force` killed now — and the run
+/// closes. Cancelling a run with no live member just closes it. The operator's alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunCancelParams {
+    pub run_id: crate::runs::RunId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+/// `node/land` — **land a finished node's branch onto `onto`**, a branch of the operator's
+/// repository, the way a workflow's `land` step does: `mode: "branch"` names the branch and the
+/// command that merges it; `mode: "ff"` fast-forwards `onto` to the node's commit. Never a merge
+/// commit, never a force. Refused unless the node passed its verification and its branch is still
+/// at its contract's commit. The operator's alone: this is the operator landing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeLandParams {
+    pub agent_id: crate::contract::AgentId,
+    pub onto: String,
+    pub mode: crate::workflow::LandMode,
 }
 
 /// `doctor/run`. §8's two modes, plus an optional single-harness filter — which *is* performed:
@@ -750,6 +808,8 @@ mod tests {
             wider_children: None,
             budget_tokens: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "codex-impl".into(),
             prompt: "implement §6.3".into(),
@@ -773,6 +833,8 @@ mod tests {
             wider_children: None,
             budget_tokens: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "codex-impl".into(),
             prompt: "implement §6.3".into(),
@@ -892,6 +954,8 @@ mod tests {
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: "codex-impl".into(),
                 prompt: "go".into(),
@@ -919,6 +983,8 @@ mod tests {
                 wider_children: None,
                 budget_tokens: None,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: "codex-impl".into(),
                 prompt: "go".into(),

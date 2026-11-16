@@ -3554,6 +3554,8 @@ fn spawn_root(
             wider_children: args.wider_children.then_some(true),
             budget_tokens: args.budget_tokens,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: args.agent_type.clone(),
             prompt: args.prompt.clone(),
@@ -5042,6 +5044,8 @@ mod tests {
                             race: None,
                             workflow: None,
                             trust: Default::default(),
+                            run: None,
+                            base: None,
                         }),
                     ),
                     // Written after the run is over, in the window between the stop and the last
@@ -6204,6 +6208,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             })
         };
         let session = |pane: bool| {

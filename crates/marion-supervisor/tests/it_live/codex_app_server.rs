@@ -489,6 +489,9 @@ fn a_timed_out_codex_child_is_interrupted_and_leaves_no_process_of_its_turn() {
         budget: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let caller = Caller::root(
         "root",

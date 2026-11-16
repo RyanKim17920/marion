@@ -119,6 +119,9 @@ fn cell(row: &Row) {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let caller = Caller::root(
         "root",

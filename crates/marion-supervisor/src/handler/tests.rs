@@ -71,6 +71,8 @@ fn intent(agent: &str, parent: Option<&str>, ty: &str, depth: u32) -> RecordKind
         race: None,
         workflow: None,
         trust: Default::default(),
+        run: None,
+        base: None,
     })
 }
 
@@ -460,6 +462,8 @@ fn an_unknown_type_projects_from_its_recorded_bound_and_not_otherwise() {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         })
     };
     let bounded = node_of(&[line(0, 1, intent_with(Some(120)))], "r");
@@ -501,6 +505,8 @@ fn a_recorded_type_is_resumed_only_under_the_harness_it_was_journaled_with() {
         race: None,
         workflow: None,
         trust: Default::default(),
+        run: None,
+        base: None,
     };
     std::fs::write(&file, row("codex")).unwrap();
     assert_eq!(
@@ -6656,12 +6662,12 @@ mod owns_nodes {
     use std::os::unix::fs::PermissionsExt;
 
     /// A handle that **owns** what it spawns, over a real repo and a real project directory.
-    struct Owning {
-        handle: Arc<RegistryHandle>,
-        project: ProjectDir,
+    pub(super) struct Owning {
+        pub(super) handle: Arc<RegistryHandle>,
+        pub(super) project: ProjectDir,
         /// The tree these nodes live in. Held because it is now a per-node fact the fixture
         /// has to state when it claims one — see [`NodeHandle::repo`].
-        repo: PathBuf,
+        pub(super) repo: PathBuf,
         /// **Declared last so it is dropped last.** Rust drops fields in declaration order,
         /// and a scratch directory removed while a node's thread is still writing into it
         /// would turn a clean failure into an unrelated io error.
@@ -6713,7 +6719,7 @@ mod owns_nodes {
         }
     }
 
-    fn owning(tag: &str, records: Vec<RecordKind>) -> Owning {
+    pub(super) fn owning(tag: &str, records: Vec<RecordKind>) -> Owning {
         let dir = scratch(tag);
         let repo = fixture_repo(&dir);
         let state = dir.join("state");
@@ -6758,11 +6764,13 @@ mod owns_nodes {
         }
     }
 
-    fn params(caller: Option<SpawnCaller>, secs: u64) -> AgentSpawnParams {
+    pub(super) fn params(caller: Option<SpawnCaller>, secs: u64) -> AgentSpawnParams {
         AgentSpawnParams {
             wider_children: None,
             budget_tokens: None,
             review_of: None,
+            run: None,
+            base: None,
             candidates: vec![],
             race: None,
             notify_parent: false,
@@ -6998,7 +7006,7 @@ mod owns_nodes {
         std::fs::write(&file, row(999_999)).unwrap();
         let budget = fx
             .handle
-            .child_budget(&fx.repo, "capped", None, Some(&id("root")))
+            .child_budget(&fx.repo, "capped", None, Some(&id("root")), None)
             .expect("the snapshot's row states a budget");
         assert_eq!(budget.tokens, Some(100), "{budget:?}");
     }
@@ -7295,6 +7303,8 @@ mod owns_nodes {
                 &fx,
                 AgentSpawnParams {
                     review_of: Some(id(target)),
+                    run: None,
+                    base: None,
                     ..params(
                         Some(SpawnCaller {
                             agent_id: id("root"),
@@ -7338,6 +7348,8 @@ mod owns_nodes {
             &fx,
             AgentSpawnParams {
                 review_of: Some(id("root")),
+                run: None,
+                base: None,
                 ..params(
                     Some(SpawnCaller {
                         agent_id: id("root"),
@@ -8061,11 +8073,11 @@ mod owns_nodes {
     }
 
     /// A call as connection `conn` makes it, through the one dispatch every socket call takes.
-    fn call_on(fx: &Owning, conn: ConnId, call: Call) -> Result<MethodResult, RpcError> {
+    pub(super) fn call_on(fx: &Owning, conn: ConnId, call: Call) -> Result<MethodResult, RpcError> {
         fx.handle.call(conn, &call, &crate::serve::sink(conn))
     }
 
-    fn hello_operator(fx: &Owning, conn: ConnId) -> Result<MethodResult, RpcError> {
+    pub(super) fn hello_operator(fx: &Owning, conn: ConnId) -> Result<MethodResult, RpcError> {
         let state = &fx.handle.spawn_env.as_ref().unwrap().state;
         let key = crate::operator_key::read(state)
             .unwrap()
@@ -8332,6 +8344,50 @@ mod owns_nodes {
         )
         .expect_err("a node cannot stop the operator's workflow run");
         assert!(stop.message.contains("operator"), "{}", stop.message);
+        // Runs and landing are the operator's: a node neither opens, reads, ends a run nor lands.
+        let run = marion_core::runs::RunId("r-1".into());
+        for (what, call) in [
+            (
+                "run/open",
+                Call::RunOpen(marion_core::proto::params::RunOpenParams::default()),
+            ),
+            (
+                "run/get",
+                Call::RunGet(marion_core::proto::params::RunGetParams {
+                    run_id: run.clone(),
+                }),
+            ),
+            (
+                "run/cancel",
+                Call::RunCancel(marion_core::proto::params::RunCancelParams {
+                    run_id: run.clone(),
+                    force: true,
+                }),
+            ),
+            (
+                "node/land",
+                Call::NodeLand(marion_core::proto::params::NodeLandParams {
+                    agent_id: id("root"),
+                    onto: "main".into(),
+                    mode: marion_core::workflow::LandMode::Ff,
+                }),
+            ),
+        ] {
+            let e = call_on(&fx, conn, call).expect_err(what);
+            assert!(e.message.contains("operator"), "{what}: {}", e.message);
+        }
+        // Nor does a node in no run put its child into one.
+        let mut into_run = params(
+            Some(SpawnCaller {
+                agent_id: id("root"),
+                node_token: token.clone(),
+            }),
+            60,
+        );
+        into_run.run = Some(run);
+        let e = call_on(&fx, conn, Call::AgentSpawn(into_run))
+            .expect_err("a node cannot put its child into a run");
+        assert!(e.message.contains("only the operator"), "{}", e.message);
 
         let forged = call_on(
             &fx,
@@ -9375,6 +9431,8 @@ mod owns_nodes {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }),
             spawned("child"),
             session("child", workspace),
@@ -9869,3 +9927,6 @@ fn a_nodes_trust_record_is_kept_for_the_nodes_it_spawns() {
     assert_eq!(owner.trust_record(&id("root")), Some(record));
     assert_eq!(owner.trust_record(&id("nobody")), None);
 }
+
+/// Runs, spawn bases and `node/land`, served.
+mod runs_land;

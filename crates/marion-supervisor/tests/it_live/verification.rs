@@ -77,6 +77,9 @@ fn request(fx: &Fixture, verification: &[&str]) -> SpawnRequest {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 

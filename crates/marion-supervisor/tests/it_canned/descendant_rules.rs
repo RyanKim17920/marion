@@ -48,6 +48,9 @@ fn request(repo: &Path, agent_type: &str) -> SpawnRequest {
         budget: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 

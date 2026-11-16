@@ -403,6 +403,8 @@ fn chain_params(repo: Option<&Path>, depth: u32) -> AgentSpawnParams {
         // (`containment.rs` does), and its node under test runs on every harness.
         wider_children: repo.map(|_| true),
         review_of: None,
+        run: None,
+        base: None,
         notify_parent: false,
         agent_type: CHAIN_TYPE.into(),
         prompt: format!("depth-gate chain node at depth {depth}: hold until released"),
@@ -512,6 +514,8 @@ fn drive(node: &Node) -> Evidence {
         Some(&caller),
         AgentSpawnParams {
             review_of: None,
+            run: None,
+            base: None,
             native_launch: None,
             agent_type: node.agent_type.into(),
             prompt: format!("{DELEGATOR_MARKER}: delegate this task to a child of your own."),
@@ -899,6 +903,8 @@ fn a_claude_child_below_max_depth_spawns_a_codex_grandchild_and_reads_its_contra
         Some(&root),
         AgentSpawnParams {
             review_of: None,
+            run: None,
+            base: None,
             agent_type: CLAUDE.agent_type.into(),
             prompt: format!("{DELEGATOR_MARKER}: delegate this task to a codex child."),
             acceptance_criteria: vec!["the task is delegated".into()],

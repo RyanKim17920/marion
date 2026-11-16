@@ -677,6 +677,8 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
             }));
             self.write(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),

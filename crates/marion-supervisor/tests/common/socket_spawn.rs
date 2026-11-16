@@ -83,6 +83,8 @@ pub fn params(
         // delegating to opencode is exactly that. `containment.rs` tests the gate itself.
         wider_children: repo.map(|_| true),
         review_of: None,
+        run: None,
+        base: None,
         race: None,
         candidates: vec![],
         agent_type: agent_type.into(),

@@ -610,6 +610,10 @@ fn spawn_params(
         review_of: args["review_of"]
             .as_str()
             .map(|id| marion_core::contract::AgentId(id.to_string())),
+        // Runs and bases are the SDK's: an MCP tool call's children are in its own run already,
+        // and are cut from its own tree.
+        run: None,
+        base: None,
         // A node that backgrounds a child is owed its end as a message (turn delivery); read
         // before `caller` moves into its field below.
         notify_parent: caller.is_some() && args["background"].as_bool() == Some(true),

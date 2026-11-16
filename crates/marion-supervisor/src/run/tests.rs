@@ -174,6 +174,9 @@ fn only_a_caller_in_a_marion_worktree_hands_its_child_its_uncommitted_work() {
         budget: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let caller_wt = project.agent(&AgentId("caller".into())).worktree();
     std::fs::create_dir_all(caller_wt.parent().unwrap()).unwrap();
@@ -279,6 +282,9 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
         profile: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     assert!(
         matches!(
@@ -1548,6 +1554,9 @@ fn a_child_whose_intent_cannot_be_journalled_is_refused_before_any_side_effect()
         profile: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let observer = Counter(Mutex::default());
     let e = run_spawn_watched(
@@ -1750,6 +1759,9 @@ fn a_spawn_refused_after_its_worktree_exists_leaves_no_worktree_or_branch() {
         profile: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let e = run_spawn_watched(
         &env,
@@ -1978,6 +1990,9 @@ fn a_claude_agent_type_never_writes_a_codex_config_or_launches_codex() {
         profile: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
 
     let result = run_spawn(
@@ -2117,6 +2132,9 @@ fn an_owner_learns_a_nodes_identity_before_its_first_side_effect_and_its_pid_at_
         profile: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let observer = Recorder {
         project: env.project_dir.clone(),
@@ -2689,6 +2707,9 @@ fn request(agent_type: &str, model: Option<&str>) -> SpawnRequest {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 

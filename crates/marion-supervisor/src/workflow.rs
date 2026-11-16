@@ -699,6 +699,8 @@ pub(crate) mod tests {
                     part,
                 }),
                 trust: Default::default(),
+                run: None,
+                base: None,
             }));
         }
 

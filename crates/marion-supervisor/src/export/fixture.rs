@@ -142,6 +142,8 @@ fn write_journal(p: &ProjectDir) {
             budget: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
         })
     };
     let spawned = |agent: &str, version: &str, model: &str, credential: Option<&str>| {
