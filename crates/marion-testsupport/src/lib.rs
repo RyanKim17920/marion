@@ -869,6 +869,31 @@ pub fn write_executable(path: &Path, body: impl AsRef<[u8]>) {
         .unwrap_or_else(|e| panic!("{} is made executable: {e}", path.display()));
 }
 
+/// **A stand-in ACP agent**, for tests of marion's usage-free handshake that need no real adapter:
+/// it answers `initialize` as `$NAME` (default `stand-in`; empty names no agent) at release
+/// `$VERSION` with `$CAPS` as its `agentCapabilities`, answers `session/new` with a session that
+/// offers a mode select (after one notification) or, where `$REFUSE` is set, refuses it as an
+/// account wall would, and exits at stdin EOF — or, where `$HANG` is set, ignores `SIGTERM` and
+/// never exits on its own. It sends no prompt and reads nothing but stdin.
+pub const ACP_STAND_IN: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case $line in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"%s","version":"%s"},"agentCapabilities":%s}}\n' "$id" "${NAME-stand-in}" "$VERSION" "$CAPS" ;;
+    *'"method":"session/new"'*)
+      if [ -n "${REFUSE:-}" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"a","availableModes":[{"id":"a","name":"A"}]}}}\n' "$id"
+      fi ;;
+  esac
+done
+if [ -n "${HANG:-}" ]; then trap '' TERM; while :; do sleep 1; done; fi
+exit 0
+"#;
+
 /// Append `bytes` to the file at `path`, creating it if need be, as a journal writer's `O_APPEND`
 /// `write` would land them — including a partial line or a line that is not a record at all,
 /// which is why this takes bytes and not a record: the tests that use it are about what a reader
