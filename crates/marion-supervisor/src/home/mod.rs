@@ -742,13 +742,16 @@ impl Home {
         if key == Key::Char('y') {
             return effect;
         }
-        match effect {
-            Effect::Logout(_) => self.notice = Some("key kept".into()),
-            Effect::ProfileRemove { .. } => self.notice = Some("login kept".into()),
-            Effect::RepoTrust(_) => self.notice = Some("not trusted".into()),
-            Effect::Command(_) => self.notice = Some("not run".into()),
-            _ => self.notice = Some("not cancelled".into()),
-        }
+        // Each says what was declined: a kill declined leaves its cancel waiting out the grace.
+        let kept = match effect {
+            Effect::Logout(_) => "key kept",
+            Effect::ProfileRemove { .. } => "login kept",
+            Effect::RepoTrust(_) => "not trusted",
+            Effect::Kill(_) => "not killed; its cancel still waits out the grace",
+            Effect::Cancel(_) => "not cancelled",
+            _ => "not run",
+        };
+        self.notice = Some(kept.into());
         Effect::None
     }
 
