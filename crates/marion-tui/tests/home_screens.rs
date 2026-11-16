@@ -566,7 +566,7 @@ fn at_every_size(screen: &Screen) -> String {
 // ------------------------------------------------------------------------------ the snapshots
 
 /// The main screen: the list, sorted by what needs the operator, and the selected agent's preview
-/// beside it from 100 columns, under it below that.
+/// beside it from 120 columns, under it below that.
 #[test]
 fn agents_a_blocked_agent_selected() {
     let v = agents_view(1, live_preview());
