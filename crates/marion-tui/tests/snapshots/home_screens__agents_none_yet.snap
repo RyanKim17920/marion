@@ -1,6 +1,6 @@
 ---
 source: crates/marion-tui/tests/home_screens.rs
-assertion_line: 596
+assertion_line: 600
 expression: "report(&s, 100, 30)"
 ---
 --- 100x30 ---
@@ -14,7 +14,7 @@ expression: "report(&s, 100, 30)"
 
 
 
-                                             no agents
+                                    no agents yet; n starts one
 
 
 
@@ -36,5 +36,5 @@ expression: "report(&s, 100, 30)"
  n new  : command  , setup  q quit  ? help
 --- styles ---
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
-   46  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-apinoagentsn"
-    5  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "n:,q?"
+   59  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-apinoagentsy"
+    6  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "nn:,q?"

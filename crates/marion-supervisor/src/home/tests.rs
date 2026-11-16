@@ -2607,6 +2607,28 @@ fn a_new_listing_selects_the_login_just_added_and_keeps_the_cursor_on_a_real_row
     assert!(h.setup.cursor < h.setup_items().len());
 }
 
+/// **An empty agents page says how to start one**, and tells apart a project with no supervisor
+/// yet from one whose supervisor has no agents, and both from a search that hides every row.
+#[test]
+fn an_empty_agents_page_says_how_to_start_one() {
+    let mut h = Home::new();
+    let empty = |h: &Home| frame(h).agents.empty;
+    assert_eq!(
+        empty(&h),
+        "no supervisor for this project yet; `n` starts an agent and its supervisor"
+    );
+    h.set_nodes(vec![]);
+    assert_eq!(empty(&h), "no agents yet; `n` starts one");
+    let mut h = home();
+    h.key(Key::Char('/'));
+    typed(&mut h, "nothing is called this");
+    assert!(frame(&h).agents.rows.is_empty());
+    assert_eq!(empty(&h), "no agent matches the search");
+    h.key(Key::Esc);
+    h.lost_supervisor();
+    assert!(empty(&h).starts_with("no supervisor"));
+}
+
 /// **A quit with agents still running says so**, once the screen has gone, and how to come back;
 /// over a forest with nothing running it says nothing.
 #[test]
