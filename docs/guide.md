@@ -92,8 +92,9 @@ no rule decides is refused at once, since marion has nobody to ask.
 A child's own clock never runs past what is left of its parent's, or its root's where the root
 has a wall clock. `--budget-tokens <n>` caps the tokens a root and everything it spawns may spend
 together; at 80% the root is told to wrap up, and at the limit marion cancels the tree and keeps
-the work each node committed; a node that had already reported keeps its result, with the
-overrun said beside it. A child's `spawn` may state a smaller `budget.tokens`, never a
+the work each node committed. A node that had already reported when the limit hit keeps its
+result: its contract records its own status and evidence, not a cancel, and notes the overrun.
+A child's `spawn` may state a smaller `budget.tokens`, never a
 larger one, and an agent type may carry its own:
 `budget = { tokens = 50000, tree_tokens = 200000, warn_pct = 80 }` in `.marion/agents.toml`.
 Budgets are tokens only, and are refused on a harness whose stream reports no usage.
