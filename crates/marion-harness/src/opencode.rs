@@ -156,12 +156,17 @@ pub const SPEC: HarnessSpec = HarnessSpec {
             when: When::Overlay,
         },
         // `~/.claude/CLAUDE.md` and `~/.claude/skills/**`, found through `HOME`. Canned only: a
-        // node on the operator's own login loads them as their `opencode` does.
+        // node on the operator's own login loads them as their `opencode` does. 2.x reads this
+        // one too (2.2.6: `claude: !(b(OPENCODE_DISABLE_CLAUDE_CODE) || …)`).
         Env {
             key: "OPENCODE_DISABLE_CLAUDE_CODE",
             val: Val::Lit("1"),
             when: When::Overlay,
         },
+        // `~/.agents/skills/**` and the like on 1.x. **2.x reads no such variable** (absent from
+        // 2.2.6's strings); there the skill roots are `$HOME/.claude` (the variable above) and
+        // `$HOME/.agents`, which the relocated `HOME` already makes the scratch home's. So a
+        // canned 2.x node still loads no operator skill, by the relocation rather than this.
         Env {
             key: "OPENCODE_DISABLE_EXTERNAL_SKILLS",
             val: Val::Lit("1"),
@@ -218,6 +223,10 @@ pub const SPEC: HarnessSpec = HarnessSpec {
             val: Val::Lit("1"),
             when: When::Always,
         },
+        // 1.x only: **2.x reads neither variable** (absent from 2.2.6's strings). 2.x has nothing
+        // for the first to stop: it bundles no language-server installer (no `gopls`, `elixir-ls`
+        // recipe in 2.2.6), its servers being ones a config or plugin names. Sharing in 2.x is
+        // the config's `autoshare`, off unless an operator turns it on.
         Env {
             key: "OPENCODE_DISABLE_LSP_DOWNLOAD",
             val: Val::Lit("1"),
@@ -1091,6 +1100,25 @@ mod tests {
             key_header: Default::default(),
             read_only: false,
         }
+    }
+
+    /// **A canned node loads no operator skill on either major.** 2.x reads no
+    /// `OPENCODE_DISABLE_EXTERNAL_SKILLS`; its skill roots are `$HOME/.claude`, closed by the
+    /// variable both majors read, and `$HOME/.agents`, which the relocated `HOME` makes the
+    /// node's own.
+    #[test]
+    fn a_canned_node_reaches_no_operator_skill_root_on_2x() {
+        let inv = compile_run(&Fields {
+            release: Some("2.2.6".into()),
+            ..spec()
+        });
+        let var = |k: &str| inv.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(var("OPENCODE_DISABLE_CLAUDE_CODE").as_deref(), Some("1"));
+        assert!(
+            var("HOME").is_some_and(|h| Path::new(&h).starts_with("/tmp/sb")),
+            "{:?}",
+            inv.env
+        );
     }
 
     /// **A read-only node's denials ride the config's `permission` block, never a variable 2.x
