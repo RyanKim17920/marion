@@ -271,17 +271,27 @@ pub fn check_text(
         return Ok(workflow);
     };
     let named: Vec<String> = missing.iter().map(|t| format!("`{t}`")).collect();
+    // A file's row gets no tool it does not list, so each row lists the whole vocabulary; a
+    // read-only step still withholds writes from it.
+    let tools = marion_core::agent_type::TOOL_VOCABULARY
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let rows: String = missing
         .iter()
         .map(|t| {
-            format!("\n[[agent]]\nname = \"{t}\"\nharness = \"<harness>\"\ndescription = \"{t}\"")
+            format!(
+                "\n[[agent]]\nname = \"{t}\"\nharness = \"<harness>\"\ndescription = \"{t}\"\n\
+                 tools = [{tools}]"
+            )
         })
         .collect();
     Err(invalid(
         &format!("step[{i}].on"),
         format!(
-            "no agent type is named {}; this tree's are {}. Add {} to {}, on the harness you \
-             choose:{rows}",
+            "no agent type is named {}; this tree's are {}. Add {} to {}, each on the harness \
+             you choose:{rows}",
             named.join(", "),
             types.names().join(", "),
             if missing.len() == 1 { "it" } else { "them" },
@@ -555,13 +565,22 @@ mod tests {
         for t in ["planner", "coder", "reviewer"] {
             assert!(
                 e.contains(&format!(
-                    "[[agent]]\nname = \"{t}\"\nharness = \"<harness>\"\ndescription = \"{t}\""
+                    "[[agent]]\nname = \"{t}\"\nharness = \"<harness>\"\ndescription = \"{t}\"\n\
+                     tools = [\"read\", \"write\", \"edit\", \"bash\"]"
                 )),
                 "{e}"
             );
             assert_eq!(e.matches(&format!("`{t}`")).count(), 1, "{t} once: {e}");
         }
         assert!(runnable_names(&tree, None).is_empty());
+        // The rows it shows, with a harness filled in, are a file that makes it load.
+        let (_, rows) = e.split_once("you choose:\n").expect("the rows follow");
+        write(
+            &tree.join(crate::run::AGENT_TYPES_FILE),
+            &rows.replace("<harness>", "claude"),
+        );
+        assert!(load(&tree, None, "swe").is_ok());
+        std::fs::remove_file(tree.join(crate::run::AGENT_TYPES_FILE)).unwrap();
         // With only one missing, it is named alone, at the first step that uses it.
         write(
             &tree.join(crate::run::AGENT_TYPES_FILE),
