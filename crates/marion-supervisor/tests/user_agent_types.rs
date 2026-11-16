@@ -15,7 +15,7 @@
 //!
 //! The first case drives a REAL `codex` and skips loudly by name on a runner that declared it has
 //! no harness binaries ([`marion_testsupport::harness_available`]); the other two need no binary
-//! and never skip — the third is refused at `compile`, which runs before the `--version` probe.
+//! and never skip — the third is refused at `compile`, which runs before any process.
 
 use std::path::PathBuf;
 
@@ -250,20 +250,34 @@ fn a_reviewer_whose_file_is_gone_is_an_unknown_type_and_nothing_is_journaled() {
 }
 
 /// **A row that promises a tool its harness cannot provide is refused by name, and the name
-/// survives to every reader.** codex has no `read` tool
-/// (`CodexAdapter::compile` refuses `tools = ["read"]` with a typed `UnsupportedTool`), and a
-/// spawn on such a row must fail *before any process exists* with a sentence that names the tool
-/// and the harness — in the error the parent's `spawn` reads, and in the journal's `SpawnAborted`
-/// beside the intent. Before this, the journal carried only the generic "marion left the spawn
-/// path" reason, and the supervisor's `agent/spawn` answer carried nothing at all.
+/// survives to every reader.** goose has no `read` tool: its row maps none, and its read-only
+/// switch is its tool list, so a read-only launch cannot answer `read` either (asserted below off
+/// the row, so this stays a pair that is genuinely unmappable). A spawn on such a row must fail
+/// *before any process exists* with a sentence that names the tool and the harness — in the error
+/// the parent's `spawn` reads, and in the journal's `SpawnAborted` beside the intent. Before this,
+/// the journal carried only the generic "marion left the spawn path" reason, and the supervisor's
+/// `agent/spawn` answer carried nothing at all.
+///
+/// It was written on codex `read`, which a read-only codex node now answers with its process-wide
+/// read-only switch, so that launch went ahead: against the dead canned endpoint below, codex
+/// retried until the node's 60 s bound killed it. The bound here is short, so a pair that starts
+/// mapping fails this test in seconds rather than a minute.
 #[test]
-fn a_row_granting_a_tool_codex_lacks_is_refused_by_name_before_any_process() {
+fn a_row_granting_a_tool_its_harness_lacks_is_refused_by_name_before_any_process() {
+    let row = marion_harness::adapter::harness_spec(Harness::Goose);
+    assert!(
+        !row.tool_names
+            .iter()
+            .any(|(verb, _)| *verb == marion_core::agent_type::TOOL_READ)
+            && !row.read_only.satisfies_read(),
+        "goose answers `read` now: pick another unmappable pair"
+    );
     trust_store_home();
     let root = scratch("user-types-no-read-tool");
     let repo = repo_with_reviewer(&root);
     std::fs::write(
         repo.join(AGENT_TYPES_FILE),
-        "[[agent]]\nname = \"reviewer\"\nharness = \"codex\"\ndescription = \"r\"\n\
+        "[[agent]]\nname = \"reviewer\"\nharness = \"goose\"\nmodel = \"m\"\ndescription = \"r\"\n\
          tools = [\"read\"]\n",
     )
     .unwrap();
@@ -273,14 +287,17 @@ fn a_row_granting_a_tool_codex_lacks_is_refused_by_name_before_any_process() {
 
     let err = run_spawn(
         &env,
-        &request(&repo),
+        &SpawnRequest {
+            timeout_secs: 5,
+            ..request(&repo)
+        },
         &TaskId("no-read".into()),
         &root_caller(),
     )
-    .expect_err("codex has no `read` tool, so the launch is refused");
+    .expect_err("goose has no `read` tool, so the launch is refused");
     let msg = err.to_string();
     assert!(
-        msg.contains("`read`") && msg.contains("codex"),
+        msg.contains("`read`") && msg.contains("goose"),
         "the refusal names the tool and the harness: {msg}"
     );
 
@@ -302,7 +319,7 @@ fn a_row_granting_a_tool_codex_lacks_is_refused_by_name_before_any_process() {
         .as_deref()
         .expect("the intent is resolved by a SpawnAborted beside it");
     assert!(
-        reason.contains("`read`") && reason.contains("codex"),
+        reason.contains("`read`") && reason.contains("goose"),
         "the journal's refusal carries the adapter's own sentence: {reason}"
     );
 }
