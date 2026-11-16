@@ -477,10 +477,9 @@ fn run_help() -> String {
          \x20 --model <name>       the model; `openrouter:<model>` runs on a key from `marion key add`\n\
          \x20 --timeout <secs>     stop the agent after this many seconds (default: its type's)\n\
          \x20 --profile <name>     which of your logins to use (see `marion profile`)\n\
-         \x20 --budget-usd <n>     stop it and everything it starts once they spend n US dollars,\n\
-         \x20                      each token priced at its model's rate (cache reads cheaply);\n\
-         \x20                      on a subscription login it is an API-equivalent estimate\n\
-         \x20 --worktree          run it in its own worktree on a marion/ branch, with a record of\n\
+         \x20 --budget-usd <n>     stop it and all it starts once they spend n US dollars between\n\
+         \x20                      them; an API-equivalent estimate on a subscription login\n\
+         \x20 --worktree           run it in its own worktree on a marion/ branch, with a record of\n\
          \x20                      what it did, instead of in your checkout\n\
          \x20 --verify <command>   a check run in its worktree when it ends; exit 0 passes, and\n\
          \x20                      the run fails otherwise (implies --worktree; repeatable)\n\
