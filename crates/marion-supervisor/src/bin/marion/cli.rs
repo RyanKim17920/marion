@@ -463,6 +463,10 @@ fn run_help() -> String {
          \x20                      what it did, instead of in your checkout\n\
          \x20 --verify <command>   a check run in its worktree when it ends; exit 0 passes, and\n\
          \x20                      the run fails otherwise (implies --worktree; repeatable)\n\
+         \x20 --run <id>           join a run from `marion runs open`: share its token budget and\n\
+         \x20                      wall clock, and end with it (implies --worktree)\n\
+         \x20 --base <ref>         cut its worktree from this branch, tag or commit instead of\n\
+         \x20                      HEAD (implies --worktree)\n\
          \x20 --pane               run it in a terminal you open with `marion attach`, and return\n\
          \x20 --detach             run it in the background, and return; `marion ls` watches it\n\
          \x20 --no-change-record   skip the snapshot of your checkout taken when it starts and\n\

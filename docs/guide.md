@@ -49,6 +49,9 @@ An `<id>` is an agent's whole id, the short id its tree row shows, or a unique s
 A plain `marion run` works in your checkout. With `--worktree` or `--verify <command>` it runs the
 agent in a worktree of its own on a `marion/` branch instead, runs each check there when it ends,
 and exits with the checks' verdict; the branch it names is the one to merge.
+`--base <ref>` cuts that worktree from a branch, tag or commit instead of `HEAD`, and `--run <id>`
+makes the agent a member of a run (see [runs](#driving-marion-from-your-own-code)); either implies
+`--worktree`.
 
 `--repo` defaults to the enclosing git repository, else the working directory. State
 (journals, transcripts, sockets) lives under `$MARION_STATE_DIR`, else `$XDG_STATE_HOME/marion`,
