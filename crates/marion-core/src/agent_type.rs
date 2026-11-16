@@ -125,6 +125,11 @@ pub const TOOL_WRITE: &str = "write";
 /// field-name-lies class this codebase refuses elsewhere (`working_tree_delta`, `scope_enforced`).
 /// So `CodexAdapter::tool_name` grows no arm and the declaration aborts the launch by name.
 ///
+/// **Except on a read-only launch**, where the row's switch (`sandbox_mode = "read-only"`, s38)
+/// refuses every write the shell would make: there reading is all a codex node can do, so `read`
+/// is that switch and the launch compiles (`ReadOnly::satisfies_read`). A type whose tools are
+/// `read` alone is always launched read-only (`AgentType::reads_only`), on every harness.
+///
 /// **Why refusal and not a recorded `Unavailable { harness, verb }` in the compiled spec.** That
 /// third option is accept-and-ignore wearing a better name *in this codebase*, because nothing
 /// would read it: `marion doctor` does not exist, and §3.1's `tools:` is an allowlist whose whole
@@ -302,6 +307,16 @@ pub struct AgentType {
 }
 
 impl AgentType {
+    /// **A type that may only read**: it declares tools, and every one of them is [`TOOL_READ`].
+    /// Such a type is launched read-only on every harness — its row's read-only switch applied,
+    /// or the launch refused where the row has none that refuses a write — because on a harness
+    /// that grants writing without a declaration (codex, opencode) its tool list alone would not
+    /// hold it to reading. A type that declares no tools at all is not one: that is codex-impl's
+    /// shape, which writes freely.
+    pub fn reads_only(&self) -> bool {
+        !self.tools.is_empty() && self.tools.iter().all(|t| t == TOOL_READ)
+    }
+
     /// **Does a node of this type have write tools?** — §6.6's *"at most one node with write tools
     /// per cwd"*, made a question the code can ask.
     ///
@@ -2065,5 +2080,19 @@ prompt_prefix = "You are a code reviewer. Do not modify files.\n\n"
         let e = AgentTypes::parse(&text).expect_err("tag characters in the prefix");
         assert!(e.to_string().contains("agent[0].prompt_prefix"), "{e}");
         assert!(e.to_string().contains("\\u{e0069}"), "{e}");
+    }
+
+    /// **A type that may only read** declares tools, every one of them `read`; a type with none is
+    /// codex-impl's writing shape, and any other verb writes.
+    #[test]
+    fn a_type_reads_only_when_every_tool_it_declares_is_read() {
+        let with = |tools: &[&str]| AgentType {
+            tools: tools.iter().map(|t| t.to_string()).collect(),
+            ..builtin("claude").unwrap()
+        };
+        assert!(with(&[TOOL_READ]).reads_only());
+        assert!(!with(&[]).reads_only());
+        assert!(!with(&[TOOL_READ, TOOL_BASH]).reads_only());
+        assert!(!with(&[TOOL_EDIT]).reads_only());
     }
 }

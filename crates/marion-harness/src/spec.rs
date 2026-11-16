@@ -1150,6 +1150,16 @@ impl ReadOnly {
         }
     }
 
+    /// **Whether this switch is itself a read-only launch's `read`**: a switch that refuses every
+    /// write for the whole process (a sandbox pair, a permission variable) leaves the harness's
+    /// every tool a reading one, so a read-only launch on a row whose tool list names no read tool
+    /// of its own is not refused for declaring `read` — codex, whose reading is its shell, under
+    /// `sandbox_mode = "read-only"` (s38). A tools-axis switch is not: there the tool list is the
+    /// switch, and its row must map `read` itself.
+    pub const fn satisfies_read(self) -> bool {
+        matches!(self, ReadOnly::Pair { .. } | ReadOnly::EnvVar { .. })
+    }
+
     /// The shape's stable name, for the contract's record and the sweep that pins each row's.
     pub const fn kind(self) -> &'static str {
         match self {

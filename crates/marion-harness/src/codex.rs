@@ -147,7 +147,8 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // (`apply_patch, create_goal, exec_command, …`) identical under both sandbox modes with no
     // read tool in it — reading a file is `exec_command`, the shell, which also writes and reaches
     // the network. A reader of `tools: [read]` would take a codex node for read-only when it is
-    // nothing of the kind.
+    // nothing of the kind. On a read-only launch the row's sandbox switch makes it exactly that,
+    // so there `read` is satisfied by the switch (`ReadOnly::satisfies_read`), not by this list.
     //
     // `edit` and `bash` are satisfied the same way: `apply_patch` and `exec_command` are in the
     // declaration under every sandbox mode (s14), and the sandbox is what bounds them.

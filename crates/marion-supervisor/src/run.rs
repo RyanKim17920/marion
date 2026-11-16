@@ -2280,8 +2280,11 @@ pub fn run_spawn_watched(
     // one value.
     let req = &SpawnRequest {
         prompt: child_prompt(&agent_type, &req.prompt),
+        // A type that may only read runs read-only, so its row's switch holds it to that.
+        read_only: req.read_only || agent_type.reads_only(),
         ..req.clone()
     };
+    refuse_unguarded_read_only(req, &agent_type)?;
     let (requested, widened) = match requester {
         Requester::Node(caller) => node_authority(
             &snapshot,
@@ -3467,6 +3470,39 @@ pub(crate) fn ended_on_cancel(
     )
 }
 
+/// **A read-only node on a row that cannot refuse a write is refused**, never run with more than it
+/// was given: a write would land before marion could only record it. A reviewer is the one
+/// exception, chosen explicitly and told so (`crate::review::UNGUARDED`).
+fn refuse_unguarded_read_only(
+    req: &SpawnRequest,
+    agent_type: &AgentType,
+) -> Result<(), SpawnError> {
+    let row = marion_harness::adapter::harness_spec(agent_type.harness);
+    if req.read_only && req.review.is_none() && !row.read_only.blocks_writes() {
+        return Err(SpawnError::Harness(
+            marion_harness::HarnessError::CannotBeReadOnly {
+                harness: agent_type.harness,
+                agent_type: agent_type.name.clone(),
+                note: row.read_only.note(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// The availability axis a node is launched with, in marion's vocabulary: its type's tools, and
+/// for a read-only node (a reviewer, a read-only step, a type that may only read) none that
+/// changes anything — not `write`, and not `edit` or `bash` either, each of which changes files
+/// on a tools-axis row. Its row's `ReadOnly` switch does the rest.
+fn launch_tools(req: &SpawnRequest, agent_type: &AgentType) -> Vec<String> {
+    agent_type
+        .tools
+        .iter()
+        .filter(|t| !req.is_read_only() || t.as_str() == marion_core::agent_type::TOOL_READ)
+        .cloned()
+        .collect()
+}
+
 /// The scope a child asked for, in §5.4's vocabulary: an empty `writable_scope` is the whole
 /// workspace, not nothing.
 fn requested_scope(req: &SpawnRequest) -> Vec<Glob> {
@@ -3797,13 +3833,7 @@ pub fn child_launch_spec(
         // — `changed_paths: []`, `scope_violations: []`, `scope_enforced: true` — was byte-identical
         // to a child whose write escaped its worktree. Empty on every built-in, so nothing marion
         // spawns today is launched any differently.
-        // A reviewer declares no `write` on any row; its row's `ReadOnly` switch does the rest.
-        tools: agent_type
-            .tools
-            .iter()
-            .filter(|t| !req.is_read_only() || t.as_str() != marion_core::agent_type::TOOL_WRITE)
-            .cloned()
-            .collect(),
+        tools: launch_tools(req, agent_type),
         // The **permission** axis (§3.1), in marion's vocabulary translated by the adapter that is
         // about to run. A child's one load-bearing call is `report`; on Claude Code an unlisted
         // tool is auto-denied *in process*, and on a `LaunchOnly` child there is no control plane
