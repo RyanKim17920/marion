@@ -896,6 +896,13 @@ fn listed_workspace(
     })
 }
 
+/// **A resumed node's wall clock, at either depth**: the bound its first life was launched under,
+/// off its own intent, and the type's only where an older intent recorded none. A child resumed
+/// under its type's bound instead came back with 900 s after a launch of 400 s.
+fn resumed_bound_secs(node: &ReplayedNode, type_secs: u64) -> u64 {
+    crate::root::blocked_bound_secs(node.intent.as_ref().and_then(|i| i.timeout_secs), type_secs)
+}
+
 /// Whether `node`'s harness writes its session only once the model has replied — its row's
 /// [`marion_harness::spec::Resume::written_once_replied`]. On such a row the journal names a
 /// session only after a turn has ended, so a node that names none never replied and has none.
@@ -2709,10 +2716,7 @@ impl RegistryHandle {
             // node quietly given a different clock than the one it was started with. `None` — an
             // intent written before the field existed — falls back to the type, which is the only
             // thing a journal that never recorded a bound can honestly say.
-            bound_secs: crate::root::blocked_bound_secs(
-                node.intent.as_ref().and_then(|i| i.timeout_secs),
-                agent_type.timeout.0.as_secs(),
-            ),
+            bound_secs: resumed_bound_secs(node, agent_type.timeout.0.as_secs()),
             // The account the session was recorded under, never a re-resolved one.
             profile: node.profile.clone(),
         };
@@ -2970,7 +2974,8 @@ impl RegistryHandle {
                 .map(|i| i.verification.clone())
                 .unwrap_or_default(),
             writable_scope: vec![],
-            timeout_secs: agent_type.timeout.0.as_secs(),
+            // The bound its first life was launched under, as the root arm's: never the type's.
+            timeout_secs: resumed_bound_secs(node, agent_type.timeout.0.as_secs()),
             // An endpoint child re-resolves its journaled provider (and re-reads its key).
             model: crate::endpoint::resume_model(
                 node.model.as_deref(),
@@ -3045,5 +3050,52 @@ mod gate_refusal_tests {
             let spawn = crate::spawn::SpawnError::Gate(e).to_string();
             assert!(!spawn.contains('§'), "{spawn}");
         }
+    }
+}
+
+#[cfg(test)]
+mod resume_bound_tests {
+    use marion_core::contract::AgentId;
+    use marion_core::encoding::SystemTime;
+    use marion_core::journal::{JournalRecord, RecordKind, SpawnIntent, WriterId, encode};
+
+    /// A child journaled with `timeout_secs`, as its spawn resolved it.
+    fn child(timeout_secs: Option<u64>) -> marion_core::registry::ReplayedNode {
+        let line = encode(&JournalRecord {
+            writer: WriterId("w".into()),
+            seq: 0,
+            ts: SystemTime::from_unix_millis(1_000),
+            mono_ns: 0,
+            provenance: marion_core::ir::Provenance::marion(),
+            src_seq: None,
+            kind: RecordKind::SpawnIntent(SpawnIntent {
+                budget: None,
+                agent_id: AgentId("c".into()),
+                parent_id: Some(AgentId("r".into())),
+                agent_type: "codex-impl".into(),
+                harness: marion_core::harness::Harness::Codex,
+                depth: 1,
+                task_id: None,
+                timeout_secs,
+                verification: vec![],
+                race: None,
+                review_of: None,
+                workflow: None,
+                trust: Default::default(),
+            }),
+        })
+        .unwrap();
+        marion_core::registry::replay(&line)
+            .get(&AgentId("c".into()))
+            .cloned()
+            .expect("the child replays")
+    }
+
+    /// **A resumed child keeps the bound it was launched under**, never its type's longer one
+    /// (live: a child spawned with 400 s came back under 900 s after a supervisor `kill -9`).
+    #[test]
+    fn a_resumed_node_keeps_its_own_bound_and_falls_back_to_its_type_only_unrecorded() {
+        assert_eq!(super::resumed_bound_secs(&child(Some(400)), 900), 400);
+        assert_eq!(super::resumed_bound_secs(&child(None), 900), 900);
     }
 }
