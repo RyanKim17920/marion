@@ -222,6 +222,7 @@ mod tests {
             Event::NodeAdded {
                 node: Box::new(NodeSummary {
                     spent_usd: None,
+                    spent_basis: None,
                     run: None,
                     widened: vec![],
                     budget: None,

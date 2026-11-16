@@ -97,6 +97,11 @@ pub struct NodeSummary {
     /// login. `None` exactly where [`Self::tokens`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spent_usd: Option<crate::price::Usd>,
+    /// How [`Self::spent_usd`] was priced: `fallback` where some run's model had no price row (or
+    /// none was known), so the figure is an over-counted estimate a view must say is one. `None`
+    /// exactly where `spent_usd` is, and from a supervisor that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_basis: Option<crate::price::Basis>,
     /// What the operator is asked to do about a `Blocked` state, in marion's words, where the state
     /// alone does not say — a held boot dialog names its harness, repository and the one action.
     /// `None` otherwise, and from a supervisor that predates the field.
@@ -835,6 +840,7 @@ mod tests {
     fn a_node_summary_round_trips_and_encodes_its_bound_in_seconds() {
         let n = NodeSummary {
             spent_usd: None,
+            spent_basis: None,
             run: None,
             widened: vec![],
             budget: None,

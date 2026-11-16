@@ -177,6 +177,17 @@ impl Cost {
     }
 }
 
+impl std::fmt::Display for Cost {
+    /// The dollars, and where any part was priced at the fallback rate, that the figure is an
+    /// estimate — so a view that shows a cost cannot drop the mark.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.basis {
+            Some(Basis::Fallback) => write!(f, "{} (estimate)", self.usd),
+            _ => write!(f, "{}", self.usd),
+        }
+    }
+}
+
 /// One row of the table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -442,6 +453,16 @@ mod tests {
         assert!("ten".parse::<Usd>().is_err());
         assert_eq!(Usd::from_micros(1_234_567).to_string(), "$1.23");
         assert_eq!(Usd::from_micros(420).to_string(), "$0.0004");
+        let shown = |basis| {
+            Cost {
+                usd: Usd::from_micros(4_200_000),
+                basis,
+            }
+            .to_string()
+        };
+        assert_eq!(shown(Some(Basis::Listed)), "$4.20");
+        assert_eq!(shown(None), "$4.20");
+        assert_eq!(shown(Some(Basis::Fallback)), "$4.20 (estimate)");
         let basis = Cost {
             usd: Usd::ZERO,
             basis: Some(Basis::Listed),

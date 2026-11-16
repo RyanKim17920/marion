@@ -123,6 +123,8 @@ export interface NodeStatus {
   readonly tokens: number | null;
   /** US dollars those tokens cost, or `null` where none were reported. */
   readonly spentUsd: number | null;
+  /** `"fallback"` where `spentUsd` is an estimate (a model with no price row); `null` where it is. */
+  readonly spentBasis: "listed" | "fallback" | null;
   /** The run this node is a member of, or `null`. Absent from an older supervisor's rows. */
   readonly run: string | null;
   readonly raw: wire.NodeSummary;
@@ -308,6 +310,7 @@ export function nodeStatusFromWire(v: wire.NodeSummary): NodeStatus {
     exitStatus: exitStatus(v.state),
     tokens: v.tokens ?? null,
     spentUsd: v.spent_usd ?? null,
+    spentBasis: v.spent_basis ?? null,
     run: v.run ?? null,
     raw: v,
   };

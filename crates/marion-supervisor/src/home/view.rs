@@ -489,7 +489,7 @@ fn subtree_line(
         return None;
     }
     let mut parts = vec![if t.claimed > 0 {
-        format!("{} tokens {}", tokens(t.tokens), t.usd)
+        format!("{} tokens {}", tokens(t.tokens), t.cost())
     } else {
         "tokens not reported".to_string()
     }];

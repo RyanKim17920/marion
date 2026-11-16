@@ -376,6 +376,9 @@ class NodeStatus:
     raw: Mapping[str, Any] = field(repr=False)
     #: US dollars those tokens cost at the model's rates, or ``None`` where none were reported.
     spent_usd: Optional[float] = None
+    #: ``"fallback"`` where a model with no price row was counted at the dearest listed rate, so
+    #: ``spent_usd`` is an estimate; ``"listed"`` otherwise, ``None`` where ``spent_usd`` is.
+    spent_basis: Optional[str] = None
     #: The run this node is a member of, or ``None``. Absent from an older supervisor's rows.
     run: Optional[str] = None
 
@@ -393,6 +396,7 @@ class NodeStatus:
             tokens=v.get("tokens"),
             raw=v,
             spent_usd=v.get("spent_usd"),
+            spent_basis=v.get("spent_basis"),
             run=v.get("run"),
         )
 

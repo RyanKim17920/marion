@@ -12,6 +12,7 @@ use marion_tui::home::{Footer, Ink, ProfileRow, SetupLine};
 fn node(id: &str, parent: Option<&str>, state: NodeState) -> NodeSummary {
     NodeSummary {
         spent_usd: None,
+        spent_basis: None,
         run: None,
         widened: vec![],
         budget: None,
@@ -1715,6 +1716,37 @@ fn a_parents_preview_shows_its_subtree_against_its_budget() {
     assert_eq!(subtree.1, [Ink::Warn], "past its tree budget's line");
     h.select("child");
     assert!(!facts(&h).iter().any(|(t, _)| t.contains("agents,")));
+}
+
+/// **A subtree whose dollars rest on the fallback rate says it is an estimate** where the preview
+/// states them, and `marion ls` prints the same words: a child on a model with no price row is
+/// over-counted, and the operator reads that before any budget stops on it.
+#[test]
+fn a_subtree_priced_at_the_fallback_rate_reads_as_an_estimate() {
+    let mut h = home();
+    let usd = marion_core::price::Usd::from_micros;
+    let mut root = node("root", None, NodeState::Running);
+    root.tokens = Some(1_000);
+    root.spent_usd = Some(usd(1_000_000));
+    root.spent_basis = Some(marion_core::price::Basis::Listed);
+    let mut child = node("child", Some("root"), NodeState::Running);
+    child.tokens = Some(400);
+    child.spent_usd = Some(usd(400_000));
+    child.spent_basis = Some(marion_core::price::Basis::Fallback);
+    h.set_nodes(vec![root.clone(), child.clone()]);
+    h.select("root");
+    let subtree = facts(&h)
+        .into_iter()
+        .find(|(t, _)| t.contains("agents,"))
+        .expect("a subtree line");
+    assert!(
+        subtree.0.starts_with("1.4k tokens $1.40 (estimate)  "),
+        "{}",
+        subtree.0
+    );
+    let rollup = crate::rollup::Rollup::build(&[root, child]);
+    let words = crate::tree::subtree_words(rollup.get(&AgentId("root".into())).unwrap());
+    assert!(words.starts_with("Σ1.4k $1.40 (estimate) "), "{words}");
 }
 
 // ------------------------------------------------------------------ races and workflows

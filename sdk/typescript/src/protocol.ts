@@ -213,6 +213,8 @@ export interface NodeSummary {
   tokens?: number;
   /** US dollars those tokens cost at the model's rates; an API-equivalent estimate on a subscription login. */
   spent_usd?: number;
+  /** `"fallback"` where a model with no price row was counted at the dearest listed rate: `spent_usd` is then an estimate. */
+  spent_basis?: "listed" | "fallback";
   attention?: string;
   widened?: string[];
   review_of?: AgentId;
@@ -818,8 +820,8 @@ export const TYPE_NAMES = {
     fields: [
       "agent_id", "agent_type", "attention", "budget", "cancel", "changed", "depth", "ended_at",
       "endpoint", "harness", "harness_version", "name", "pane", "parent_id", "race", "reap_state",
-      "review", "review_of", "run", "spent_usd", "started_at", "state", "timeout", "tokens", "widened",
-      "workflow",
+      "review", "review_of", "run", "spent_basis", "spent_usd", "started_at", "state", "timeout",
+      "tokens", "widened", "workflow",
     ],
   },
   PaneFrameV1: { fields: ["agent_id", "frame", "seq", "version"] },

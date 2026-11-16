@@ -582,7 +582,7 @@ pub fn subtree_words(t: &crate::rollup::Totals) -> String {
     use marion_tui::home::text::{elapsed, tokens};
     let mut words = Vec::new();
     if t.claimed > 0 {
-        words.push(format!("Σ{} {}", tokens(t.tokens), t.usd));
+        words.push(format!("Σ{} {}", tokens(t.tokens), t.cost()));
     }
     words.push(format!("{}f", t.changed));
     if let Some(wall) = t.wall_to(std::time::SystemTime::now()) {
@@ -1142,6 +1142,7 @@ mod tests {
     fn summary(id: &str, harness: Harness, pane: bool, version: Option<&str>) -> NodeSummary {
         NodeSummary {
             spent_usd: None,
+            spent_basis: None,
             run: None,
             widened: vec![],
             budget: None,
