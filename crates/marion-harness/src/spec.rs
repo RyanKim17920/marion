@@ -1424,8 +1424,10 @@ pub enum Arg {
     /// `--mcp-config` beside it either way.
     UnlessRepoMcpApproved(&'static str),
     /// A literal token on a launch of a release **at or after** the floor ([`Fields::release`]),
-    /// and nothing otherwise — nothing too where the release is unknown, since a release marion
-    /// cannot read is one it has not measured ([`crate::caps::at_least`]). For a flag a major
+    /// and nothing otherwise. A launch that carries no release is refused
+    /// ([`Refusal::UnreadRelease`]) rather than rendered without the token: whether the token is
+    /// owed is exactly what nobody read, and opencode 2.x run without its flag attaches to the
+    /// operator's service. For a flag a major
     /// release added and an earlier one refuses as an unknown argument: opencode 2.x's
     /// `--standalone`, which 1.x's strict parser rejects. A behaviour every listed release shares
     /// is spelled once, without this.
@@ -1801,6 +1803,10 @@ pub enum Refusal {
     /// A live launch in an untrusted repository that rejects the tree's `.mcp.json` servers by
     /// name ([`Field::UntrustedSettings`]), where that file does not read as an object of servers.
     UnreadableRepoMcp,
+    /// The shape's argv depends on the installed release ([`Arg::FromRelease`]) and the launch
+    /// carries none: its `--version` did not answer. Rendered without the token, the launch would
+    /// run a release marion never read as if it were one without the flag.
+    UnreadRelease,
 }
 
 /// The items a list [`Field`] contributes to a shape's argv.
@@ -2041,6 +2047,9 @@ pub fn render(spec: &HarnessSpec, shape: Shape, f: &Fields) -> Result<Invocation
         Some(p) => p.to_string(),
         None => f.program.clone().ok_or(Refusal::NoProgram)?,
     };
+    if f.release.is_none() && argv.iter().any(|a| matches!(a, Arg::FromRelease(..))) {
+        return Err(Refusal::UnreadRelease);
+    }
     // A thread channel resumes over the protocol, so its argv carries no resume and needs none.
     let resumes_on_argv = spec.resume.is_some() && argv.contains(&Arg::Resume);
     let resumes_on_channel = shape == Shape::Headless && spec.surfaces.rpc().is_some();
@@ -2837,6 +2846,8 @@ mod tests {
         let claude = crate::adapter::harness_spec(Harness::ClaudeCode);
         let with = |p: &str| Fields {
             prompt: p.into(),
+            // Read by a row whose argv depends on the release installed (opencode's).
+            release: Some("1.18.33".into()),
             ..Fields::default()
         };
         let argv = |row: &HarnessSpec, shape, p: &str| render(row, shape, &with(p)).map(|i| i.args);

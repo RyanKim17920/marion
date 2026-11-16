@@ -2035,8 +2035,13 @@ fn probe_spec(
 /// real spawn builds — and one qwen refuses by name, because an empty `--core-tools` is silently no
 /// allowlist at all (s25 item 16), so a probe that carried none would print marion's own omission
 /// as a finding about the operator's binary.
+///
+/// Compiled against the row's newest listed release, for a row whose argv reads one: the steps
+/// that launch nothing read only the program and the declaration route off it, and a launch the
+/// probe runs is compiled against the installed release instead ([`probe_launch`]).
 fn child_shaped(adapter: &dyn HarnessAdapter, mut spec: LaunchSpec) -> LaunchSpec {
     spec.allowed_tools = vec![adapter.marion_tool_name("report")];
+    spec.extra.release = adapter.spec().verified.last().map(|v| v.to_string());
     spec
 }
 
