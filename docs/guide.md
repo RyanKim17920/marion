@@ -507,6 +507,7 @@ marion workflow show ship                 # what it runs (a built-in's text too,
 marion workflow check .marion/workflows/ship.toml   # what it would run
 marion workflow run ship --task "add rate limiting"  # watch it; exits 1 unless it succeeds
 marion workflow run ship --task "…" --detach         # return once it has started
+marion workflow run swe --task "…" --budget-usd 5 --wall 45m  # this run's budget and clock
 marion workflow cancel <run id>           # start nothing more, cancel what runs, keep its work
 ```
 

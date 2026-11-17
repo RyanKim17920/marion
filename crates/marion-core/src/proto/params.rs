@@ -733,6 +733,13 @@ pub struct WorkflowRunParams {
     #[serde(default)]
     pub inputs: std::collections::BTreeMap<String, String>,
     pub repo: PathBuf,
+    /// The dollars the run's nodes may spend together, in place of the workflow's own
+    /// `budget.usd` — so a built-in or a shared file is budgeted without being copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<crate::price::Usd>,
+    /// The run's wall clock in seconds, in place of the workflow's own `budget.wall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_secs: Option<u64>,
 }
 
 /// `workflow/cancel` — **stop a workflow run**: it launches nothing more, each of its running

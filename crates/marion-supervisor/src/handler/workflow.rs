@@ -47,7 +47,9 @@ impl RegistryHandle {
             &p.name,
         )
         .map_err(|e| refuse(e.to_string()))?;
-        let wf = &loaded.workflow;
+        // The caller's budget and clock replace the file's, before anything reads either.
+        let workflow = with_budget(&loaded.workflow, p).map_err(|why| refuse(why.into()))?;
+        let wf = &workflow;
         if let Some(missing) = wf.inputs.iter().find(|i| !p.inputs.contains_key(*i)) {
             return Err(refuse(format!(
                 "the workflow needs its input `{missing}`: pass --input {missing}=<text>"
@@ -63,7 +65,7 @@ impl RegistryHandle {
             .map(|e| marion_core::workflow::new_workflow_id(crate::run::unix_millis(), e))
             .map_err(|e| RpcError::internal(format!("marion could not mint a workflow id: {e}")))?;
         let spec = crate::workflow::Spec {
-            workflow: loaded.workflow.clone(),
+            workflow: wf.clone(),
             inputs: p.inputs.clone(),
             repo: p.repo.clone(),
             path: loaded.found.path.clone(),
@@ -923,6 +925,29 @@ fn fix_prompt(findings: &str, task: &str) -> String {
     )
 }
 
+/// **The workflow as this run runs it**: the caller's `budget_usd` and `wall_secs`, where given,
+/// in place of the file's `budget`, so a built-in is budgeted without copying it. A zero is
+/// refused as the file's own `$0` is.
+fn with_budget(
+    wf: &marion_core::workflow::Workflow,
+    p: &WorkflowRunParams,
+) -> Result<marion_core::workflow::Workflow, &'static str> {
+    let mut wf = wf.clone();
+    if let Some(usd) = p.budget_usd {
+        if usd == marion_core::price::Usd::ZERO {
+            return Err("a budget of $0 runs nothing");
+        }
+        wf.budget.usd = Some(usd);
+    }
+    if let Some(secs) = p.wall_secs {
+        if secs == 0 {
+            return Err("a wall clock of no time runs nothing");
+        }
+        wf.budget.wall_secs = Some(secs);
+    }
+    Ok(wf)
+}
+
 /// A step's own node ended: drive its run.
 pub(super) fn after_step_node(handle: &Arc<RegistryHandle>, step: &crate::run::StepLaunch) {
     handle.drive_workflow(&step.seat.wf_id);
@@ -964,6 +989,31 @@ on = "codex"
 prompt = "impl"
 timeout = "10m"
 "#;
+
+    /// **A run's `--budget-usd` and `--wall` replace the file's**, each on its own, and a zero is
+    /// refused rather than run.
+    #[test]
+    fn a_runs_budget_and_clock_replace_the_files() {
+        use marion_core::price::Usd;
+        let wf = marion_core::workflow::parse(TWO).unwrap();
+        let p = |budget_usd, wall_secs| WorkflowRunParams {
+            name: "w".into(),
+            inputs: Default::default(),
+            repo: "/r".into(),
+            budget_usd,
+            wall_secs,
+        };
+        let same = with_budget(&wf, &p(None, None)).unwrap();
+        assert_eq!(same, wf, "no override is the file as written");
+        let both = with_budget(&wf, &p(Some(Usd::from_micros(5_000_000)), Some(1800))).unwrap();
+        assert_eq!(both.budget.usd, Some(Usd::from_micros(5_000_000)));
+        assert_eq!(both.budget.wall_secs, Some(1800));
+        assert_eq!(both.steps, wf.steps, "only the budget changes");
+        let clock = with_budget(&wf, &p(None, Some(60))).unwrap();
+        assert_eq!(clock.budget.usd, wf.budget.usd, "the file's dollars stand");
+        assert!(with_budget(&wf, &p(Some(Usd::ZERO), None)).is_err());
+        assert!(with_budget(&wf, &p(None, Some(0))).is_err());
+    }
 
     fn limits_of(fx: &Fx, step: usize, nodes: usize) -> Result<(Option<u64>, u64), String> {
         fx.read(|v| {

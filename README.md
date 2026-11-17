@@ -86,9 +86,10 @@ three agent types (`planner`, `coder`, `reviewer`) in `.marion/agents.toml`, on 
 
 ```sh
 marion workflow show swe               # the recipe, to read or copy
-marion workflow run swe --task "add rate limiting to the upload endpoint"
+marion workflow run swe --task "add rate limiting to the upload endpoint" --budget-usd 5
 ```
 
+`--budget-usd` and `--wall 45m` set this run's budget and clock without copying the recipe.
 A workflow is a TOML recipe over the same spawn, review and land primitives. For anything decided
 at run time, use the SDK.
 
