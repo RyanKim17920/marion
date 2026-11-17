@@ -145,7 +145,7 @@ impl RegistryHandle {
                 "§2, §6.7",
             )
         })?;
-        if node.state.is_exited() || node.reap_state != ReapState::Live {
+        if node.state.is_terminal() || node.reap_state != ReapState::Live {
             return Err(RpcError::refused(
                 "agent_id",
                 format!(
@@ -325,7 +325,7 @@ impl RegistryHandle {
         let exited = self.live.read(|r| {
             r.tree()
                 .get(&m.agent_id)
-                .is_some_and(|n| n.state.is_exited())
+                .is_some_and(|n| n.state.is_terminal())
         });
         if exited {
             return Ok(());

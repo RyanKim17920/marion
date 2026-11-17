@@ -90,7 +90,7 @@ pub fn live_descendants(tree: &Replay, node: &AgentId) -> Vec<AgentId> {
     while let Some(parent) = frontier.pop() {
         for n in tree.children(&parent) {
             frontier.push(n.agent_id.clone());
-            let terminal = n.state.is_exited()
+            let terminal = n.state.is_terminal()
                 || n.reap_state.is_terminal_for_gating()
                 || n.spawn_aborted.is_some();
             if !terminal {

@@ -83,6 +83,7 @@ pub fn kind_of(node: &ReplayedNode) -> Option<NoticeKind> {
             NodeState::Exited(ExitStatus::Failed | ExitStatus::Unreported | ExitStatus::Killed),
             _,
         ) => Some(NoticeKind::Failed),
+        (NodeState::LaunchFailed, _) => Some(NoticeKind::Failed),
         (_, ReapState::Orphaned) => Some(NoticeKind::Failed),
         (_, ReapState::ReapedIdle) => None,
         (NodeState::Blocked(_), ReapState::Live) => Some(NoticeKind::NeedsYou),

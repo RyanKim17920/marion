@@ -125,7 +125,7 @@ fn contract_of(project: &ProjectDir, node: &ReplayedNode) -> Option<TaskContract
 /// Whether a step node is over: it ended, marion lost it, or its launch was aborted before a
 /// process existed.
 fn ended(node: &ReplayedNode) -> bool {
-    node.state.is_exited()
+    node.state.is_terminal()
         || node.reap_state == marion_core::node::ReapState::Orphaned
         || (node.spawn_aborted.is_some() && !node.spawn_confirmed)
 }

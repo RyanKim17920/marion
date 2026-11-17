@@ -439,7 +439,7 @@ fn is_terminal(journal: &Path, id: &marion_core::contract::AgentId) -> bool {
             replay
                 .nodes()
                 .iter()
-                .any(|n| &n.agent_id == id && n.state.is_exited())
+                .any(|n| &n.agent_id == id && n.state.is_terminal())
         })
         .unwrap_or(false)
 }

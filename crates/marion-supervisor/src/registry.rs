@@ -1194,7 +1194,7 @@ mod tests {
                 .get(&id("root"))
                 .unwrap()
                 .state
-                .is_exited(),
+                .is_terminal(),
             "a follower that returns before its last poll ends the reading on a lie"
         );
     }

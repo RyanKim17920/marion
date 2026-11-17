@@ -587,7 +587,7 @@ mod enabled_launch {
             .as_ref()
             .expect("an Exited record closes the node");
         assert_eq!(exit.code, Some(37), "{exit:?}");
-        assert!(node.state.is_exited(), "{:?}", node.state);
+        assert!(node.state.is_terminal(), "{:?}", node.state);
         assert!(
             bed.project_dir.agents_dir().read_dir().unwrap().count() == 1,
             "exactly one agent directory holds the native session's cast"

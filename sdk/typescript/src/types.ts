@@ -116,7 +116,11 @@ export interface NodeStatus {
   readonly agentType: string;
   readonly harness: string;
   readonly depth: number;
-  /** The state as one word: `"Running"`, or `"Exited"` for `{ Exited: "Ok" }`. */
+  /**
+   * The state as one word: `"Running"`, or `"Exited"` for `{ Exited: "Ok" }`. `"LaunchFailed"`
+   * is final too: marion abandoned the launch before the node's process existed, and
+   * {@link NodeStatus.attention} says why.
+   */
   readonly state: string;
   /** `"Ok"` for `{ Exited: "Ok" }`; `null` for a state that is not an exit. */
   readonly exitStatus: string | null;
@@ -127,6 +131,8 @@ export interface NodeStatus {
   readonly spentBasis: "listed" | "fallback" | null;
   /** The run this node is a member of, or `null`. Absent from an older supervisor's rows. */
   readonly run: string | null;
+  /** What the operator is asked about this node, or why its launch failed; `null` otherwise. */
+  readonly attention: string | null;
   readonly raw: wire.NodeSummary;
 }
 
@@ -312,6 +318,7 @@ export function nodeStatusFromWire(v: wire.NodeSummary): NodeStatus {
     spentUsd: v.spent_usd ?? null,
     spentBasis: v.spent_basis ?? null,
     run: v.run ?? null,
+    attention: v.attention ?? null,
     raw: v,
   };
 }

@@ -194,7 +194,7 @@ pub fn gather(
                     .and_then(|t| read_contract(&project.agent(&n.agent_id).contract(t)));
                 match contract {
                     Some(c) => SeatRun::Finished(outcome(&c)),
-                    None if n.reap_state == ReapState::Orphaned || n.state.is_exited() => {
+                    None if n.reap_state == ReapState::Orphaned || n.state.is_terminal() => {
                         SeatRun::Finished(lost())
                     }
                     None if n.spawn_aborted.is_some() => SeatRun::Finished(lost()),

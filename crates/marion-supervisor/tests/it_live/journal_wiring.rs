@@ -551,7 +551,7 @@ fn assert_pairing(root: &Node, child: &Node) {
         child_node.exit
     );
     assert!(
-        root_node.state.is_exited(),
+        root_node.state.is_terminal(),
         "{label}: the root's terminal transition must be recorded too, got {:?}",
         root_node.state
     );
@@ -795,7 +795,7 @@ fn a_real_run_journals_every_node_it_creates_and_replay_reconstructs_the_tree() 
         child.exit
     );
     assert!(
-        root.state.is_exited(),
+        root.state.is_terminal(),
         "the root's terminal transition must be recorded too, got {:?}",
         root.state
     );

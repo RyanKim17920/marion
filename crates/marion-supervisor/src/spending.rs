@@ -156,7 +156,7 @@ impl Spending {
 
     /// [`shown`]'s total for `node`, without copying any turns: what a row carries.
     pub fn shown_total(&self, node: &ReplayedNode) -> Option<u64> {
-        let exited = node.state.is_exited();
+        let exited = node.state.is_terminal();
         let live = if exited {
             None
         } else {
@@ -169,7 +169,7 @@ impl Spending {
     /// run's model, and while it runs the run in progress on top. `None` where nothing claimed any
     /// spend. Its basis says whether any part was priced at the fallback rate.
     pub fn shown_cost(&self, node: &ReplayedNode) -> Option<Cost> {
-        let live = if node.state.is_exited() {
+        let live = if node.state.is_terminal() {
             None
         } else {
             self.lock()
@@ -189,7 +189,7 @@ impl Spending {
         let mut runs = self.lock();
         if !runs.is_empty() {
             let before = runs.len();
-            runs.retain(|id, _| tree.get(id).is_none_or(|n| !n.state.is_exited()));
+            runs.retain(|id, _| tree.get(id).is_none_or(|n| !n.state.is_terminal()));
             if runs.len() != before {
                 self.version
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

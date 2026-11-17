@@ -1760,6 +1760,11 @@ pub fn node_line(node: &marion_core::proto::model::NodeSummary) -> String {
         // state's name: a node that is `Exited` has a contract to collect and will not change
         // again, and `Ok` and `TimedOut` are not the same news.
         NodeState::Exited(how) => format!("finished ({how:?})"),
+        // As final as an exit, with no contract: its process never existed.
+        NodeState::LaunchFailed => match &node.attention {
+            Some(why) => format!("launch failed, it never started: {why}"),
+            None => "launch failed, it never started".to_string(),
+        },
     };
     format!("{} ({}) — {doing}", node.agent_id.0, node.agent_type)
 }
@@ -1792,7 +1797,7 @@ pub fn status_result(
     };
     // **Worded by state**: a finished node's `wait` returns at once, and telling the caller it
     // would "block until it finishes" contradicted the line before it (measured live, 2026-09-22).
-    let next = if node.state.is_exited() {
+    let next = if node.state.is_terminal() {
         format!("It has finished: call `wait` with this task_id to receive {returns}.")
     } else {
         format!("Call `wait` with this task_id to block until it finishes and receive {returns}.")

@@ -2127,7 +2127,7 @@ fn status_line(id: &AgentId, nodes: &[marion_core::proto::NodeSummary]) -> Strin
         match child.state {
             NodeState::Blocked(_) => blocked += 1,
             NodeState::Exited(ExitStatus::Ok) => done += 1,
-            NodeState::Exited(_) => failed += 1,
+            NodeState::Exited(_) | NodeState::LaunchFailed => failed += 1,
             NodeState::Spawning | NodeState::Ready | NodeState::Running | NodeState::Idle => {}
         }
     }

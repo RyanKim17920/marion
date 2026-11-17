@@ -838,7 +838,7 @@ fn every_enabled_native_lane_runs_its_real_tui_through_the_shipped_facade() {
         // `Exited` carrying marion's own SIGKILL is positive evidence the node survived the detach:
         // a node that had died with its client would have been recorded with its own exit first.
         let node = bed.kill_and_await_exit(&agent);
-        assert!(node.state.is_exited(), "[{harness}] {:?}", node.state);
+        assert!(node.state.is_terminal(), "[{harness}] {:?}", node.state);
         assert_eq!(
             node.exit.as_ref().and_then(|exit| exit.signal),
             Some(9),
@@ -946,7 +946,7 @@ fn the_native_opencode_tui_lists_marion_connected_under_mcp() {
     );
     eprintln!("[opencode] /mcp: {line}");
     let node = bed.kill_and_await_exit(&agent);
-    assert!(node.state.is_exited(), "{:?}", node.state);
+    assert!(node.state.is_terminal(), "{:?}", node.state);
     let _ = op.finish();
 }
 
@@ -1345,7 +1345,7 @@ fn a_steer_and_a_background_childs_end_reach_every_native_paste_lane_as_user_tur
         }
 
         let node = bed.kill_and_await_exit(&root);
-        assert!(node.state.is_exited(), "[{lane}] {:?}", node.state);
+        assert!(node.state.is_terminal(), "[{lane}] {:?}", node.state);
         let _ = op.finish();
         eprintln!(
             "[{lane}] paste delivery E2E: steer{} reached the provider as user turns",

@@ -302,6 +302,7 @@ fn tone(status: super::model::NodeStatus) -> &'static str {
             ),
             _,
         )
+        | (NodeState::LaunchFailed, _)
         | (_, ReapState::Orphaned | ReapState::ReapedIdle) => "bad",
         (NodeState::Blocked(_), ReapState::Live) => "warn",
         (

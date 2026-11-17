@@ -227,7 +227,7 @@ pub fn apply(tree: &mut Replay) -> Vec<Marked> {
 pub fn resumable(tree: &Replay) -> Vec<&ReplayedNode> {
     tree.nodes()
         .iter()
-        .filter(|n| n.reap_state == ReapState::ReapedIdle && !n.state.is_exited())
+        .filter(|n| n.reap_state == ReapState::ReapedIdle && !n.state.is_terminal())
         .collect()
 }
 
@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(exited.state, NodeState::Exited(ExitStatus::Ok));
         let lost = tree.get(&id("lost")).unwrap();
         assert!(
-            !lost.state.is_exited(),
+            !lost.state.is_terminal(),
             "Orphaned is not an exit (§7.6, node.rs)"
         );
         assert_eq!(
