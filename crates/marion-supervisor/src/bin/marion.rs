@@ -3525,33 +3525,64 @@ fn contract_verdict(
         );
         return ExitCode::FAILURE;
     };
+    // The cancel the journal holds for it: a budget's stop that landed after its report is an
+    // overrun its contract keeps the result of, said here with what it spent.
+    let cancel = std::fs::read(project.journal())
+        .ok()
+        .and_then(|b| marion_core::registry::replay(&b).get(agent).cloned())
+        .and_then(|n| n.cancel)
+        .map(|c| c.by);
+    for line in verdict_lines(&contract, cancel.as_ref()) {
+        err!("{line}");
+    }
+    match contract.completion.as_ref().map(|c| c.status) {
+        Some(ExitStatus::Ok) => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+/// [`contract_verdict`]'s lines: where the work is, its checks (or why none ran), what it reported,
+/// a budget it overran after reporting, and how it ended.
+fn verdict_lines(
+    contract: &marion_core::contract::TaskContract,
+    cancel: Option<&marion_core::journal::CancelBy>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     if let marion_core::contract::Workspace::Worktree { branch, .. } = &contract.workspace {
-        err!("marion: its work is on {branch}");
+        lines.push(format!("marion: its work is on {branch}"));
     }
     let Some(completion) = &contract.completion else {
-        err!("marion: its contract records no end");
-        return ExitCode::FAILURE;
+        lines.push("marion: its contract records no end".into());
+        return lines;
     };
-    let passed = completion
-        .evidence
-        .iter()
-        .filter(|e| e.exit_code == Some(0))
-        .count();
-    if !contract.verification.is_empty() {
-        err!(
-            "marion: {passed} of {} checks passed",
-            contract.verification.len()
-        );
+    let asked = contract.verification.len();
+    if asked > 0 && completion.evidence.is_empty() {
+        // Never "0 of n passed": nothing ran, and the end says why.
+        lines.push(format!(
+            "marion: checks not run ({asked} asked for): {}",
+            completion.exit.description
+        ));
+    } else if asked > 0 {
+        let passed = completion
+            .evidence
+            .iter()
+            .filter(|e| e.exit_code == Some(0))
+            .count();
+        lines.push(format!("marion: {passed} of {asked} checks passed"));
     }
     if let Some(data) = &completion.data {
-        err!("marion: it reported {data}");
+        lines.push(format!("marion: it reported {data}"));
     }
-    err!("marion: it ended {}", completion.status.word());
-    if completion.status == ExitStatus::Ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    if let (ExitStatus::Ok, Some(by @ marion_core::journal::CancelBy::Budget { .. })) =
+        (completion.status, cancel)
+    {
+        lines.push(format!(
+            "marion: it reported, then overran {}",
+            by.describe()
+        ));
     }
+    lines.push(format!("marion: it ended {}", completion.status.word()));
+    lines
 }
 
 /// **What a client does once its root exists** — one rule, read by `run` and `resume` both.
@@ -4941,6 +4972,107 @@ mod tests {
     /// a harness's frame — which is why reading specific fields is allowed here. If that shape
     /// moves, `contract_summary` returns `None` and the generic brief takes over: less detail, and
     /// never a wrong claim.
+    /// **A contracted root's verdict says what it can stand behind**: checks that never ran are
+    /// "not run" with the end that skipped them, never "0 of 1 passed"; checks that ran are
+    /// counted; and a budget that stopped it after its report is said with what it spent against
+    /// what limit.
+    #[test]
+    fn a_contract_verdict_says_checks_not_run_and_a_budget_overrun() {
+        use marion_core::contract::{AgentId, Oid, RepoIdentity, TaskId, Workspace};
+        use marion_supervisor::spawn::{ChildOutcome, build_contract};
+        let contract = |outcome: &ChildOutcome, evidence| {
+            build_contract(
+                TaskId("t".into()),
+                AgentId("r".into()),
+                marion_core::Harness::Acp,
+                RepoIdentity {
+                    git_common_dir: Some("/r/.git".into()),
+                    head_branch: None,
+                },
+                Some(Oid("a".repeat(40))),
+                Workspace::Worktree {
+                    path: "/wt".into(),
+                    branch: "marion/t".into(),
+                },
+                "do it",
+                &[],
+                &[],
+                &[],
+                marion_core::encoding::Duration::from_secs(900),
+                marion_core::encoding::SystemTime(std::time::SystemTime::now()),
+                outcome,
+                Some(vec![]),
+                None,
+                marion_supervisor::run::verification_commands(
+                    &["true".to_string()],
+                    std::path::Path::new("/wt"),
+                    None,
+                ),
+                evidence,
+            )
+        };
+        let timed_out = ChildOutcome {
+            timed_out: true,
+            ..ChildOutcome::default()
+        };
+        let lines = super::verdict_lines(&contract(&timed_out, vec![]), None);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("marion: checks not run (1 asked for): ")
+                    && l.contains("timeout")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("0 of 1")), "{lines:?}");
+
+        let done = ChildOutcome {
+            narrative: Some("did it".into()),
+            exit_code: Some(0),
+            ..ChildOutcome::default()
+        };
+        let checked = contract(
+            &done,
+            marion_supervisor::run::run_verification(
+                &marion_supervisor::run::verification_commands(
+                    &["true".to_string()],
+                    &std::env::temp_dir(),
+                    None,
+                ),
+                None,
+            ),
+        );
+        let budget = marion_core::journal::CancelBy::Budget {
+            owner: AgentId("r".into()),
+            scope: marion_core::budget::BudgetScope::Tree,
+            spent: marion_core::price::Usd::from_micros(9_214),
+            limit: marion_core::price::Usd::from_micros(2_000),
+            basis: marion_core::price::Basis::Listed,
+            priced: Default::default(),
+        };
+        let lines = super::verdict_lines(&checked, Some(&budget));
+        assert!(
+            lines.contains(&"marion: 1 of 1 checks passed".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l
+                .starts_with("marion: it reported, then overran the tree budget")
+                && l.contains("spent against a limit of")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("marion: it ended done")
+        );
+        // An operator's cancel is no overrun.
+        let operator =
+            super::verdict_lines(&checked, Some(&marion_core::journal::CancelBy::Operator));
+        assert!(
+            !operator.iter().any(|l| l.contains("overran")),
+            "{operator:?}"
+        );
+    }
+
     #[test]
     fn a_returned_contract_is_a_sentence_about_the_child_and_not_a_wall_of_json() {
         let contract = r#"{
