@@ -350,6 +350,13 @@ fn probe_one(h: Harness, opts: &Options, agent: Option<&acp::Binding>) -> Vec<Ro
             state.as_deref(),
         ));
     }
+    if let Some(lane) = agent
+        .is_none()
+        .then(|| headless_lane(h, identity.version.as_deref()))
+        .flatten()
+    {
+        return on_headless_lane_rows(h, opts, &lane, adapter.as_ref(), &identity, notes, started);
+    }
     let adapter_check = match opts.mode {
         ProbeMode::Capabilities => None,
         ProbeMode::Adapter => Some(micro_contract(
@@ -382,6 +389,68 @@ fn probe_one(h: Harness, opts: &Options, agent: Option<&acp::Binding>) -> Vec<Ro
             )
         })
         .collect()
+}
+
+/// **The ACP agent a headless node of `h` runs through at the release doctor read**, or `None`
+/// where it runs on `h`'s own lane. Asked through [`crate::run::on_headless_lane_at`], the one
+/// function every launch picks its lane with, at the release of the binary doctor located, so the
+/// row describes the surface a node of this binary would actually run on (opencode 2.x runs on
+/// `opencode acp`, not on `opencode run`).
+fn headless_lane(h: Harness, version: Option<&str>) -> Option<acp::Binding> {
+    use crate::run::{LaneRelease, on_headless_lane_at, release_in};
+    let release = LaneRelease::Stated(release_in(version.unwrap_or_default()));
+    let ty = marion_core::agent_type::AgentType::defaults(h.as_str(), "", h);
+    let ran = on_headless_lane_at(ty, &release);
+    if ran.harness == h {
+        return None;
+    }
+    acp::Binding::resolve(ran.acp_agent.as_deref()?).ok()
+}
+
+/// The rows of a harness whose headless node runs on an ACP agent ([`headless_lane`]): the node
+/// row is that agent's own, probed (and under `--try` exercised) as the `acp` row probes it,
+/// under this harness's name and saying so; the pane row stays on the harness's own surfaces,
+/// because an interactive pane does not change lane.
+fn on_headless_lane_rows(
+    h: Harness,
+    opts: &Options,
+    lane: &acp::Binding,
+    adapter: &dyn HarnessAdapter,
+    identity: &Identity,
+    notes: Vec<String>,
+    started: Instant,
+) -> Vec<Row> {
+    let said = format!(
+        "headless lane: {} {} runs a node through the ACP agent `{}`, so this row is that \
+         agent's",
+        h.as_str(),
+        identity.version.as_deref().unwrap_or("(version unread)"),
+        lane.argv().join(" ")
+    );
+    let mut rows: Vec<Row> = probe_one(Harness::Acp, opts, Some(lane))
+        .into_iter()
+        .filter(|r| r.role == SurfaceRole::Node)
+        .map(|mut r| {
+            // The row names the binary, at the release its own `--version` gave; the agent's
+            // `initialize` answer, which keyed the capabilities, stays in the notes.
+            r.report.harness = h;
+            r.report.harness_version.clone_from(&identity.version);
+            r.report.notes.insert(0, said.clone());
+            r
+        })
+        .collect();
+    if let Some(pane) = adapter.pane_surfaces() {
+        rows.push(surface_row(
+            h,
+            (SurfaceRole::Pane, pane),
+            false,
+            identity,
+            None,
+            notes,
+            Millis(started.elapsed()),
+        ));
+    }
+    rows
 }
 
 /// **What doctor says of a built-in row's release newer than the last one marion verified**: the
@@ -2202,11 +2271,16 @@ pub fn label(r: &Row) -> String {
 
 /// A row's harness, and for an ACP row the agent it probed (`acp agent: \`<id>\` …`).
 fn row_label(r: &Row) -> String {
-    let agent = r
-        .report
-        .notes
-        .iter()
-        .find_map(|n| n.strip_prefix("acp agent: `"))
+    // A built-in row on its ACP lane ([`on_headless_lane_rows`]) carries the agent's note too,
+    // and is still named by its own harness.
+    let agent = (r.report.harness == Harness::Acp)
+        .then(|| {
+            r.report
+                .notes
+                .iter()
+                .find_map(|n| n.strip_prefix("acp agent: `"))
+        })
+        .flatten()
         .and_then(|rest| rest.split('`').next());
     match agent {
         Some(a) => format!("{} {a}", r.report.harness.cli_name()),
@@ -2993,6 +3067,64 @@ mod tests {
         dir.as_os_str().to_owned()
     }
 
+    /// `marion doctor --harness opencode` against a stub `opencode` that answers `--version` as
+    /// `opencode v{version}` and anything else as an ACP agent answering `initialize`, so the rows
+    /// depend on the release stated here, never on the one installed.
+    fn opencode_rows(scratch: &str, version: &str) -> Vec<Row> {
+        let dir = marion_testsupport::scratch(scratch);
+        let path = acp_stub_path(&dir);
+        let acp = std::fs::read_to_string(dir.join("opencode")).unwrap();
+        let answer = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v{version}'; exit 0; }}\n"
+        );
+        let body = acp.replacen("#!/bin/sh\n", &answer, 1);
+        marion_testsupport::write_executable(&dir.join("opencode"), body);
+        run(&Options {
+            mode: ProbeMode::Capabilities,
+            harness: Some(Harness::OpenCode),
+            model: None,
+            acp_command: None,
+            path: Some(path),
+        })
+    }
+
+    /// **A row describes the lane its release launches on.** opencode 2.x runs a headless node
+    /// through `opencode acp` (`run::on_headless_lane`), so doctor's node row for a 2.x binary is
+    /// that agent's, refined by its `initialize`, and says so; a 1.x binary's is `opencode run`'s
+    /// launch-only one. The pane row stays opencode's own either way.
+    #[test]
+    fn a_node_row_shows_the_lane_its_installed_release_launches_on() {
+        let own = surfaces_at(Harness::OpenCode, SurfaceRole::Node).unwrap();
+        let acp_node = surfaces_at(Harness::Acp, SurfaceRole::Node).unwrap();
+        for (version, laned) in [("2.3.0", true), ("1.18.33", false)] {
+            let rows = opencode_rows(&format!("doctor-lane-{version}"), version);
+            let node = rows.iter().find(|r| r.role == SurfaceRole::Node).unwrap();
+            let notes = &node.report.notes;
+            assert_eq!(node.report.harness, Harness::OpenCode, "{version}");
+            assert_eq!(label(node), "opencode", "{version}");
+            assert_eq!(node.report.harness_version.as_deref(), Some(version));
+            let said = notes.iter().any(|n| n.starts_with("headless lane:"));
+            assert_eq!(said, laned, "{version}: {notes:?}");
+            let expected = if laned { &acp_node } else { &own };
+            assert_eq!(&node.surfaces, expected, "{version}");
+            if laned {
+                assert!(!node.capabilities.granted().is_empty(), "{notes:?}");
+                assert!(
+                    notes
+                        .iter()
+                        .any(|n| n.contains("refined by this agent's own")),
+                    "{notes:?}"
+                );
+            }
+            let pane = rows.iter().find(|r| r.role == SurfaceRole::Pane);
+            assert_eq!(
+                pane.map(|r| r.surfaces.clone()),
+                surfaces_at(Harness::OpenCode, SurfaceRole::Pane),
+                "{version}"
+            );
+        }
+    }
+
     /// A `PATH` of one scratch directory holding a stub that exits 1 under every program a row
     /// launches, built-in and ACP agent alike: a sweep reaches every step a found binary unlocks
     /// and runs nothing real.
@@ -3605,7 +3737,7 @@ mod tests {
             marion_harness::advertised(Harness::OpenCode, v).resume,
             "the software can; this is the half that must stay true for the clip to mean anything"
         );
-        let node = caps_rows(Some(Harness::OpenCode))
+        let node = opencode_rows("doctor-ceiling-opencode", v)
             .into_iter()
             .find(|r| r.role == SurfaceRole::Node)
             .expect("a node row");

@@ -935,7 +935,8 @@ offered and a call to it is refused (`write` and `edit` share one switch there, 
 keeps both). On 1.x `opencode run` accepts the same lists without narrowing anything. A named
 opencode profile works on both lanes, and a canned node runs inside marion's sandbox on both. A
 provider endpoint (`provider:model`, from `marion key add`) is refused by name on the 2.x lane,
-which has no endpoint recipe yet; a pane is unchanged.
+which has no endpoint recipe yet; a pane is unchanged. `marion doctor`'s opencode node row
+describes the lane the installed release runs on, with that lane's surfaces and capabilities.
 
 ### opencode against claude and codex
 
