@@ -915,14 +915,25 @@ pub fn live_config_json(mcp: Option<&BridgeEnv>, read_only: bool) -> Value {
 /// marion sets over an operator's own config that reaches their other MCP servers too — as the
 /// fallback only, where they named no timeout of their own. Beside it, the denial of 2.x's Code
 /// Mode tool ([`CODE_MODE_TOOL`]), the one route by which a `session/new` server's tools reach the
-/// model as tools.
+/// model as tools. And the title agent is switched off ([`TITLE_AGENT_OFF`]).
 pub fn acp_session_document() -> String {
     json!({
         "experimental": { "mcp_timeout": MCP_TIMEOUT_MS },
         APPROVAL_KEY: { CODE_MODE_TOOL: "deny" },
+        "agent": serde_json::from_str::<Value>(TITLE_AGENT_OFF).expect("a JSON object"),
     })
     .to_string()
 }
+
+/// **The `agent` entry that switches opencode's title agent off on an `opencode acp` node**, so
+/// every model request the node makes is one its usage figure counts. `opencode run` titles the
+/// session from `--title` and sends no title request; `acp` has no such flag, and titles the
+/// session with one or two extra requests (the small model, then the session's own on an empty
+/// answer) that the `session/prompt` usage leaves out: conformance P-activity on 2.2.6 counted
+/// 622 input tokens of the provider's 1 044. Both majors look the title agent up by name and skip
+/// the title when there is none (2.2.6 `selectTitle`: `let P = yield* e.get("title"); if (!P)
+/// return`), and a `disable`d agent is none.
+pub const TITLE_AGENT_OFF: &str = r#"{"title":{"disable":true}}"#;
 
 /// The provider-block id an opencode endpoint node's generated config uses.
 const ENDPOINT_PROVIDER_BLOCK: &str = "marion";
@@ -1721,6 +1732,14 @@ mod tests {
                 "{route}: {v}"
             );
         }
+    }
+
+    /// **The ACP document switches the title agent off**, so an `opencode acp` node's usage counts
+    /// every request it makes.
+    #[test]
+    fn the_acp_document_turns_titles_off() {
+        let v: Value = serde_json::from_str(&acp_session_document()).unwrap();
+        assert_eq!(v["agent"]["title"]["disable"], json!(true), "{v}");
     }
 
     /// **A provider reading `x-api-key` gets its key there**, in the block's `headers`, and no
