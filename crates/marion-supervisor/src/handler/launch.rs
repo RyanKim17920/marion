@@ -2058,7 +2058,7 @@ impl RegistryHandle {
         // said so in the answer; its contract says it again (`run::record_review`).
         let note = tree_types(&repo)?
             .resolve(&reviewer)
-            .and_then(|t| crate::review::unguarded(t.harness))
+            .and_then(|t| crate::review::unguarded(t.harness, t.acp_agent.as_deref()))
             .map(str::to_string);
         let req = crate::run::SpawnRequest {
             // A reviewer may be asked for data beside its findings; checked by `agent_spawn`.

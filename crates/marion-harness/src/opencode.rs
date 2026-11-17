@@ -915,11 +915,20 @@ pub fn live_config_json(mcp: Option<&BridgeEnv>, read_only: bool) -> Value {
 /// marion sets over an operator's own config that reaches their other MCP servers too — as the
 /// fallback only, where they named no timeout of their own. Beside it, the denial of 2.x's Code
 /// Mode tool ([`CODE_MODE_TOOL`]), the one route by which a `session/new` server's tools reach the
-/// model as tools. And the title agent is switched off ([`TITLE_AGENT_OFF`]).
-pub fn acp_session_document() -> String {
+/// model as tools. And the title agent is switched off ([`TITLE_AGENT_OFF`]). A read-only node
+/// carries its denials here too ([`READ_ONLY_PERMISSION`]), as on the `run` routes: the same
+/// binary reads the same `permission` block whichever subcommand it serves.
+pub fn acp_session_document(read_only: bool) -> String {
+    let mut permission = serde_json::Map::new();
+    permission.insert(CODE_MODE_TOOL.to_string(), json!("deny"));
+    if read_only {
+        let denials: serde_json::Map<String, Value> =
+            serde_json::from_str(READ_ONLY_PERMISSION).expect("a JSON object");
+        permission.extend(denials);
+    }
     json!({
         "experimental": { "mcp_timeout": MCP_TIMEOUT_MS },
-        APPROVAL_KEY: { CODE_MODE_TOOL: "deny" },
+        APPROVAL_KEY: permission,
         "agent": serde_json::from_str::<Value>(TITLE_AGENT_OFF).expect("a JSON object"),
     })
     .to_string()
@@ -1720,7 +1729,7 @@ mod tests {
     /// whose server rides `session/new` where no per-server switch can.
     #[test]
     fn every_declaring_route_turns_code_mode_off() {
-        let acp: Value = serde_json::from_str(&acp_session_document()).unwrap();
+        let acp: Value = serde_json::from_str(&acp_session_document(false)).unwrap();
         for (route, v) in [
             ("canned", config_json(&cfg(), Some(&bridge()))),
             ("live", live_config_json(Some(&bridge()), false)),
@@ -1734,12 +1743,22 @@ mod tests {
         }
     }
 
-    /// **The ACP document switches the title agent off**, so an `opencode acp` node's usage counts
-    /// every request it makes.
+    /// **The ACP document switches the title agent off on every launch and carries a read-only
+    /// node's denials**, so an `opencode acp` node's usage counts every request it makes and a
+    /// read-only one is refused a write as one on `opencode run` is.
     #[test]
-    fn the_acp_document_turns_titles_off() {
-        let v: Value = serde_json::from_str(&acp_session_document()).unwrap();
-        assert_eq!(v["agent"]["title"]["disable"], json!(true), "{v}");
+    fn the_acp_document_turns_titles_off_and_carries_the_read_only_denials() {
+        let writable: Value = serde_json::from_str(&acp_session_document(false)).unwrap();
+        let read_only: Value = serde_json::from_str(&acp_session_document(true)).unwrap();
+        for v in [&writable, &read_only] {
+            assert_eq!(v["agent"]["title"]["disable"], json!(true), "{v}");
+            assert_eq!(v[APPROVAL_KEY][CODE_MODE_TOOL], json!("deny"), "{v}");
+        }
+        assert_eq!(writable[APPROVAL_KEY].as_object().unwrap().len(), 1);
+        let denials: Value = serde_json::from_str(READ_ONLY_PERMISSION).unwrap();
+        for (key, verdict) in denials.as_object().unwrap() {
+            assert_eq!(&read_only[APPROVAL_KEY][key], verdict, "{key}");
+        }
     }
 
     /// **A provider reading `x-api-key` gets its key there**, in the block's `headers`, and no

@@ -925,6 +925,17 @@ pub enum CannedRecipe {
     OpencodeConfigDocument,
 }
 
+impl CannedRecipe {
+    /// **The read-only switch the recipe's documents carry**: opencode's row's own, linked rather
+    /// than copied, because both documents (the config file and `OPENCODE_CONFIG_CONTENT`) are the
+    /// ones that row's switch rides on `opencode run`, read by the same binary.
+    pub fn read_only(self) -> ReadOnly {
+        match self {
+            CannedRecipe::OpencodeConfigDocument => opencode::SPEC.read_only,
+        }
+    }
+}
+
 /// `opencode acp` — the one agent measured all the way to a tool call (S21).
 /// **2.x's retry notice**, the one place `opencode acp` names a provider's 429 or 500: each retry
 /// is a `session_info_update` whose `_meta["opencode/retry"].error` is the `{message, status,
@@ -1802,6 +1813,13 @@ impl Binding {
     /// names no provider, and that is the one thing the baseline cannot supply.
     pub fn canned(&self) -> Option<CannedRecipe> {
         self.refinement.and_then(|a| a.canned)
+    }
+
+    /// The read-only switch this agent's binary carries in the documents its recipe writes
+    /// ([`CannedRecipe::read_only`]), on every auth; `None` where no recipe is measured, and the
+    /// protocol row's scope-only rule then applies.
+    pub fn read_only(&self) -> Option<ReadOnly> {
+        self.canned().map(CannedRecipe::read_only)
     }
 
     /// What this agent was measured to do with a prompt sent mid-turn, where a row measured it.
@@ -2815,6 +2833,15 @@ impl HarnessAdapter for AcpAdapter {
         self.binding.as_ref().and_then(Binding::anonymous_as)
     }
 
+    /// The bound agent's switch where its recipe's documents carry one ([`Binding::read_only`]),
+    /// which `fields` and `config_files` render; the protocol row's scope-only rule otherwise.
+    fn read_only_rule(&self) -> spec::ReadOnly {
+        self.binding
+            .as_ref()
+            .and_then(Binding::read_only)
+            .unwrap_or(self.spec().read_only)
+    }
+
     /// argv is the agent's own, verbatim as S20 launched it, and **nothing else is compiled into
     /// it** — [`SPEC`]'s one row splices [`spec::Field::AgentArgs`] and names no program of
     /// its own, because the program is the agent's.
@@ -2884,7 +2911,7 @@ impl HarnessAdapter for AcpAdapter {
             // is the ACP one ([`opencode::acp_session_document`]): the bridge rides `session/new`,
             // and only its call timeout has to be carried beside it.
             (_, Some(CannedRecipe::OpencodeConfigDocument)) => {
-                f.inline_config = Some(opencode::acp_session_document());
+                f.inline_config = Some(opencode::acp_session_document(spec.extra.read_only));
                 // opencode's no-self-update switch is the agent row's, applied below.
                 let env = spec::render_env(opencode::SPEC.env, &f);
                 // And, live, no session model where only the type's plumbing default was given:
@@ -2983,8 +3010,9 @@ impl HarnessAdapter for AcpAdapter {
                                 base_url,
                                 api_key: spec.api_key.clone(),
                                 key_header: Default::default(),
-                                // The ACP row's read-only is scope-only: it renders nothing.
-                                read_only: false,
+                                // The recipe's switch (`CannedRecipe::read_only`), in the file as
+                                // in the inline document beside it.
+                                read_only: spec.extra.read_only,
                             },
                             // **No `mcp` block.** marion's bridge is declared in `session/new`, and
                             // declaring it here as well would start a second copy of it.
@@ -3194,6 +3222,23 @@ mod tests {
             ..spec::Fields::default()
         };
         apply_updates(&binding, &mut f).map(|()| f)
+    }
+
+    /// **A read-only `opencode acp` node is held by its row's own switch**, which its documents
+    /// carry, so it is guarded as an `opencode run` node is; a command no recipe covers keeps the
+    /// protocol's scope-only rule, by every route to it.
+    #[test]
+    fn an_agent_with_a_recipe_takes_its_binarys_read_only_switch() {
+        let opencode = crate::adapter::read_only_rule(Harness::Acp, Some(OPENCODE.id));
+        assert_eq!(opencode, crate::opencode::SPEC.read_only);
+        assert!(opencode.blocks_writes() && opencode.satisfies_read());
+        for generic in [Some("zed --acp"), Some(KILO.id), None] {
+            assert_eq!(
+                crate::adapter::read_only_rule(Harness::Acp, generic),
+                SPEC.read_only,
+                "{generic:?}"
+            );
+        }
     }
 
     /// **A linked twin's variable, or the agent's own, joins its env and leaves its argv alone** —
