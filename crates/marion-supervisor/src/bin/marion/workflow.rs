@@ -255,14 +255,8 @@ fn cancel_workflow(args: &WorkflowArgs, repo: &Path, state: &Path) -> ExitCode {
 /// A file's check, and on success what it runs.
 fn describe_file(repo: &Path, path: &Path, say: &mut dyn FnMut(String)) -> ExitCode {
     // A repository's file is checked against its own tree, whatever directory this runs in.
-    let tree = if workflow_file::is_repo_workflow(path) {
-        path.parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .unwrap_or(repo)
-    } else {
-        repo
-    };
+    let own = workflow_file::workflow_tree(path);
+    let tree = own.as_deref().unwrap_or(repo);
     match workflow_file::check(tree, path) {
         Ok((text, workflow)) => {
             say(format!(

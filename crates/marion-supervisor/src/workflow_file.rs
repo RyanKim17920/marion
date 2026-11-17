@@ -433,6 +433,17 @@ pub fn is_repo_workflow(path: &Path) -> bool {
             .is_some_and(|p| p.file_name().is_some_and(|n| n == ".marion"))
 }
 
+/// The tree a repository's workflow file belongs to (the directory holding its `.marion`),
+/// whichever directory `path` is relative to: a relative `.marion/workflows/x.toml` names the
+/// current directory, not the empty path its third parent would be.
+pub fn workflow_tree(path: &Path) -> Option<PathBuf> {
+    if !is_repo_workflow(path) {
+        return None;
+    }
+    let absolute = std::path::absolute(path).ok()?;
+    absolute.parent()?.parent()?.parent().map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,6 +630,26 @@ mod tests {
             "/r/.marion/workflows/plan.toml"
         )));
         assert!(!is_repo_workflow(Path::new("/r/.marion/agents.toml")));
+    }
+
+    /// **A relative workflow path names the current directory's tree**: its third parent is the
+    /// empty path, which would look for agent types nowhere.
+    #[test]
+    fn a_relative_workflow_path_belongs_to_the_current_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            workflow_tree(Path::new(".marion/workflows/x.toml")),
+            Some(cwd.clone())
+        );
+        assert_eq!(
+            workflow_tree(Path::new("sub/.marion/workflows/x.toml")),
+            Some(cwd.join("sub"))
+        );
+        assert_eq!(
+            workflow_tree(Path::new("/r/.marion/workflows/x.toml")),
+            Some(PathBuf::from("/r"))
+        );
+        assert_eq!(workflow_tree(Path::new(".marion/agents.toml")), None);
     }
 
     /// **A review shows a control as its escape, not its effect**: a verification command whose
