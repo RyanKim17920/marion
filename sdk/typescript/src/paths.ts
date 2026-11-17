@@ -171,6 +171,20 @@ export function realpath(p: string): string {
   }
 }
 
+/** `s` as one shell word, quoted only where it needs to be (Python's `shlex.quote`). */
+export function shellQuote(s: string): string {
+  if (s !== "" && /^[\w@%+=:,./-]+$/.test(s)) return s;
+  return `'${s.replaceAll("'", `'"'"'`)}'`;
+}
+
+/** The command that starts a supervisor for `repo`: any marion verb that needs one starts one
+ * where none is listening, and it stays up while a client is connected. `runs list` changes
+ * nothing. `stateDir` is named only when the caller named one. */
+export function startCommand(repo: string, stateDir?: string): string {
+  const start = `marion runs list --repo ${shellQuote(repo)}`;
+  return stateDir === undefined ? start : `${start} --state-dir ${shellQuote(stateDir)}`;
+}
+
 /** The git common directory of `repo`, canonical, or `repo` itself outside git. */
 export function projectRoot(repo: string): string {
   let common: string;

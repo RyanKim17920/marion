@@ -12,6 +12,7 @@ import asyncio
 import builtins
 import itertools
 import os
+import shlex
 import socket
 import struct
 import sys
@@ -76,6 +77,8 @@ class _Place:
     socket: Path
     repo: Path
     identity: _Identity = field(repr=False)
+    #: The command that starts a supervisor for this place, for the refusal when none is serving.
+    start: str = "marion runs list"
 
 
 def _peer_uid(sock: Any) -> Optional[int]:
@@ -117,11 +120,24 @@ def _place(
             _paths.check_fallback_dir(sock.parent, os.getuid())
     else:
         sock = Path(socket_path)
+    # Any marion verb that needs a supervisor starts one where none is listening, and a supervisor
+    # stays up while a client is connected; `runs list` is the one that changes nothing.
+    start = f"marion runs list --repo {shlex.quote(str(repo_path))}"
+    if state_dir is not None:
+        start += f" --state-dir {shlex.quote(str(state))}"
     if agent_id is not None and token_file is not None:
         identity = _Identity(agent_id, _paths.read_secret_file(Path(token_file), "node token file"))
     else:
-        identity = _Identity(None, _paths.read_secret_file(state / "operator.key", "operator key"))
-    return _Place(socket=sock, repo=repo_path, identity=identity)
+        key = state / "operator.key"
+        try:
+            secret = _paths.read_secret_file(key, "operator key")
+        except FileNotFoundError:
+            raise FileNotFoundError(
+                f"there is no operator key at {key}: no supervisor has started with this state "
+                f"directory. Start one with `{start}`, then connect again."
+            ) from None
+        identity = _Identity(None, secret)
+    return _Place(socket=sock, repo=repo_path, identity=identity, start=start)
 
 
 class Client:
@@ -563,7 +579,11 @@ def _run_id(run: Union[str, Run]) -> str:
 
 
 async def _open_wire(place: _Place, on_notification: Any, on_closed: Any) -> Wire:
-    wire = await Wire.open_unix(str(place.socket), on_notification, on_closed)
+    absent = (
+        f"no supervisor is serving {place.repo} (nothing is listening at {place.socket}). The SDK "
+        f"does not start one; `{place.start}` does, then connect again."
+    )
+    wire = await Wire.open_unix(str(place.socket), on_notification, on_closed, absent)
     # Before a byte of the key leaves: the socket must be served by this user's own process.
     uid = _peer_uid(wire.socket())
     if uid != os.getuid():
@@ -608,7 +628,9 @@ async def connect(
     and ``token_file`` given) it speaks for that node, and its spawns are that node's children.
     Otherwise it speaks for the operator, with the key in ``<state>/operator.key``. ``repo``
     defaults to ``MARION_REPO``, then the current directory; ``state_dir`` to marion's own rule
-    (``MARION_STATE_DIR``, ``XDG_STATE_HOME``, ``HOME``). The supervisor must already be running.
+    (``MARION_STATE_DIR``, ``XDG_STATE_HOME``, ``HOME``). The supervisor must already be running:
+    this does not start one, and with none serving it raises ``ConnectionLost`` naming the command
+    that does (``marion runs list --repo <repo>``).
     """
     client = Client(_place(repo, state_dir, socket_path, agent_id, token_file))
     await client._open()

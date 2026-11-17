@@ -54,11 +54,19 @@ class Wire:
 
     @classmethod
     async def open_unix(
-        cls, path: str, on_notification: NotificationListener, on_closed: ClosedListener
+        cls,
+        path: str,
+        on_notification: NotificationListener,
+        on_closed: ClosedListener,
+        absent: str = "",
     ) -> "Wire":
+        """Connect to ``path``. ``absent`` is what to say when nothing is listening there (no
+        socket file, or a stale one nobody accepts on)."""
         try:
             reader, writer = await asyncio.open_unix_connection(path, limit=LINE_LIMIT)
         except OSError as e:
+            if absent and isinstance(e, (FileNotFoundError, ConnectionRefusedError)):
+                raise ConnectionLost(absent) from None
             raise ConnectionLost(f"marion could not connect to the supervisor at {path}: {e}") from None
         return cls(reader, writer, on_notification, on_closed)
 

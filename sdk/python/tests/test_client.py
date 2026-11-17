@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import shutil
+import socket
 import unittest
 from typing import Any
 
@@ -615,6 +617,47 @@ class TooOld(unittest.IsolatedAsyncioTestCase):
             {"code": -32700, "message": "not JSON"},
         ):
             self.assertIs(type(error_from_wire(error)), marion.InvalidFrame, error)
+
+
+class NoSupervisor(unittest.IsolatedAsyncioTestCase):
+    """``connect()`` starts no supervisor; with none serving, it names the command that does."""
+
+    async def test_no_socket_names_the_command_that_starts_a_supervisor(self) -> None:
+        fake = FakeSupervisor()  # Never entered: its key is written, its socket never listens.
+        try:
+            with self.assertRaises(marion.ConnectionLost) as caught:
+                async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket):
+                    pass
+            message = str(caught.exception)
+            self.assertIn("no supervisor is serving", message)
+            self.assertIn(f"`marion runs list --repo {fake.dir.resolve()} --state-dir {fake.state}`", message)
+        finally:
+            shutil.rmtree(fake.dir, ignore_errors=True)
+
+    async def test_a_stale_socket_nobody_accepts_on_names_it_too(self) -> None:
+        fake = FakeSupervisor()
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(fake.socket))  # Bound, never listening: what a killed supervisor leaves.
+        try:
+            with self.assertRaises(marion.ConnectionLost) as caught:
+                async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket):
+                    pass
+            self.assertIn("marion runs list --repo", str(caught.exception))
+        finally:
+            stale.close()
+            shutil.rmtree(fake.dir, ignore_errors=True)
+
+    async def test_no_operator_key_names_the_command_too(self) -> None:
+        fake = FakeSupervisor()
+        (fake.state / "operator.key").unlink()
+        try:
+            with self.assertRaises(FileNotFoundError) as caught:
+                async with marion.connect(fake.dir, state_dir=fake.state, socket_path=fake.socket):
+                    pass
+            self.assertIn("no supervisor has started", str(caught.exception))
+            self.assertIn("marion runs list --repo", str(caught.exception))
+        finally:
+            shutil.rmtree(fake.dir, ignore_errors=True)
 
 
 class Dropped(unittest.IsolatedAsyncioTestCase):
