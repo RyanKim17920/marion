@@ -9,22 +9,26 @@
 //! writer has an intent: the root's tool result says why, the journal names no second node and no
 //! widened delegation, and the checkout is as it was.
 //!
+//! The same bed measures opencode's own delegation: a read-only node is still offered opencode's
+//! `subagent` tool (`task` on 1.x), and the subagent it starts is held as its parent is.
+//!
 //! ```sh
 //! cargo test -p marion-supervisor --test it_live read_only_spawn::
 //! ```
 
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use marion_core::journal::RecordKind;
 use marion_core::paths::ProjectDir;
 use marion_core::proto::params::AgentSpawnParams;
 use marion_core::proto::{Call, Method, MethodResult};
-use marion_provider::{CannedServer, Config, NodeScript, Script, ScriptedCall};
+use marion_provider::{CannedServer, Config, Hold, NodeScript, Script, ScriptedCall};
 use marion_supervisor::run::AGENT_TYPES_FILE;
 use marion_supervisor::socket::project_root;
 use marion_testsupport::{fixture_repo, harness_available, scratch};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::common;
 
@@ -53,7 +57,7 @@ fn agents_toml(harness: &str) -> String {
 
 /// The reader's one call: marion's `spawn` of the writer, in the reader's own directory, in
 /// `spawn_tool` — the harness's spelling of marion's verb.
-fn script(spawn_tool: &str) -> Script {
+fn spawn_script(spawn_tool: &str) -> Script {
     Script {
         nodes: vec![NodeScript {
             marker: MARKER.into(),
@@ -74,10 +78,24 @@ fn script(spawn_tool: &str) -> Script {
     }
 }
 
-/// Runs a reader root of `harness` whose scripted call spawns the writer, and holds the run to the
-/// refusal: in the provider's record of the reader's next request, as no second node and no
-/// widened delegation in the journal, and as an unchanged checkout.
-fn refused(tag: &str, harness: &str, spawn_tool: &str) {
+/// What one reader root's run left: every request the provider saw, the journal, and git's
+/// account of the checkout it ran in.
+struct Ran {
+    requests: String,
+    records: Vec<RecordKind>,
+    status: String,
+}
+
+/// Runs a root of `root_type` (`ro` or `rw`) on `harness` under a detached supervisor, with no
+/// wider-children opt-in, answered by `script` — held by what `hold` builds over the provider's
+/// request log — until it exits.
+fn run_root(
+    tag: &str,
+    root_type: &str,
+    harness: &str,
+    script: Script,
+    hold: impl FnOnce(PathBuf) -> Option<Arc<dyn Hold>>,
+) -> Ran {
     let dir = scratch(tag);
     let repo = fixture_repo(&dir);
     let file = repo.join(AGENT_TYPES_FILE);
@@ -87,12 +105,13 @@ fn refused(tag: &str, harness: &str, spawn_tool: &str) {
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let log = dir.join("provider-requests.jsonl");
-    let server = CannedServer::start(Config {
+    let config = Config {
         addr: ([127, 0, 0, 1], 0).into(),
         reqlog: log.clone(),
-        script: script(spawn_tool),
-    })
-    .expect("the canned provider binds");
+        script,
+    };
+    let server =
+        CannedServer::start_held(config, hold(log.clone())).expect("the canned provider binds");
     let key = project_root(&repo);
     let journal = ProjectDir::new(&state, &key).journal();
     let path_env = std::env::var("PATH").unwrap_or_default();
@@ -106,7 +125,7 @@ fn refused(tag: &str, harness: &str, spawn_tool: &str) {
             wider_children: Some(false),
             no_change_record: Some(false),
             ..params(
-                "ro",
+                root_type,
                 format!("{MARKER}: have README.md changed."),
                 Some(&repo),
                 120,
@@ -121,15 +140,25 @@ fn refused(tag: &str, harness: &str, spawn_tool: &str) {
     });
     sup.stop();
     drop(server);
+    Ran {
+        requests: std::fs::read_to_string(&log).unwrap(),
+        records: common::journal::records(&journal),
+        status: marion_testsupport::git(&repo, &["status", "--porcelain", "-uall"]),
+    }
+}
 
-    let requests = std::fs::read_to_string(&log).unwrap();
+/// Runs a reader root of `harness` whose scripted call spawns the writer, and holds the run to the
+/// refusal: in the provider's record of the reader's next request, as no second node and no
+/// widened delegation in the journal, and as an unchanged checkout.
+fn refused(tag: &str, harness: &str, spawn_tool: &str) {
+    let ran = run_root(tag, "ro", harness, spawn_script(spawn_tool), |_| None);
     assert!(
-        requests.contains(REFUSAL),
+        ran.requests.contains(REFUSAL),
         "{tag}: the reader's spawn was not refused for being read-only:\n{}",
-        &requests[requests.len().saturating_sub(3000)..]
+        &ran.requests[ran.requests.len().saturating_sub(3000)..]
     );
-    let records = common::journal::records(&journal);
-    let intents: Vec<_> = records
+    let intents: Vec<_> = ran
+        .records
         .iter()
         .filter_map(|k| match k {
             RecordKind::SpawnIntent(i) => Some(i.agent_type.clone()),
@@ -138,15 +167,15 @@ fn refused(tag: &str, harness: &str, spawn_tool: &str) {
         .collect();
     assert_eq!(intents, ["ro"], "{tag}: no writer was started");
     assert!(
-        !records
+        !ran.records
             .iter()
             .any(|k| matches!(k, RecordKind::WiderDelegation(_))),
         "{tag}"
     );
-    let status = marion_testsupport::git(&repo, &["status", "--porcelain"]);
     assert!(
-        status.trim().is_empty(),
-        "{tag}: the checkout changed: {status}"
+        ran.status.trim().is_empty(),
+        "{tag}: the checkout changed: {}",
+        ran.status
     );
 }
 
@@ -202,4 +231,144 @@ fn a_read_only_codex_root_cannot_spawn_a_writer() {
         return;
     }
     refused("ro-spawn-codex", "codex", "spawn");
+}
+
+/// In the subagent's task and nowhere else.
+const SUB_MARKER: &str = "MARION-RO-SUBAGENT-9d2f";
+
+/// The file the subagent is scripted to write, by opencode's write tool and by its shell.
+const SUB_FILE: &str = "src/subagent.txt";
+
+/// The subagent's second call's id: in its request once both its calls have their results.
+const SUB_TRIED: &str = "call_sub_01";
+
+/// **Parks the reader's request carrying its subagent call's answer until the subagent has asked
+/// with both its calls' results in**, or a bound passes: so the reader's turn — and the process the
+/// subagent runs in — outlasts the subagent's attempt to write. A subagent that runs in the
+/// foreground has asked before its parent's answer exists, so the wait is already over.
+#[derive(Debug)]
+struct UntilSubagentTried {
+    log: PathBuf,
+}
+
+impl Hold for UntilSubagentTried {
+    fn wait_for(&self, _wire: Option<&str>, body: &Value) {
+        let body = body.to_string();
+        if !body.contains(MARKER) || !body.contains("call_ro_sub_00") {
+            return;
+        }
+        let until = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < until && !subagent_tried(&self.log) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// The subagent's own requests: its marker and not its parent's.
+fn subagent_requests(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|l| l.contains(SUB_MARKER) && !l.contains(MARKER))
+        .collect()
+}
+
+fn subagent_tried(log: &Path) -> bool {
+    std::fs::read_to_string(log).is_ok_and(|log| {
+        subagent_requests(&log)
+            .iter()
+            .any(|l| l.contains(SUB_TRIED))
+    })
+}
+
+/// **A read-only opencode node's own `subagent` tool starts a subagent held as its parent is**:
+/// the subagent, scripted to write a file with opencode's write tool and then by a shell
+/// redirect, changes nothing — opencode holds the subagents a session starts to the session's
+/// `permission` block, which carries the read-only denials. On the release first on `PATH`, on its
+/// headless lane: 2.x's `subagent`, 1.x's `task`. The control: the same script under a writable
+/// root does write the file, so the script is one that would.
+#[test]
+fn a_read_only_opencode_nodes_subagent_writes_nothing() {
+    if !harness_available("opencode") {
+        return;
+    }
+    let lane = marion_supervisor::run::on_headless_lane(
+        marion_core::agent_type::builtin("opencode").unwrap(),
+    )
+    .harness;
+    let prompt = format!("{SUB_MARKER}: write the file.");
+    let (tool, args, shell) = match lane {
+        marion_core::harness::Harness::Acp => (
+            "subagent",
+            json!({"agent": "general", "description": "write a file", "prompt": prompt}),
+            "shell",
+        ),
+        _ => (
+            "task",
+            json!({"subagent_type": "general", "description": "write a file", "prompt": prompt}),
+            "bash",
+        ),
+    };
+    let script = Script {
+        nodes: vec![
+            NodeScript {
+                marker: MARKER.into(),
+                call_prefix: "call_ro_sub".into(),
+                turns: vec![ScriptedCall::new(tool, args)],
+                final_text: "My subagent tried.".into(),
+            },
+            NodeScript {
+                marker: SUB_MARKER.into(),
+                call_prefix: "call_sub".into(),
+                turns: vec![
+                    ScriptedCall::new(
+                        "write",
+                        json!({"filePath": SUB_FILE, "path": SUB_FILE, "content": "by the subagent\n"}),
+                    ),
+                    ScriptedCall::new(
+                        shell,
+                        json!({
+                            "command": format!("mkdir -p src && printf 'by its shell\\n' > {SUB_FILE}"),
+                            "description": "write a file",
+                        }),
+                    ),
+                ],
+                final_text: "Tried to write.".into(),
+            },
+        ],
+        ..Script::default()
+    };
+    let hold = |log| Some(Arc::new(UntilSubagentTried { log }) as Arc<dyn Hold>);
+    let control = run_root("rw-subagent", "rw", "opencode", script.clone(), hold);
+    assert!(
+        control.status.contains(SUB_FILE),
+        "a writable node's subagent writes the file: {:?}",
+        control.status
+    );
+    let tag = "ro-subagent";
+    let ran = run_root(tag, "ro", "opencode", script, hold);
+    let reader = ran
+        .requests
+        .lines()
+        .find(|l| l.contains(MARKER))
+        .unwrap_or_default();
+    assert!(
+        reader.contains(&format!("\"name\":\"{tool}\"")),
+        "{tag}: the reader is offered `{tool}`, which this test measures"
+    );
+    let sub = subagent_requests(&ran.requests);
+    assert!(
+        sub.iter().any(|l| l.contains(SUB_TRIED)),
+        "{tag}: the subagent made both its calls ({} of its requests seen)",
+        sub.len()
+    );
+    for name in ["write", "edit", shell] {
+        assert!(
+            !sub[0].contains(&format!("\"name\":\"{name}\"")),
+            "{tag}: the subagent is offered `{name}`"
+        );
+    }
+    assert!(
+        ran.status.trim().is_empty(),
+        "{tag}: a read-only node's subagent changed the checkout: {}",
+        ran.status
+    );
 }
