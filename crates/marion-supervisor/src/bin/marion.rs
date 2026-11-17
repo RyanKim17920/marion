@@ -1270,9 +1270,13 @@ fn cancel_main(argv: &[String]) -> Result<ExitCode, Exit> {
                     if below == 1 { "" } else { "s" }
                 ));
             }
+            // A node is killed when it is still running once its abort's grace ends, or at once
+            // where its row has no abort to send; either way, it did not stop in time.
             if forced > 0 {
                 line.push_str(&format!(
-                    "; {forced} ignored the abort or had none and were killed"
+                    "; {forced} did not stop within {} grace and {} killed",
+                    if forced == 1 { "its" } else { "their" },
+                    if forced == 1 { "was" } else { "were" },
                 ));
             }
             out!("{line}");

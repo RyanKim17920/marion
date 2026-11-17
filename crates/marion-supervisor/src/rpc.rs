@@ -116,6 +116,8 @@ struct Feed {
     lines: Vec<String>,
     eof: bool,
     woken: bool,
+    /// The node is being cancelled ([`crate::inbox::DeliveryPort::abort`]); stays set.
+    aborted: bool,
 }
 
 #[derive(Default)]
@@ -131,13 +133,27 @@ impl Shared {
 }
 
 /// The node's inbox's [`crate::inbox::DeliveryPort`] on a driver: a wake is one more event on the
-/// condvar every wait blocks on.
-struct Wake(Arc<Shared>);
+/// condvar every wait blocks on. A cancel is one too, taken only where the lane's loop reads it
+/// (`aborts`, [`Driver::abort_port`]); elsewhere the canceller is told the kill is all there is.
+struct Wake {
+    shared: Arc<Shared>,
+    aborts: bool,
+}
 
 impl crate::inbox::DeliveryPort for Wake {
     fn wake(&self) {
-        self.0.lock().woken = true;
-        self.0.cv.notify_all();
+        self.shared.lock().woken = true;
+        self.shared.cv.notify_all();
+    }
+
+    fn abort(&self) -> bool {
+        if self.aborts {
+            let mut feed = self.shared.lock();
+            feed.aborted = true;
+            feed.woken = true;
+            self.shared.cv.notify_all();
+        }
+        self.aborts
     }
 }
 
@@ -249,7 +265,23 @@ impl<'a, P: Peer> Driver<'a, P> {
 
     /// The port a node's inbox wakes this driver through.
     pub fn wake_port(&self) -> Arc<dyn crate::inbox::DeliveryPort> {
-        Arc::new(Wake(Arc::clone(&self.shared)))
+        Arc::new(Wake {
+            shared: Arc::clone(&self.shared),
+            aborts: false,
+        })
+    }
+
+    /// [`Self::wake_port`] for a lane whose loop ends its turn on a cancel ([`Self::aborted`]).
+    pub fn abort_port(&self) -> Arc<dyn crate::inbox::DeliveryPort> {
+        Arc::new(Wake {
+            shared: Arc::clone(&self.shared),
+            aborts: true,
+        })
+    }
+
+    /// Whether the node is being cancelled: its inbox asked the lane to end its turn.
+    pub fn aborted(&self) -> bool {
+        self.shared.lock().aborted
     }
 
     /// Whether the inbox woke the driver since the last take, clearing it.
