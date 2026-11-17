@@ -3011,7 +3011,10 @@ fn a_root_refused_after_its_type_resolves_replays_as_a_failed_launch() {
         base_url: None,
         ..root_spec(&dir, "codex")
     };
-    let why = prepare(&spec).err().expect("no such profile").to_string();
+    let why = prepare(&spec)
+        .map(|_| ())
+        .expect_err("no such profile")
+        .to_string();
     let project = ProjectDir::new(&spec.state, &crate::socket::project_root(&spec.repo));
     let tree = marion_core::registry::replay(&std::fs::read(project.journal()).unwrap());
     let [node] = tree.nodes() else {
