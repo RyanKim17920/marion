@@ -199,6 +199,8 @@ impl Bed {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             repo: self.repo.clone(),
+            budget_usd: None,
+            wall_secs: None,
         }))?;
         let MethodResult::WorkflowRun(r) = Method::WorkflowRun.decode_result(&body).unwrap() else {
             panic!("wrong result")

@@ -8368,6 +8368,8 @@ mod owns_nodes {
                 name: "ship".into(),
                 inputs: Default::default(),
                 repo: fx.repo.clone(),
+                budget_usd: None,
+                wall_secs: None,
             }),
         )
         .expect_err("a node cannot start the operator's contracted nodes");

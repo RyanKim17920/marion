@@ -20,6 +20,10 @@ pub struct WorkflowArgs {
     pub detach: bool,
     /// `cancel --force`: kill the run's nodes now.
     pub force: bool,
+    /// `run --budget-usd`: the run's dollar budget, in place of the workflow's own.
+    pub budget_usd: Option<marion_core::price::Usd>,
+    /// `run --wall 45m`: the run's wall clock in seconds, in place of the workflow's own.
+    pub wall_secs: Option<u64>,
     pub place: Place,
     pub backend: Backend,
 }
@@ -44,6 +48,22 @@ pub fn parse(argv: &[String]) -> Result<WorkflowArgs, Exit> {
             }
             Word::Flag("--detach", v) => args.detach = cli::switch("--detach", v)?,
             Word::Flag("--force", v) => args.force = cli::switch("--force", v)?,
+            Word::Flag("--budget-usd", v) => {
+                let n = words.value("--budget-usd", v)?;
+                args.budget_usd = Some(cli::dollars("--budget-usd", &n)?);
+            }
+            Word::Flag("--wall", v) => {
+                let w = words.value("--wall", v)?;
+                args.wall_secs = Some(
+                    marion_core::workflow::parse_duration(&w)
+                        .filter(|s| *s > 0)
+                        .ok_or_else(|| {
+                            Exit::Usage(format!(
+                                "--wall takes a duration like 45m or 1h30m, not `{w}`"
+                            ))
+                        })?,
+                );
+            }
             Word::Flag(f, _) => return Err(cli::unknown(f)),
             Word::Plain(w) if args.verb.is_empty() => args.verb = w.to_string(),
             Word::Plain(w) => args.rest.push(w.to_string()),
@@ -62,7 +82,8 @@ pub fn parse(argv: &[String]) -> Result<WorkflowArgs, Exit> {
         "check" => want(1, "usage: marion workflow check <file>")?,
         "run" => want(
             1,
-            "usage: marion workflow run <name> [--input name=text]… [--detach]",
+            "usage: marion workflow run <name> [--input name=text]… [--budget-usd <n>] \
+             [--wall <45m>] [--detach]",
         )?,
         sub::CANCEL => want(1, "usage: marion workflow cancel <run id> [--force]")?,
         "" => {
@@ -75,6 +96,11 @@ pub fn parse(argv: &[String]) -> Result<WorkflowArgs, Exit> {
                 "`{other}` is not a workflow verb; try list, show, check, run or cancel"
             )));
         }
+    }
+    if args.verb != "run" && (args.budget_usd.is_some() || args.wall_secs.is_some()) {
+        return Err(Exit::Usage(
+            "--budget-usd and --wall are for `marion workflow run`".into(),
+        ));
     }
     Ok(args)
 }
@@ -177,6 +203,8 @@ fn run_workflow(args: &WorkflowArgs, repo: &Path, state: &Path) -> Result<ExitCo
             name: args.rest[0].clone(),
             inputs: args.inputs.iter().cloned().collect(),
             repo: repo.to_path_buf(),
+            budget_usd: args.budget_usd,
+            wall_secs: args.wall_secs,
         },
     )
     .map_err(|e| {
@@ -388,6 +416,31 @@ mod tests {
         );
         assert_eq!(code, ExitCode::FAILURE);
         for bad in [&["list", "x"][..], &["show"], &["run"], &[]] {
+            assert!(parse(&argv(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// **`run` takes a budget and a clock of its own**, read as every `--budget-usd` and as a
+    /// workflow's `wall` are, and no other verb takes them.
+    #[test]
+    fn run_takes_a_budget_and_a_wall_clock() {
+        let a = parse(&argv(&["run", "swe", "--budget-usd", "$5", "--wall=1h30m"])).unwrap();
+        assert_eq!(
+            (a.budget_usd, a.wall_secs),
+            (
+                Some(marion_core::price::Usd::from_micros(5_000_000)),
+                Some(5400)
+            )
+        );
+        let bare = parse(&argv(&["run", "swe"])).unwrap();
+        assert_eq!((bare.budget_usd, bare.wall_secs), (None, None));
+        for bad in [
+            &["run", "swe", "--budget-usd", "0"][..],
+            &["run", "swe", "--wall", "soon"],
+            &["run", "swe", "--wall", "0m"],
+            &["list", "--budget-usd", "5"],
+            &["cancel", "wf-1", "--wall", "5m"],
+        ] {
             assert!(parse(&argv(bad)).is_err(), "{bad:?}");
         }
     }

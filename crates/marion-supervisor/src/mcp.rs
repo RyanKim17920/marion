@@ -1226,6 +1226,8 @@ fn tool_workflow(
             name: name.to_string(),
             inputs,
             repo: t.repo.clone(),
+            budget_usd: None,
+            wall_secs: None,
         },
     )
     .map_err(|e| refuse(&e.to_string()))?;

@@ -570,6 +570,8 @@ export interface WorkflowRunParams {
   name: string;
   inputs?: Record<string, string>;
   repo: string;
+  budget_usd?: number;
+  wall_secs?: number;
 }
 export interface WorkflowRunResult {
   wf_id: string;
@@ -693,7 +695,10 @@ export const METHOD_FIELDS = {
   "session/quit": { params: ["disposition"], result: ["outcome"] },
   "tree/subscribe": { params: [], result: ["nodes", "read_point"] },
   "workflow/cancel": { params: ["force", "wf_id"], result: ["nodes", "wf_id"] },
-  "workflow/run": { params: ["inputs", "name", "repo"], result: ["name", "steps", "wf_id"] },
+  "workflow/run": {
+    params: ["budget_usd", "inputs", "name", "repo", "wall_secs"],
+    result: ["name", "steps", "wf_id"],
+  },
 } as const;
 
 /** Every notification's field names. A params object that is a named type is listed as that

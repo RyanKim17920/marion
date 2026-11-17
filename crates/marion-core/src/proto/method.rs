@@ -728,6 +728,8 @@ mod tests {
                     name: "ship".into(),
                     inputs: [("task".to_string(), "fix it".to_string())].into(),
                     repo: "/repo".into(),
+                    budget_usd: Some(crate::price::Usd::from_micros(5_000_000)),
+                    wall_secs: Some(1800),
                 }),
                 MethodResult::WorkflowRun(crate::proto::result::WorkflowRunResult {
                     wf_id: crate::workflow::WorkflowId("w-1".into()),

@@ -591,7 +591,8 @@ fn workflow_help() -> String {
          \x20 check <file>  check a file and say what it would run\n\
          \x20 run <name>    run it and print how each step ended; --input name=text gives an\n\
          \x20               input (--task <text> is --input task=<text>), --detach returns once\n\
-         \x20               it has started. It exits 1 unless the run succeeds.\n\
+         \x20               it has started. It exits 1 unless the run succeeds. --budget-usd <n>\n\
+         \x20               and --wall <45m> replace the workflow's own budget and clock.\n\
          \x20 cancel <id>   stop a run: it starts nothing more, its running agents are\n\
          \x20               cancelled keeping their work, and it closes cancelled; --force\n\
          \x20               kills them now.\n\
