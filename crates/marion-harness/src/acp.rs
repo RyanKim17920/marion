@@ -976,7 +976,16 @@ pub const OPENCODE: Agent = Agent {
     login_guard: None,
     held: None,
     login_refusal: None,
-    residuals: &[],
+    // With the title agent off (`opencode::TITLE_AGENT_OFF`), 2.x's `session/prompt` usage is every
+    // request of the turn (conformance P-activity PASS on 2.2.6 and 2.3.0, 2026-11-16). 1.x's is
+    // the turn's last step alone, and nothing else on its wire names the others.
+    residuals: &[
+        "opencode 1.x over ACP reports only the last model step of a turn in its \
+                  `session/prompt` usage (conformance P-activity on 1.18.33: 211 input tokens of \
+                  the provider's 322), so a multi-step turn's spend and dollar cost are under-counted \
+                  and a budget trips late; 2.x counts every step. A headless `opencode` node on 1.x \
+                  runs `opencode run`, whose stream counts every step",
+    ],
     repo_config: &[],
     agent_info: "OpenCode",
     install: "brew install opencode",
