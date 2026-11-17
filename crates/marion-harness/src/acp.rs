@@ -56,8 +56,8 @@ use crate::auth::Auth;
 use crate::caps::Capabilities;
 use crate::env_filter::{EnvGrant, LoginEnv};
 use crate::grammar::{
-    ActivityRule, Cond, ModelName, Reasoning, SessionId, TextUnit, ToolUnit, UsageFold, UsageRule,
-    Where,
+    ActivityRule, Cond, ErrorRule, ModelName, Reasoning, SessionId, TextUnit, ToolUnit, UsageFold,
+    UsageRule, Where,
 };
 use crate::spec;
 use crate::spec::{
@@ -712,6 +712,11 @@ pub struct Agent {
     /// ([`Binding::usage`]): its figure is not a claim of zero, and a budget on it is
     /// refused, since a budget that could never trip is not one.
     pub unreported_usage: Option<&'static str>,
+    /// **Where this agent reports a provider error on a frame that is not error-shaped**, read
+    /// beside every error-shaped frame and stderr ([`AcpAdapter`]'s `failure_cause`). A retry
+    /// notice is a `session/update` like any other, so without its rule a run the provider
+    /// rate-limited for its whole life names no cause. Empty where none was measured.
+    pub errors: &'static [ErrorRule],
     /// Where this agent's no-self-update switch comes from, applied to every launch of it
     /// ([`AcpAdapter`]'s `fields`): the built-in row of the binary it runs, or its own.
     pub updates: AgentUpdates,
@@ -919,6 +924,25 @@ pub enum CannedRecipe {
 }
 
 /// `opencode acp` — the one agent measured all the way to a tool call (S21).
+/// **2.x's retry notice**, the one place `opencode acp` names a provider's 429 or 500: each retry
+/// is a `session_info_update` whose `_meta["opencode/retry"].error` is the `{message, status,
+/// type}` object the `run` row's `retry` frame carries (`"status": 429, "type":
+/// "provider.rate-limit"`), cleared to `null` when the retry goes out. Conformance P-errors on
+/// 2.2.6 (2026-11-16): nothing on stderr names either, so without this rule a run rate-limited for
+/// its whole life named no cause. 1.x logs each retry on stderr instead and sends no such frame.
+const OPENCODE_RETRY: [ErrorRule; 1] = [ErrorRule {
+    at: Where {
+        frame: &[Cond::Has(
+            "/params/update/_meta/opencode~1retry/error/status",
+        )],
+        each: None,
+        unit: &[],
+    },
+    status: Some("/params/update/_meta/opencode~1retry/error/status"),
+    kind: Some("/params/update/_meta/opencode~1retry/error/type"),
+    words: &["/params/update/_meta/opencode~1retry/error/message"],
+}];
+
 pub const OPENCODE: Agent = Agent {
     boot: crate::opencode::BOOT,
     id: "opencode",
@@ -944,6 +968,7 @@ pub const OPENCODE: Agent = Agent {
     // provider's 50 completion tokens, and `totalTokens` 1050 counts both.
     reasoning: Some(Reasoning::Beside(THOUGHT_TOKENS)),
     unreported_usage: None,
+    errors: &OPENCODE_RETRY,
     // The same binary as opencode's row, one subcommand over.
     updates: AgentUpdates::Twin(Harness::OpenCode),
     login_guard: None,
@@ -984,6 +1009,7 @@ pub const CLAUDE_ACP: Agent = Agent {
     mid_turn: Some(MidTurn::Fold),
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The shim runs the claude build its SDK bundles (`claudeCliPath`, 0.81.2 acp-agent.js:515),
     // not the operator's `claude`, unless CLAUDE_CODE_EXECUTABLE names one. It is a sibling build
     // with the same updater, and the shim spreads its own process environment into the child's
@@ -1037,6 +1063,7 @@ pub const CODEX_ACP: Agent = Agent {
     // the latter).
     reasoning: Some(Reasoning::Within(THOUGHT_TOKENS)),
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in codex-acp 1.13.1, which runs its own bundled \
                `codex app-server` (@openai/codex ^0.156.1), not the operator's codex; codex's \
@@ -1093,6 +1120,7 @@ pub const COPILOT: Agent = Agent {
     mid_turn: Some(MidTurn::Queue),
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as copilot's row: S33 ran it with this switch set by hand.
     updates: AgentUpdates::Twin(Harness::Copilot),
     login_guard: None,
@@ -1133,6 +1161,7 @@ pub const KILO: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no switch was searched for in kilo 7.8.1; it is an opencode fork, and opencode's \
                variable is not assumed to be its",
@@ -1168,6 +1197,7 @@ pub const QWEN: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as qwen's row.
     updates: AgentUpdates::Twin(Harness::Qwen),
     login_guard: None,
@@ -1202,6 +1232,7 @@ pub const GOOSE: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as goose's row, which never updates itself.
     updates: AgentUpdates::Twin(Harness::Goose),
     login_guard: None,
@@ -1241,6 +1272,7 @@ pub const FAST_AGENT: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in fast-agent-acp 0.10.37",
     }),
@@ -1279,6 +1311,7 @@ pub const VIBE: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in mistral-vibe 2.25.8",
     }),
@@ -1315,6 +1348,7 @@ pub const VTCODE: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in vtcode 0.169.0",
     }),
@@ -1358,6 +1392,7 @@ pub const AUGGIE: Agent = Agent {
         "auggie reports no token usage over ACP (0.36.0 source, unmeasured); its --print json \
          states only billing, in credits or usd, with --show-cost",
     ),
+    errors: &[],
     // Unmeasured: the TUI and daemon updaters read `AUGMENT_DISABLE_AUTO_UPDATE` (any value);
     // no ACP-mode call site was found in 0.36.0's bundle.
     updates: AgentUpdates::Own(UpdatePolicy::Env {
@@ -1413,6 +1448,7 @@ pub const QODER: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in qoder-cli 1.1.64",
     }),
@@ -1442,6 +1478,7 @@ pub const CLINE: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as cline's row, at the release that row measured.
     updates: AgentUpdates::Twin(Harness::Cline),
     login_guard: None,
@@ -1474,6 +1511,7 @@ pub const PI_ACP: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // A shim over the operator's `pi`, which 0.0.34 starts as `pi --mode rpc` with its own
     // environment (dist/index.js:137), so the pi row's variable reaches it. The shim itself has
     // no updater, but it asks npm for pi's latest version on every new session
@@ -1510,6 +1548,7 @@ pub const HERMES: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as the `hermes` row, in-process at v0.22.2 (a later release turns `acp`
     // into a viewer of a gateway daemon, which the row's pin keeps out).
     updates: AgentUpdates::Twin(Harness::Hermes),
@@ -1570,6 +1609,7 @@ pub const CURSOR: Agent = Agent {
          headless `-p` result does, as `usage {inputTokens, outputTokens, cacheReadTokens, \
          cacheWriteTokens}`",
     ),
+    errors: &[],
     // Unmeasured: the background updater starts only on the interactive and `-p` paths, so no
     // flag rides argv; its one persistent switch is the operator's own cli-config.json, which
     // marion never writes. `None` also keeps every version probe off the binary, and the
@@ -1792,6 +1832,12 @@ impl Binding {
     /// arguments the command starts with ([`same_program`]). Only binary facts are read off it.
     fn binary(&self) -> Option<Agent> {
         self.refinement.or_else(|| same_program(&self.argv))
+    }
+
+    /// The provider-error rules of the binary this launch runs ([`Agent::errors`]), found as its
+    /// hold is; none for a command no row's starts.
+    pub fn errors(&self) -> &'static [ErrorRule] {
+        self.binary().map_or(&[], |a| a.errors)
     }
 
     /// The agent's own hold ([`Agent::held`]): the bound row's, or the row whose binary the
@@ -3080,6 +3126,19 @@ impl HarnessAdapter for AcpAdapter {
     /// an agent that reports none at all the other ([`Binding::usage`]).
     fn usage_rule(&self) -> Option<&'static grammar::UsageRule> {
         self.binding.as_ref().map_or(Some(&USAGE), Binding::usage)
+    }
+
+    /// Every error-shaped frame and stderr, as for any row with no stream grammar, and beside
+    /// them what the bound agent's own rules read off its other frames ([`Agent::errors`]).
+    fn failure_cause(
+        &self,
+        stderr: &str,
+        stdout: &str,
+        billing: crate::auth::Billing,
+    ) -> Option<marion_core::contract::FailureCause> {
+        let rules = self.binding.as_ref().map_or(&[][..], Binding::errors);
+        let reports = grammar::rule_error_reports(rules, &crate::stream::json_frames(stdout));
+        crate::auth::failure_cause_with(stderr, stdout, &reports, billing)
     }
 
     /// The protocol's own `session/new` answer ([`SESSION`]), whatever the agent: where a
@@ -4976,6 +5035,7 @@ mod tests {
     fn an_agent_that_reports_no_usage_is_read_under_no_rule() {
         let silent = Agent {
             unreported_usage: Some("its prompt answers carry only stopReason"),
+            errors: &[],
             ..KILO
         };
         assert!(Binding::refined(silent).usage().is_none());
@@ -5020,5 +5080,42 @@ mod tests {
         );
         // One line, no embedded newline: the transport is newline-delimited.
         assert!(!serde_json::to_string(&r).unwrap().contains('\n'));
+    }
+
+    /// **opencode 2.x's ACP retry notice names the cause; nothing else does.** Verbatim
+    /// `session_info_update` frames of conformance P-errors on 2.2.6, whose stderr named neither
+    /// status: a 429 is the provider's rate limit on a key, a 500 an outage. An agent with no such
+    /// rule reads the same frames as conversation, and the cleared notice names nothing.
+    #[test]
+    fn opencode_2x_retry_notices_classify_a_429_and_a_500() {
+        use crate::HarnessAdapter;
+        use crate::auth::Billing;
+        use marion_core::contract::FailureCause;
+        let frame = |status: u16, kind: &str, message: &str| {
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "ses_e18bacf77ffeyZ7erLqB8IgqpD",
+                "update": {"_meta": {"opencode/retry": {"attempt": 2, "error": {
+                    "message": message, "status": status, "type": kind}}},
+                    "sessionUpdate": "session_info_update"}}})
+            .to_string()
+        };
+        let cleared = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"_meta":{"opencode/retry":null},"sessionUpdate":"session_info_update"}}}"#;
+        let opencode = AcpAdapter::resolve("opencode").unwrap();
+        let limited = format!(
+            "{}\n{cleared}\n",
+            frame(429, "provider.rate-limit", "rate limit exceeded")
+        );
+        assert!(matches!(
+            opencode.failure_cause("", &limited, Billing::ApiKey),
+            Some(FailureCause::RateLimit { .. })
+        ));
+        let outage = frame(500, "provider.internal", "internal server error");
+        assert!(matches!(
+            opencode.failure_cause("", &outage, Billing::ApiKey),
+            Some(FailureCause::Outage { .. })
+        ));
+        assert_eq!(opencode.failure_cause("", cleared, Billing::ApiKey), None);
+        let other = AcpAdapter::resolve("goose").unwrap();
+        assert_eq!(other.failure_cause("", &limited, Billing::ApiKey), None);
     }
 }

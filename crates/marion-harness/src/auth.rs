@@ -192,6 +192,19 @@ const OUTAGE_STATUSES: &[&str] = &["500", "502", "503", "504", "529"];
 /// result or a narrative, where a child writing *about* a 429 would otherwise read as having hit
 /// one. `stderr` is read whole, as [`auth_failure_line`] reads it.
 pub fn failure_cause(stderr: &str, stdout: &str, billing: Billing) -> Option<FailureCause> {
+    failure_cause_with(stderr, stdout, &[], billing)
+}
+
+/// [`failure_cause`], and beside its error-shaped frames the provider errors a row's own rules
+/// read off frames that are not error-shaped: an ACP agent's retry notice, a `session/update`
+/// like any other ([`crate::acp::Agent::errors`]). Each report is matched as
+/// [`reported_failure_cause`] matches one.
+pub fn failure_cause_with(
+    stderr: &str,
+    stdout: &str,
+    reports: &[crate::grammar::ErrorReport],
+    billing: Billing,
+) -> Option<FailureCause> {
     let mut lines = stderr_candidates(stderr);
     lines.extend(stdout.lines().filter_map(|l| {
         let frame: Value = serde_json::from_str(l.trim()).ok()?;
@@ -201,7 +214,19 @@ pub fn failure_cause(stderr: &str, stdout: &str, billing: Billing) -> Option<Fai
             reported: None,
         })
     }));
+    lines.extend(report_candidates(reports));
     classify(&lines, billing)
+}
+
+/// Each report as the classifier reads it: its line is what is matched, its frame kept.
+fn report_candidates(
+    reports: &[crate::grammar::ErrorReport],
+) -> impl Iterator<Item = Candidate> + '_ {
+    reports.iter().map(|r| Candidate {
+        raw: r.line.clone(),
+        frame: Some(r.frame.clone()),
+        reported: r.words.clone().or_else(|| Some(r.line.clone())),
+    })
 }
 
 /// **[`failure_cause`] over the provider errors a row's own grammar read off the stream**
@@ -218,11 +243,7 @@ pub fn reported_failure_cause(
     billing: Billing,
 ) -> Option<FailureCause> {
     let mut lines = stderr_candidates(stderr);
-    lines.extend(reports.iter().map(|r| Candidate {
-        raw: r.line.clone(),
-        frame: Some(r.frame.clone()),
-        reported: r.words.clone().or_else(|| Some(r.line.clone())),
-    }));
+    lines.extend(report_candidates(reports));
     classify(&lines, billing)
 }
 
