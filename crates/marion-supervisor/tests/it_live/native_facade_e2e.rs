@@ -1026,6 +1026,7 @@ fn canned_operator(
                     api_key: Some("canned".into()),
                     key_header: Default::default(),
                     read_only: false,
+                    denied: Vec::new(),
                 },
                 None,
             );

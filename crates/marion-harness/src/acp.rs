@@ -93,7 +93,9 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     stream: None,
     // **Every marion verb is refused, by name.** ACP has no availability axis at all: nothing in
     // `initialize` or `session/new` names, grants or withholds a tool of the agent's own, and the
-    // agent's tool list is a fact about a vendor this row is deliberately blind to.
+    // agent's tool list is a fact about a vendor this row is deliberately blind to. Only an agent
+    // whose recipe holds its binary to a declared set maps one, through that binary's row
+    // (`Binding::tool_gate`, `AcpAdapter::tool_row`).
     tool_names: &[],
     read_granted_by: &[],
     spelling: Spelling::PerAgent,
@@ -940,6 +942,16 @@ impl CannedRecipe {
     /// row's switch rides on `opencode run`.
     pub fn read_only(self) -> ReadOnly {
         self.row().read_only
+    }
+
+    /// **How the recipe's documents hold a node to the tools its type declares**: the row's
+    /// binary's own permission keys ([`opencode::TOOL_GATE`]), in the same documents its read-only
+    /// switch rides. What lets an agent of this recipe accept `tools` at all, mapped through its
+    /// row's names ([`Self::row`]), where ACP itself has no availability axis.
+    pub fn tool_gate(self) -> spec::ToolGate {
+        match self {
+            CannedRecipe::OpencodeConfigDocument => opencode::TOOL_GATE,
+        }
     }
 }
 
@@ -1829,6 +1841,13 @@ impl Binding {
     /// protocol row's scope-only rule then applies.
     pub fn read_only(&self) -> Option<ReadOnly> {
         self.canned().map(CannedRecipe::read_only)
+    }
+
+    /// The tool gate this agent's binary carries in the documents its recipe writes
+    /// ([`CannedRecipe::tool_gate`]), with the row whose tool names it maps through; `None` where
+    /// no recipe is measured, and a declared tool is then refused by name.
+    pub fn tool_gate(&self) -> Option<(spec::ToolGate, &'static HarnessSpec)> {
+        self.canned().map(|r| (r.tool_gate(), r.row()))
     }
 
     /// What this agent was measured to do with a prompt sent mid-turn, where a row measured it.
@@ -2851,6 +2870,16 @@ impl HarnessAdapter for AcpAdapter {
             .unwrap_or(self.spec().read_only)
     }
 
+    /// The row of the binary whose documents gate the agent's tools ([`Binding::tool_gate`]), so
+    /// a declared `tools` list is mapped through that binary's names; the protocol row, which maps
+    /// nothing, for any other agent.
+    fn tool_row(&self) -> &'static HarnessSpec {
+        self.binding
+            .as_ref()
+            .and_then(Binding::tool_gate)
+            .map_or(self.spec(), |(_, row)| row)
+    }
+
     /// argv is the agent's own, verbatim as S20 launched it, and **nothing else is compiled into
     /// it** — [`SPEC`]'s one row splices [`spec::Field::AgentArgs`] and names no program of
     /// its own, because the program is the agent's.
@@ -2919,8 +2948,11 @@ impl HarnessAdapter for AcpAdapter {
             // operator's own login and config stay where opencode finds them. The inline document
             // is the ACP one ([`opencode::acp_session_document`]): the bridge rides `session/new`,
             // and only its call timeout has to be carried beside it.
-            (_, Some(CannedRecipe::OpencodeConfigDocument)) => {
-                f.inline_config = Some(opencode::acp_session_document(spec.extra.read_only));
+            (_, Some(recipe @ CannedRecipe::OpencodeConfigDocument)) => {
+                f.inline_config = Some(opencode::acp_session_document(
+                    spec.extra.read_only,
+                    &recipe.tool_gate().denials(&spec.tools),
+                ));
                 // opencode's no-self-update switch is the agent row's, applied below.
                 let env = spec::render_env(opencode::SPEC.env, &f);
                 // And, live, no session model where only the type's plumbing default was given:
@@ -2958,10 +2990,24 @@ impl HarnessAdapter for AcpAdapter {
     /// The row's constraint, plus the session mode where the launch sets one: the driver refuses a
     /// run whose agent does not offer it, so the record names a mode the session really ran in.
     fn compiled_permissions(&self, spec: &LaunchSpec) -> Result<Vec<String>, HarnessError> {
-        self.binding(spec)?;
+        let binding = self.binding(spec)?;
         // The refusal owed to a `tools:` declaration, as the default runs it.
-        self.axes(spec)?;
-        let mut out = vec![NO_TOOL_AVAILABILITY_SURFACE.to_string()];
+        let axes = self.axes(spec)?;
+        // A declaration held by the agent's own documents is that constraint: the tools offered,
+        // and each key denied. With none declared, the protocol's own absence of one.
+        let mut out = match binding.tool_gate() {
+            Some((gate, _)) if !spec.tools.is_empty() => axes
+                .tools
+                .iter()
+                .cloned()
+                .chain(
+                    gate.denials(&spec.tools)
+                        .into_iter()
+                        .map(|key| format!("{}:{key}=deny", gate.block)),
+                )
+                .collect(),
+            _ => vec![NO_TOOL_AVAILABILITY_SURFACE.to_string()],
+        };
         out.extend(
             spec.extra
                 .approval_mode
@@ -2992,7 +3038,7 @@ impl HarnessAdapter for AcpAdapter {
         }
         match binding.canned() {
             None => Ok(documents),
-            Some(CannedRecipe::OpencodeConfigDocument) => {
+            Some(recipe @ CannedRecipe::OpencodeConfigDocument) => {
                 let model = spec
                     .model
                     .as_deref()
@@ -3020,8 +3066,9 @@ impl HarnessAdapter for AcpAdapter {
                                 api_key: spec.api_key.clone(),
                                 key_header: Default::default(),
                                 // The recipe's switch (`CannedRecipe::read_only`), in the file as
-                                // in the inline document beside it.
+                                // in the inline document beside it, and its tool gate likewise.
                                 read_only: spec.extra.read_only,
+                                denied: recipe.tool_gate().denials(&spec.tools),
                             },
                             // **No `mcp` block.** marion's bridge is declared in `session/new`, and
                             // declaring it here as well would start a second copy of it.

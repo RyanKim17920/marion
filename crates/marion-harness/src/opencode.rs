@@ -729,6 +729,9 @@ pub struct ConfigSpec {
     pub key_header: marion_core::provider::KeyHeader,
     /// A read-only node's: the document carries [`READ_ONLY_PERMISSION`].
     pub read_only: bool,
+    /// The `permission` keys the node's declared `tools` leave out ([`TOOL_GATE`]), denied beside
+    /// the read-only switch. Empty on `opencode run`, which compiles no tool constraint.
+    pub denied: Vec<&'static str>,
 }
 
 /// The opencode config document, written under `$XDG_CONFIG_HOME/opencode/`.
@@ -789,7 +792,7 @@ pub fn config_json(spec: &ConfigSpec, mcp: Option<&BridgeEnv>) -> Value {
     if let Some(b) = mcp {
         config["mcp"] = json!({ MCP_ALIAS: mcp_block(b) });
     }
-    if let Some(p) = permission_block(mcp.is_some(), spec.read_only) {
+    if let Some(p) = permission_block(mcp.is_some(), spec.read_only, &spec.denied) {
         config[APPROVAL_KEY] = p;
     }
     config
@@ -862,10 +865,45 @@ pub const APPROVAL_KEY: &str = "permission";
 pub const READ_ONLY_PERMISSION: &str =
     r#"{"edit":"deny","bash":"deny","execute":"deny","opencode_*":"deny"}"#;
 
+/// **The `permission` keys each of marion's verbs falls under**, which an `opencode acp` node of a
+/// type that declares `tools` is held to ([`crate::acp::CannedRecipe::tool_gate`]): a key only
+/// undeclared verbs need is denied in the same block [`READ_ONLY_PERMISSION`] rides, so a type
+/// declaring `["read"]` is denied exactly what a read-only node is.
+///
+/// - `read`: the `read` tool, and `glob`, `grep` and `list`, which read the tree too.
+/// - `write`: `edit`, which covers the `write` tool on both majors (s38: `write` is no permission
+///   key), and `opencode_*`, 2.x's own tools offered directly once Code Mode is denied, of which
+///   `opencode_worktree_create` adds a worktree to the repository.
+/// - `edit`: `edit`. So a type declaring `write` without `edit`, or `edit` without `write`, keeps
+///   both tools: one key serves both, as one native tool answers both verbs on pi and copilot.
+/// - `bash`: `bash`, which 2.x reads for its shell tool, `shell`.
+///
+/// `opencode run` compiles none of this ([`NO_COMPILED_TOOL_CONSTRAINT`]): its declared verbs are
+/// satisfied by opencode's defaults there.
+pub const TOOL_GATE: spec::ToolGate = spec::ToolGate {
+    block: APPROVAL_KEY,
+    keys: &[
+        (agent_type::TOOL_READ, "read"),
+        (agent_type::TOOL_READ, "glob"),
+        (agent_type::TOOL_READ, "grep"),
+        (agent_type::TOOL_READ, "list"),
+        (agent_type::TOOL_WRITE, "edit"),
+        (agent_type::TOOL_WRITE, "opencode_*"),
+        (agent_type::TOOL_EDIT, "edit"),
+        (agent_type::TOOL_BASH, "bash"),
+    ],
+    note: "it_live acp_child::a_declared_tool_set_holds_an_opencode_acp_node_to_it on 2.3.0, \
+           2.2.6 and 1.18.33's `acp` (2026-11-16): with each undeclared verb's keys denied, \
+           its tools (`write`, `edit`, `opencode_worktree_create`, `shell` or 1.x's `bash`, \
+           `read`, `glob`, `grep`) are gone from every provider request's `tools[]` and a \
+           scripted write or shell redirect changes nothing, while a declared one lands. 2.x \
+           has no `list` tool; the key names nothing there",
+};
+
 /// The `permission` block a document carries, or `None` where it needs none: the grant for
 /// marion's tools and the Code Mode denial where marion's server is declared, and a read-only
 /// node's denials over both.
-fn permission_block(mcp: bool, read_only: bool) -> Option<Value> {
+fn permission_block(mcp: bool, read_only: bool, denied: &[&str]) -> Option<Value> {
     let mut block = serde_json::Map::new();
     if mcp {
         block.insert(
@@ -879,7 +917,15 @@ fn permission_block(mcp: bool, read_only: bool) -> Option<Value> {
             serde_json::from_str(READ_ONLY_PERMISSION).expect("a JSON object");
         block.extend(denials);
     }
+    deny(&mut block, denied);
     (!block.is_empty()).then_some(Value::Object(block))
+}
+
+/// Each of `keys` denied in a `permission` block, over whatever the block held for it.
+fn deny(block: &mut serde_json::Map<String, Value>, keys: &[&str]) {
+    for key in keys {
+        block.insert((*key).to_string(), json!("deny"));
+    }
 }
 
 /// **2.x's Code Mode tool, denied so that marion's tools reach the model as tools.** 2.x puts
@@ -910,7 +956,7 @@ pub fn live_config_json(mcp: Option<&BridgeEnv>, read_only: bool) -> Value {
     if let Some(b) = mcp {
         config["mcp"] = json!({ MCP_ALIAS: mcp_block(b) });
     }
-    if let Some(p) = permission_block(mcp.is_some(), read_only) {
+    if let Some(p) = permission_block(mcp.is_some(), read_only, &[]) {
         config[APPROVAL_KEY] = p;
     }
     config
@@ -930,7 +976,7 @@ pub fn live_config_json(mcp: Option<&BridgeEnv>, read_only: bool) -> Value {
 /// model as tools. And the title agent is switched off ([`TITLE_AGENT_OFF`]). A read-only node
 /// carries its denials here too ([`READ_ONLY_PERMISSION`]), as on the `run` routes: the same
 /// binary reads the same `permission` block whichever subcommand it serves.
-pub fn acp_session_document(read_only: bool) -> String {
+pub fn acp_session_document(read_only: bool, denied: &[&str]) -> String {
     let mut permission = serde_json::Map::new();
     permission.insert(CODE_MODE_TOOL.to_string(), json!("deny"));
     if read_only {
@@ -938,6 +984,7 @@ pub fn acp_session_document(read_only: bool) -> String {
             serde_json::from_str(READ_ONLY_PERMISSION).expect("a JSON object");
         permission.extend(denials);
     }
+    deny(&mut permission, denied);
     json!({
         "experimental": { "mcp_timeout": MCP_TIMEOUT_MS },
         APPROVAL_KEY: permission,
@@ -1091,6 +1138,7 @@ impl HarnessAdapter for OpenCodeAdapter {
                 api_key: spec.api_key.clone(),
                 key_header: spec.extra.key_header.unwrap_or_default(),
                 read_only: spec.extra.read_only,
+                denied: Vec::new(),
             },
             bridge.as_ref(),
         );
@@ -1186,6 +1234,7 @@ mod tests {
             api_key: Some("sk-fake".into()),
             key_header: Default::default(),
             read_only: false,
+            denied: Vec::new(),
         }
     }
 
@@ -1751,7 +1800,7 @@ mod tests {
     /// `OPENCODE_DISABLE_SHARE`, so the config's `share` is the switch on both majors.
     #[test]
     fn every_document_turns_session_sharing_off() {
-        let acp: Value = serde_json::from_str(&acp_session_document(false)).unwrap();
+        let acp: Value = serde_json::from_str(&acp_session_document(false, &[])).unwrap();
         for (route, v) in [
             ("canned", config_json(&cfg(), Some(&bridge()))),
             ("canned without a bridge", config_json(&cfg(), None)),
@@ -1768,7 +1817,7 @@ mod tests {
     /// whose server rides `session/new` where no per-server switch can.
     #[test]
     fn every_declaring_route_turns_code_mode_off() {
-        let acp: Value = serde_json::from_str(&acp_session_document(false)).unwrap();
+        let acp: Value = serde_json::from_str(&acp_session_document(false, &[])).unwrap();
         for (route, v) in [
             ("canned", config_json(&cfg(), Some(&bridge()))),
             ("live", live_config_json(Some(&bridge()), false)),
@@ -1787,8 +1836,8 @@ mod tests {
     /// read-only one is refused a write as one on `opencode run` is.
     #[test]
     fn the_acp_document_turns_titles_off_and_carries_the_read_only_denials() {
-        let writable: Value = serde_json::from_str(&acp_session_document(false)).unwrap();
-        let read_only: Value = serde_json::from_str(&acp_session_document(true)).unwrap();
+        let writable: Value = serde_json::from_str(&acp_session_document(false, &[])).unwrap();
+        let read_only: Value = serde_json::from_str(&acp_session_document(true, &[])).unwrap();
         for v in [&writable, &read_only] {
             assert_eq!(v["agent"]["title"]["disable"], json!(true), "{v}");
             assert_eq!(v[APPROVAL_KEY][CODE_MODE_TOOL], json!("deny"), "{v}");
