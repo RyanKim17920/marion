@@ -60,8 +60,11 @@ fn fixture(root: &Path) -> Fixture {
             openai_report_args: serde_json::json!({ "narrative": NARRATIVE }),
             openai_edit: Some(EditTurn {
                 tool: "write".into(),
+                // Both releases' spelling of the target: 1.x's `write` takes `filePath`, 2.x's
+                // `path` (2.3.0: "path: Missing key"), and each drops the key it does not take.
                 args: serde_json::json!({
                     "filePath": CHILD_FILE,
+                    "path": CHILD_FILE,
                     "content": CHILD_FILE_CONTENT,
                 }),
             }),
@@ -70,12 +73,12 @@ fn fixture(root: &Path) -> Fixture {
     )
 }
 
-fn spawn_acp_child(fx: &Fixture, task_id: &str) -> Result<TaskContract, String> {
+fn spawn_acp_child(fx: &Fixture, agent_type: &str, task_id: &str) -> Result<TaskContract, String> {
     let req = SpawnRequest {
         report_schema: None,
         budget: None,
         review: None,
-        agent_type: "acp-opencode".into(),
+        agent_type: agent_type.into(),
         prompt: "Create a file under src/ and report back through marion.".into(),
         repo: fx.repo.clone(),
         acceptance_criteria: vec!["a file under src/ was created".into()],
@@ -122,10 +125,36 @@ fn an_acp_agent_runs_as_a_child_and_reports_through_marions_bridge() {
     if !harness_available("opencode") {
         return;
     }
-    let root = scratch("acp-child");
+    runs_on_opencode_acp_and_reports("acp-opencode", "acp-child");
+}
+
+/// **A headless `opencode` node of 2.x is this same ACP child, under its own name.** From 2.0.0
+/// the row's `HeadlessLane::AcpFrom` runs a headless node on `opencode acp` (where `opencode run`
+/// fails P-tools on 2.2.6 and 2.3.0), so a spawn of type `opencode` must journal the type's own
+/// name on the protocol's harness and pass every check the clause above makes. On a 1.x first on
+/// `PATH` the node runs `opencode run` (`continuation::`, `descendant_gate::`), and this says so.
+#[test]
+fn a_headless_opencode_node_of_release_two_runs_on_opencode_acp_and_reports() {
+    if !harness_available("opencode")
+        || !common::opencode_on_lane(
+            "a_headless_opencode_node_of_release_two_runs_on_opencode_acp_and_reports",
+            common::OpencodeLane::Acp,
+        )
+    {
+        return;
+    }
+    runs_on_opencode_acp_and_reports("opencode", "acp-lane-child");
+}
+
+/// Spawns a child of `agent_type` through `run_spawn` and holds it to the clause: it ran on
+/// `opencode acp`, its write reached the contract by git's account, and its session and frames
+/// were journaled.
+fn runs_on_opencode_acp_and_reports(agent_type: &str, tag: &str) {
+    let root = scratch(tag);
     let fx = fixture(&root);
 
-    let contract = spawn_acp_child(&fx, "acp-child-1").expect("the ACP child runs and reports");
+    let contract = spawn_acp_child(&fx, agent_type, &format!("{tag}-1"))
+        .expect("the ACP child runs and reports");
     let comp = contract
         .completion
         .as_ref()
@@ -151,6 +180,14 @@ fn an_acp_agent_runs_as_a_child_and_reports_through_marions_bridge() {
         .iter()
         .find(|n| n.depth() == Some(1))
         .expect("the child is journaled");
+    assert_eq!(
+        child
+            .intent
+            .as_ref()
+            .map(|i| (i.agent_type.as_str(), i.harness)),
+        Some((agent_type, marion_core::harness::Harness::Acp)),
+        "the node is journaled under its type's name, on the lane it ran on"
+    );
     assert!(
         child
             .harness_session

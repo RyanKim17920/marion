@@ -37,7 +37,9 @@
 //! ```
 //!
 //! It needs a real `codex` and `opencode` on `PATH`. Every model call is the canned server's: no paid
-//! tokens.
+//! tokens. **Lane: opencode 1.x's `run`** (measured on 1.18.33). From 2.0.0 a headless opencode
+//! node runs on `opencode acp`, where a second turn is a queued prompt in the same process
+//! (`turn_delivery::`), so on a 2.x first on `PATH` each cell says so and is skipped.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -497,6 +499,12 @@ fn requests_carrying(reqlog: &Path, needle: &str) -> Vec<Value> {
 /// reports with the grandchild still live, so §7.6 accepts it at once as reported early.
 #[test]
 fn a_steer_during_a_descendant_hold_resumes_the_opencode_child_as_its_second_generation() {
+    if !common::opencode_on_lane(
+        "a_steer_during_a_descendant_hold_resumes_the_opencode_child_as_its_second_generation",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     steer_during_a_hold_is_the_second_generation(&OPENCODE);
 }
 
@@ -624,6 +632,12 @@ fn steer_during_a_hold_is_the_second_generation(row: &Row) {
 /// the hold as the parent's second generation, which reads it and reports.
 #[test]
 fn a_childs_end_during_a_descendant_hold_resumes_the_opencode_parent() {
+    if !common::opencode_on_lane(
+        "a_childs_end_during_a_descendant_hold_resumes_the_opencode_parent",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     childs_end_during_a_hold_resumes_the_parent(&OPENCODE);
 }
 
@@ -688,6 +702,12 @@ fn childs_end_during_a_hold_resumes_the_parent(row: &Row) {
 /// ends on its one generation.
 #[test]
 fn a_message_for_a_node_whose_stream_named_no_session_is_dropped_with_the_reason() {
+    if !common::opencode_on_lane(
+        "a_message_for_a_node_whose_stream_named_no_session_is_dropped_with_the_reason",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     let bed = Bed::start_with(
         &OPENCODE,
         "sessionless",
@@ -719,6 +739,12 @@ fn a_message_for_a_node_whose_stream_named_no_session_is_dropped_with_the_reason
 /// first generation's bound runs out, not a fresh bound after its own launch.
 #[test]
 fn a_continuation_runs_on_what_is_left_of_the_nodes_own_wall_clock() {
+    if !common::opencode_on_lane(
+        "a_continuation_runs_on_what_is_left_of_the_nodes_own_wall_clock",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     let bed = Bed::start(&OPENCODE, "shared-clock", SHORT_CHILD_TIMEOUT_SECS);
     let child = bed.child.agent_id.clone();
     bed.wait_for_hold();
@@ -763,6 +789,12 @@ const ROOT_TOOK_THE_END: &str = "Took my child's end as my second turn.";
 /// and only then ends the run.
 #[test]
 fn an_opencode_roots_background_codex_childs_end_is_its_second_generation() {
+    if !common::opencode_on_lane(
+        "an_opencode_roots_background_codex_childs_end_is_its_second_generation",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     a_launch_only_roots_background_childs_end_is_its_second_generation(
         "opencode",
         "marion_spawn",
@@ -927,6 +959,12 @@ fn a_steer_into_a_running_opencode_node_is_its_second_generation() {
         "this test drives a REAL opencode node; put `opencode` ({}) on PATH",
         pinned_version("opencode")
     );
+    if !common::opencode_on_lane(
+        "a_steer_into_a_running_opencode_node_is_its_second_generation",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     let dir = scratch("continuation-oc-steer");
     let repo = fixture_repo(&dir);
     let state = dir.join("state");
