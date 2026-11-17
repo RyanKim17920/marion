@@ -2480,7 +2480,7 @@ pub fn run_spawn_watched(
     let profiles = crate::profiles::Launch::resolve(
         env.auth,
         &env.state,
-        agent_type.harness,
+        crate::profiles::harness_of(&agent_type),
         req.profile.as_deref(),
         req.resume.is_some(),
         &agent_type.profiles,
@@ -3461,7 +3461,8 @@ pub fn run_spawn_watched(
         let stream = adapter.parse_stream(&run.stdout, run.exit);
         profiles.settle(
             at,
-            adapter.harness(),
+            // Named as its profiles are: `opencode`, on either lane.
+            adapter.profile_harness(),
             &mut contract,
             attempt_cause(
                 adapter.as_ref(),

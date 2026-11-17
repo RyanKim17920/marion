@@ -905,7 +905,7 @@ pub fn prepare_watched(
     let mut profiles = crate::profiles::Launch::resolve(
         spec.auth,
         &spec.state,
-        harness,
+        crate::profiles::harness_of(&agent_type),
         spec.profile.as_deref(),
         spec.resume.is_some(),
         &agent_type.profiles,

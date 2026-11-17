@@ -1714,6 +1714,10 @@ pub struct Fields {
     /// The profile directory this launch selected, if any — carried onto the row's
     /// [`HarnessSpec::profile`] variable by [`render`].
     pub profile_dir: Option<PathBuf>,
+    /// **The carrier [`Self::profile_dir`] rides where the row states none of its own**: an ACP
+    /// agent's, which is the row of the binary it runs
+    /// ([`crate::adapter::HarnessAdapter::profile_harness`]). `None` everywhere else.
+    pub profile_carrier: Option<crate::profile::ProfileCarrier>,
     /// Environment the hook derived that no row names — appended after the row's own. ACP's
     /// per-agent canned recipe is the one user.
     pub extra_env: Vec<(String, String)>,
@@ -1776,6 +1780,7 @@ impl std::fmt::Debug for Fields {
             agent_args,
             resume,
             profile_dir,
+            profile_carrier,
             extra_env,
             read_only,
             writes,
@@ -1826,6 +1831,7 @@ impl std::fmt::Debug for Fields {
             .field("agent_args", &format!("<{} args>", agent_args.len()))
             .field("resume", resume)
             .field("profile_dir", profile_dir)
+            .field("profile_carrier", profile_carrier)
             .field("extra_env", &Names(extra_env))
             .field("read_only", read_only)
             .field("writes", writes)
@@ -2295,7 +2301,8 @@ pub fn render(spec: &HarnessSpec, shape: Shape, f: &Fields) -> Result<Invocation
         env.push((key.to_string(), value.to_string()));
     }
     env.extend(f.extra_env.iter().cloned());
-    let env_remove = crate::profile::apply(spec.profile.as_ref(), f, &mut env);
+    let carrier = spec.profile.as_ref().or(f.profile_carrier.as_ref());
+    let env_remove = crate::profile::apply(carrier, f, &mut env);
     Ok(Invocation {
         sandbox: None,
         program,
