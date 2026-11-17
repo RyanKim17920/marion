@@ -705,17 +705,22 @@ pub fn snapshot(repo: &Path, state_dir: &Path) -> Result<Vec<NodeSummary>, Refus
 /// The state word is [`state_label`]'s and so, for a node that needs attention, it *is*
 /// [`attention_of`]'s reason — `--attention` filters these lines rather than printing another
 /// shape. The whole id, unlike the tree row's short one, because a list is what `marion attach`
-/// is copied from; the parent short, because it is only there to place the node.
+/// is copied from; the parent short, because it is only there to place the node. A child the
+/// operator's opt-in let start wider than its caller ends in [`widened_note`], as its tree row does.
 pub fn list_line(node: &NodeSummary) -> String {
     let what = attention_of(node).and(node.attention.as_deref());
-    line_of(
+    let line = line_of(
         node.state,
         node.reap_state,
         &node.agent_type,
         &node.agent_id,
         node.parent_id.as_ref(),
         what,
-    )
+    );
+    match widened_note(node) {
+        Some(note) => format!("{line} · {note}"),
+        None => line,
+    }
 }
 
 /// **A node on a retired harness as one `marion list` line**: [`list_line`]'s shape, from the
@@ -1730,6 +1735,25 @@ mod tests {
         assert_eq!(
             row(&n).label,
             "codex-impl kid · wider than its parent: write, shell (operator opt-in)"
+        );
+    }
+
+    /// **`marion ls --plain` and `marion ls <id>` say it too**: both print [`list_line`], which
+    /// ends in the same note the row carries, so no view of a widened child can leave it out.
+    #[test]
+    fn a_widened_child_says_so_on_its_list_line() {
+        let mut n = summary("kid", Harness::Codex, false, None);
+        assert_eq!(list_line(&n), "● idle codex-impl kid");
+        n.widened = vec!["containment".into()];
+        assert_eq!(
+            list_line(&n),
+            "● idle codex-impl kid · uncontained child (operator opt-in)"
+        );
+        n.widened = vec!["write".into()];
+        assert!(
+            list_line(&n).ends_with(&format!(" · {}", widened_note(&n).unwrap())),
+            "{}",
+            list_line(&n)
         );
     }
 
