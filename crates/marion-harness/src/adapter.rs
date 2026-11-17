@@ -992,11 +992,11 @@ pub trait HarnessAdapter {
     /// depends on the model (copilot's `create` vs `apply_patch`) lists each, and the launch offers
     /// all of them so whichever the model has is there.
     ///
-    /// The default is the row's [`spec::HarnessSpec::tool_names`], and a verb it does not list is
-    /// the refusal.
+    /// The default is the [`Self::tool_row`]'s [`spec::HarnessSpec::tool_names`], and a verb it
+    /// does not list is the refusal.
     fn tool_names(&self, tool: &str) -> Result<Vec<String>, HarnessError> {
         let names: Vec<String> = self
-            .spec()
+            .tool_row()
             .tool_names
             .iter()
             .filter(|(verb, _)| *verb == tool)
@@ -1009,6 +1009,15 @@ pub trait HarnessAdapter {
             });
         }
         Ok(names)
+    }
+
+    /// **The row whose tool vocabulary a declared `tools` list is mapped through**: its
+    /// [`spec::HarnessSpec::tool_names`] and [`spec::HarnessSpec::read_granted_by`]. The adapter's
+    /// own row, except on the ACP adapter bound to an agent whose recipe holds its binary to a
+    /// declared tool set ([`crate::acp::Binding::tool_gate`]): there it is the row of that binary,
+    /// whose names the agent's tools carry.
+    fn tool_row(&self) -> &'static spec::HarnessSpec {
+        self.spec()
     }
 
     /// Every tool [`LaunchSpec::tools`] declares, in this harness's own spelling, or the first
@@ -1033,7 +1042,7 @@ pub trait HarnessAdapter {
             if read_only
                 && t == marion_core::agent_type::TOOL_READ
                 && self.read_only_rule().satisfies_read()
-                && !self.spec().tool_names.iter().any(|(verb, _)| verb == t)
+                && !self.tool_row().tool_names.iter().any(|(verb, _)| verb == t)
             {
                 continue;
             }
@@ -1041,10 +1050,10 @@ pub trait HarnessAdapter {
             // declared verb already reads: that grant is the read, and argv carries nothing more.
             if !read_only
                 && t == marion_core::agent_type::TOOL_READ
-                && !self.spec().tool_names.iter().any(|(verb, _)| verb == t)
+                && !self.tool_row().tool_names.iter().any(|(verb, _)| verb == t)
                 && tools
                     .iter()
-                    .any(|other| self.spec().read_granted_by.contains(&other.as_str()))
+                    .any(|other| self.tool_row().read_granted_by.contains(&other.as_str()))
             {
                 continue;
             }
@@ -3143,11 +3152,13 @@ mod tests {
 
     /// **Every row answers every one of marion's tool words, read-only or not: mapped, or refused by
     /// name.** And `read` is answered without a mapping only on a read-only launch whose row's
-    /// switch refuses every write — never on a launch that could write.
+    /// switch refuses every write — never on a launch that could write. The mapping is the
+    /// adapter's tool row's ([`HarnessAdapter::tool_row`]): the row itself, or for the bound
+    /// `opencode acp` agent the row of the binary whose documents gate its tools.
     #[test]
     fn every_row_maps_or_refuses_each_tool_word_by_name() {
         for h in Harness::ALL {
-            let row = harness_spec(h);
+            let row = a_tool_row(h);
             let a = launch_adapter(h).unwrap();
             for verb in agent_type::TOOL_VOCABULARY {
                 let mapped = row.tool_names.iter().any(|(v, _)| *v == verb);
@@ -3193,7 +3204,7 @@ mod tests {
             .map(|t| t.to_string())
             .collect();
         for h in Harness::ALL {
-            let row = harness_spec(h);
+            let row = a_tool_row(h);
             let a = launch_adapter(h).unwrap();
             let granted = |verb: &str| {
                 row.tool_names.iter().any(|(v, _)| *v == verb)
@@ -3235,6 +3246,20 @@ mod tests {
             CodexAdapter.map_tools(&read, false),
             Err(HarnessError::UnsupportedTool { .. })
         ));
+    }
+
+    /// The row a sweep's adapter of `h` maps tools through: `h`'s own, except that the ACP sweep
+    /// adapter is bound to `opencode acp`, whose recipe gates its tools with opencode's names — and
+    /// is that row only because the gate exists, which this asserts.
+    fn a_tool_row(h: Harness) -> &'static spec::HarnessSpec {
+        let a = launch_adapter(h).unwrap();
+        if h == Harness::Acp {
+            assert_eq!(a.tool_row().harness, Harness::OpenCode);
+            assert!(acp::Binding::refined(acp::OPENCODE).tool_gate().is_some());
+        } else {
+            assert_eq!(a.tool_row().harness, h);
+        }
+        a.tool_row()
     }
 
     /// **Every built-in's declaration is satisfiable by its own harness's adapter.**
@@ -3823,6 +3848,7 @@ mod tests {
                 api_key: None,
                 key_header: Default::default(),
                 read_only: false,
+                denied: Vec::new(),
             },
             Some(&BridgeEnv {
                 node_token_file: None,
@@ -7640,38 +7666,199 @@ mod tests {
             );
         }
     }
-    /// **Every marion verb is refused by name on ACP, and the refusal names both halves.**
+    /// **Every marion verb is refused by name on an ACP agent whose binary marion cannot hold to
+    /// it, and the refusal names both halves.** The protocol has no availability axis, so an agent
+    /// with no recipe (a command line, an unmeasured row) has nothing marion could enforce a
+    /// declaration through. Only a recipe's tool gate ([`acp::Binding::tool_gate`]) maps one:
+    /// `opencode acp`, held by its binary's own `permission` block, and an undeclared verb there is
+    /// a denial in that block, never an omission.
     ///
     /// The alternative — answering `write` because two other harnesses do — would claim a mapping
     /// onto a name marion has never seen this protocol use, and §11 item 24's whole subject is what
     /// a launch that quietly has no such tool costs.
     #[test]
-    fn acp_refuses_every_marion_verb_by_name_because_the_protocol_has_no_such_axis() {
-        for tool in [agent_type::TOOL_READ, agent_type::TOOL_WRITE, "invented"] {
-            let e = acp_adapter().tool_names(tool).unwrap_err();
-            assert_eq!(
-                e,
-                HarnessError::UnsupportedTool {
-                    harness: Harness::Acp,
-                    tool: tool.to_string(),
-                }
-            );
-            assert!(
-                e.to_string().contains(tool) && e.to_string().contains("acp"),
-                "the refusal must name the tool and the harness: {e}"
-            );
-            // And it aborts the launch rather than being dropped: a declared tool reaches
-            // `compile` through `native_tools`, which is the only reason that call is there.
+    fn acp_refuses_every_marion_verb_by_name_where_no_recipe_gates_it() {
+        let ungated = |agent: &str| {
             let spec = LaunchSpec {
-                tools: vec![tool.to_string()],
+                extra: Extras {
+                    acp_agent: Some(agent.into()),
+                    ..acp_spec().extra
+                },
                 ..acp_spec()
             };
-            assert!(acp_adapter().compile(&spec, &ctx()).is_err(), "{tool}");
-            assert!(acp_adapter().compiled_permissions(&spec).is_err(), "{tool}");
+            (adapter_for_type(Harness::Acp, Some(agent)).unwrap(), spec)
+        };
+        for (a, base) in [ungated("zed --acp"), ungated(acp::KILO.id)] {
+            assert_eq!(a.tool_row().harness, Harness::Acp);
+            for tool in [agent_type::TOOL_READ, agent_type::TOOL_WRITE, "invented"] {
+                let e = a.tool_names(tool).unwrap_err();
+                assert_eq!(
+                    e,
+                    HarnessError::UnsupportedTool {
+                        harness: Harness::Acp,
+                        tool: tool.to_string(),
+                    }
+                );
+                assert!(
+                    e.to_string().contains(tool) && e.to_string().contains("acp"),
+                    "the refusal must name the tool and the harness: {e}"
+                );
+                // And it aborts the launch rather than being dropped: a declared tool reaches
+                // `compile` through `native_tools`, which is the only reason that call is there.
+                let spec = LaunchSpec {
+                    tools: vec![tool.to_string()],
+                    ..base.clone()
+                };
+                assert!(a.compile(&spec, &ctx()).is_err(), "{tool}");
+                assert!(a.compiled_permissions(&spec).is_err(), "{tool}");
+            }
+            // The empty declaration still compiles, or the refusal above would be a refusal of
+            // everything.
+            assert!(a.compile(&base, &ctx()).is_ok());
         }
-        // The empty declaration every node marion spawns today still compiles, or the refusal above
-        // would be a refusal of everything.
-        assert!(acp_adapter().compile(&acp_spec(), &ctx()).is_ok());
+        // The gated agent maps through opencode's names and still refuses a word no row has.
+        assert_eq!(
+            acp_adapter().tool_names(agent_type::TOOL_BASH).unwrap(),
+            ["bash"]
+        );
+        assert!(matches!(
+            acp_adapter().tool_names("invented"),
+            Err(HarnessError::UnsupportedTool {
+                harness: Harness::Acp,
+                ..
+            })
+        ));
+    }
+
+    /// **A declared tool set on `opencode acp` is held by opencode's own `permission` block, on
+    /// every route the recipe writes**: the inline document under every auth and the canned config
+    /// file, each denying exactly the keys only undeclared verbs need. A type declaring all four
+    /// denies nothing, one declaring `read` alone is denied everything a read-only node is, and
+    /// the contract records the tools offered and each denial, so the record names what was
+    /// compiled.
+    #[test]
+    fn an_opencode_acp_declaration_denies_each_undeclared_verbs_keys_on_every_route() {
+        // A document with nothing to deny may carry no block at all.
+        let denied_in = |doc: &serde_json::Value| -> Vec<String> {
+            doc[opencode::APPROVAL_KEY]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, v)| *v == "deny" && k.as_str() != opencode::CODE_MODE_TOOL)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let declared = |tools: &[&str]| tools.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        for (tools, want) in [
+            (declared(&agent_type::TOOL_VOCABULARY), vec![]),
+            (
+                declared(&[agent_type::TOOL_READ, agent_type::TOOL_BASH]),
+                vec!["edit", "opencode_*"],
+            ),
+            (
+                declared(&[
+                    agent_type::TOOL_READ,
+                    agent_type::TOOL_WRITE,
+                    agent_type::TOOL_EDIT,
+                ]),
+                vec!["bash"],
+            ),
+            (
+                declared(&[agent_type::TOOL_READ]),
+                vec!["bash", "edit", "opencode_*"],
+            ),
+        ] {
+            for auth in [Auth::Inherited, Auth::Canned] {
+                let spec = LaunchSpec {
+                    tools: tools.clone(),
+                    auth,
+                    ..acp_spec()
+                };
+                let inv = acp_adapter()
+                    .compile(&spec, &ctx())
+                    .unwrap_or_else(|e| panic!("{tools:?} {auth:?}: {e}"));
+                let inline = inv
+                    .env
+                    .iter()
+                    .find(|(k, _)| k == opencode::CONFIG_CONTENT_ENV)
+                    .map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).unwrap())
+                    .expect("the recipe's inline document");
+                let mut got = denied_in(&inline);
+                got.sort();
+                assert_eq!(got, want, "{tools:?} {auth:?} inline");
+                let files = acp_adapter().config_files(&spec, &ctx()).unwrap();
+                if auth == Auth::Canned {
+                    let (_, body) = files
+                        .iter()
+                        .find(|(p, _)| p.ends_with("opencode.json"))
+                        .expect("the canned config file");
+                    let mut got = denied_in(&serde_json::from_str(body).unwrap());
+                    got.sort();
+                    assert_eq!(got, want, "{tools:?} canned file");
+                }
+                let record = acp_adapter().compiled_permissions(&spec).unwrap();
+                for key in &want {
+                    assert!(
+                        record.contains(&format!("{}:{key}=deny", opencode::APPROVAL_KEY)),
+                        "{tools:?}: {record:?}"
+                    );
+                }
+                assert!(
+                    !record
+                        .iter()
+                        .any(|r| r == acp::NO_TOOL_AVAILABILITY_SURFACE),
+                    "a gated declaration is a compiled constraint: {record:?}"
+                );
+            }
+        }
+        // `read` alone denies what the read-only switch does, beside Code Mode's always-on denial.
+        let read_only: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(opencode::READ_ONLY_PERMISSION).unwrap();
+        let mut gate = opencode::TOOL_GATE.denials(&declared(&[agent_type::TOOL_READ]));
+        gate.push(opencode::CODE_MODE_TOOL);
+        gate.sort();
+        let mut switch: Vec<&str> = read_only.keys().map(String::as_str).collect();
+        switch.sort();
+        assert_eq!(gate, switch);
+        // And with nothing declared the node is opencode's default, as it always was.
+        assert!(opencode::TOOL_GATE.denials(&[]).is_empty());
+        assert_eq!(
+            acp_adapter().compiled_permissions(&acp_spec()).unwrap(),
+            [acp::NO_TOOL_AVAILABILITY_SURFACE]
+        );
+    }
+
+    /// **A row whose headless lane moves to an ACP agent answers every declaration the same on
+    /// both lanes**, read-only or not: `marion workflow check` and `marion trust allow` map a
+    /// type's tools on its own row, before any release is read, and that answer has to be the one
+    /// the launch on the installed release will give, and stay one when the release is unread.
+    #[test]
+    fn a_rows_two_headless_lanes_accept_the_same_tool_declarations() {
+        for h in Harness::ALL {
+            let spec::HeadlessLane::AcpFrom { agent, .. } = harness_spec(h).headless_lane else {
+                continue;
+            };
+            let own = adapter_for_type(h, None).unwrap();
+            let lane = adapter_for_type(Harness::Acp, Some(agent)).unwrap();
+            for mask in 0..(1 << agent_type::TOOL_VOCABULARY.len()) {
+                let tools: Vec<String> = agent_type::TOOL_VOCABULARY
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, t)| t.to_string())
+                    .collect();
+                for read_only in [false, true] {
+                    assert_eq!(
+                        own.map_tools(&tools, read_only).is_ok(),
+                        lane.map_tools(&tools, read_only).is_ok(),
+                        "{h} {tools:?} read-only {read_only}"
+                    );
+                }
+                let mut unknown = tools.clone();
+                unknown.push("invented".into());
+                assert!(lane.map_tools(&unknown, false).is_err(), "{h} {unknown:?}");
+            }
+        }
     }
 
     /// **The copilot refinement: the bridge on argv, the session block empty.** S25 measured copilot

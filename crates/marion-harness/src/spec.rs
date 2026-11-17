@@ -1246,6 +1246,48 @@ impl ReadOnly {
     }
 }
 
+/// **How a binary's own configuration document holds a node to the tools its type declares**: for
+/// each of marion's verbs, the keys of the document's permission block (`block`) its tools fall
+/// under. A launch that declares `tools` denies every key an undeclared verb's tools fall under
+/// and no declared verb's do ([`Self::denials`]); a launch that declares none is the harness's
+/// default, never narrowed.
+///
+/// Where the protocol a launch speaks has no availability axis of its own (ACP), this is what lets
+/// the launch accept a `tools` list at all: the agent's recipe writes the binary's own document,
+/// and the denial is the binary refusing the call rather than marion recording it afterwards.
+/// One key may serve two verbs (opencode's `edit` covers its `write` and `edit` tools), so a
+/// declaration of either keeps both, as one native tool answering two verbs does elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolGate {
+    /// The document's key the denials are merged under.
+    pub block: &'static str,
+    /// `(verb, key)`: a verb may list several keys, and a key may serve several verbs.
+    pub keys: &'static [(&'static str, &'static str)],
+    /// What each denial was measured to take away, on which releases.
+    pub note: &'static str,
+}
+
+impl ToolGate {
+    /// The keys `declared` leaves out, in table order, each once: empty for an empty declaration.
+    pub fn denials(&self, declared: &[String]) -> Vec<&'static str> {
+        if declared.is_empty() {
+            return Vec::new();
+        }
+        let kept = |key: &str| {
+            self.keys
+                .iter()
+                .any(|(verb, k)| *k == key && declared.iter().any(|d| d == verb))
+        };
+        let mut out: Vec<&'static str> = Vec::new();
+        for (_, key) in self.keys {
+            if !kept(key) && !out.contains(key) {
+                out.push(key);
+            }
+        }
+        out
+    }
+}
+
 /// The measured switch that keeps a harness from updating itself, or the honest absence of one.
 ///
 /// Every variant carries a `note` naming where in the installed binary (help text, its strings, a

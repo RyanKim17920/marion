@@ -204,6 +204,215 @@ fn runs_on_opencode_acp_and_reports(agent_type: &str, tag: &str) {
     );
 }
 
+/// Three tree rows on `harness`, each declaring part of marion's vocabulary: one that may read and
+/// run commands but write no file, one that may read and write files but run no command, and one
+/// that may only run commands. A canned opencode session is reached only through a
+/// `provider/model`, and a tree row states its own.
+fn gated_agents_toml(harness: &str) -> String {
+    let row = |name: &str, tools: &str| {
+        format!(
+            "[[agent]]\nname = \"{name}\"\nharness = \"{harness}\"\nmodel = \"marion/default\"\n\
+             description = \"a gated opencode node\"\ntools = {tools}\n\n"
+        )
+    };
+    [
+        row("oc-shell", r#"["read", "bash"]"#),
+        row("oc-writer", r#"["read", "write", "edit"]"#),
+        row("oc-blind", r#"["bash"]"#),
+    ]
+    .concat()
+}
+
+/// The file a gated child's scripted call targets, by its own tool or by a shell redirect.
+const GATED_FILE: &str = "src/gated.txt";
+
+/// opencode's write tool, in both majors' spelling of its target ([`fixture`]).
+fn write_turn() -> EditTurn {
+    EditTurn {
+        tool: "write".into(),
+        args: serde_json::json!({
+            "filePath": GATED_FILE,
+            "path": GATED_FILE,
+            "content": "written by the write tool\n",
+        }),
+    }
+}
+
+/// opencode's shell, named `shell` (`bash` on 1.x), with a redirect into the tree.
+fn shell_turn(shell: &str) -> EditTurn {
+    EditTurn {
+        tool: shell.into(),
+        args: serde_json::json!({
+            "command": format!("printf 'written by the shell\\n' > {GATED_FILE}"),
+            "description": "write a file",
+        }),
+    }
+}
+
+/// Spawns `agent_type` from [`gated_agents_toml`] on `harness`, with `turn` scripted before its
+/// report, and answers git's account of the worktree and the names of the tools each of the
+/// child's provider requests offered.
+fn gated_child(
+    tag: &str,
+    harness: &str,
+    agent_type: &str,
+    turn: EditTurn,
+) -> (Vec<PathBuf>, Vec<Vec<String>>) {
+    let root = scratch(tag);
+    let fx = canned_fixture(
+        &root,
+        fixture_repo(&root),
+        Script {
+            child_narrative: NARRATIVE.into(),
+            openai_report_tool: "marion_report".into(),
+            openai_report_args: serde_json::json!({ "narrative": NARRATIVE }),
+            openai_edit: Some(turn),
+            ..Script::default()
+        },
+    );
+    let file = fx.repo.join(marion_supervisor::run::AGENT_TYPES_FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, gated_agents_toml(harness)).unwrap();
+    marion_testsupport::git(&fx.repo, &["add", "-A"]);
+    marion_testsupport::git(
+        &fx.repo,
+        &[
+            "-c",
+            "user.email=marion@example.invalid",
+            "-c",
+            "user.name=marion",
+            "commit",
+            "-qm",
+            "agent types",
+        ],
+    );
+    // A row granting more than reading runs once the operator trusts it, into the store of the
+    // state dir this run is held to (the caller checked one is set).
+    marion_supervisor::trust::run(
+        &["allow".into()],
+        &fx.repo,
+        marion_supervisor::trust::store_path().expect("a state dir's trust store"),
+        &mut Vec::new(),
+    )
+    .expect("the rows are allowed");
+    let contract = spawn_acp_child(&fx, agent_type, &format!("{tag}-1"))
+        .unwrap_or_else(|e| panic!("{agent_type} launches on opencode acp: {e}"));
+    let changed = contract
+        .completion
+        .as_ref()
+        .expect("a child that reported has a completion")
+        .changed_paths
+        .clone();
+    let offered = marion_provider::reqlog::RequestLog::read(root.join("provider-requests.jsonl"))
+        .expect("the request log")
+        .iter()
+        .filter_map(|r| r["body"]["tools"].as_array().cloned())
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .collect();
+    (changed, offered)
+}
+
+/// Whether this run may trust a scratch repository's rows: only into the store of an explicit
+/// `MARION_STATE_DIR`, never the operator's own under `$XDG_DATA_HOME`.
+fn scratch_trust_store(test: &str) -> bool {
+    let set = std::env::var_os("MARION_STATE_DIR").is_some_and(|v| !v.is_empty());
+    if !set {
+        eprintln!("{test}: skipped: it trusts a scratch row, and MARION_STATE_DIR is unset");
+    }
+    set
+}
+
+/// **A type's declared tools hold an `opencode acp` node to them, by opencode's own refusal.** An
+/// `opencode acp` agent accepts `tools` because the recipe's documents deny every `permission` key
+/// only an undeclared verb needs ([`marion_harness::opencode::TOOL_GATE`]). Held to the real
+/// binary, both ways and for both kinds of tool: each undeclared tool is gone from every request
+/// the child makes and a scripted call to it changes nothing in git's account of the worktree,
+/// while a declared one is offered and its scripted call lands.
+///
+/// On a 2.x first on `PATH` the rows name `opencode` itself, which a headless node runs on
+/// `opencode acp`; on a 1.x they name `acp:opencode`, since `opencode run` is that release's lane.
+#[test]
+fn a_declared_tool_set_holds_an_opencode_acp_node_to_it() {
+    let test = "a_declared_tool_set_holds_an_opencode_acp_node_to_it";
+    if !harness_available("opencode") || !scratch_trust_store(test) {
+        return;
+    }
+    let opencode = marion_core::agent_type::builtin("opencode").expect("the built-in resolves");
+    let (harness, shell) = match marion_supervisor::run::on_headless_lane(opencode).harness {
+        marion_core::harness::Harness::Acp => ("opencode", "shell"),
+        _ => ("acp:opencode", "bash"),
+    };
+    let landed = vec![PathBuf::from(GATED_FILE)];
+    let reading = ["read", "glob", "grep", "list"];
+    let writing = ["write", "edit", "opencode_worktree_create"];
+    let cases: [(&str, &str, EditTurn, Vec<&str>, Vec<&str>, Vec<PathBuf>); 5] = [
+        (
+            "gated-shell-write",
+            "oc-shell",
+            write_turn(),
+            vec!["read", shell],
+            writing.to_vec(),
+            vec![],
+        ),
+        (
+            "gated-shell-shell",
+            "oc-shell",
+            shell_turn(shell),
+            vec!["read", shell],
+            writing.to_vec(),
+            landed.clone(),
+        ),
+        (
+            "gated-writer-write",
+            "oc-writer",
+            write_turn(),
+            vec!["read", "write", "edit"],
+            vec![shell],
+            landed.clone(),
+        ),
+        (
+            "gated-writer-shell",
+            "oc-writer",
+            shell_turn(shell),
+            vec!["read", "write", "edit"],
+            vec![shell],
+            vec![],
+        ),
+        (
+            "gated-blind-shell",
+            "oc-blind",
+            shell_turn(shell),
+            vec![shell],
+            reading.iter().chain(&writing).copied().collect(),
+            landed.clone(),
+        ),
+    ];
+    for (tag, agent_type, turn, offered, withheld, want) in cases {
+        let (changed, requests) = gated_child(tag, harness, agent_type, turn);
+        assert!(!requests.is_empty(), "{tag}: the child made no request");
+        for names in &requests {
+            for tool in &offered {
+                assert!(
+                    names.iter().any(|n| n == tool),
+                    "{tag}: `{tool}` not offered: {names:?}"
+                );
+            }
+            for tool in &withheld {
+                assert!(
+                    !names.iter().any(|n| n == tool),
+                    "{tag}: `{tool}` offered: {names:?}"
+                );
+            }
+        }
+        assert_eq!(changed, want, "{tag}: git's account of the worktree");
+    }
+}
+
 /// The negative control the clause needs: **the path is chosen by the agent type's surfaces**, not
 /// by anything this test arranges.
 ///

@@ -41,19 +41,99 @@ env:
   OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## canned tools=[read] headless
-refused: acp: no mapping for marion tool `read`; this harness's adapter provides none
+program: opencode
+cwd: /wt
+model: Some("marion/canned-1")
+session_mode: None
+args:
+  acp
+env:
+  OPENCODE_DISABLE_PROJECT_CONFIG=1
+  OPENCODE_PRINT_LOGS=1
+  OPENCODE_LOG_LEVEL=ERROR
+  OPENCODE_DISABLE_MODELS_FETCH=1
+  OPENCODE_DISABLE_LSP_DOWNLOAD=1
+  OPENCODE_DISABLE_SHARE=1
+  OPENCODE_DB=/state/x/config/opencode.db
+  PWD=/wt
+  OPENCODE_CONFIG_CONTENT={"agent":{"title":{"disable":true}},"experimental":{"mcp_timeout":86400000},"permission":{"bash":"deny","edit":"deny","execute":"deny","opencode_*":"deny"},"share":"disabled"}
+  OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## canned tools=[write] headless
-refused: acp: no mapping for marion tool `write`; this harness's adapter provides none
+program: opencode
+cwd: /wt
+model: Some("marion/canned-1")
+session_mode: None
+args:
+  acp
+env:
+  OPENCODE_DISABLE_PROJECT_CONFIG=1
+  OPENCODE_PRINT_LOGS=1
+  OPENCODE_LOG_LEVEL=ERROR
+  OPENCODE_DISABLE_MODELS_FETCH=1
+  OPENCODE_DISABLE_LSP_DOWNLOAD=1
+  OPENCODE_DISABLE_SHARE=1
+  OPENCODE_DB=/state/x/config/opencode.db
+  PWD=/wt
+  OPENCODE_CONFIG_CONTENT={"agent":{"title":{"disable":true}},"experimental":{"mcp_timeout":86400000},"permission":{"bash":"deny","execute":"deny","glob":"deny","grep":"deny","list":"deny","read":"deny"},"share":"disabled"}
+  OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## canned tools=[edit] headless
-refused: acp: no mapping for marion tool `edit`; this harness's adapter provides none
+program: opencode
+cwd: /wt
+model: Some("marion/canned-1")
+session_mode: None
+args:
+  acp
+env:
+  OPENCODE_DISABLE_PROJECT_CONFIG=1
+  OPENCODE_PRINT_LOGS=1
+  OPENCODE_LOG_LEVEL=ERROR
+  OPENCODE_DISABLE_MODELS_FETCH=1
+  OPENCODE_DISABLE_LSP_DOWNLOAD=1
+  OPENCODE_DISABLE_SHARE=1
+  OPENCODE_DB=/state/x/config/opencode.db
+  PWD=/wt
+  OPENCODE_CONFIG_CONTENT={"agent":{"title":{"disable":true}},"experimental":{"mcp_timeout":86400000},"permission":{"bash":"deny","execute":"deny","glob":"deny","grep":"deny","list":"deny","opencode_*":"deny","read":"deny"},"share":"disabled"}
+  OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## canned tools=[bash] headless
-refused: acp: no mapping for marion tool `bash`; this harness's adapter provides none
+program: opencode
+cwd: /wt
+model: Some("marion/canned-1")
+session_mode: None
+args:
+  acp
+env:
+  OPENCODE_DISABLE_PROJECT_CONFIG=1
+  OPENCODE_PRINT_LOGS=1
+  OPENCODE_LOG_LEVEL=ERROR
+  OPENCODE_DISABLE_MODELS_FETCH=1
+  OPENCODE_DISABLE_LSP_DOWNLOAD=1
+  OPENCODE_DISABLE_SHARE=1
+  OPENCODE_DB=/state/x/config/opencode.db
+  PWD=/wt
+  OPENCODE_CONFIG_CONTENT={"agent":{"title":{"disable":true}},"experimental":{"mcp_timeout":86400000},"permission":{"edit":"deny","execute":"deny","glob":"deny","grep":"deny","list":"deny","opencode_*":"deny","read":"deny"},"share":"disabled"}
+  OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## canned tools=[all] headless
-refused: acp: no mapping for marion tool `read`; this harness's adapter provides none
+program: opencode
+cwd: /wt
+model: Some("marion/canned-1")
+session_mode: None
+args:
+  acp
+env:
+  OPENCODE_DISABLE_PROJECT_CONFIG=1
+  OPENCODE_PRINT_LOGS=1
+  OPENCODE_LOG_LEVEL=ERROR
+  OPENCODE_DISABLE_MODELS_FETCH=1
+  OPENCODE_DISABLE_LSP_DOWNLOAD=1
+  OPENCODE_DISABLE_SHARE=1
+  OPENCODE_DB=/state/x/config/opencode.db
+  PWD=/wt
+  OPENCODE_CONFIG_CONTENT={"agent":{"title":{"disable":true}},"experimental":{"mcp_timeout":86400000},"permission":{"execute":"deny"},"share":"disabled"}
+  OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## live resume headless
 program: opencode
