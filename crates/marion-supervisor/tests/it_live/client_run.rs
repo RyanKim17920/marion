@@ -508,7 +508,7 @@ fn a_killed_client_leaves_its_agents_running_and_a_new_client_sees_the_whole_tre
     assert!(
         until(|| journal_nodes(&state, &repo)
             .iter()
-            .all(|n| n.state.is_exited())),
+            .all(|n| n.state.is_terminal())),
         "both nodes reach a terminal record without the dead client: {:?}",
         journal_nodes(&state, &repo)
             .iter()
@@ -613,7 +613,7 @@ fn the_roots_spawned_record_names_a_live_process_while_the_root_is_still_running
         "…and it is not this test's own pid, which a `std::process::id()` mutation would write"
     );
     assert!(
-        !root.state.is_exited(),
+        !root.state.is_terminal(),
         "the node whose pid this is has not exited: {:?}",
         root.state
     );
@@ -623,7 +623,7 @@ fn the_roots_spawned_record_names_a_live_process_while_the_root_is_still_running
     assert!(
         until(|| journal_nodes(&state, &repo)
             .iter()
-            .all(|n| n.state.is_exited())),
+            .all(|n| n.state.is_terminal())),
         "the run finishes"
     );
     c.quit();
@@ -1023,7 +1023,7 @@ fn a_new_clients_tree_is_the_journal_the_supervisor_read_including_the_window_no
         .and_then(|n| n.pid)
         .expect("and the root's");
     assert!(
-        !before_child.state.is_exited(),
+        !before_child.state.is_terminal(),
         "**the mid-turn premise**: at the kill the child is parked at the provider, not finished — \
          {:?}",
         before_child.state
@@ -1035,7 +1035,7 @@ fn a_new_clients_tree_is_the_journal_the_supervisor_read_including_the_window_no
     assert!(
         before
             .iter()
-            .all(|n| !n.state.is_exited() && n.contracts.is_empty()),
+            .all(|n| !n.state.is_terminal() && n.contracts.is_empty()),
         "neither node is terminal while the client is alive: {:?}",
         before
             .iter()
@@ -1158,13 +1158,13 @@ fn a_new_clients_tree_is_the_journal_the_supervisor_read_including_the_window_no
             .states
             .get(&child.0)
             .expect("the child is in the tree")
-            .is_exited(),
+            .is_terminal(),
         "**same terminal states**: the child's process is gone and its contract records a \
          completion, so a tree that reports it running is reporting a corpse as a worker — {:?}",
         from_client.states.get(&child.0)
     );
     assert!(
-        !before_child.state.is_exited() && before_child.contracts.is_empty(),
+        !before_child.state.is_terminal() && before_child.contracts.is_empty(),
         "…and neither the terminal state nor the contract existed when the client died, so replay \
          picked up both from the window it never saw"
     );
@@ -1331,7 +1331,7 @@ fn after_a_supervisor_sigkill_every_process_on_the_record_is_accounted_for() {
          it appears to: {before:?}"
     );
     assert!(
-        before.iter().all(|n| !n.state.is_exited()),
+        before.iter().all(|n| !n.state.is_terminal()),
         "neither node is terminal, so nothing here is `Gone` for the boring reason: {:?}",
         before.iter().map(|n| n.state).collect::<Vec<_>>()
     );
@@ -1698,7 +1698,7 @@ fn a_client_that_quits_cleanly_leaves_the_supervisor_running_and_a_new_client_re
         .agent_id
         .clone();
     assert!(
-        at_quit.iter().all(|n| !n.state.is_exited()),
+        at_quit.iter().all(|n| !n.state.is_terminal()),
         "**§9's premise: at least one node mid-turn.** Neither node has finished when the client \
          announces its departure: {:?}",
         at_quit.iter().map(|n| n.state).collect::<Vec<_>>()
@@ -1742,7 +1742,7 @@ fn a_client_that_quits_cleanly_leaves_the_supervisor_running_and_a_new_client_re
     assert!(
         while_the_supervisor_holds(WINDOW, &paths, &before, || journal_nodes(&state, &repo)
             .iter()
-            .any(|n| n.agent_id == child && n.state.is_exited())),
+            .any(|n| n.agent_id == child && n.state.is_terminal())),
         "§9's second run, folded into this one: a node **terminates during the detached window**"
     );
     assert!(

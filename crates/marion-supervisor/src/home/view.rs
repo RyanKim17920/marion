@@ -248,7 +248,7 @@ fn node_time(n: &NodeSummary, now: std::time::SystemTime) -> String {
     let Some(started) = n.started_at else {
         return String::new();
     };
-    let until = if n.state.is_exited() {
+    let until = if n.state.is_terminal() {
         match n.ended_at {
             Some(e) => e.0,
             None => return String::new(),
@@ -311,6 +311,13 @@ fn needs(n: &NodeSummary) -> Option<String> {
     use marion_core::node::{BlockReason, NodeState, ReapState};
     let what = match (n.state, n.reap_state) {
         (NodeState::Exited(_), _) => return None,
+        // Its reason is the supervisor's words, so the state word goes before them.
+        (NodeState::LaunchFailed, _) => {
+            return Some(match &n.attention {
+                Some(why) => format!("launch failed: {}", marion_core::text::visible(why)),
+                None => "launch failed".to_string(),
+            });
+        }
         (_, ReapState::Orphaned) => "orphaned: marion has no record of it ending",
         (NodeState::Blocked(BlockReason::Permission), _) => "wants permission",
         (NodeState::Blocked(BlockReason::Elicitation), _) => "asks a question",
@@ -1023,7 +1030,7 @@ fn agent_keys(home: &Home) -> Vec<Hint> {
         }
     }
     k.push(("n", "new"));
-    if home.selected().is_some_and(|n| !n.state.is_exited()) {
+    if home.selected().is_some_and(|n| !n.state.is_terminal()) {
         k.push(("x", "cancel"));
     }
     // `?` last: on a narrow row it is the one kept, and it leads to every other.
@@ -1123,7 +1130,7 @@ fn live_below(nodes: &[NodeSummary], id: &AgentId) -> usize {
             .filter(|n| n.parent_id.as_ref() == Some(&parent))
         {
             frontier.push(n.agent_id.clone());
-            if !n.state.is_exited() {
+            if !n.state.is_terminal() {
                 count += 1;
             }
         }

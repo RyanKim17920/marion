@@ -382,7 +382,7 @@ impl RegistryHandle {
                 .iter()
                 .filter(|n| {
                     n.parent_id().as_ref() == Some(&parent)
-                        && !n.state.is_exited()
+                        && !n.state.is_terminal()
                         && n.reap_state == ReapState::Live
                         && !Self::abandoned(n)
                 })
@@ -446,7 +446,7 @@ impl RegistryHandle {
             // An abandoned spawn never had a process ([`Self::abandoned`]), so it is not running
             // anywhere, in the background or otherwise.
             .filter(|n| {
-                !n.state.is_exited() && n.reap_state == ReapState::Live && !Self::abandoned(n)
+                !n.state.is_terminal() && n.reap_state == ReapState::Live && !Self::abandoned(n)
             })
             .map(|n| n.agent_id.clone())
             .collect()
@@ -512,7 +512,7 @@ impl RegistryHandle {
         // the intent, signals, and returns rather than confirming when it cannot observe the death;
         // a later confirmed `session/quit` KillTree then writes the `KillConfirmed` that does
         // observe it.
-        if holding().any(|n| n.reap_intent.is_some() && !n.state.is_exited()) {
+        if holding().any(|n| n.reap_intent.is_some() && !n.state.is_terminal()) {
             Some(ResidentReason::UnconfirmedReapIntent)
         } else if holding().any(|n| matches!(n.state, NodeState::Blocked(_))) {
             Some(ResidentReason::BlockedNode)
@@ -522,7 +522,7 @@ impl RegistryHandle {
             // process for reads as `NonTerminalNode` below, not here; both keep the supervisor
             // resident, and the word names which of the two the operator is looking at.
             Some(ResidentReason::SpawnOutstanding)
-        } else if holding().any(|n| !n.state.is_exited()) {
+        } else if holding().any(|n| !n.state.is_terminal()) {
             Some(ResidentReason::NonTerminalNode)
         } else {
             None
@@ -620,7 +620,7 @@ impl RegistryHandle {
 
     fn kill_tree(&self, confirmed: &[AgentId]) -> Result<SessionQuitResult, RpcError> {
         let nodes = self.nodes();
-        let targets: Vec<_> = nodes.iter().filter(|n| !n.state.is_exited()).collect();
+        let targets: Vec<_> = nodes.iter().filter(|n| !n.state.is_terminal()).collect();
         let mut expected: Vec<_> = targets.iter().map(|n| n.agent_id.0.clone()).collect();
         let mut stated: Vec<_> = confirmed.iter().map(|id| id.0.clone()).collect();
         expected.sort();
@@ -765,7 +765,7 @@ impl RegistryHandle {
                     "§2, §6.7",
                 )
             })?;
-        if node.state.is_exited() {
+        if node.state.is_terminal() {
             return Err(RpcError::refused(
                 "agent_id",
                 format!(
@@ -844,7 +844,7 @@ impl RegistryHandle {
         let detached: Vec<_> = nodes
             .iter()
             .filter(|n| {
-                !n.state.is_exited()
+                !n.state.is_terminal()
                     && n.reap_state == ReapState::Live
                     && !reaped_ids.contains(&n.agent_id)
             })

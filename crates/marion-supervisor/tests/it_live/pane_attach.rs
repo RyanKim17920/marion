@@ -781,7 +781,7 @@ fn a_real_claude_runs_in_a_pane_a_client_attaches_types_resizes_and_detaches_wit
         .find(|n| n.agent_id == agent)
         .expect("the node is still in the tree");
     assert!(
-        !node.state.is_exited(),
+        !node.state.is_terminal(),
         "the node died when its client detached: {:?}. §7.3.1 — a client going away must leave \
          every node exactly as it was",
         node.state

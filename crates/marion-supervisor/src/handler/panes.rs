@@ -607,7 +607,7 @@ impl RegistryHandle {
         // what marion keeps of it), and its vendor may exit before the operator's client attaches.
         // So the refusal comes after the pane reservation: only an exited node with neither a
         // stream nor a pane to replay is refused, and then nothing was reserved to roll back.
-        let unrecorded = !opening.ever_written() && state.is_exited();
+        let unrecorded = !opening.ever_written() && state.is_terminal();
 
         // A versioned pane reservation is the first side effect. If its bounded cursor, entropy,
         // or retained generation is unavailable, no NodeEvent, cursor, or lease has moved. It
@@ -1270,7 +1270,7 @@ pub(super) fn attach_mode(
 ) -> AttachMode {
     if reap_state != ReapState::Live {
         AttachMode::ReplayResumable(point)
-    } else if state.is_exited() {
+    } else if state.is_terminal() {
         AttachMode::ReplayOnly(point)
     } else {
         AttachMode::ResubscribeFrom(point)

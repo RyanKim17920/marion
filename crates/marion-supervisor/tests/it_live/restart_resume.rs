@@ -594,7 +594,7 @@ fn a_node_resumes_into_the_same_id_after_its_supervisor_is_sigkilled_and_a_new_c
         "the resumed codex must finish its turn and exit clean: {exit:?}"
     );
     assert!(
-        root_done.state.is_exited(),
+        root_done.state.is_terminal(),
         "the terminal transition is recorded: {:?}",
         root_done.state
     );

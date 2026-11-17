@@ -65,7 +65,7 @@ impl RegistryHandle {
                     "§2",
                 )
             })?;
-        if node.state.is_exited() || node.reap_state != ReapState::Live {
+        if node.state.is_terminal() || node.reap_state != ReapState::Live {
             return Err(refusal(Refusal::Ended));
         }
         if node.state == NodeState::Spawning {
@@ -396,7 +396,8 @@ fn arrival(delivery: TurnDelivery, state: NodeState) -> &'static str {
         | NodeState::Ready
         | NodeState::Running
         | NodeState::Idle
-        | NodeState::Exited(_) => delivery.arrival(),
+        | NodeState::Exited(_)
+        | NodeState::LaunchFailed => delivery.arrival(),
     }
 }
 

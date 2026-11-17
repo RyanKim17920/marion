@@ -181,7 +181,7 @@ impl WorkflowSummary {
                 .filter(move |(_, b)| Some((b.step, b.round)) == latest)
         };
         let current_node = at_latest()
-            .find(|(n, _)| !n.state.is_exited())
+            .find(|(n, _)| !n.state.is_terminal())
             .or_else(|| at_latest().next_back())
             .map(|(n, _)| n.agent_id.0.clone());
         let first = steps.first().map(|(_, b)| *b);
@@ -322,7 +322,7 @@ impl RaceSummary {
         RaceSummary {
             race_id: race_id.clone(),
             seats: seats.len(),
-            ended: seats.iter().filter(|n| n.state.is_exited()).count(),
+            ended: seats.iter().filter(|n| n.state.is_terminal()).count(),
             decided,
             tokens,
         }
@@ -366,6 +366,7 @@ fn tone_of(state: NodeState, reap: ReapState) -> Tone {
             Tone::Failed
         }
         (NodeState::Exited(ExitStatus::Cancelled | ExitStatus::Unreported), _) => Tone::Unknown,
+        (NodeState::LaunchFailed, _) => Tone::Failed,
         (_, ReapState::Orphaned | ReapState::ReapedIdle) => Tone::Unknown,
         (NodeState::Blocked(_), ReapState::Live) => Tone::Blocked,
         (_, ReapState::Live) => Tone::Live,
@@ -380,7 +381,8 @@ fn tone_of(state: NodeState, reap: ReapState) -> Tone {
 /// * **blocked** — waiting on somebody: a permission, an elicitation, its own descendants;
 /// * **an exit that went wrong or went unreported** — `Failed`, `TimedOut`, `Killed`,
 ///   `Unreported`. A failed verification is already `Exited(Failed)` (§5.4), so it is here with
-///   no field of its own;
+///   no field of its own — and a **launch that failed** before its process existed, with the
+///   abort's reason;
 /// * **orphaned** — §7.2's *no record of deciding*: marion cannot say what became of it.
 ///
 /// Not a clean exit, not a cancel (a decision somebody already made) — **except a cancel whose
@@ -405,6 +407,7 @@ pub fn attention_of(node: &NodeSummary) -> Option<String> {
     let needs = match (state, reap) {
         (NodeState::Exited(ExitStatus::Ok | ExitStatus::Cancelled), _) => false,
         (NodeState::Exited(_), _) => true,
+        (NodeState::LaunchFailed, _) => true,
         (_, ReapState::Orphaned) => true,
         (_, ReapState::ReapedIdle) => false,
         (NodeState::Blocked(_), ReapState::Live) => true,
@@ -544,7 +547,7 @@ pub fn retired_line(node: &marion_core::registry::ReplayedNode) -> Option<String
     // Nothing runs a retired harness, so a node its journal leaves live is an orphan, as
     // [`stopped_with_its_supervisor`] reads any node nobody serves.
     let reap = match node.reap_state {
-        ReapState::Live if !node.state.is_exited() => ReapState::Orphaned,
+        ReapState::Live if !node.state.is_terminal() => ReapState::Orphaned,
         other => other,
     };
     Some(line_of(
@@ -765,7 +768,7 @@ impl JournalView {
 /// `stopped (supervisor gone) — marion resume <id>`. A live-looking `running` line here would
 /// describe a node nothing is running.
 fn stopped_with_its_supervisor(mut node: NodeSummary) -> NodeSummary {
-    if !node.state.is_exited() && node.reap_state == ReapState::Live {
+    if !node.state.is_terminal() && node.reap_state == ReapState::Live {
         node.reap_state = ReapState::Orphaned;
         node.attention = Some(format!(
             "stopped (supervisor gone) — marion resume {}",
@@ -781,7 +784,7 @@ fn stopped_with_its_supervisor(mut node: NodeSummary) -> NodeSummary {
 pub fn running(nodes: &[NodeSummary]) -> usize {
     nodes
         .iter()
-        .filter(|n| !n.state.is_exited() && !n.reap_state.is_terminal_for_gating())
+        .filter(|n| !n.state.is_terminal() && !n.reap_state.is_terminal_for_gating())
         .count()
 }
 
@@ -807,7 +810,7 @@ fn urgency(node: &NodeSummary, landed: &dyn Fn(&NodeSummary) -> bool) -> u8 {
         0
     } else if landed(node) {
         1
-    } else if !node.state.is_exited() {
+    } else if !node.state.is_terminal() {
         2
     } else {
         3
@@ -1293,7 +1296,7 @@ mod tests {
             ts,
         };
         assert!(fold_tree_event(&mut nodes, &a_exits));
-        assert!(nodes[0].state.is_exited());
+        assert!(nodes[0].state.is_terminal());
 
         let stranger = Event::NodeState {
             agent_id: AgentId("nobody".into()),
@@ -1748,6 +1751,25 @@ mod tests {
             ..summary("d", Harness::Codex, false, None)
         };
         assert_eq!(stopped_with_its_supervisor(done.clone()), done);
+
+        // A launch that failed is terminal: no orphan, no resume, and its reason on the line.
+        let failed = NodeSummary {
+            state: NodeState::LaunchFailed,
+            attention: Some("codex: no mapping for marion tool `read`".into()),
+            ..summary("01a0e64e-5b04", Harness::Codex, false, None)
+        };
+        assert_eq!(stopped_with_its_supervisor(failed.clone()), failed);
+        let line = list_line(&failed);
+        assert!(
+            line.contains(" launch failed ")
+                && line.ends_with(" — codex: no mapping for marion tool `read`")
+                && !line.contains("resume"),
+            "{line}"
+        );
+        assert_eq!(
+            attention_of(&failed).as_deref(),
+            Some("launch failed: codex: no mapping for marion tool `read`")
+        );
     }
 
     #[test]

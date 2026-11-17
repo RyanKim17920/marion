@@ -102,7 +102,7 @@ pub fn review_note(node: &NodeSummary) -> Option<String> {
             t.blocking
         ),
         Some(t) => format!("review: {}", plural(t.findings, "finding")),
-        None if node.state.is_exited() => "review: no report read".to_string(),
+        None if node.state.is_terminal() => "review: no report read".to_string(),
         None => "reviewing".to_string(),
     })
 }
@@ -164,6 +164,8 @@ pub fn resolve_node<'a>(
 pub fn state_label(state: NodeState, reap: ReapState) -> String {
     match (state, reap) {
         (NodeState::Exited(s), _) => format!("exited:{s:?}").to_lowercase(),
+        // Terminal as an exit is, and never an orphan: no process existed to lose.
+        (NodeState::LaunchFailed, _) => "launch failed".into(),
         (_, ReapState::Orphaned) => "orphaned".into(),
         (_, ReapState::ReapedIdle) => "reaped".into(),
         (NodeState::Blocked(r), _) => format!("blocked:{r:?}").to_lowercase(),
@@ -209,5 +211,12 @@ mod tests {
             )
             .contains("permission")
         );
+        for reap in [ReapState::Live, ReapState::Orphaned, ReapState::ReapedIdle] {
+            assert_eq!(
+                state_label(NodeState::LaunchFailed, reap),
+                "launch failed",
+                "a launch that failed is never an orphan to resume"
+            );
+        }
     }
 }

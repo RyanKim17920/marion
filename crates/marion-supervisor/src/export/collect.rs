@@ -290,7 +290,7 @@ impl Walk<'_> {
             usd: usage.map(|_| node.cost.usd),
             basis: usage.and(node.cost.basis),
             changed: changed.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-            live: !node.state.is_exited() && node.reap_state == ReapState::Live,
+            live: !node.state.is_terminal() && node.reap_state == ReapState::Live,
             started,
             ended,
         };

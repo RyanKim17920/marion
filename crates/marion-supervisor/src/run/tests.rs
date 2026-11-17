@@ -458,7 +458,7 @@ fn the_terminal_record_is_not_journaled_until_the_contract_is_on_disk() {
         let exited = marion_core::registry::replay(&bytes)
             .nodes()
             .iter()
-            .any(|n| n.agent_id == watched && n.state.is_exited());
+            .any(|n| n.agent_id == watched && n.state.is_terminal());
         seen.store(exited, std::sync::atomic::Ordering::SeqCst);
     });
 
@@ -484,7 +484,7 @@ fn the_terminal_record_is_not_journaled_until_the_contract_is_on_disk() {
         marion_core::registry::replay(&bytes)
             .nodes()
             .iter()
-            .any(|n| n.agent_id == agent_id && n.state.is_exited()),
+            .any(|n| n.agent_id == agent_id && n.state.is_terminal()),
         "and the terminal record followed it"
     );
 }

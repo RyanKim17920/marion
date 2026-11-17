@@ -1254,6 +1254,15 @@ fn a_blocked_agents_preview_says_what_it_needs() {
     };
     assert_eq!(needs(said).as_deref(), Some("approve `rm -rf build`?"));
     assert_eq!(needs(node("root", None, NodeState::Running)), None);
+    // A launch that failed says so, then why: never `spawning`, never an orphan to resume.
+    let failed = NodeSummary {
+        attention: Some("codex: no mapping for marion tool `read`".into()),
+        ..node("root", None, NodeState::LaunchFailed)
+    };
+    assert_eq!(
+        needs(failed).as_deref(),
+        Some("launch failed: codex: no mapping for marion tool `read`")
+    );
 }
 
 // ------------------------------------------------------------------ the preview

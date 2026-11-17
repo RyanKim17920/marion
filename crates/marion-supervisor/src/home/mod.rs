@@ -578,7 +578,7 @@ impl Home {
     /// The previewed agent is still running, so its output moves with the clock: what a tick reads
     /// again. One that has ended changes only with the forest.
     pub fn previewed_running(&self) -> bool {
-        self.previewed().is_some() && self.selected().is_some_and(|n| !n.state.is_exited())
+        self.previewed().is_some() && self.selected().is_some_and(|n| !n.state.is_terminal())
     }
 
     pub fn selected_detail(&self) -> Option<&NodeDetail> {
@@ -593,7 +593,7 @@ impl Home {
     /// clock. `false` is the idle screen, which sleeps until something happens. A probe still out
     /// on Setup is not a clock's business: its glyph is still, and its answer wakes the screen.
     pub fn animating(&self) -> bool {
-        self.page == Page::Agents && self.watch.nodes.iter().any(|n| !n.state.is_exited())
+        self.page == Page::Agents && self.watch.nodes.iter().any(|n| !n.state.is_terminal())
     }
 
     // ------------------------------------------------------------------ the forest
@@ -1089,10 +1089,10 @@ impl Home {
             Key::Esc if self.watch.full => self.watch.full = false,
             Key::Char('x') => match self.selected() {
                 // A second `x` on a node whose cancel is still waiting out its grace kills it now.
-                Some(n) if !n.state.is_exited() && n.cancel.is_some() => {
+                Some(n) if !n.state.is_terminal() && n.cancel.is_some() => {
                     self.mode = Mode::Confirm(Effect::Kill(n.agent_id.clone()))
                 }
-                Some(n) if !n.state.is_exited() => {
+                Some(n) if !n.state.is_terminal() => {
                     self.mode = Mode::Confirm(Effect::Cancel(n.agent_id.clone()))
                 }
                 Some(_) => self.notice = Some("already ended".into()),

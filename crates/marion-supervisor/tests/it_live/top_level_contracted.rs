@@ -188,7 +188,7 @@ fn a_spawn_with_no_parent_that_asks_for_a_worktree_is_a_contracted_top_level_nod
     let agent = spawned.agent_id.clone();
     watcher.wait_for_event(|n| {
         matches!(n, Note::NodeState { agent_id, state, .. }
-            if agent_id == &agent && state.is_exited())
+            if agent_id == &agent && state.is_terminal())
     });
 
     let contract = persisted_contract(&bed.state, &task.0);

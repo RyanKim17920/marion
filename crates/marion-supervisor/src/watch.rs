@@ -280,7 +280,7 @@ impl JournalWatch {
                     reason: reason.clone(),
                 });
             }
-            if node.state.is_exited() && known.said.exit() {
+            if matches!(node.state, marion_core::node::NodeState::Exited(_)) && known.said.exit() {
                 out.push(ChildEvent::Exited {
                     agent_id: node.agent_id.clone(),
                     agent_type,

@@ -3103,7 +3103,7 @@ fn a_snapshot_and_its_subscription_meet_exactly_with_no_gap_and_no_overlap() {
             .get(&id("child"))
             .unwrap()
             .state
-            .is_exited())));
+            .is_terminal())));
     for r in [&mut er, &mut lr] {
         let Frame::Notification(n) = next_frame(r) else {
             panic!("both subscribers hear the exit")
@@ -6469,7 +6469,7 @@ fn an_exited_node_with_no_stream_is_refused_as_unrecorded_rather_than_replayed_a
         w.fx.handle.live.refresh();
         w.fx.handle
             .live
-            .read(|r| r.tree().get(&id("root")).unwrap().state.is_exited())
+            .read(|r| r.tree().get(&id("root")).unwrap().state.is_terminal())
     }));
 
     let mut c = w.dial();

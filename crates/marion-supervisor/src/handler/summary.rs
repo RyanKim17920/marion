@@ -205,9 +205,10 @@ fn tally(node: &ReplayedNode) -> Option<marion_core::review::ReviewTally> {
 }
 
 /// What the operator is asked to do about the node's current state, where its last `StateChanged`
-/// said — only while it is `Blocked`, which is the state the attention queue shows it for.
+/// said — only while it is `Blocked`, which is the state the attention queue shows it for — or
+/// why its launch failed, the abort's reason the replay carried onto it.
 fn attention(node: &ReplayedNode) -> Option<String> {
-    matches!(node.state, NodeState::Blocked(_))
+    matches!(node.state, NodeState::Blocked(_) | NodeState::LaunchFailed)
         .then(|| node.state_reason.clone())
         .flatten()
 }
@@ -223,7 +224,7 @@ pub(crate) fn clock(
 ) {
     (
         node.spawned_ts.or(node.first_ts),
-        node.state.is_exited().then_some(node.state_ts).flatten(),
+        node.state.is_terminal().then_some(node.state_ts).flatten(),
     )
 }
 

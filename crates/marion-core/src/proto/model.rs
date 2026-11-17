@@ -255,8 +255,9 @@ impl Delivery {
     /// state*, and writing it as a scattered set of `if`s at the call sites is how
     /// `Blocked(Permission)` ends up treated as idle in one branch and running in another.
     ///
-    /// `None` means the node cannot take input at all yet. That is `Spawning` alone — the process
-    /// does not exist, so there is nothing to prompt and nothing to interrupt.
+    /// `None` means the node cannot take input: `Spawning`, whose process does not exist yet, and
+    /// `LaunchFailed`, whose process never will — there is nothing to prompt and nothing to
+    /// interrupt, and no session a resume could continue.
     ///
     /// The three arms that are easy to get wrong, each with its citation:
     ///
@@ -272,7 +273,7 @@ impl Delivery {
     ///   is `caps.resume`, which is a separate refusal — not a reason to misclassify the verb.
     pub const fn for_state(state: NodeState) -> Option<Delivery> {
         match state {
-            NodeState::Spawning => None,
+            NodeState::Spawning | NodeState::LaunchFailed => None,
             NodeState::Ready | NodeState::Idle => Some(Delivery::Prompt),
             NodeState::Running => Some(Delivery::Steer),
             NodeState::Blocked(

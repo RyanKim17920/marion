@@ -1888,7 +1888,7 @@ impl RegistryHandle {
         let Some(node) = self.live.read(|r| r.tree().get(agent_id).cloned()) else {
             return false;
         };
-        if node.state.is_exited() {
+        if node.state.is_terminal() {
             return true;
         }
         let retire = node.reap_state == ReapState::ReapedIdle;
@@ -1959,7 +1959,7 @@ impl RegistryHandle {
                     "no node with that id is in this project's journal",
                 ))
             })?;
-        if !state.is_exited() {
+        if !state.is_terminal() {
             return Err(refuse(crate::review::refusal(
                 target,
                 "it has not ended yet; wait for it to finish, then ask again",
@@ -2565,11 +2565,27 @@ impl RegistryHandle {
                 "§4.3, §7.2",
             ));
         };
+        // **A launch that failed has nothing to resume**: no process ever existed, so no session
+        // was started and no work is in its tree. It is started again, once its cause is fixed.
+        if node.state == NodeState::LaunchFailed {
+            return Err(RpcError::refused(
+                "agent_id",
+                format!(
+                    "`{}`'s launch failed before its process existed ({}), so there is no session \
+                     to continue; fix that and start it again",
+                    p.agent_id.0,
+                    node.spawn_aborted
+                        .as_deref()
+                        .unwrap_or("no reason was recorded"),
+                ),
+                "§4.3, §7.2",
+            ));
+        }
         // **A live node is not resumed — it is attached to.** Only a node whose fate is decided (an
         // orphan the last restart marked, an idle node deliberately reaped, or one that exited) has
         // a process to relaunch in place of.
         let resumable = matches!(node.reap_state, ReapState::Orphaned | ReapState::ReapedIdle)
-            || node.state.is_exited();
+            || node.state.is_terminal();
         if !resumable {
             return Err(RpcError::refused(
                 "agent_id",
@@ -2875,7 +2891,7 @@ impl RegistryHandle {
         let parent_decided = matches!(
             parent.reap_state,
             ReapState::Orphaned | ReapState::ReapedIdle
-        ) || parent.state.is_exited();
+        ) || parent.state.is_terminal();
         if !parent_decided {
             return Err(RpcError::refused(
                 "agent_id",

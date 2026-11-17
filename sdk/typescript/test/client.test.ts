@@ -10,6 +10,7 @@ import { inspect } from "node:util";
 import * as marion from "../src/index.ts";
 import { Identity } from "../src/client.ts";
 import { errorFromWire } from "../src/errors.ts";
+import { nodeStatusFromWire } from "../src/types.ts";
 import { Wire } from "../src/wire.ts";
 import {
   CHILD,
@@ -562,6 +563,22 @@ describe("landing", () => {
     assert.equal(refused.subject, "agent_id");
     assert.match(refused.message, /did not pass its verification/);
     assert.equal(fake.of("node/land")[0]?.["params"]["mode"], "branch");
+  });
+});
+
+describe("states", () => {
+  test("a launch that failed reads as its own final state with its reason", () => {
+    const node = nodeStatusFromWire({
+      agent_id: "c",
+      agent_type: "coder",
+      harness: "codex",
+      depth: 1,
+      state: "LaunchFailed",
+      reap_state: "Live",
+      attention: "codex: no mapping for marion tool `read`",
+    } as Parameters<typeof nodeStatusFromWire>[0]);
+    assert.deepEqual([node.state, node.exitStatus], ["LaunchFailed", null]);
+    assert.equal(node.attention, "codex: no mapping for marion tool `read`");
   });
 });
 

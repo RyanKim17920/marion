@@ -41,7 +41,7 @@ impl Own {
     /// What a view's summary of the node says: live while neither exited nor reaped, and no end
     /// while live.
     pub fn of_summary(n: &NodeSummary) -> Own {
-        let live = !n.state.is_exited() && !n.reap_state.is_terminal_for_gating();
+        let live = !n.state.is_terminal() && !n.reap_state.is_terminal_for_gating();
         Own {
             tokens: n.tokens,
             usd: n.spent_usd,

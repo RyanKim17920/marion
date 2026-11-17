@@ -89,7 +89,7 @@ pub fn failure(contract: Option<&TaskContract>, ended: &Ended) -> Option<String>
 pub fn inputs(node: &ReplayedNode) -> Option<Inputs> {
     Some(Inputs {
         harness: node.recorded_harness()?,
-        exited: node.state.is_exited(),
+        exited: node.state.is_terminal(),
         task_id: node
             .contracts
             .last()

@@ -381,6 +381,10 @@ class NodeStatus:
     spent_basis: Optional[str] = None
     #: The run this node is a member of, or ``None``. Absent from an older supervisor's rows.
     run: Optional[str] = None
+    #: What the operator is asked about this node, or why its launch failed (``state`` is
+    #: ``"LaunchFailed"``: marion abandoned the launch before the node's process existed, which is
+    #: final, with no ``exit_status``); ``None`` otherwise.
+    attention: Optional[str] = None
 
     @classmethod
     def from_wire(cls, v: Mapping[str, Any]) -> "NodeStatus":
@@ -398,6 +402,7 @@ class NodeStatus:
             spent_usd=v.get("spent_usd"),
             spent_basis=v.get("spent_basis"),
             run=v.get("run"),
+            attention=v.get("attention"),
         )
 
 

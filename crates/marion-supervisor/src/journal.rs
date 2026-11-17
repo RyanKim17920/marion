@@ -745,7 +745,7 @@ mod tests {
         let replayed = crate::registry::Registry::boot_path(&project.journal()).unwrap();
         let node = replayed.tree().get(&agent_id).expect("the node replays");
         assert!(
-            node.state.is_exited(),
+            node.state.is_terminal(),
             "the exit still lands on the running node: {:?}",
             node.state
         );

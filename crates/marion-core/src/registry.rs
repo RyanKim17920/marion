@@ -381,7 +381,7 @@ impl ReplayedNode {
     /// tree rather than a record, so counting it as "on record" would make the marking justify
     /// itself.
     pub(crate) fn fate_on_record(&self) -> bool {
-        self.state.is_exited()
+        self.state.is_terminal()
             || self.reap_state == ReapState::ReapedIdle
             || self.reap_intent.is_some()
             || self.spawn_aborted.is_some()
@@ -419,7 +419,7 @@ impl ReplayedNode {
     /// more a node no supervisor holds. Counting the relaunch as a decision here would make the
     /// second orphaning silent.
     pub fn fate_decided(&self) -> bool {
-        self.state.is_exited() || self.reap_state == ReapState::ReapedIdle
+        self.state.is_terminal() || self.reap_state == ReapState::ReapedIdle
     }
 }
 
@@ -435,7 +435,7 @@ impl ReplayedNode {
         match kind {
             RecordKind::SpawnIntent(i) => self.fold_spawn_intent(i),
             RecordKind::Spawned(s) => self.fold_spawned(s),
-            RecordKind::SpawnAborted(a) => self.spawn_aborted = Some(a.reason),
+            RecordKind::SpawnAborted(a) => self.fold_spawn_aborted(a),
             RecordKind::StateChanged(s) => self.fold_state_changed(s),
             RecordKind::Exited(e) => self.fold_exited(e),
             RecordKind::ReapIntent(i) => self.reap_intent = Some(i.reason),
@@ -445,7 +445,7 @@ impl ReplayedNode {
             // The first cancel of a lifetime is the one that decided it; a second (an escalation,
             // a cascade reaching a node already cancelling) changes nothing about who asked.
             RecordKind::CancelRequested(c) => {
-                if self.cancel.is_none() && !self.state.is_exited() {
+                if self.cancel.is_none() && !self.state.is_terminal() {
                     self.cancel = Some(CancelView {
                         by: c.by,
                         forced: false,
@@ -552,11 +552,23 @@ impl ReplayedNode {
         }
     }
 
+    /// **An abort before any process of this lifetime existed is a failed launch**: the node moves
+    /// to [`NodeState::LaunchFailed`], terminal, with the abort's reason as what it says. One written
+    /// over a process the journal saw spawn (`restart.rs`'s `AbortedOverALiveSpawn`) or one that
+    /// already ended moves nothing: that process's own records say what became of it.
+    fn fold_spawn_aborted(&mut self, a: crate::journal::SpawnAborted) {
+        if !self.spawn_confirmed && !self.state.is_terminal() {
+            self.state = NodeState::LaunchFailed;
+            self.state_reason = Some(a.reason.clone());
+        }
+        self.spawn_aborted = Some(a.reason);
+    }
+
     /// `Exited` is written by the `Exited` record, which carries the `ProcessExit` too. A
     /// `StateChanged` naming an exit is accepted all the same — it is what the journal says — but
     /// it cannot un-exit a node.
     fn fold_state_changed(&mut self, s: StateChanged) {
-        if !self.state.is_exited() {
+        if !self.state.is_terminal() {
             self.state = s.state;
             self.state_reason = s.reason;
         }
@@ -1705,7 +1717,7 @@ mod tests {
         // marion measured.
         let root = r.get(&id("root")).unwrap();
         assert!(
-            !root.state.is_exited(),
+            !root.state.is_terminal(),
             "Orphaned is not an exit; nothing observed one"
         );
         assert_eq!(root.exit, None, "no ProcessExit was invented to justify it");
@@ -2122,6 +2134,43 @@ mod tests {
         ];
         let r = replay(&bytes(&j));
         assert!(!r.get(&id("a")).unwrap().is_unresolved());
+
+        // **The abort is the node's terminal state**, with its reason, not `Spawning` forever: the
+        // same bytes an older supervisor wrote replay to it, for nothing new is journaled.
+        let a = r.get(&id("a")).unwrap();
+        assert_eq!(a.state, NodeState::LaunchFailed);
+        assert_eq!(
+            a.state_reason.as_deref(),
+            Some("the bridge never handshook within 30 s")
+        );
+        assert!(a.fate_decided() && a.state.is_terminal());
+        assert!(a.state_ts.is_some(), "the abort is what moved it");
+
+        // An abort written over a process the journal saw spawn moves nothing: that process's own
+        // records say what became of it (`restart.rs`'s `AbortedOverALiveSpawn`).
+        let mut over = j.clone();
+        over.insert(
+            1,
+            record(
+                1,
+                RecordKind::Spawned(Spawned {
+                    repo_config_held: Default::default(),
+                    agent_id: id("a"),
+                    harness_version: "2.1.220".into(),
+                    model: None,
+                    pid: Some(11),
+                    start_id: None,
+                    provider: None,
+                    route: None,
+                    credential: None,
+                }),
+            ),
+        );
+        for (seq, r) in over.iter_mut().enumerate() {
+            r.seq = seq as u64;
+        }
+        let r = replay(&bytes(&over));
+        assert_eq!(r.get(&id("a")).unwrap().state, NodeState::Spawning);
     }
 
     /// **`fate_decided` is the observed half of `fate_on_record`, and it survives the `Orphaned`

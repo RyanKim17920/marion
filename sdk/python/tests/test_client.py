@@ -586,6 +586,17 @@ class Landing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.of("node/land")[0]["params"]["mode"], "branch")
 
 
+class States(unittest.TestCase):
+    def test_a_launch_that_failed_reads_as_its_own_final_state_with_its_reason(self) -> None:
+        row = {"agent_id": CHILD, "agent_type": "coder", "harness": "codex", "depth": 1,
+               "state": "LaunchFailed", "reap_state": "Live",
+               "attention": "codex: no mapping for marion tool `read`"}
+        node = marion.NodeStatus.from_wire(row)
+        self.assertEqual((node.state, node.exit_status), ("LaunchFailed", None))
+        self.assertEqual(node.attention, "codex: no mapping for marion tool `read`")
+        self.assertIsNone(marion.NodeStatus.from_wire({**row, "state": "Running"}).exit_status)
+
+
 class TooOld(unittest.IsolatedAsyncioTestCase):
     async def test_a_supervisor_without_a_method_is_too_old_for_it(self) -> None:
         async with FakeSupervisor({"run/open": replying("old_supervisor_unknown_method")}) as fake:

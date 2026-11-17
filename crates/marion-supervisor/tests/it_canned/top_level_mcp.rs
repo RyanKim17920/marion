@@ -610,13 +610,13 @@ fn killing_the_top_level_server_leaves_its_root_running_under_the_supervisor() {
         "and it is a root — `caller: None` is what makes a top-level `spawn` create one: {:?}",
         tree.nodes[0]
     );
-    // **Both disjuncts, because neither alone is "still going".** `NodeState::is_exited` is one
+    // **Both disjuncts, because neither alone is "still going".** `NodeState::is_terminal` is one
     // half of §7.6's terminal rule and `ReapState::is_terminal_for_gating` is the other; a node
     // killed with its server would land in *one* of them, and asserting only the first would pass
     // for a node marion had marked `Orphaned` — which is precisely the outcome an in-process
     // launch path would produce.
     assert!(
-        !tree.nodes[0].state.is_exited(),
+        !tree.nodes[0].state.is_terminal(),
         "and it is still going, which is the claim: {:?}",
         tree.nodes[0]
     );

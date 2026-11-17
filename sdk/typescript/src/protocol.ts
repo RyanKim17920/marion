@@ -49,7 +49,8 @@ export type NodeState =
   | "Running"
   | "Idle"
   | { Blocked: BlockReason }
-  | { Exited: ExitStatus };
+  | { Exited: ExitStatus }
+  | "LaunchFailed";
 export type ReapState = "Live" | "ReapedIdle" | "Orphaned";
 export type Delivery = "Prompt" | "Steer";
 export type Isolation = "worktree" | "shared-cwd";
@@ -815,7 +816,7 @@ export const TYPE_NAMES = {
       "task", "turns", "usage", "workspace",
     ],
   },
-  NodeState: { variants: ["Spawning", "Ready", "Running", "Idle", "Blocked", "Exited"] },
+  NodeState: { variants: ["Spawning", "Ready", "Running", "Idle", "Blocked", "Exited", "LaunchFailed"] },
   NodeSummary: {
     fields: [
       "agent_id", "agent_type", "attention", "budget", "cancel", "changed", "depth", "ended_at",

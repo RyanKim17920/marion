@@ -171,7 +171,7 @@ impl RegistryHandle {
                             .iter()
                             .filter_map(|(_, id)| tree.get(id))
                             .filter(|n| {
-                                !n.state.is_exited()
+                                !n.state.is_terminal()
                                     && n.reap_state == marion_core::node::ReapState::Live
                             })
                             .map(|n| n.agent_id.clone())

@@ -205,7 +205,7 @@ fn hello_every_live(state: &Path, projects: &[Project], current: &Project) -> Re
 /// A live node's state as `state:` spells it; `None` once it has ended.
 fn live_state(state: NodeState) -> Option<State> {
     match state {
-        NodeState::Exited(_) => None,
+        NodeState::Exited(_) | NodeState::LaunchFailed => None,
         NodeState::Idle | NodeState::Blocked(_) => Some(State::Waiting),
         NodeState::Spawning | NodeState::Ready | NodeState::Running => Some(State::Running),
     }

@@ -296,7 +296,7 @@ impl RegistryHandle {
                 .iter()
                 .filter(|id| {
                     tree.get(id).is_some_and(|n| {
-                        !n.state.is_exited() && n.reap_state == marion_core::node::ReapState::Live
+                        !n.state.is_terminal() && n.reap_state == marion_core::node::ReapState::Live
                     })
                 })
                 .collect();
