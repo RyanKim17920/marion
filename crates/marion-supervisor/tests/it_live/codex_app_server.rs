@@ -738,3 +738,89 @@ fn a_codex_root_resumes_its_thread_after_its_supervisor_is_sigkilled() {
         unsafe { kill(pid, 9) };
     }
 }
+
+const CANCEL_ROOT: &str = "MARION-CX-CANCEL-ROOT-3e7b";
+const CANCEL_CHILD: &str = "MARION-CX-CANCEL-CHILD-a90f";
+
+/// **A cancelled codex child is ended by `turn/interrupt` within its row's grace**, not SIGKILLed:
+/// parked on a held request, `marion cancel` journals the row's channel verb, the turn closes
+/// `interrupted`, and nothing is killed. The app-server lane took no abort, so every cancel of a
+/// codex node there was a SIGKILL at once.
+#[test]
+fn a_cancelled_codex_child_ends_its_turn_by_interrupt_within_its_grace() {
+    let hold = Held::on(|b| carries(b, CANCEL_CHILD) && !carries(b, CANCEL_ROOT));
+    let Some(bed) = Bed::new(
+        "cx-cancel",
+        Bed::nodes(vec![
+            delegating_root(CANCEL_ROOT, format!("{CANCEL_CHILD}: list the tree."), 120),
+            NodeScript {
+                marker: CANCEL_CHILD.into(),
+                call_prefix: "cxcancelchild".into(),
+                turns: vec![ScriptedCall::new("list", json!({}))],
+                final_text: "Listed. Done.".into(),
+            },
+        ]),
+        Some(Arc::clone(&hold)),
+    ) else {
+        return;
+    };
+    let run = bed.run(&format!("{CANCEL_ROOT}: delegate one child."));
+    bed.wait("the child's first request to be held", || {
+        hold.parked.load(Ordering::SeqCst) >= 1
+    });
+    let child = bed.child().expect("the child's intent is journaled");
+
+    let started = Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_marion"))
+        .args([
+            "cancel",
+            &child.0,
+            "--repo",
+            &bed.repo.to_string_lossy(),
+            "--state-dir",
+            &bed.state.to_string_lossy(),
+        ])
+        .env("PATH", &bed.path)
+        .output()
+        .expect("marion cancel runs");
+    let took = started.elapsed();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    hold.release();
+    assert!(
+        out.status.success(),
+        "{said}{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        bed.evidence()
+    );
+    assert!(
+        said.contains("ended") && !said.contains("killed"),
+        "the cancel ended the child without a kill: {said}"
+    );
+    let grace = Duration::from_millis(u64::from(
+        marion_harness::codex::SPEC.abort.headless.grace_ms(),
+    ));
+    assert!(
+        took < grace,
+        "the cancel took {took:?}, past the {grace:?} grace"
+    );
+
+    let records = bed.records();
+    let verb = records.iter().find_map(|k| match k {
+        RecordKind::CancelRequested(c) if c.agent_id == child => Some(c.verb.clone()),
+        _ => None,
+    });
+    assert_eq!(verb.as_deref(), Some("channel"));
+    assert!(
+        !records.iter().any(|k| matches!(
+            k,
+            RecordKind::KillConfirmed(c) if c.agent_id == child && c.exit.signal.is_some()
+        )),
+        "no signal was sent to the child"
+    );
+    let events = bed.events_of(&child);
+    assert!(
+        events.contains(r#""status":"interrupted""#),
+        "the turn closed interrupted:\n{events}"
+    );
+    finish(&bed, run, false);
+}
