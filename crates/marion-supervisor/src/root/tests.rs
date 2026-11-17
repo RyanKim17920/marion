@@ -2966,7 +2966,7 @@ fn a_read_only_type_launches_as_a_root_as_it_launches_as_a_child() {
         }
         let root = prepare(&spec);
         match crate::run::read_only_launch(
-            &crate::run::on_headless_lane_at(reader, &spec.lane_release),
+            &crate::run::on_headless_lane_at(reader.clone(), &spec.lane_release),
             false,
             false,
         ) {
@@ -2975,7 +2975,7 @@ fn a_read_only_type_launches_as_a_root_as_it_launches_as_a_child() {
                 assert!(root.contains(&child.to_string()), "{h}: {root} / {child}");
             }
             Ok(read_only) => {
-                assert!(read_only, "{h}");
+                assert!(read_only.is_read_only(), "{h}");
                 let node = root.unwrap_or_else(|e| panic!("{h}: a reader cannot be a root: {e}"));
                 let args = node.invocation.args.join(" ");
                 let vars = &node.invocation.env;
@@ -2989,6 +2989,14 @@ fn a_read_only_type_launches_as_a_root_as_it_launches_as_a_child() {
                     }
                     _ => {}
                 }
+                // Its own spawns are judged by what this launch held it to: neither writing nor
+                // running anything, on a row that grants both without a declaration too.
+                let recorded =
+                    crate::types_snapshot::TypesSnapshot::read(&node.project, &node.agent_id)
+                        .unwrap()
+                        .expect("the root's launch records its authority")
+                        .caller_authority(&reader, marion_harness::containment::Host::NONE);
+                assert!(!recorded.write && !recorded.shell, "{h}: {recorded:?}");
                 prepared += 1;
             }
         }

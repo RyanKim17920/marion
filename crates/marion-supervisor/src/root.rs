@@ -985,9 +985,22 @@ fn prepare_journaled(
     } = journaled;
     // A type that may only read runs read-only, decided as its child's launch decides it, and
     // refused before anything is written where its row cannot refuse a write.
-    let read_only =
-        crate::run::read_only_launch(&agent_type, false, false).map_err(RootError::Run)?;
+    let hold = crate::run::read_only_launch(&agent_type, false, false).map_err(RootError::Run)?;
+    let read_only = hold.is_read_only();
+    // **The authority the root's own spawns are judged by**, recorded by this launch over the type
+    // as it runs (its lane, its switch) — or, for a session the operator started in its harness's
+    // read-only mode, that mode, which delegates nothing that writes.
+    let hold = match snapshot.read_only_session() {
+        true => marion_harness::authority::Hold::OperatorSession,
+        false => hold,
+    };
+    let host = marion_harness::containment::Host::here(spec.auth, spec.os_sandbox);
     snapshot
+        .launched_with(marion_harness::authority::Authority::launched(
+            &agent_type,
+            host,
+            hold,
+        ))
         .write(&project, &agent_id)
         .map_err(RootError::Run)?;
     crate::run::check_budget_enforceable(

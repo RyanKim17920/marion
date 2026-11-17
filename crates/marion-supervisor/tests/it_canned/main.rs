@@ -41,6 +41,7 @@ mod node_kill;
 mod notify_cli;
 mod peer_binding;
 mod profiles;
+mod read_only_delegation;
 mod report_on_a_root;
 mod root_change_record;
 mod run_stream;

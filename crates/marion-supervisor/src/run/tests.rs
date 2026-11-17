@@ -4494,8 +4494,14 @@ fn a_read_only_node_on_a_row_that_cannot_refuse_a_write_is_refused() {
                 "{msg}"
             );
         }
-        assert!(matches!(read_only_launch(&ty, false, false), Ok(false)));
-        assert!(matches!(read_only_launch(&ty, true, true), Ok(true)));
+        assert!(matches!(
+            read_only_launch(&ty, false, false),
+            Ok(marion_harness::authority::Hold::Typed)
+        ));
+        assert!(matches!(
+            read_only_launch(&ty, true, true),
+            Ok(marion_harness::authority::Hold::Asked)
+        ));
     }
 }
 

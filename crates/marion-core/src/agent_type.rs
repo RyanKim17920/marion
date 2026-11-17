@@ -329,8 +329,9 @@ impl AgentType {
     /// `tools:` is a *grant list* — what marion must positively enable that the harness would not
     /// do on its own — so it answers "did the operator ask for write?" and not "can this node
     /// write?". On codex and opencode those come apart completely:
-    /// the harness row's `writes_without_grant` carries the measurement (passed in as
-    /// `writes_without_grant`, since the rows live in `marion-harness`), and the short form is
+    /// whether the launch offers tools the type did not declare is the row's measurement (passed in
+    /// as `grants_undeclared`, since the rows live in `marion-harness`, and read there by
+    /// `marion_harness::authority::acts` from what the launch enforces), and the short form is
     /// that `codex-impl` — marion's own canonical implementer, the type every worked example
     /// spawns, the one that applies patches — declares **no tools at all** and writes freely under
     /// `sandbox_mode = "workspace-write"`. A `tools:`-only predicate therefore said "does not
@@ -347,8 +348,8 @@ impl AgentType {
     /// Every verb but [`TOOL_READ`] writes: [`TOOL_WRITE`] and [`TOOL_EDIT`] change files, and a
     /// shell ([`TOOL_BASH`]) can change anything its redirections reach. A verb added later lands
     /// on one side of this predicate or the other, here, rather than in a `contains` at a call site.
-    pub fn writes_files(&self, writes_without_grant: bool) -> bool {
-        writes_without_grant || self.tools.iter().any(|t| t != TOOL_READ)
+    pub fn writes_files(&self, grants_undeclared: bool) -> bool {
+        grants_undeclared || self.tools.iter().any(|t| t != TOOL_READ)
     }
 
     /// **Can a node of this type run a command** — its tests, its build — in its workspace?
@@ -357,8 +358,8 @@ impl AgentType {
     /// without a declaration offer their shell with it (codex's `exec_command` under every sandbox
     /// mode and opencode's `bash`, s14; cline's `run_commands`, S27; an ACP agent's own tools,
     /// S21), and every other harness offers one only when [`TOOL_BASH`] is declared.
-    pub fn runs_commands(&self, writes_without_grant: bool) -> bool {
-        writes_without_grant || self.tools.iter().any(|t| t == TOOL_BASH)
+    pub fn runs_commands(&self, grants_undeclared: bool) -> bool {
+        grants_undeclared || self.tools.iter().any(|t| t == TOOL_BASH)
     }
 
     /// The model a spawn of this type runs on when the request names none.
