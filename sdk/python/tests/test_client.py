@@ -598,6 +598,13 @@ class States(unittest.TestCase):
         self.assertEqual(node.attention, "codex: no mapping for marion tool `read`")
         self.assertIsNone(marion.NodeStatus.from_wire({**row, "state": "Running"}).exit_status)
 
+    def test_a_widened_child_names_the_axes_it_exceeds_its_caller_on(self) -> None:
+        row = {"agent_id": CHILD, "agent_type": "coder", "harness": "codex", "depth": 1,
+               "state": "Running", "reap_state": "Live"}
+        self.assertEqual(marion.NodeStatus.from_wire(row).widened, ())
+        widened = marion.NodeStatus.from_wire({**row, "widened": ["containment"]})
+        self.assertEqual(widened.widened, ("containment",))
+
 
 class TooOld(unittest.IsolatedAsyncioTestCase):
     async def test_a_supervisor_without_a_method_is_too_old_for_it(self) -> None:
