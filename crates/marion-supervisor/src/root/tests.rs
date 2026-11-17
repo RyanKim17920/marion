@@ -2903,3 +2903,87 @@ fn a_cancelled_roots_ending_names_the_cancel_it_was_ended_for() {
         "{operator}"
     );
 }
+
+/// **A type that may only read launches as a root exactly as it launches as a child**, on every
+/// harness row: both ask [`crate::run::read_only_launch`], so a row that can refuse a write
+/// renders its switch on the root's launch, and one that cannot refuses the root with the words
+/// it refuses the child with. Was: a codex reader passed `trust allow` and `workflow check` and
+/// then failed as a root with "codex: no mapping for marion tool `read`", the root's launch never
+/// having been told it was read-only.
+///
+/// Mutation: drop `read_only` from the root's `Extras` and the codex row fails to prepare.
+#[test]
+fn a_read_only_type_launches_as_a_root_as_it_launches_as_a_child() {
+    use marion_harness::spec::ReadOnly;
+    let mut prepared = 0;
+    for h in Harness::ALL {
+        let Some(name) = marion_core::agent_type::builtin_names()
+            .iter()
+            .find(|n| builtin(n).is_some_and(|t| t.harness == h))
+        else {
+            continue;
+        };
+        let base = builtin(name).unwrap();
+        let dir = temp(&format!("read-only-{h}"));
+        marion_testsupport::fixture_repo(&dir);
+        let row = format!(
+            "[[agent]]\nname = \"reader\"\nharness = \"{h}\"\ndescription = \"reads\"\n\
+             tools = [\"read\"]\n{}",
+            base.acp_agent
+                .as_ref()
+                .map(|a| format!("acp_agent = {a:?}\n"))
+                .unwrap_or_default()
+        );
+        let types = dir.join("repo").join(crate::run::AGENT_TYPES_FILE);
+        std::fs::create_dir_all(types.parent().unwrap()).unwrap();
+        std::fs::write(&types, row).unwrap();
+        let Ok(table) = crate::run::agent_types(&dir.join("repo")) else {
+            // A row whose harness cannot provide `read` at all is refused when the table is read,
+            // for a root and a child alike.
+            continue;
+        };
+        let reader = table.resolve("reader").expect("the reader resolves");
+        let mut spec = RootSpec {
+            agent_type: "reader".into(),
+            ..root_spec(&dir, name)
+        };
+        if marion_harness::adapter::harness_spec(h)
+            .no_recipe(Auth::Canned)
+            .is_some()
+            || base.acp_agent.as_deref().is_some_and(|s| {
+                marion_harness::acp::Binding::resolve(s)
+                    .unwrap()
+                    .canned()
+                    .is_none()
+            })
+        {
+            spec.auth = Auth::Inherited;
+            spec.base_url = None;
+        }
+        let root = prepare(&spec);
+        match crate::run::read_only_launch(&crate::run::on_headless_lane(reader), false, false) {
+            Err(child) => {
+                let root = root.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(root.contains(&child.to_string()), "{h}: {root} / {child}");
+            }
+            Ok(read_only) => {
+                assert!(read_only, "{h}");
+                let node = root.unwrap_or_else(|e| panic!("{h}: a reader cannot be a root: {e}"));
+                let args = node.invocation.args.join(" ");
+                let vars = &node.invocation.env;
+                match marion_harness::adapter::read_only_rule(h, base.acp_agent.as_deref()) {
+                    ReadOnly::Pair { key, value, .. } => assert!(
+                        args.contains(key) && args.contains(value),
+                        "{h}: its switch is on the root's argv: {args}"
+                    ),
+                    ReadOnly::EnvVar { key, value, .. } => {
+                        assert!(vars.iter().any(|(k, v)| k == key && v == value), "{h}")
+                    }
+                    _ => {}
+                }
+                prepared += 1;
+            }
+        }
+    }
+    assert!(prepared > 0, "some row prepares a reader as a root");
+}

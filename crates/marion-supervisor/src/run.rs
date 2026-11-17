@@ -2199,7 +2199,7 @@ fn check_tools(types: &AgentTypes) -> Result<(), String> {
             continue;
         };
         if let Err(e @ marion_harness::HarnessError::UnsupportedTool { .. }) =
-            adapter.map_tools(&t.tools, t.reads_only())
+            adapter.map_tools(&t.tools, launches_read_only(t, false))
         {
             return Err(format!(
                 "agent type {:?} declares tools = [{}], which its harness cannot launch: {e}. \
@@ -2454,10 +2454,9 @@ pub fn run_spawn_watched(
             req.report_schema.as_ref(),
         ),
         // A type that may only read runs read-only, so its row's switch holds it to that.
-        read_only: req.read_only || agent_type.reads_only(),
+        read_only: read_only_launch(&agent_type, req.read_only, req.review.is_some())?,
         ..req.clone()
     };
-    refuse_unguarded_read_only(req, &agent_type)?;
     let (requested, widened) = match requester {
         Requester::Node(caller) => node_authority(
             &snapshot,
@@ -3721,18 +3720,28 @@ pub(crate) fn ended_on_cancel(
     )
 }
 
-/// **A read-only node on a row that cannot refuse a write is refused**, never run with more than it
-/// was given: a write would land before marion could only record it. A reviewer is the one
-/// exception, chosen explicitly and told so (`crate::review::UNGUARDED`).
-fn refuse_unguarded_read_only(
-    req: &SpawnRequest,
+/// **Whether a launch of `agent_type` runs read-only**: asked for (a read-only step) or a type
+/// that may only read ([`AgentType::reads_only`]). One function for a root, a child and the
+/// checks that judge a type before either launches, so the three cannot disagree about it.
+pub fn launches_read_only(agent_type: &AgentType, asked: bool) -> bool {
+    asked || agent_type.reads_only()
+}
+
+/// [`launches_read_only`] for a launch about to happen, **refused on a row that cannot refuse a
+/// write**: such a node is never run with more than it was given, since a write would land before
+/// marion could only record it. A reviewer is the one exception, chosen explicitly and told so
+/// (`crate::review::UNGUARDED`).
+pub fn read_only_launch(
     agent_type: &AgentType,
-) -> Result<(), SpawnError> {
+    asked: bool,
+    reviewer: bool,
+) -> Result<bool, SpawnError> {
+    let read_only = launches_read_only(agent_type, asked);
     let rule = marion_harness::adapter::read_only_rule(
         agent_type.harness,
         agent_type.acp_agent.as_deref(),
     );
-    if req.read_only && req.review.is_none() && !rule.blocks_writes() {
+    if read_only && !reviewer && !rule.blocks_writes() {
         return Err(SpawnError::Harness(
             marion_harness::HarnessError::CannotBeReadOnly {
                 harness: agent_type.harness,
@@ -3741,7 +3750,7 @@ fn refuse_unguarded_read_only(
             },
         ));
     }
-    Ok(())
+    Ok(read_only)
 }
 
 /// The availability axis a node is launched with, in marion's vocabulary: its type's tools, and

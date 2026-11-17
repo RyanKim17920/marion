@@ -4374,11 +4374,7 @@ fn a_read_only_node_on_a_row_that_cannot_refuse_a_write_is_refused() {
             continue;
         };
         let ty = marion_core::agent_type::builtin(name).unwrap();
-        let step = SpawnRequest {
-            read_only: true,
-            ..request(name, None)
-        };
-        let refused = refuse_unguarded_read_only(&step, &ty);
+        let refused = read_only_launch(&ty, true, false);
         assert_eq!(
             refused.is_err(),
             !harness_spec(h).read_only.blocks_writes(),
@@ -4391,7 +4387,8 @@ fn a_read_only_node_on_a_row_that_cannot_refuse_a_write_is_refused() {
                 "{msg}"
             );
         }
-        assert!(refuse_unguarded_read_only(&request(name, None), &ty).is_ok());
+        assert!(matches!(read_only_launch(&ty, false, false), Ok(false)));
+        assert!(matches!(read_only_launch(&ty, true, true), Ok(true)));
     }
 }
 

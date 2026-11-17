@@ -880,6 +880,10 @@ pub fn prepare_watched(
         true => agent_type,
         false => crate::run::on_headless_lane(agent_type),
     };
+    // A type that may only read runs read-only, decided as its child's launch decides it, and
+    // refused before anything is written where its row cannot refuse a write.
+    let read_only =
+        crate::run::read_only_launch(&agent_type, false, false).map_err(RootError::Run)?;
     snapshot
         .write(&project, &agent_id)
         .map_err(RootError::Run)?;
@@ -957,6 +961,7 @@ pub fn prepare_watched(
         adapter.as_ref(),
         &agent_dir,
         Extras {
+            read_only,
             // A node: marion's own sandbox applies wherever its row and auth allow.
             os_sandbox: spec.os_sandbox,
             // The repository's own harness config loads only where the operator trusted it.
