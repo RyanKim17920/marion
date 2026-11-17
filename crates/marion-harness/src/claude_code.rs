@@ -722,6 +722,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: Some("/error_status"),
             kind: Some("/error"),
+            attempt: None,
             words: &[],
         },
         // qwen 0.24.7 (`qwen-0.24.7/p-errors-401.jsonl`) moved the provider error to an
@@ -735,6 +736,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/result", "/error/message"],
         },
         ErrorRule {
@@ -748,6 +750,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/result"],
         },
         // A usage window that refused the request (`status: rejected`, its `resetsAt` beside it),
@@ -765,6 +768,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: Some("/rate_limit_info/rateLimitType"),
+            attempt: None,
             words: &["/rate_limit_info/status"],
         },
         ErrorRule {
@@ -775,6 +779,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: Some("/error"),
+            attempt: None,
             words: &["/message/content"],
         },
     ],

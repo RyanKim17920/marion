@@ -972,6 +972,7 @@ const OPENCODE_RETRY: [ErrorRule; 1] = [ErrorRule {
     },
     status: Some("/params/update/_meta/opencode~1retry/error/status"),
     kind: Some("/params/update/_meta/opencode~1retry/error/type"),
+    attempt: Some("/params/update/_meta/opencode~1retry/attempt"),
     words: &["/params/update/_meta/opencode~1retry/error/message"],
 }];
 
@@ -5304,6 +5305,12 @@ mod tests {
             Some(FailureCause::Outage { .. })
         ));
         assert_eq!(opencode.failure_cause("", cleared, Billing::ApiKey), None);
+        // Each notice is a retry, at its attempt, read by the rules a live view reads.
+        let frames = crate::stream::json_frames(&limited);
+        let rules = crate::grammar::stream_error_rules(marion_core::harness::Harness::Acp);
+        let reports = crate::grammar::rule_error_reports(&rules, &frames);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].attempt, Some(2));
         let other = AcpAdapter::resolve("goose").unwrap();
         assert_eq!(other.failure_cause("", &limited, Billing::ApiKey), None);
     }

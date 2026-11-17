@@ -476,7 +476,9 @@ fn stream(home: &Home) -> Vec<StreamLine> {
                 ActionKind::Call => LineKind::Call,
                 ActionKind::Files => LineKind::Files,
                 ActionKind::Ended if crate::activity::succeeded(l) => LineKind::Done,
-                ActionKind::Ended => LineKind::Failed,
+                // A provider refusing the harness's request is drawn as a failure is: its text
+                // says it is being retried, and which attempt.
+                ActionKind::Ended | ActionKind::Retry => LineKind::Failed,
                 ActionKind::Said => LineKind::Said,
             },
             // What a model said is drawn, never obeyed: a control in it reads as its escape.

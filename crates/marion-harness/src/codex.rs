@@ -591,6 +591,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             status: None,
             // `usage_limit_exceeded` / `usage_limit_reached` on an account's spent window.
             kind: Some("/codex_error_info"),
+            attempt: None,
             words: &["/message"],
         },
         ErrorRule {
@@ -601,6 +602,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/error/message"],
         },
     ],
@@ -860,6 +862,7 @@ pub const APP_STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: Some("/params/error/codexErrorInfo"),
+            attempt: None,
             // The provider's own words ride `additionalDetails` (`unexpected status 401 …`), the
             // retry count `message` (`Reconnecting... 1/5`): conformance P-errors on 0.155.1.
             words: &["/params/error/additionalDetails", "/params/error/message"],
@@ -875,6 +878,7 @@ pub const APP_STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: Some("/params/turn/error/codexErrorInfo"),
+            attempt: None,
             words: &["/params/turn/error/message"],
         },
     ],

@@ -194,6 +194,9 @@ pub enum ActionKind {
     /// A call finished: the text is its outcome (`✓`, `exit 1`, `failed`), not the call again.
     Ended,
     Said,
+    /// The harness retrying a request the provider refused: the text is `retrying (attempt N):`
+    /// and the fault, and its id is the fault's, so a later attempt revises the one line.
+    Retry,
 }
 
 impl NodeDetail {
