@@ -289,17 +289,37 @@ fn closing(
 
 /// `marion workflow status`: the run's steps with their state, and its spend against its budget —
 /// the home screen's header row and preview, as lines. Starts no supervisor: a closed run is read
-/// from the journal.
+/// from the journal. A run no step node names (its first step failed before it launched one) is
+/// read from the journal's own workflow records ([`marion_supervisor::tree::workflow_record_lines`]).
 fn status_workflow(target: &str, repo: &Path, state: &Path) -> ExitCode {
-    match super::forest(repo, state, true) {
-        Ok(nodes) => super::workflow_status(target, &nodes).unwrap_or_else(|| {
+    let forest = super::forest(repo, state, true);
+    if let Some(code) = forest
+        .as_ref()
+        .ok()
+        .and_then(|nodes| super::workflow_status(target, nodes))
+    {
+        return code;
+    }
+    let project =
+        marion_core::paths::ProjectDir::new(state, &marion_supervisor::socket::project_root(repo));
+    let recorded = marion_supervisor::journal::read(&project)
+        .ok()
+        .and_then(|replay| marion_supervisor::tree::workflow_record_lines(&replay, target));
+    match (recorded, forest) {
+        (Some(lines), _) => {
+            for line in lines {
+                out!("{}", marion_supervisor::printable::printable(&line));
+            }
+            ExitCode::SUCCESS
+        }
+        (None, Ok(_)) => {
             err!(
                 "marion: no workflow run `{target}` in this project; `marion ls` lists each \
                  run above its steps"
             );
             ExitCode::FAILURE
-        }),
-        Err(e) => {
+        }
+        (None, Err(e)) => {
             err!("marion: {e}");
             ExitCode::FAILURE
         }

@@ -353,6 +353,49 @@ pub fn workflow_status_lines(
     lines
 }
 
+/// **A workflow run that made no node, from its own journal records**: its opening, each step
+/// decided with its note (a step that failed before its node existed says why there), and how it
+/// closed. What `marion workflow status` prints where no step node names the run, which is a run
+/// whose first step failed before it launched anything. `None` where the journal has no run
+/// `target` starts, or more than one and none whole.
+pub fn workflow_record_lines(
+    replay: &marion_core::registry::Replay,
+    target: &str,
+) -> Option<Vec<String>> {
+    let runs: Vec<&marion_core::registry::ReplayedWorkflow> = replay
+        .workflows()
+        .iter()
+        .filter(|w| w.wf_id.0.starts_with(target))
+        .collect();
+    let run = match runs.as_slice() {
+        [one] => *one,
+        many => *many.iter().find(|w| w.wf_id.0 == target)?,
+    };
+    let opened = run.opened.as_ref();
+    let name = opened.map_or("?", |o| o.name.as_str());
+    let state = match (&run.closed, run.cancel_requested) {
+        (Some(outcome), _) => outcome.word(),
+        (None, true) => "cancelling",
+        (None, false) => "running",
+    };
+    let steps = opened.map_or(0, |o| o.step_ids.len());
+    let mut lines = vec![format!("workflow {name} {} — {state}", run.wf_id.0)];
+    for d in &run.decided {
+        let id = opened
+            .and_then(|o| o.step_ids.get(usize::from(d.step)))
+            .map_or("?", String::as_str);
+        let mut step = format!("step {}/{steps} {id}", u16::from(d.step) + 1);
+        if d.round > 0 {
+            step.push_str(&format!(" r{}", u16::from(d.round) + 1));
+        }
+        lines.push(format!("  {step}  {}", d.verdict.word()));
+        if let Some(note) = &d.note {
+            lines.push(format!("    {note}"));
+        }
+    }
+    Some(lines)
+}
+
 /// The tree id of a race's header row. Not an agent id: nothing is launched or attached by it, and
 /// [`race_of_row`] is how a view tells the two apart.
 pub fn race_row_id(race_id: &marion_core::race::RaceId) -> String {
