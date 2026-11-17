@@ -436,6 +436,15 @@ pub trait HarnessAdapter {
         self.spec().read_only
     }
 
+    /// **How marion's sandbox meets this adapter's process** — the row's
+    /// [`crate::os_sandbox::OsSandboxRule`], or on the ACP adapter the bound agent's where its
+    /// recipe renders the env its binary's row was measured under the sandbox with
+    /// ([`crate::acp::Binding::os_sandbox`]). What a launch attaches and what a node's containment
+    /// is labelled by both read this.
+    fn os_sandbox_rule(&self) -> crate::os_sandbox::OsSandboxRule {
+        self.spec().os_sandbox
+    }
+
     /// **The harness whose profiles a node of this adapter runs on**: whose `profiles.toml`
     /// entries it may name, and whose [`crate::profile::ProfileCarrier`] points it at one. Its own,
     /// or on the ACP adapter the row of the binary its agent runs ([`crate::acp::Binding::twin`]):
@@ -479,7 +488,7 @@ pub trait HarnessAdapter {
         }
         let mut inv = render_row(self.spec(), spec::Shape::Headless, &f)?;
         inv.env.extend(bridge_process_env(self, spec, ctx));
-        attach_sandbox(self.spec(), self.harness(), spec, &mut inv)?;
+        attach_sandbox(self.os_sandbox_rule(), self.harness(), spec, &mut inv)?;
         Ok(inv)
     }
 
@@ -638,7 +647,7 @@ pub trait HarnessAdapter {
         let f = self.fields(spec, ctx, spec::Shape::Pane)?;
         let mut inv = render_row(self.spec(), spec::Shape::Pane, &f)?;
         inv.env.extend(bridge_process_env(self, spec, ctx));
-        attach_sandbox(self.spec(), self.harness(), spec, &mut inv)?;
+        attach_sandbox(self.os_sandbox_rule(), self.harness(), spec, &mut inv)?;
         Ok(inv)
     }
 
@@ -791,7 +800,7 @@ pub trait HarnessAdapter {
                 &spec.cwd.to_string_lossy(),
                 spec.resume.as_deref(),
                 spec.extra.read_only,
-                crate::os_sandbox::replaced_fields(self.spec().os_sandbox, spec),
+                crate::os_sandbox::replaced_fields(self.os_sandbox_rule(), spec),
             )
         }))
     }
@@ -1627,13 +1636,13 @@ pub fn runs_commands(t: &marion_core::agent_type::AgentType) -> bool {
 /// **marion's sandbox onto a node's invocation**, where it applies ([`crate::os_sandbox::applies`]):
 /// the plan [`Invocation::command`] runs the process under, or the refusal that stops the launch.
 fn attach_sandbox(
-    row: &spec::HarnessSpec,
+    rule: crate::os_sandbox::OsSandboxRule,
     harness: Harness,
     spec: &LaunchSpec,
     inv: &mut Invocation,
 ) -> Result<(), HarnessError> {
-    if crate::os_sandbox::applies(row.os_sandbox, spec) {
-        let plan = crate::os_sandbox::SandboxPlan::for_launch(row.os_sandbox, spec, inv)
+    if crate::os_sandbox::applies(rule, spec) {
+        let plan = crate::os_sandbox::SandboxPlan::for_launch(rule, spec, inv)
             .map_err(|why| HarnessError::Sandbox { harness, why })?;
         inv.sandbox = Some(plan);
     }
@@ -1649,6 +1658,13 @@ pub fn harness_spec(h: Harness) -> &'static spec::HarnessSpec {
 /// reviewer guarded, may a read-only node start). The row's own where no adapter binds.
 pub fn read_only_rule(h: Harness, acp_agent: Option<&str>) -> spec::ReadOnly {
     adapter_for_type(h, acp_agent).map_or(harness_spec(h).read_only, |a| a.read_only_rule())
+}
+
+/// **How marion's sandbox meets a node of an agent type** ([`HarnessAdapter::os_sandbox_rule`]),
+/// from its harness and ACP agent alone: what labels its containment before any launch exists, by
+/// the rule its launch will apply. The row's own where no adapter binds.
+pub fn os_sandbox_rule(h: Harness, acp_agent: Option<&str>) -> crate::os_sandbox::OsSandboxRule {
+    adapter_for_type(h, acp_agent).map_or(harness_spec(h).os_sandbox, |a| a.os_sandbox_rule())
 }
 
 /// Object safety and the thread bounds, checked by the compiler. §5.2 requires both and says so of
@@ -7921,6 +7937,63 @@ mod tests {
         );
         let unprofiled = acp_adapter().compile(&acp_spec(), &ctx()).unwrap();
         assert!(var(&unprofiled).is_empty(), "{:?}", unprofiled.env);
+    }
+
+    /// **An `opencode acp` node is wrapped by marion's sandbox as an `opencode run` node is**: its
+    /// recipe renders the env opencode's row was measured under the sandbox with, so it takes that
+    /// row's rule, and a headless opencode type is contained alike on either lane. An agent with no
+    /// recipe keeps the protocol's refusal, and is uncontained where it acts.
+    #[test]
+    fn an_opencode_acp_node_takes_its_rows_sandbox_and_is_contained_as_on_run() {
+        use crate::containment::{Containment, Host};
+        assert_eq!(acp_adapter().os_sandbox_rule(), opencode::SPEC.os_sandbox);
+        assert_eq!(
+            os_sandbox_rule(Harness::Acp, Some(acp::OPENCODE.id)),
+            opencode::SPEC.os_sandbox
+        );
+        assert_eq!(
+            os_sandbox_rule(Harness::Acp, Some("zed --acp")),
+            acp::SPEC.os_sandbox
+        );
+        let host = Host::here(Auth::Canned, true);
+        if !crate::os_sandbox::support().available() {
+            return;
+        }
+        let run = agent_type::builtin("opencode").unwrap();
+        let lane = agent_type::AgentType {
+            harness: Harness::Acp,
+            acp_agent: Some(acp::OPENCODE.id.into()),
+            ..run.clone()
+        };
+        assert_eq!(
+            crate::containment::on(&run, host),
+            Containment::WorkspaceWrites
+        );
+        assert_eq!(
+            crate::containment::on(&lane, host),
+            Containment::WorkspaceWrites
+        );
+        let generic = agent_type::AgentType {
+            acp_agent: Some("zed --acp".into()),
+            ..lane.clone()
+        };
+        assert_eq!(
+            crate::containment::on(&generic, host),
+            Containment::Uncontained
+        );
+        let spec = LaunchSpec {
+            auth: Auth::Canned,
+            extra: Extras {
+                os_sandbox: true,
+                ..acp_spec().extra
+            },
+            ..acp_spec()
+        };
+        // What `compile` attaches the plan on; the plan itself resolves real directories.
+        assert!(crate::os_sandbox::applies(
+            acp_adapter().os_sandbox_rule(),
+            &spec
+        ));
     }
 
     /// **The copilot refinement: the bridge on argv, the session block empty.** S25 measured copilot

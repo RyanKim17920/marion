@@ -33,7 +33,7 @@ pub fn canned_env(state: &Path, project_root: &Path, base_url: Option<String>) -
 pub fn for_child(env: &Env, child_type: &str) -> Env {
     let t = marion_core::agent_type::builtin(child_type)
         .unwrap_or_else(|| panic!("{child_type} is a built-in type"));
-    let rule = marion_harness::adapter::harness_spec(t.harness).os_sandbox;
+    let rule = marion_harness::adapter::os_sandbox_rule(t.harness, t.acp_agent.as_deref());
     Env {
         os_sandbox: !matches!(
             rule,

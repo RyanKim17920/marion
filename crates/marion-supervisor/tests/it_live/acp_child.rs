@@ -102,13 +102,10 @@ fn spawn_acp_child(fx: &Fixture, agent_type: &str, task_id: &str) -> Result<Task
         "root",
         marion_core::agent_type::builtin("claude").expect("the root type resolves"),
     );
-    // Off marion's sandbox: its claude root would be contained there, and the ACP row, not yet
-    // measured under the sandbox, is not — a start the operator must opt into.
-    let env = Env {
-        os_sandbox: false,
-        ..fx.env.clone()
-    };
-    run_spawn(&env, &req, &TaskId(task_id.into()), &caller).map_err(|e| e.to_string())
+    // On marion's sandbox, as every canned tree is: `opencode acp` is wrapped by the rule of the
+    // row whose env its recipe renders, so a contained claude root may start it, and every child
+    // here runs inside the sandbox.
+    run_spawn(&fx.env, &req, &TaskId(task_id.into()), &caller).map_err(|e| e.to_string())
 }
 
 /// **The clause itself.** A real `opencode acp` agent, spawned as a child through `run_spawn`,
