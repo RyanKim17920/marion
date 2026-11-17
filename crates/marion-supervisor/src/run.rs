@@ -1151,15 +1151,25 @@ pub(crate) fn harness_version(program: &str, harness: marion_core::harness::Harn
 pub fn launch_release(
     adapter: &dyn marion_harness::HarnessAdapter,
 ) -> marion_harness::spec::Release {
-    use marion_harness::spec::Release;
     let spec = adapter.spec();
     match spec.program.filter(|_| spec.reads_release()) {
-        Some(program) => match harness_version(program, adapter.harness()) {
-            v if v == "unknown" => Release::Unread,
-            v => Release::Known(v),
-        },
-        None => Release::Unread,
+        Some(program) => release_in(&harness_version(program, adapter.harness())),
+        None => marion_harness::spec::Release::Unread,
     }
+}
+
+/// **The release a `--version` answer names, as an [`Arg::FromRelease`] floor compares it**: the
+/// `major.minor.patch` token ([`marion_harness::probe::version_in`], the reading every version gate
+/// makes), not the whole line. opencode 2.x answers `opencode v2.2.6`, which no floor parses, so
+/// carrying the line rendered every 2.x launch without its `--standalone` and attached the node to
+/// the operator's background service. An answer with no such token, or none at all (`"unknown"`),
+/// is unread.
+///
+/// [`Arg::FromRelease`]: marion_harness::spec::Arg::FromRelease
+pub(crate) fn release_in(answer: &str) -> marion_harness::spec::Release {
+    use marion_harness::spec::Release;
+    marion_harness::probe::version_in(answer)
+        .map_or(Release::Unread, |r| Release::Known(r.to_string()))
 }
 
 /// [`harness_version`] under `bound` rather than [`HARNESS_VERSION_TIMEOUT`]. The bound is a
