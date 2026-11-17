@@ -212,8 +212,7 @@ const STEP: &str = "01a0e64e-5001-7000-8000-00000000000c";
 fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
     use marion_core::contract::{AgentId, ExitStatus, ProcessExit, TokenUsage};
     use marion_core::journal::{
-        Exited, JournalRecord, RecordKind, SpawnIntent, UsageExtent, UsageRecorded, WorkflowClosed,
-        WorkflowOpened, WriterId, encode,
+        Exited, RecordKind, SpawnIntent, UsageExtent, UsageRecorded, WorkflowClosed, WorkflowOpened,
     };
     use marion_core::workflow::{Outcome, WorkflowId, WorkflowSeat};
     let (dir, repo, state, _fx) = bed(tag);
@@ -283,6 +282,13 @@ fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
             outcome: Outcome::Succeeded,
         }),
     ];
+    append(&project, kinds);
+    (dir, repo, state)
+}
+
+/// `kinds` appended to `project`'s journal under a fixture writer of their own.
+fn append(project: &marion_core::paths::ProjectDir, kinds: Vec<marion_core::journal::RecordKind>) {
+    use marion_core::journal::{JournalRecord, WriterId, encode};
     let mut journal = std::fs::read(project.journal()).unwrap();
     for (seq, kind) in kinds.into_iter().enumerate() {
         journal.extend(
@@ -301,7 +307,71 @@ fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
         );
     }
     std::fs::write(project.journal(), journal).unwrap();
-    (dir, repo, state)
+}
+
+/// **A run whose first step failed before it launched anything is still found**: no step node
+/// names it, so `marion workflow status` reads the journal's own workflow records and prints the
+/// run, its failed step and why. Was: "no workflow run in this project".
+#[test]
+fn a_workflow_run_that_made_no_node_prints_its_state_and_why_it_failed() {
+    use marion_core::contract::AgentId;
+    use marion_core::journal::{RecordKind, WorkflowClosed, WorkflowOpened, WorkflowStepDecided};
+    use marion_core::workflow::{Outcome, StepVerdict, WorkflowId};
+    let (_dir, repo, state, _fx) = bed("list-offline-wf-nodeless");
+    let project = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    );
+    let wf = WorkflowId("01a1e7cb-2249-784c-a3d6-64e17a3b2077".into());
+    let why = "ghost: no profile named `no-such-profile`";
+    append(
+        &project,
+        vec![
+            RecordKind::WorkflowOpened(WorkflowOpened {
+                wf_id: wf.clone(),
+                name: "lf".into(),
+                digest: "ab".into(),
+                requester: AgentId(marion_core::workflow::OPERATOR.into()),
+                base: None,
+                deadline: None,
+                budget_usd: None,
+                step_ids: vec!["only".into()],
+            }),
+            RecordKind::WorkflowStepDecided(WorkflowStepDecided {
+                wf_id: wf.clone(),
+                step: 0,
+                round: 0,
+                verdict: StepVerdict::Failed,
+                nodes: vec![],
+                note: Some(why.into()),
+            }),
+            RecordKind::WorkflowClosed(WorkflowClosed {
+                wf_id: wf.clone(),
+                outcome: Outcome::Failed { step: 0 },
+            }),
+        ],
+    );
+    let before = contents(&state);
+    for target in [&wf.0[..13], wf.0.as_str()] {
+        let status = marion(&["workflow", "status", target], &repo, &state);
+        let shown = String::from_utf8_lossy(&status.stdout);
+        assert!(
+            status.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let shown: Vec<&str> = shown.lines().collect();
+        assert_eq!(
+            shown,
+            [
+                format!("workflow lf {} — failed", wf.0).as_str(),
+                "  step 1/1 only  failed",
+                &format!("    {why}"),
+            ],
+            "{target}"
+        );
+    }
+    assert_untouched(&state, &before);
 }
 
 /// **A workflow run's status and spend are reachable from the CLI**, with nobody serving:
