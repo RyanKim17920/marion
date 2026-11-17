@@ -645,10 +645,9 @@ pub enum RootError {
     #[error(
         "the agent type declares built-in tool(s) [{declared}] and marion cannot record what a \
          root does with them in {repo}: {reason}. A grant with no diff behind it produces \
-         `changed_paths: []` and no record — indistinguishable from a write that escaped (§11 \
-         item 24) — so the grant is refused rather than issued blind. What the grant would have \
-         bought is a git-visible working-tree delta: paths git ignores are outside it either way \
-         (§11 item 26). Either `git init` that directory, or run an agent type that declares no \
+         `changed_paths: []` and no record — indistinguishable from a write that escaped — so \
+         the grant is refused rather than issued blind. What the grant would have bought is a \
+         git-visible working-tree delta: paths git ignores are outside it either way. Either `git init` that directory, or run an agent type that declares no \
          tools, or pass `--no-change-record` to launch with no built-in tool at all."
     )]
     NoChangeRecord {
@@ -661,7 +660,7 @@ pub enum RootError {
     },
     #[error(
         "{0} drives its node through a terminal, and marion MUST NOT give a headless node a pty \
-         on stdin (§5.2). There is no root launch path for that surface, so the run is refused \
+         on stdin. There is no root launch path for that surface, so the run is refused \
          rather than pushed down one that does not fit it."
     )]
     UnsupportedRootSurface(Harness),
@@ -685,7 +684,7 @@ pub enum RootError {
     #[error(
         "the adapter for {harness} declares marion's bridge by {route}, and none arrived — the \
          node would take its turn with no bridge at all, so the run is refused rather than allowed \
-         to end in plain text with no error anywhere (§6.1 step 8)"
+         to end in plain text with no error anywhere"
     )]
     NoMcpDeclaration { harness: Harness, route: String },
     /// §6.1 step 8's post-hoc assertion, failed. **The loud error that must exist**: the alternative
@@ -727,7 +726,7 @@ pub enum RootError {
     #[error(
         "{harness}: the root reached marion's bridge and not one of the {calls} verb(s) it called \
          was answered — {detail}. It cannot have delegated anything, so the run is refused rather \
-         than reported as the success its exit code claims (§6.1 step 8). child exit \
+         than reported as the success its exit code claims. child exit \
          {exit:?}{failure}{stderr}"
     )]
     NoVerbAnswered {

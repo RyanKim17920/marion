@@ -869,7 +869,8 @@ pub enum AgentTypesError {
     #[error("{0}")]
     Syntax(String),
     #[error(
-        "agent type name {0:?} is not a name: §3.1 names match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$"
+        "agent type name {0:?} is not a name: a name is 1 to 64 letters, digits, `_` or `-`, \
+         starting with a letter or digit"
     )]
     InvalidName(String),
     #[error(

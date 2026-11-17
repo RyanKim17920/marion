@@ -1401,8 +1401,7 @@ impl Handle for RegistryHandle {
                 "node/prompt",
                 "`node/prompt` is not built. A message for a node's next turn is `node/steer`, which \
                  queues it for the node's next turn boundary whatever the node is doing; a \
-                 separate prompt verb for an idle node lands with the delivery lanes that take \
-                 turns (§6.3).",
+                 separate prompt verb for an idle node is not part of this build.",
                 "§2, §6.3",
             )),
             // Everything else is specified and not built. `Unimplemented` and not `Unsupported`,
@@ -1411,7 +1410,7 @@ impl Handle for RegistryHandle {
             other => Err(RpcError::unimplemented(
                 other.method().as_str(),
                 format!(
-                    "`{}` is specified (§2) and not built. This supervisor answers `node/get`, \
+                    "`{}` is part of the protocol but not built yet. This supervisor answers `node/get`, \
                      `tree/subscribe`, `node/attach`, `agent/spawn`, `session/quit`, \
                      `node/resume`, `node/steer`, `node/collected`, `node/cancel` and `node/kill`; \
                      the remaining methods land with the milestone that needs them.",
@@ -1450,7 +1449,7 @@ impl Handle for RegistryHandle {
     fn gone(&self, conn: ConnId, gone: &ClientGone, _why: &Departure) {
         debug_assert!(
             gone.nodes_must_be_untouched() || gone.disposition().is_some(),
-            "§7.3.1 admits exactly two readings and both are handled"
+            "a departing client either leaves its nodes alone or carries a disposition"
         );
         let mut g = lock(&self.shared);
         g.subs.retain(|(s, _)| s.conn() != conn);

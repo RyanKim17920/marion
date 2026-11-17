@@ -307,7 +307,8 @@ impl RegistryHandle {
             return Err(RpcError::internal(format!(
                 "marion journaled the cancel of `{}` and signalled its per-node process tree when \
                  its grace ended, but could not observe its PID dead; the intent remains \
-                 unconfirmed and the supervisor will not exit (§6.7, §5.7)",
+                 unconfirmed and the supervisor will not exit while it may still run. Check the \
+                 process yourself and stop it if it is still alive",
                 m.agent_id.0
             )));
         }

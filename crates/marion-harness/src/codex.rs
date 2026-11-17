@@ -1290,9 +1290,9 @@ approval_policy = "never"
 
 # Measured on 0.146.0: `codex exec` starts a **background** `git fetch` of the curated plugin
 # marketplace into `$CODEX_HOME/.tmp/plugins-clone-*`, and it OUTLIVES the exec process. marion
-# deletes the agent-dir with the node (§6.4), so that fetch would keep writing into a directory
-# that is being removed — and, worse, it is precisely the untracked runaway §9's kill rule exists
-# to prevent: by the time `exec` has exited its descendants have reparented to pid 1 and no
+# deletes the agent-dir with the node, so that fetch would keep writing into a directory
+# that is being removed — and, worse, it is precisely the untracked runaway process marion's kill
+# rule exists to prevent: by the time `exec` has exited its descendants have reparented to pid 1 and no
 # ancestry walk can find them. It also reaches the network on a run whose whole point is that it
 # does not. There is nothing for marion to reap here, so the fix is to never start it.
 [features]

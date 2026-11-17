@@ -1664,7 +1664,7 @@ pub fn adapter_for_type(h: Harness, acp_agent: Option<&str>) -> Result<BoxedAdap
         (Spelling::PerAgent, None) => Err(HarnessError::MissingInput {
             harness: h,
             what: "this harness is a protocol, not a program: one adapter serves many agents and \
-                   marion may not choose one for the operator (§6.4). Name it in the agent type's \
+                   marion may not choose one for the operator. Name it in the agent type's \
                    `acp_agent` — a refinement row's id, or the agent's command",
         }),
         (_, agent) => row.adapter(agent),

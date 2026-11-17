@@ -303,8 +303,9 @@ pub enum AcpError {
     #[error("the agent's `initialize` frame carries neither `result` nor `error`")]
     NeitherResultNorError,
     #[error(
-        "the agent speaks ACP wire v{got}; marion speaks v{PROTOCOL_VERSION} (§5.2: v2 is still \
-         behind `unstable_protocol_v2`)"
+        "the agent speaks ACP wire v{got}; marion speaks v{PROTOCOL_VERSION} (v2 is still \
+         behind `unstable_protocol_v2`); use an agent release that speaks \
+         v{PROTOCOL_VERSION}"
     )]
     ProtocolVersion { got: u64 },
     #[error(
@@ -2665,7 +2666,7 @@ impl AcpAdapter {
             .ok_or(HarnessError::MissingInput {
                 harness: Harness::Acp,
                 what: "`acp` is a protocol, not a program: one adapter serves many agents and \
-                       marion may not choose one for the operator (§6.4). Name it in the agent \
+                       marion may not choose one for the operator. Name it in the agent \
                        type's `acp_agent` — a refinement row's id, or the agent's command",
             })?;
         let named =

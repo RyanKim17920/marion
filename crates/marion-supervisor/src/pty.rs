@@ -166,7 +166,7 @@ mod sys {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!(
     "marion's pty host declares its own ioctl numbers and has them only for macOS and Linux. \
-     §5.3 defers Windows; a third unix needs its constants measured on that machine and a test \
+     Windows is not supported yet; a third unix needs its constants measured on that machine and a test \
      run, not copied from a header by eye."
 );
 

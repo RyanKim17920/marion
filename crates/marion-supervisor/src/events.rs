@@ -494,9 +494,9 @@ impl EventSink {
                     Payload::Withheld {
                         key: frame_key(json).to_string(),
                         bytes,
-                        reason: "§5.2: a launcher that sends `initialize` MUST NOT journal the \
-                                 reply verbatim — it is the session catalogue (S9: ~30 kB of \
-                                 commands, model prices, account.tokenSource and the CLI's pid)"
+                        reason: "the harness's reply to marion's `initialize` is its session \
+                                 catalogue (about 30 kB of commands, model prices, the login's \
+                                 token source and the CLI's pid), so it is not journaled verbatim"
                             .into(),
                     },
                     Source::Protocol,
@@ -2198,7 +2198,7 @@ mod tests {
             Payload::Withheld { key, bytes, reason } => {
                 assert_eq!(key, "control_response");
                 assert!(*bytes > 30_000, "{bytes}");
-                assert!(reason.contains("5.2"), "{reason}");
+                assert!(reason.contains("session catalogue"), "{reason}");
             }
             other => panic!("a withheld frame must still be an event, not a hole: {other:?}"),
         }

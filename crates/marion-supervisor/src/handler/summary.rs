@@ -41,19 +41,18 @@ impl Unprojectable {
             Unprojectable::NoIntent => RpcError::of(
                 FailureKind::Internal,
                 Some(&agent.0),
-                "the journal has records about this node but no `SpawnIntent` for it, so marion \
-                 does not know its agent type, its harness, its parent or its depth. Replay reports \
-                 that absence rather than filling it in, and this call will not invent one \
-                 (§4.2, §7.4).",
+                "the journal has records about this node but no spawn record for it, so marion \
+                 does not know its agent type, its harness, its parent or its depth, and will not \
+                 guess them. The journal may be damaged or truncated.",
                 "§4.2",
             ),
             Unprojectable::UnknownAgentType(t) => RpcError::not_found(
                 t,
                 format!(
                     "this node is recorded as agent type `{t}`, which this build of marion does \
-                     not have. §3.1 makes the agent type the source of its timeout bound and §9 \
-                     re-resolves that bound from the type rather than from a copy, so marion \
-                     cannot describe the node without it."
+                     not have. The agent type is where the node's limits come from, so marion \
+                     cannot describe the node without it. Restore the type's row in \
+                     .marion/agents.toml, or use the marion build that started the node."
                 ),
                 "§3.1",
             ),
@@ -72,7 +71,7 @@ impl Unprojectable {
                 Some(&agent.0),
                 format!(
                     "this node is recorded at depth {d}, which is not a depth a tree marion built \
-                     can reach (§6.1's default max_depth is 3). Reporting a saturated depth would \
+                     can reach. Reporting a saturated depth would \
                      place the node somewhere it is not."
                 ),
                 "§6.1",

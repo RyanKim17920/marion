@@ -945,7 +945,7 @@ mod tests {
             .decode_result(&serde_json::json!({}))
             .unwrap_err();
         assert_eq!(e.kind(), Some(crate::proto::FailureKind::Unimplemented));
-        assert!(e.message.contains("accept-and-ignore"));
+        assert!(e.message.contains("accepted and ignored"), "{}", e.message);
     }
 
     #[test]
