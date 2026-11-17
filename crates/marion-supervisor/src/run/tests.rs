@@ -707,6 +707,37 @@ fn a_harness_version_is_its_first_non_blank_line() {
     assert_eq!(version_line("\n\n"), None);
 }
 
+/// **A launch is compiled against the release token, not the `--version` line.** opencode 2.x
+/// answers `opencode v2.2.6`; carried whole, no `FromRelease` floor parsed it and every 2.x launch
+/// rendered without `--standalone` (conformance on 2.2.6, 2026-11-16: `run --format json …`).
+#[test]
+fn a_launch_release_is_the_version_token_of_the_answer() {
+    use marion_harness::spec::{Fields, Release, Shape, render};
+    assert_eq!(release_in("opencode v2.2.6"), Release::Known("2.2.6".into()));
+    assert_eq!(release_in("1.19.3"), Release::Known("1.19.3".into()));
+    assert_eq!(
+        release_in("2.1.223 (Claude Code)"),
+        Release::Known("2.1.223".into())
+    );
+    assert_eq!(release_in("unknown"), Release::Unread);
+    assert_eq!(release_in(""), Release::Unread);
+
+    let argv = |answer: &str| {
+        let f = Fields {
+            prompt: "p".into(),
+            model: Some("canned/canned-1".into()),
+            title: Some("t".into()),
+            release: release_in(answer),
+            ..Fields::default()
+        };
+        render(&marion_harness::opencode::SPEC, Shape::Headless, &f)
+            .unwrap()
+            .args
+    };
+    assert!(argv("opencode v2.2.6").iter().any(|a| a == "--standalone"));
+    assert!(!argv("1.19.3").iter().any(|a| a == "--standalone"));
+}
+
 /// **A signalled exit alone does not skip verification.** Every ACP child ends on marion's own
 /// SIGINT (`acp_child::finish`), so `signal: Some(2), timed_out: false` is the *normal* end of
 /// a finished ACP turn; the commands must run. Only marion's own cut — `timed_out` — skips.
