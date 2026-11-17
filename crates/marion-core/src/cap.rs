@@ -70,6 +70,14 @@ fn cap_head(c: &mut Capped<String>, max: usize) {
     }
 }
 
+/// `c` cut to its leading `max` bytes of whole characters, marked truncated where it was and its
+/// `original_bytes` kept — how a diff is shortened, since a unified diff is only parseable from
+/// the start.
+pub fn capped_head(mut c: Capped<String>, max: usize) -> Capped<String> {
+    cap_head(&mut c, max);
+    c
+}
+
 /// Rule 5(d): a path over `PATH_CAP` becomes leading ≤255 B + `…` + trailing ≤254 B.
 ///
 /// Leading *and* trailing, not trailing alone: `scope_violations` is judged against globs anchored

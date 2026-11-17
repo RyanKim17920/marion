@@ -736,3 +736,121 @@ fn the_operator_lands_a_passed_nodes_branch_and_every_refusal_holds() {
     .expect_err("unknown");
     assert_eq!(gone.kind(), Some(marion_core::proto::FailureKind::NotFound));
 }
+
+/// Node `agent`'s ended contract: cut at `base`, its work at `commit`, its own delta `own`.
+fn chained_contract(fx: &Owning, agent: &str, base: &str, commit: &str, own: &str) {
+    let mut contract = crate::bridge::contract_that_ran(crate::spawn::ChildOutcome {
+        exit_code: Some(0),
+        ..Default::default()
+    });
+    contract.task_id = TaskId(format!("task-{agent}"));
+    contract.base_commit = Some(Oid(base.into()));
+    let done = contract.completion.as_mut().expect("a completion");
+    done.commit = Some(Oid(commit.into()));
+    done.changed_paths = vec![own.into()];
+    done.diff = Some(marion_core::contract::Capped::whole(format!(
+        "+++ b/{own}\n+{own}\n"
+    )));
+    let path = fx.project.agent(&id(agent)).contract(&contract.task_id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&contract).unwrap()).unwrap();
+}
+
+/// **A review judges the whole change, not the reviewed node's own increment.** A workflow's
+/// fixer is cut at its build's commit, so its own diff holds only the CHANGELOG it added; the
+/// review is shown the patch from the build's base, which holds the build's test as well, and is
+/// told which part is the fixer's. A node cut at `HEAD` is shown its own change, whatever commit
+/// that was.
+#[test]
+fn a_review_of_a_fixer_sees_the_whole_change_from_the_builds_base() {
+    let fx = owning("review-whole-change", vec![]);
+    let repo = &fx.repo;
+    let main = git(repo, &["rev-parse", "main"]);
+    let build = commit_on(repo, &main, "reject_test.rs");
+    let fixer = commit_on(repo, &build, "CHANGELOG.md");
+    let seat = |wf: &str| marion_core::workflow::WorkflowSeat {
+        wf_id: marion_core::workflow::WorkflowId(wf.into()),
+        step: 1,
+        round: 1,
+        part: 0,
+    };
+    for (agent, wf) in [
+        ("build", Some("wf-a")),
+        ("fixer", Some("wf-a")),
+        ("lone", None),
+    ] {
+        let mut i = intent(agent, None, "codex", 0);
+        if let RecordKind::SpawnIntent(i) = &mut i {
+            i.task_id = Some(TaskId(format!("task-{agent}")));
+            i.workflow = wf.map(seat);
+        }
+        journal(&fx, i);
+        journal(
+            &fx,
+            RecordKind::Exited(marion_core::journal::Exited {
+                agent_id: id(agent),
+                status: ExitStatus::Ok,
+                exit: marion_core::contract::ProcessExit {
+                    code: Some(0),
+                    signal: None,
+                    description: "exited 0".into(),
+                },
+            }),
+        );
+    }
+    chained_contract(&fx, "build", &main, &build, "reject_test.rs");
+    chained_contract(&fx, "fixer", &build, &fixer, "CHANGELOG.md");
+    // Cut at `HEAD`, which here was the build's commit: never a link.
+    chained_contract(&fx, "lone", &build, &fixer, "CHANGELOG.md");
+    let env = fx.handle.spawn_env.clone().expect("an owning handle's env");
+    let reviewed = |agent: &str| {
+        let r = fx
+            .handle
+            .reviewed(&env, repo, &id(agent), &super::super::ReadScope::Everything)
+            .unwrap_or_else(|e| panic!("{agent}: {e:?}"));
+        (
+            r.review.clone(),
+            crate::review::prompt(&r.review, &r.contract),
+        )
+    };
+
+    let (target, prompt) = reviewed("fixer");
+    assert_eq!(target.built_on, vec![id("build")]);
+    assert_eq!(target.base, Some(Oid(main.clone())));
+    let mut paths = target.changed_paths.clone();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            std::path::PathBuf::from("CHANGELOG.md"),
+            "reject_test.rs".into()
+        ]
+    );
+    assert_eq!(
+        target.increment,
+        vec![std::path::PathBuf::from("CHANGELOG.md")]
+    );
+    let diff = &target.diff.as_ref().expect("a diff").value;
+    assert!(
+        diff.contains("+++ b/reject_test.rs") && diff.contains("+++ b/CHANGELOG.md"),
+        "both parts are in the diff: {diff}"
+    );
+    for says in [
+        "## The change under review",
+        "marion node build",
+        &format!("from commit {main}"),
+        "This node's own increment changed:\n- CHANGELOG.md",
+        "- reject_test.rs",
+    ] {
+        assert!(prompt.contains(says), "{says:?} in:\n{prompt}");
+    }
+
+    let (own, prompt) = reviewed("lone");
+    assert!(own.built_on.is_empty(), "{own:?}");
+    assert_eq!(
+        own.changed_paths,
+        vec![std::path::PathBuf::from("CHANGELOG.md")]
+    );
+    assert!(!prompt.contains("The change under review"), "{prompt}");
+    assert!(!prompt.contains("reject_test.rs"), "{prompt}");
+}
