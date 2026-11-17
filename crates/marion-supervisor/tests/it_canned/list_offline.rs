@@ -204,6 +204,25 @@ fn ls_of_a_finished_node_prints_its_contract_from_the_journal_without_a_supervis
     assert_untouched(&state, &before);
 }
 
+/// **A task id names its node**: it is the handle a backgrounded spawn gives its parent, so the
+/// id a parent's operator is shown, and `marion ls <task id>` prints that node as its agent id does.
+#[test]
+fn ls_of_a_task_id_prints_the_node_it_names() {
+    let (_dir, repo, state, fx) = bed("list-offline-task");
+    let task = fx
+        .branch
+        .strip_prefix("marion/")
+        .expect("the fixture's branch is its task id");
+    let by_agent = marion(&["ls", &fx.child.0], &repo, &state);
+    let by_task = marion(&["ls", task], &repo, &state);
+    assert!(
+        by_task.status.success(),
+        "{}",
+        String::from_utf8_lossy(&by_task.stderr)
+    );
+    assert_eq!(by_task.stdout, by_agent.stdout);
+}
+
 const WF: &str = "01a0e64e-5000-7000-8000-00000000000b";
 const STEP: &str = "01a0e64e-5001-7000-8000-00000000000c";
 
