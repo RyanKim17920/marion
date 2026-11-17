@@ -2331,6 +2331,7 @@ fn node_authority(
     snapshot: &crate::types_snapshot::TypesSnapshot,
     caller: &Caller,
     agent_type: &AgentType,
+    child_authority: &marion_harness::authority::Authority,
     req: &SpawnRequest,
     host: marion_harness::containment::Host,
 ) -> Result<(Vec<marion_core::contract::Glob>, Vec<String>), SpawnError> {
@@ -2377,24 +2378,18 @@ fn node_authority(
         (Some(granted), true) => granted.to_vec(),
         _ => requested_scope(req),
     };
-    // The caller's authority as it stands: its type's, or none to delegate writes with where the
-    // operator started its session in a read-only mode.
+    // **The caller's authority as its launch recorded it** — what marion enforced on it, never
+    // what its type declares: a type declaring only `read` on a row that grants writing without a
+    // declaration is read-only because its launch held it so, a reviewer or read-only step is
+    // read-only whatever its type, and an operator's read-only session delegates nothing that
+    // writes. The child's is the same function over its own launch, decided by the caller of
+    // this; both on this tree's `host`, where marion's own sandbox contains a node it runs.
     let caller_type = snapshot.bounded(caller.agent_type.clone())?;
-    // Both judged on this tree's `host`: marion's own sandbox contains a node wherever it will run
-    // the node under it ([`marion_harness::containment::on`]).
-    let mut caller_authority = marion_harness::authority::Authority::on(&caller_type, host);
-    if snapshot.read_only_session() {
-        caller_authority = caller_authority.in_read_only_session();
-    }
-    // A reviewer runs read-only whatever its type, so that is the authority it is judged by.
-    let mut child_authority = marion_harness::authority::Authority::on(agent_type, host);
-    if req.is_read_only() {
-        child_authority = child_authority.in_read_only_session();
-    }
+    let caller_authority = snapshot.caller_authority(&caller_type, host);
     let mut refused = marion_harness::authority::permits_between(
         &caller_authority,
         &caller_type.name,
-        &child_authority,
+        child_authority,
         &agent_type.name,
     )
     .err();
@@ -2472,6 +2467,12 @@ pub fn run_spawn_watched(
     // the child's full request from this line on, so the four places that read its prompt read
     // one value.
     let task: &str = &req.prompt;
+    // **How this launch holds the child, decided once**: what its launch renders (the row's
+    // read-only switch, its tools) and the authority it is judged by and recorded with, from one
+    // function over the type as it will run — so the two cannot disagree.
+    let hold = read_only_launch(&agent_type, req.is_read_only(), req.review.is_some())?;
+    let host = marion_harness::containment::Host::here(env.auth, env.os_sandbox);
+    let authority = marion_harness::authority::Authority::launched(&agent_type, host, hold);
     let req = &SpawnRequest {
         prompt: child_prompt(
             &agent_type,
@@ -2480,17 +2481,13 @@ pub fn run_spawn_watched(
             req.report_schema.as_ref(),
         ),
         // A type that may only read runs read-only, so its row's switch holds it to that.
-        read_only: read_only_launch(&agent_type, req.read_only, req.review.is_some())?,
+        read_only: hold.is_read_only(),
         ..req.clone()
     };
     let (requested, widened) = match requester {
-        Requester::Node(caller) => node_authority(
-            &snapshot,
-            caller,
-            &agent_type,
-            req,
-            marion_harness::containment::Host::here(env.auth, env.os_sandbox),
-        )?,
+        Requester::Node(caller) => {
+            node_authority(&snapshot, caller, &agent_type, &authority, req, host)?
+        }
         // No caller to gate by or to bound it: the requested type's own authority, held to its
         // scope ceiling below like every other node's.
         Requester::Operator { .. } => (requested_scope(req), Vec::new()),
@@ -2654,7 +2651,7 @@ pub fn run_spawn_watched(
     // child was granted: handed down before the child exists.
     snapshot
         .clone()
-        .granting(requested.clone())
+        .granting(requested.clone(), authority)
         .write(&env.project_dir, &agent_id)?;
     // Everything that can be refused is refused before this line — see [`select_workspace`] for
     // why a worktree is the first irreversible thing a spawn does.
@@ -3751,27 +3748,28 @@ pub(crate) fn ended_on_cancel(
 }
 
 /// **Whether a launch of `agent_type` runs read-only**: asked for (a read-only step) or a type
-/// that may only read ([`AgentType::reads_only`]). One function for a root, a child and the
-/// checks that judge a type before either launches, so the three cannot disagree about it.
+/// that may only read ([`marion_harness::authority::Hold::of`]). One function for a root, a child
+/// and the checks that judge a type before either launches, so the three cannot disagree about it.
 pub fn launches_read_only(agent_type: &AgentType, asked: bool) -> bool {
-    asked || agent_type.reads_only()
+    marion_harness::authority::Hold::of(agent_type, asked).is_read_only()
 }
 
-/// [`launches_read_only`] for a launch about to happen, **refused on a row that cannot refuse a
-/// write**: such a node is never run with more than it was given, since a write would land before
-/// marion could only record it. A reviewer is the one exception, chosen explicitly and told so
-/// (`crate::review::UNGUARDED`).
+/// [`marion_harness::authority::Hold::of`] for a launch about to happen, **refused on a row that
+/// cannot refuse a write**: such a node is never run with more than it was given, since a write
+/// would land before marion could only record it. A reviewer is the one exception, chosen
+/// explicitly and told so (`crate::review::UNGUARDED`) — and its authority says it writes
+/// ([`marion_harness::authority::acts`]).
 pub fn read_only_launch(
     agent_type: &AgentType,
     asked: bool,
     reviewer: bool,
-) -> Result<bool, SpawnError> {
-    let read_only = launches_read_only(agent_type, asked);
+) -> Result<marion_harness::authority::Hold, SpawnError> {
+    let hold = marion_harness::authority::Hold::of(agent_type, asked);
     let rule = marion_harness::adapter::read_only_rule(
         agent_type.harness,
         agent_type.acp_agent.as_deref(),
     );
-    if read_only && !reviewer && !rule.blocks_writes() {
+    if hold.is_read_only() && !reviewer && !rule.blocks_writes() {
         return Err(SpawnError::Harness(
             marion_harness::HarnessError::CannotBeReadOnly {
                 harness: agent_type.harness,
@@ -3780,7 +3778,7 @@ pub fn read_only_launch(
             },
         ));
     }
-    Ok(read_only)
+    Ok(hold)
 }
 
 /// The availability axis a node is launched with, in marion's vocabulary: its type's tools, and

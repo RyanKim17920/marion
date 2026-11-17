@@ -436,6 +436,17 @@ pub trait HarnessAdapter {
         self.spec().read_only
     }
 
+    /// **How this adapter's launch holds a node to its declared `tools`** ([`spec::ToolHold`]):
+    /// the row's own measurement, or on the ACP adapter the bound agent's tool gate where its
+    /// recipe writes one. What a node's authority is read from, so it is what the launch renders.
+    fn tool_hold(&self) -> spec::ToolHold {
+        if self.spec().writes_without_grant {
+            spec::ToolHold::Everything
+        } else {
+            spec::ToolHold::Declared
+        }
+    }
+
     /// **How marion's sandbox meets this adapter's process** — the row's
     /// [`crate::os_sandbox::OsSandboxRule`], or on the ACP adapter the bound agent's where its
     /// recipe renders the env its binary's row was measured under the sandbox with
@@ -1620,16 +1631,20 @@ fn not_loaded(h: Harness) -> HarnessError {
     HarnessError::NotLoaded(h.as_str().to_string())
 }
 
-/// **Can a node of this agent type change files?** — §6.6's occupancy question: its type declares
-/// the write grant, or its harness writes without one ([`spec::HarnessSpec::writes_without_grant`]).
+/// **Can a node of this agent type change files?** — §6.6's occupancy question, as its type
+/// launches it ([`crate::authority::acts`]): its declared tools as its row holds it to them, or
+/// nothing where it is launched read-only behind a switch that refuses a write.
 pub fn writes_files(t: &marion_core::agent_type::AgentType) -> bool {
-    t.writes_files(harness_spec(t.harness).writes_without_grant)
+    typed_acts(t).write
 }
 
-/// **Can a node of this agent type run a command?** Its type declares the shell, or its harness
-/// grants its whole tool set without a declaration ([`spec::HarnessSpec::writes_without_grant`]).
+/// **Can a node of this agent type run a command?** As [`writes_files`], for the shell.
 pub fn runs_commands(t: &marion_core::agent_type::AgentType) -> bool {
-    t.runs_commands(harness_spec(t.harness).writes_without_grant)
+    typed_acts(t).shell
+}
+
+fn typed_acts(t: &marion_core::agent_type::AgentType) -> crate::authority::Acts {
+    crate::authority::acts(t, crate::authority::Hold::of(t, false))
 }
 
 /// The row's spec (`plan-harness-spec.md`).
@@ -1658,6 +1673,13 @@ pub fn harness_spec(h: Harness) -> &'static spec::HarnessSpec {
 /// reviewer guarded, may a read-only node start). The row's own where no adapter binds.
 pub fn read_only_rule(h: Harness, acp_agent: Option<&str>) -> spec::ReadOnly {
     adapter_for_type(h, acp_agent).map_or(harness_spec(h).read_only, |a| a.read_only_rule())
+}
+
+/// **How a node of an agent type is held to its declared tools** ([`HarnessAdapter::tool_hold`]),
+/// from its harness and ACP agent alone. Where no adapter binds, the row grants everything: the
+/// safe answer for a question about what a node can do.
+pub fn tool_hold(h: Harness, acp_agent: Option<&str>) -> spec::ToolHold {
+    adapter_for_type(h, acp_agent).map_or(spec::ToolHold::Everything, |a| a.tool_hold())
 }
 
 /// **How marion's sandbox meets a node of an agent type** ([`HarnessAdapter::os_sandbox_rule`]),
@@ -7966,11 +7988,11 @@ mod tests {
             ..run.clone()
         };
         assert_eq!(
-            crate::containment::on(&run, host),
+            crate::containment::on(&run, host, typed_acts(&run)),
             Containment::WorkspaceWrites
         );
         assert_eq!(
-            crate::containment::on(&lane, host),
+            crate::containment::on(&lane, host, typed_acts(&lane)),
             Containment::WorkspaceWrites
         );
         let generic = agent_type::AgentType {
@@ -7978,7 +8000,7 @@ mod tests {
             ..lane.clone()
         };
         assert_eq!(
-            crate::containment::on(&generic, host),
+            crate::containment::on(&generic, host, typed_acts(&generic)),
             Containment::Uncontained
         );
         let spec = LaunchSpec {

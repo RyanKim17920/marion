@@ -55,6 +55,13 @@ pub struct TypesSnapshot {
     /// A root's alone — never handed down, since each child's authority is its own type's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     session_read_only: bool,
+    /// **What this node's launch holds it to** ([`marion_harness::authority::Authority::launched`]),
+    /// written by the launch itself — a root's as it starts, a child's before it exists — so the
+    /// node's own spawns are judged by what it runs under, never by what its type declares. `None`
+    /// in a record no launch wrote (an older one, or a table read for a caller marion holds no
+    /// record for), which [`Self::caller_authority`] derives the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority: Option<marion_harness::authority::Authority>,
 }
 
 impl TypesSnapshot {
@@ -72,6 +79,7 @@ impl TypesSnapshot {
             allow_wider_children: false,
             granted_scope: None,
             session_read_only: false,
+            authority: None,
         })
     }
 
@@ -88,13 +96,50 @@ impl TypesSnapshot {
         self.session_read_only
     }
 
-    /// This snapshot for a child granted `scope`: what that child's own children must stay inside.
-    pub fn granting(self, scope: Vec<marion_core::contract::Glob>) -> TypesSnapshot {
+    /// This snapshot for a node whose launch holds it to `authority`.
+    pub fn launched_with(self, authority: marion_harness::authority::Authority) -> TypesSnapshot {
+        TypesSnapshot {
+            authority: Some(authority),
+            ..self
+        }
+    }
+
+    /// This snapshot for a child granted `scope` and launched under `authority`: what that child's
+    /// own children must stay inside.
+    pub fn granting(
+        self,
+        scope: Vec<marion_core::contract::Glob>,
+        authority: marion_harness::authority::Authority,
+    ) -> TypesSnapshot {
         TypesSnapshot {
             granted_scope: Some(scope),
             session_read_only: false,
+            authority: Some(authority),
             ..self
         }
+    }
+
+    /// **The authority the node holding this snapshot spawns with**: what its launch recorded,
+    /// or — for a record no launch wrote — the same derivation over `caller_type` on its headless
+    /// lane, held as its type or its operator's read-only session holds it.
+    pub fn caller_authority(
+        &self,
+        caller_type: &AgentType,
+        host: marion_harness::containment::Host,
+    ) -> marion_harness::authority::Authority {
+        use marion_harness::authority::{Authority, Hold};
+        if let Some(recorded) = &self.authority {
+            return recorded.clone();
+        }
+        let hold = match self.session_read_only {
+            true => Hold::OperatorSession,
+            false => Hold::of(caller_type, false),
+        };
+        Authority::launched(
+            &crate::run::on_headless_lane(caller_type.clone()),
+            host,
+            hold,
+        )
     }
 
     /// The writable scope the node holding this snapshot was granted, `None` for a root.
@@ -339,9 +384,12 @@ mod tests {
         let dir = marion_testsupport::scratch("types-snapshot-forged");
         let project = ProjectDir::from_hash(&dir.join("state"), "p");
         let node = AgentId("n".into());
-        let granted = TypesSnapshot::take(&dir, Some("claude"))
-            .unwrap()
-            .granting(vec![marion_core::contract::Glob("src/**".into())]);
+        let granted = TypesSnapshot::take(&dir, Some("claude")).unwrap().granting(
+            vec![marion_core::contract::Glob("src/**".into())],
+            marion_harness::authority::Authority::of(
+                &marion_core::agent_type::builtin("codex").unwrap(),
+            ),
+        );
         granted.write(&project, &node).unwrap();
         let agent_dir = project.agent(&node);
         assert!(

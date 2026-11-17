@@ -1288,6 +1288,36 @@ impl ToolGate {
     }
 }
 
+/// **How a launch holds a node to the `tools` its type declares**: what a node can really do with
+/// a declaration, which is what its authority is read from ([`crate::authority`]). One of three
+/// shapes, read off the row ([`HarnessSpec::writes_without_grant`]) and, on the ACP adapter, the
+/// bound agent's recipe ([`crate::acp::Binding::tool_gate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolHold {
+    /// The declaration is the grant: a tool not declared is not offered — claude's `--tools`,
+    /// copilot's `--available-tools`, and every row whose harness grants nothing undeclared.
+    Declared,
+    /// The binary's own permission document denies every undeclared verb's tools when the type
+    /// declares any ([`ToolGate`]); a type declaring none gets the harness's whole tool set —
+    /// `opencode acp`.
+    GatedWhenDeclared,
+    /// The harness grants its whole tool set whatever is declared — codex under its sandbox,
+    /// `opencode run`, cline, an ACP agent with no recipe. Only a read-only launch's switch
+    /// ([`ReadOnly`]) narrows it.
+    Everything,
+}
+
+impl ToolHold {
+    /// Whether a node declaring `tools` is offered tools it did not declare.
+    pub fn grants_undeclared(self, tools: &[String]) -> bool {
+        match self {
+            ToolHold::Declared => false,
+            ToolHold::GatedWhenDeclared => tools.is_empty(),
+            ToolHold::Everything => true,
+        }
+    }
+}
+
 /// The measured switch that keeps a harness from updating itself, or the honest absence of one.
 ///
 /// Every variant carries a `note` naming where in the installed binary (help text, its strings, a

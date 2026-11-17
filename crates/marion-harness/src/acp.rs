@@ -2888,6 +2888,15 @@ impl HarnessAdapter for AcpAdapter {
             .unwrap_or(self.spec().read_only)
     }
 
+    /// The bound agent's tool gate where its recipe writes one ([`Binding::tool_gate`]): the
+    /// binary denies each undeclared verb. Any other agent is offered its whole tool set.
+    fn tool_hold(&self) -> spec::ToolHold {
+        match self.binding.as_ref().and_then(Binding::tool_gate) {
+            Some(_) => spec::ToolHold::GatedWhenDeclared,
+            None => spec::ToolHold::Everything,
+        }
+    }
+
     /// The bound agent's recipe row's rule ([`Binding::os_sandbox`]); the protocol row's refusal
     /// for any other command.
     fn os_sandbox_rule(&self) -> crate::os_sandbox::OsSandboxRule {
