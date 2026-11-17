@@ -983,3 +983,266 @@ fn a_lost_child_resumes(tree: &Tree, tag: &str) {
         unsafe { kill(pid, 9) };
     }
 }
+
+// ---- a plain `opencode` 2.x root, on its ACP lane ------------------------------------------------
+
+const LANE_ROOT: &str = "MARION-RESUME-LANE-ROOT-4b19";
+const LANE_CHILD: &str = "MARION-RESUME-LANE-CHILD-d07e";
+
+/// Holds the child's requests, so the root's background child stays live and the root waits for
+/// it after its first prompt, until the test lets go. A child's request carries [`LANE_CHILD`]
+/// and not [`LANE_ROOT`]; every root request after its spawn call carries both.
+#[derive(Debug)]
+struct HoldChild {
+    released: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl marion_provider::Hold for HoldChild {
+    fn wait_for(&self, _wire: Option<&str>, body: &serde_json::Value) {
+        let body = body.to_string();
+        if !body.contains(LANE_CHILD) || body.contains(LANE_ROOT) {
+            return;
+        }
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.wake.wait(released).unwrap();
+        }
+    }
+}
+
+/// The root's spend on its lines of the journal: each `UsageRecorded`, with its extent.
+fn root_spend(
+    state: &Path,
+    repo: &Path,
+    root: &AgentId,
+) -> Vec<(marion_core::journal::UsageExtent, u64)> {
+    common::journal::records(&project(state, repo).journal())
+        .into_iter()
+        .filter_map(|k| match k {
+            marion_core::journal::RecordKind::UsageRecorded(u) if &u.agent_id == root => {
+                Some((u.extent, u.usage.total()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// **A plain `opencode` root of 2.x resumes after its supervisor is SIGKILLed mid-run**, through
+/// `session/load` on the ACP lane it ran on, with its spend so far kept and counted once.
+///
+/// A 2.x launch rewrites `opencode` onto `opencode acp` before it journals, so the intent says
+/// `acp`; the resume compared that with the row's own `opencode` and refused every such root,
+/// blaming `.marion/agents.toml`. The arc: the root starts a background child the provider holds,
+/// so its first prompt ends (its usage journaled as a figure so far) and it waits on the child; the
+/// supervisor dies; `marion resume` relaunches the root as generation two, whose request carries
+/// the resume prompt beside the first life's task (the session continued, not restarted); and the
+/// root's journaled spend is the first life's figure, settled once, plus the second life's own,
+/// which is per request what the first was (a second life that reported the session's whole would
+/// count the first life twice).
+#[test]
+#[ignore = "drives a real opencode binary and a detached supervisor; run deliberately"]
+fn a_plain_opencode_root_on_its_acp_lane_resumes_after_a_sigkill_with_its_spend_counted_once() {
+    let lane = marion_supervisor::run::on_headless_lane(
+        marion_core::agent_type::builtin("opencode").expect("a built-in"),
+    )
+    .harness;
+    if lane != marion_core::harness::Harness::Acp {
+        eprintln!("skipped: the opencode first on PATH runs a headless node on `opencode run`");
+        return;
+    }
+    let dir = scratch("restart-resume-oc-lane-root");
+    let repo = fixture_repo(&dir);
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let hold = Arc::new(HoldChild {
+        released: std::sync::Mutex::new(false),
+        wake: std::sync::Condvar::new(),
+    });
+    let server = CannedServer::start_held(
+        Config {
+            addr: ([127, 0, 0, 1], 0).into(),
+            reqlog: dir.join("provider-requests.jsonl"),
+            script: Script {
+                nodes: vec![marion_provider::NodeScript {
+                    marker: LANE_ROOT.into(),
+                    call_prefix: "rslane".into(),
+                    turns: vec![marion_provider::ScriptedCall::new(
+                        "marion_spawn",
+                        json!({
+                            "agent_type": "opencode",
+                            "prompt": format!("{LANE_CHILD}: report back through marion."),
+                            "acceptance_criteria": ["it reports back"],
+                            "timeout_secs": 120,
+                            "background": true,
+                            "model": marion_core::agent_type::OPENCODE_DEFAULT_MODEL,
+                        }),
+                    )],
+                    final_text: "The child is running in the background.".into(),
+                }],
+                ..Script::default()
+            },
+        },
+        Some(Arc::clone(&hold) as Arc<dyn marion_provider::Hold>),
+    )
+    .expect("the canned provider binds");
+    let base_url = server.base_url();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_marion"))
+        .args([
+            "run",
+            "opencode",
+            "--prompt",
+            &format!("{LANE_ROOT}: start one background child."),
+            "--repo",
+            &repo.to_string_lossy(),
+            "--state-dir",
+            &state.to_string_lossy(),
+            "--base-url",
+            &base_url,
+            "--canned",
+            "--allow-wider-children",
+            "--timeout",
+            ROOT_TIMEOUT,
+        ])
+        .current_dir(&*dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(dir.join("run.stderr")).unwrap())
+        .spawn()
+        .expect("marion run starts");
+
+    // ---- the first prompt ends, its spend journaled, and the root waits on its child ----------
+    let spent_so_far = || {
+        let nodes = journal_nodes(&state, &repo);
+        root_of(&nodes).and_then(|r| {
+            nodes
+                .into_iter()
+                .find(|n| n.agent_id == r && n.so_far.is_some())
+        })
+    };
+    assert!(
+        until(|| spent_so_far().is_some()),
+        "the root's first prompt never journaled its spend so far; run stderr:\n{}\nrequests:\n{}",
+        std::fs::read_to_string(dir.join("run.stderr")).unwrap_or_default(),
+        std::fs::read_to_string(server.reqlog_path()).unwrap_or_default(),
+    );
+    let root_before = spent_so_far().expect("checked above");
+    let root_id = root_before.agent_id.clone();
+    assert_eq!(
+        root_before.intent.as_ref().map(|i| i.harness),
+        Some(marion_core::harness::Harness::Acp),
+        "a 2.x `opencode` root is journaled on its ACP lane"
+    );
+    assert!(root_before.harness_session.is_some(), "{root_before:?}");
+    let first_life = root_before
+        .on_record()
+        .usage
+        .expect("a figure so far")
+        .total();
+    assert!(first_life > 0, "the first prompt spent something");
+    let root_requests = |after: u64| {
+        server
+            .requests()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| {
+                r["seq"].as_u64().is_some_and(|s| s > after) && r.to_string().contains(LANE_ROOT)
+            })
+            .count() as u64
+    };
+    let seq_before = server
+        .requests()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| r["seq"].as_u64())
+        .max()
+        .unwrap_or(0);
+    let first_requests = root_requests(0);
+
+    // ---- the supervisor dies uncatchably, and the root is resumed -----------------------------
+    sigkill_the_supervisor(&state, &repo, &mut run);
+    let resume_stderr = dir.join("resume.stderr");
+    let mut resume = Command::new(env!("CARGO_BIN_EXE_marion"))
+        .args([
+            "resume",
+            &root_id.0,
+            "--prompt",
+            RESUME_PROMPT,
+            "--repo",
+            &repo.to_string_lossy(),
+            "--state-dir",
+            &state.to_string_lossy(),
+            "--base-url",
+            &base_url,
+            "--canned",
+        ])
+        .current_dir(&*dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&resume_stderr).expect("a stderr file"))
+        .spawn()
+        .expect("marion resume starts");
+    let ended = until(|| {
+        journal_nodes(&state, &repo)
+            .iter()
+            .find(|n| n.agent_id == root_id)
+            .is_some_and(|n| n.spawn_generation >= 2 && n.exit.is_some())
+    });
+    let stderr = std::fs::read_to_string(&resume_stderr).unwrap_or_default();
+    assert!(
+        ended,
+        "the resumed root never came back and ended; resume stderr:\n{stderr}"
+    );
+
+    // ---- the session continued: the first life's task is in the second life's request --------
+    let continued = server.requests().unwrap_or_default().iter().any(|r| {
+        r["seq"].as_u64().is_some_and(|s| s > seq_before)
+            && r.to_string().contains(RESUME_PROMPT)
+            && r.to_string().contains(LANE_ROOT)
+    });
+    assert!(
+        continued,
+        "the second life's request carries the resume prompt and the first life's task: \
+         `session/load` continued the session (request log: {})",
+        server.reqlog_path().display()
+    );
+
+    // ---- the spend so far is kept once, and the second life adds only its own -----------------
+    let spend = root_spend(&state, &repo, &root_id);
+    let wholes: Vec<u64> = spend
+        .iter()
+        .filter(|(e, _)| *e == marion_core::journal::UsageExtent::Whole)
+        .map(|(_, t)| *t)
+        .collect();
+    let [settled, second] = wholes.as_slice() else {
+        panic!("one settled first life and one second life: {spend:?}");
+    };
+    assert_eq!(
+        *settled, first_life,
+        "the lost run is settled at its figure so far"
+    );
+    let second_requests = root_requests(seq_before);
+    assert!(second_requests > 0 && *second > 0, "{spend:?}");
+    assert_eq!(
+        second * first_requests,
+        first_life * second_requests,
+        "the second life's figure is its own requests' ({second_requests}), at the first life's \
+         rate ({first_life} over {first_requests}), not the session's whole: {spend:?}"
+    );
+    let done = journal_nodes(&state, &repo);
+    let root_done = done.iter().find(|n| n.agent_id == root_id).unwrap();
+    assert_eq!(
+        root_done.on_record().usage.map(|u| u.total()),
+        Some(first_life + second),
+        "each life counted once"
+    );
+
+    // ---- teardown -----------------------------------------------------------------------------
+    let _ = resume_exit(&mut resume);
+    *hold.released.lock().unwrap() = true;
+    hold.wake.notify_all();
+    if let Some(pid) = child_of(&done).and_then(|c| c.pid) {
+        marion_testsupport::kill_hard(pid);
+    }
+    if let Some(pid) = supervisor_pid(&state, &repo) {
+        unsafe { kill(pid, 9) };
+    }
+}

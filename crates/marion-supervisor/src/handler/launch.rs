@@ -774,10 +774,21 @@ fn tree_types(repo: &Path) -> Result<marion_core::agent_type::AgentTypes, RpcErr
 ///
 /// With `project`, the node's own recorded table ([`crate::types_snapshot`]) where it has one, so a
 /// resumed child is the type its tree started with, not whatever its parent's worktree now says.
+///
+/// **A headless node is compared on its lane** (`headless`, the release its relaunch will launch
+/// at; `None` for a pane, which is always the row's TUI): a launch journals the harness
+/// [`crate::run::on_headless_lane_at`] chose, so a plain `opencode` 2.x node is journaled as
+/// `acp`, and comparing the row's own harness refused every such resume. The relaunch resolves the
+/// lane again at the installed release, the one way a launch does, so **a node whose lane the
+/// installed release no longer picks is refused**, never moved: a session `opencode acp` created is
+/// one `opencode run` was never given, and the reverse, so resuming on the other lane would start
+/// a different session under the same id. The refusal names both lanes, the release and the floor
+/// that moves between them, and never the operator's file for a built-in.
 pub(super) fn recorded_type(
     project: Option<&marion_core::paths::ProjectDir>,
     repo: &Path,
     intent: &SpawnIntent,
+    headless: Option<&crate::run::LaneRelease>,
 ) -> Result<marion_core::agent_type::AgentType, RpcError> {
     let resolved = match project {
         Some(project) => {
@@ -790,21 +801,78 @@ pub(super) fn recorded_type(
     let ty = resolved.ok_or_else(|| {
         Unprojectable::UnknownAgentType(intent.agent_type.clone()).as_error(&intent.agent_id)
     })?;
-    if ty.harness != intent.harness {
+    let ran_as = match headless {
+        Some(at) => crate::run::on_headless_lane_at(ty.clone(), at).harness,
+        None => ty.harness,
+    };
+    if ran_as != intent.harness {
         return Err(RpcError::refused(
             "agent_type",
-            format!(
-                "`{}` was journaled as {} and {} now says {}; marion will not resume a node under \
-                 a different harness than it recorded",
-                intent.agent_type,
-                intent.harness,
-                crate::run::AGENT_TYPES_FILE,
-                ty.harness
-            ),
+            moved_harness(intent, &ty, ran_as, headless),
             "§3.1, §8",
         ));
     }
     Ok(ty)
+}
+
+/// [`recorded_type`]'s refusal, naming what moved: the row's lane at the installed release, a
+/// built-in's harness, or the operator's row.
+fn moved_harness(
+    intent: &SpawnIntent,
+    ty: &marion_core::agent_type::AgentType,
+    ran_as: marion_core::harness::Harness,
+    headless: Option<&crate::run::LaneRelease>,
+) -> String {
+    let name = &intent.agent_type;
+    let journaled = intent.harness;
+    let row = marion_harness::adapter::harness_spec(ty.harness);
+    let lane = match (headless, row.headless_lane) {
+        (Some(at), marion_harness::spec::HeadlessLane::AcpFrom { floor, .. })
+            if [ty.harness, marion_core::harness::Harness::Acp].contains(&journaled) =>
+        {
+            Some((at, floor))
+        }
+        _ => None,
+    };
+    if let Some((at, (major, minor, patch))) = lane {
+        let program = row.program.unwrap_or("the harness");
+        let installed = match crate::run::lane_release_read(ty.harness, at) {
+            marion_harness::spec::Release::Known(r) => format!("{program} {r}"),
+            marion_harness::spec::Release::Unread => {
+                format!("{program}, whose `--version` did not answer,")
+            }
+        };
+        let side = match journaled == marion_core::harness::Harness::Acp {
+            true => format!("{major}.{minor}.{patch} or later"),
+            false => format!("before {major}.{minor}.{patch}"),
+        };
+        return format!(
+            "`{name}` ran on its {journaled} lane and the installed {installed} runs a headless \
+             `{name}` node on its {ran_as} lane; marion will not resume a node on another lane than \
+             it recorded, because a session one lane created is not one the other can continue. \
+             Install a {program} release {side} to resume it, or start a new run"
+        );
+    }
+    if marion_core::agent_type::builtin(name).is_some() {
+        return format!(
+            "`{name}` was journaled as {journaled} and the built-in `{name}` now runs as {ran_as}; \
+             marion will not resume a node under a different harness than it recorded"
+        );
+    }
+    format!(
+        "`{name}` was journaled as {journaled} and {} now says {ran_as}; marion will not resume a \
+         node under a different harness than it recorded",
+        crate::run::AGENT_TYPES_FILE,
+    )
+}
+
+/// **The lane a relaunch of `node` is compared on** ([`recorded_type`]): the installed release's,
+/// which is the one its relaunch launches at, for a headless node; none for a pane.
+fn headless_at(
+    node: &marion_core::registry::ReplayedNode,
+) -> Option<&'static crate::run::LaneRelease> {
+    const INSTALLED: crate::run::LaneRelease = crate::run::LaneRelease::Installed;
+    (!node.harness_pane).then_some(&INSTALLED)
 }
 
 /// A **child**'s launch failed between its intent and its process, and this is why.
@@ -2878,7 +2946,7 @@ impl RegistryHandle {
         let agent_type = node
             .intent
             .as_ref()
-            .map(|i| recorded_type(Some(&env.project_dir), &repo, i))
+            .map(|i| recorded_type(Some(&env.project_dir), &repo, i, headless_at(node)))
             .transpose()?
             .ok_or_else(spawn_refused_before_the_node_existed)?;
         let spec = crate::root::RootSpec {
@@ -3089,7 +3157,7 @@ impl RegistryHandle {
                 parent
                     .intent
                     .as_ref()
-                    .map(|i| recorded_type(Some(&env.project_dir), &repo, i))
+                    .map(|i| recorded_type(Some(&env.project_dir), &repo, i, headless_at(parent)))
                     .transpose()?
                     .ok_or_else(spawn_refused_before_the_node_existed)
             })
@@ -3097,7 +3165,7 @@ impl RegistryHandle {
         let agent_type = node
             .intent
             .as_ref()
-            .map(|i| recorded_type(Some(&env.project_dir), &repo, i))
+            .map(|i| recorded_type(Some(&env.project_dir), &repo, i, headless_at(node)))
             .transpose()?
             .ok_or_else(spawn_refused_before_the_node_existed)?;
         // **The task this run is still under**, from the node's own intent (§9: one contract per

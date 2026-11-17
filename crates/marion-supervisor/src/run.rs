@@ -1195,15 +1195,26 @@ pub fn on_headless_lane_at(
     if ty.acp_agent.is_some() || row.headless_lane == marion_harness::spec::HeadlessLane::Own {
         return ty;
     }
-    let release = match at {
+    let release = lane_release_read(ty.harness, at);
+    on_lane_at(ty, &release)
+}
+
+/// **The release `at` names for a row of `harness`**: the stated one, or the row's program's cached
+/// `--version` ([`harness_version`]), unread where the row has no program or the probe did not
+/// answer. What [`on_headless_lane_at`] picks a lane at, and what a refusal that names the lane
+/// quotes.
+pub(crate) fn lane_release_read(
+    harness: marion_core::harness::Harness,
+    at: &LaneRelease,
+) -> marion_harness::spec::Release {
+    match at {
         LaneRelease::Stated(release) => release.clone(),
-        LaneRelease::Installed => row
+        LaneRelease::Installed => marion_harness::adapter::harness_spec(harness)
             .program
             .map_or(marion_harness::spec::Release::Unread, |p| {
-                release_in(&harness_version(p, ty.harness))
+                release_in(&harness_version(p, harness))
             }),
-    };
-    on_lane_at(ty, &release)
+    }
 }
 
 /// [`on_headless_lane`] at a release already read.
