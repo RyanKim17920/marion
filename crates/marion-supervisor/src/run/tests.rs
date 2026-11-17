@@ -55,6 +55,10 @@ fn a_reviewer_contract_says_when_its_harness_cannot_be_made_read_only() {
         agent_id: AgentId("child".into()),
         commit: None,
         changed_paths: vec!["a.rs".into()],
+        base: None,
+        built_on: vec![],
+        diff: None,
+        increment: vec![],
     };
     for (ro, warned) in [
         (

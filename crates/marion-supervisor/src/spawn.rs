@@ -461,6 +461,24 @@ fn plain_patch_args<'a>(revs: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
+/// **The patch and the paths between two commits** of the operator's `repo`, in the plain dialect
+/// a contract's patch is written in — what a review of work built over several nodes is shown
+/// (`crate::review::Target::spanning`).
+pub fn commits_change(repo: &Path, a: &Oid, b: &Oid) -> Result<(String, Vec<PathBuf>), SpawnError> {
+    let tree = Tree::Operator(repo);
+    let patch = git(tree, &plain_patch_args(&[&a.0, &b.0]))?;
+    let paths = git(
+        Tree::Operator(repo),
+        &["diff", "--name-only", "--no-renames", &a.0, &b.0],
+    )?
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(PathBuf::from)
+    .collect();
+    Ok((patch, paths))
+}
+
 /// `git args` on `tree`, through [`crate::gitcmd::command`]'s hardening.
 fn git(tree: Tree<'_>, args: &[&str]) -> Result<String, SpawnError> {
     Ok(String::from_utf8_lossy(&git_bytes(tree, args)?).to_string())

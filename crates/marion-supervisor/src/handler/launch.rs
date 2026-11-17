@@ -1929,6 +1929,7 @@ impl RegistryHandle {
     pub(super) fn reviewed(
         &self,
         env: &crate::run::Env,
+        repo: &Path,
         target: &AgentId,
         scope: &super::ReadScope,
     ) -> Result<Reviewed, RpcError> {
@@ -1978,12 +1979,88 @@ impl RegistryHandle {
                 ))
             })?;
         let review = crate::review::target(target, &contract).map_err(refuse)?;
+        let review = self.whole_change(env, repo, review, &intent, &contract);
         Ok(Reviewed {
             review,
             contract,
             intent,
             model,
         })
+    }
+
+    /// **The whole change a review judges** ([`crate::review::Target`]): where the reviewed node
+    /// was cut at earlier nodes' work ([`crate::review::built_on`]), the patch and paths from the
+    /// base the earliest of them started from to the reviewed commit. A node cut at `HEAD`, or a
+    /// chain git cannot diff (a pruned object), keeps its own change: never a guessed one.
+    fn whole_change(
+        &self,
+        env: &crate::run::Env,
+        repo: &Path,
+        review: crate::review::Target,
+        intent: &SpawnIntent,
+        contract: &marion_core::contract::TaskContract,
+    ) -> crate::review::Target {
+        use crate::review::{CutAt, Work};
+        let cut_at = CutAt::of(intent);
+        if cut_at == CutAt::Head {
+            return review;
+        }
+        let reviewed = Work {
+            agent_id: review.agent_id.clone(),
+            base: contract.base_commit.clone(),
+            commit: review.commit.clone(),
+            cut_at: cut_at.clone(),
+        };
+        // Only the nodes a link can reach: the workflow's own, or any for a named ref.
+        let candidates: Vec<(AgentId, marion_core::contract::TaskId, CutAt)> =
+            self.live.read(|r| {
+                r.tree()
+                    .nodes()
+                    .iter()
+                    .filter(|n| n.agent_id != review.agent_id && n.state.is_terminal())
+                    .filter_map(|n| {
+                        let i = n.intent.as_ref()?;
+                        let theirs = CutAt::of(i);
+                        let reachable = match &cut_at {
+                            CutAt::Workflow(_) => theirs == cut_at,
+                            _ => true,
+                        };
+                        reachable.then(|| (n.agent_id.clone(), i.task_id.clone(), theirs))
+                    })
+                    .filter_map(|(a, t, c)| Some((a, t?, c)))
+                    .collect()
+            });
+        let others: Vec<Work> = candidates
+            .into_iter()
+            .filter_map(|(agent_id, task, cut_at)| {
+                let bytes = std::fs::read(env.project_dir.agent(&agent_id).contract(&task)).ok()?;
+                let c: marion_core::contract::TaskContract = serde_json::from_slice(&bytes).ok()?;
+                Some(Work {
+                    agent_id,
+                    base: c.base_commit,
+                    commit: c.completion.and_then(|c| c.commit),
+                    cut_at,
+                })
+            })
+            .collect();
+        let chain = crate::review::built_on(&reviewed, &others);
+        let (Some(first), Some(commit)) = (chain.first(), review.commit.as_ref()) else {
+            return review;
+        };
+        let Some(base) = first.base.clone() else {
+            return review;
+        };
+        let built_on = chain.iter().map(|w| w.agent_id.clone()).collect();
+        match crate::spawn::commits_change(repo, &base, commit) {
+            Ok((diff, paths)) => review.spanning(base, built_on, diff, paths),
+            Err(e) => {
+                eprintln!(
+                    "marion: the review of {} shows only its own change: {e}",
+                    review.agent_id.0
+                );
+                review
+            }
+        }
     }
 
     /// **`agent/spawn` with `review_of`: a read-only reviewer of an ended node** ([`crate::review`]).
@@ -2034,7 +2111,7 @@ impl RegistryHandle {
             contract,
             intent,
             model,
-        } = self.reviewed(&env, target, &scope)?;
+        } = self.reviewed(&env, &repo, target, &scope)?;
         let agent_type = tree_types(&repo)?
             .resolve(&intent.agent_type)
             .ok_or_else(|| {
@@ -3050,7 +3127,7 @@ impl RegistryHandle {
             .as_ref()
             .and_then(|i| i.review_of.as_ref())
             .map(|target| {
-                self.reviewed(env, target, &super::ReadScope::Everything)
+                self.reviewed(env, &repo, target, &super::ReadScope::Everything)
                     .map(|r| r.review)
             })
             .transpose()?;

@@ -488,6 +488,8 @@ The step kinds:
   unless you name one.
   Blocking findings go to a fixer on the work's own agent type, cut at its commit, and the fix is
   reviewed again, until a round is clean (`clean`) or the last one still blocks (`blocked`).
+  Every round judges the whole change, from the commit the first agent of the chain was cut at to
+  the latest commit, and is told which part the latest agent added.
 - **`land`** (`of = "<step>"`) lands that step's work: `mode = "branch"` (the default) names its
   branch and the command that merges it; `mode = "ff"` fast-forwards your checkout to it, only while
   the checkout has no uncommitted change and is still on the commit it was on when the run

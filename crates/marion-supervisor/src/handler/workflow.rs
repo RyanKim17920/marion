@@ -663,16 +663,17 @@ impl RegistryHandle {
         let req = match act {
             crate::workflow::Act::Review { round, target } => {
                 // The operator's workflow names its step's target outright.
-                let reviewed = match self.reviewed(env, target, &super::ReadScope::Everything) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!(
-                            "marion: workflow {}'s review `{}` cannot review {}: {}",
-                            wf_id.0, def.id, target.0, e.message
-                        );
-                        return Err(e.message);
-                    }
-                };
+                let reviewed =
+                    match self.reviewed(env, &spec.repo, target, &super::ReadScope::Everything) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!(
+                                "marion: workflow {}'s review `{}` cannot review {}: {}",
+                                wf_id.0, def.id, target.0, e.message
+                            );
+                            return Err(e.message);
+                        }
+                    };
                 let (agent_type, model) = match on {
                     Some(c) => (c.agent_type.clone(), c.model.clone()),
                     None => (
