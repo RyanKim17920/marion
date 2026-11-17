@@ -2689,7 +2689,10 @@ pub fn run_spawn_watched(
         adapter.harness(),
         init_request_id(&agent_id),
     )
-    .map(|es| es.publishing_to(&agent_id, observer.spending()));
+    .map(|es| {
+        es.publishing_to(&agent_id, observer.spending())
+            .journaling_to(&env.project_dir, &agent_id)
+    });
     // The opening bookend, before the process exists — the stream begins where marion started
     // watching, not where the node first spoke, so a node that says nothing at all is still
     // distinguishable from one that was never recorded.

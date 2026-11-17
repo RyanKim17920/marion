@@ -1604,6 +1604,7 @@ fn launch_inner(
         }
         es.asked_for(node.invocation.model.as_deref());
         es.publishing_to(&node.agent_id, node.spending.clone())
+            .journaling_to(&node.project, &node.agent_id)
     });
     if let Some(es) = &events {
         es.lifecycle(marion_core::event::Lifecycle::Opened);

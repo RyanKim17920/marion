@@ -211,7 +211,10 @@ impl Walk<'_> {
         let label = crate::handler::summarize(node, false)
             .map(|s| crate::node_label::label_of(&s))
             .unwrap_or_else(|_| format!("{agent_type} {short}"));
-        let usage = node.usage.or(completion.and_then(|c| c.usage));
+        // What the journal holds, a lost run's figure so far included: an export is read with no
+        // live figure for any run.
+        let spent = node.on_record();
+        let usage = spent.usage.or(completion.and_then(|c| c.usage));
         let changed = completion.map(|c| c.changed_paths.len() + c.changed_paths_omitted);
         let report = NodeReport {
             short,
@@ -287,8 +290,8 @@ impl Walk<'_> {
         };
         let own = Own {
             tokens: usage.map(|u| u.total()),
-            usd: usage.map(|_| node.cost.usd),
-            basis: usage.and(node.cost.basis),
+            usd: usage.map(|_| spent.cost.usd),
+            basis: usage.and(spent.cost.basis),
             changed: changed.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
             live: !node.state.is_terminal() && node.reap_state == ReapState::Live,
             started,

@@ -42,6 +42,12 @@ impl RegistryHandle {
     /// earlier runs.
     pub(super) fn register_budget(&self, agent_id: &AgentId) {
         self.live.refresh();
+        // A run this process drives publishes its whole figure on top of what is recorded, so its
+        // own figure so far is left out; any other node's run is counted as far as the journal has
+        // it (a run whose supervisor was killed, a member read back at boot).
+        let driven = super::lock(&self.nodes)
+            .get(agent_id)
+            .is_some_and(|n| n.running());
         let facts = self.live.read(|r| {
             r.tree().get(agent_id).map(|n| {
                 let run = n.intent.as_ref().and_then(|i| i.run.as_ref());
@@ -50,7 +56,7 @@ impl RegistryHandle {
                         .cloned()
                         .or_else(|| run.map(marion_core::runs::RunId::budget_key)),
                     n.intent.as_ref().and_then(|i| i.budget),
-                    n.cost,
+                    if driven { n.cost } else { n.on_record().cost },
                 )
             })
         });

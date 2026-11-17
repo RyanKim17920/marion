@@ -421,7 +421,8 @@ impl RunValues<'_> {
             .filter(|(seat, _)| step.is_none_or(|s| usize::from(seat.step) == s))
             .filter_map(|(_, id)| self.node(id))
             .map(|n| {
-                let spent = n.cost.usd;
+                // A step node marion lost counts what the journal holds of its run.
+                let spent = n.on_record().cost.usd;
                 let held = n.intent.as_ref().and_then(|i| i.budget?.tree_usd);
                 match held {
                     Some(held) if !ended(n) => held.max(spent),
@@ -722,6 +723,7 @@ pub(crate) mod tests {
         /// Haiku 4.5, whose input is a dollar a million.
         pub fn usage(&mut self, agent: &str, micros: u64) {
             self.records.push(RecordKind::UsageRecorded(UsageRecorded {
+                extent: Default::default(),
                 model: Some("claude-haiku-4-5".into()),
                 agent_id: id(agent),
                 usage: TokenUsage {

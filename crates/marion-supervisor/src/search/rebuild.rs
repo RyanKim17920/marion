@@ -185,7 +185,7 @@ fn run_of(
         status: Some(status),
         started: node.spawned_ts,
         ended: node.state_ts,
-        tokens: node.usage.as_ref().map(|u| u.total()),
+        tokens: node.on_record().usage.as_ref().map(|u| u.total()),
         prompt: &prompt,
         change: change.as_ref(),
     })))

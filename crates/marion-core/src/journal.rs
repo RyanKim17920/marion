@@ -200,6 +200,11 @@ pub enum RecordKind {
     /// contract to carry it — and one per run, so replay **adds** a node's records: a resumed node
     /// is several runs, each recording its own. No record is no claim, which is not zero.
     ///
+    /// **And as the run goes, its figure so far** ([`UsageExtent::SoFar`]), at each usage unit its
+    /// stream states between turns, so a supervisor killed mid-run leaves its spend on the record.
+    /// Each replaces the one before it, and the run's closing record replaces them all: the run's
+    /// figure is counted once, whichever of them the journal ends on.
+    ///
     /// **Not a barrier**: losing one on the ~50 ms timer costs a usage figure a view falls back to
     /// reading the node's stream for, never an untracked process.
     UsageRecorded(UsageRecorded),
@@ -856,6 +861,29 @@ pub struct UsageRecorded {
     /// table's fallback rate — never as free.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Whether this is the run's whole figure or its figure so far. Absent on the wire for the
+    /// whole, so a closing record reads as every earlier build wrote it.
+    #[serde(default, skip_serializing_if = "UsageExtent::is_whole")]
+    pub extent: UsageExtent,
+}
+
+/// **How much of its run a [`UsageRecorded`] covers.**
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageExtent {
+    /// The whole run: written as it ends. Replay adds it to the node's earlier runs.
+    #[default]
+    Whole,
+    /// The run in progress, so far: written at a usage unit between turns. Replay keeps the latest
+    /// one beside the node's ended runs until the run's [`Self::Whole`] replaces it, so a killed
+    /// supervisor's spend is kept and never counted twice.
+    SoFar,
+}
+
+impl UsageExtent {
+    pub fn is_whole(&self) -> bool {
+        *self == UsageExtent::Whole
+    }
 }
 
 /// See [`RecordKind::SessionObserved`].

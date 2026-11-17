@@ -777,6 +777,12 @@ impl<'r> UsageMeter<'r> {
         !requests.is_empty()
     }
 
+    /// **Whether a turn is in flight**: its requests are counted and its total has not arrived, so
+    /// the figure is an estimate the total will replace — not one to keep as the run's so far.
+    pub fn mid_turn(&self) -> bool {
+        self.in_flight_total().is_some()
+    }
+
     /// The running turn's requests whose total has not arrived.
     fn in_flight_total(&self) -> Option<TokenUsage> {
         add_usage_claims(self.in_flight.0, self.in_flight.1.as_ref().map(|(_, u)| *u))

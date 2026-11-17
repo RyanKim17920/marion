@@ -185,6 +185,7 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
         1,
         2,
         RecordKind::UsageRecorded(marion_core::journal::UsageRecorded {
+            extent: Default::default(),
             model: Some("claude-sonnet-4-6".into()),
             agent_id: id("child"),
             usage,

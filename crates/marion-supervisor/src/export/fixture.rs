@@ -173,6 +173,7 @@ fn write_journal(p: &ProjectDir) {
     };
     let usage = |agent: &str, input, output, cache_read, turns: Vec<u64>| {
         RecordKind::UsageRecorded(UsageRecorded {
+            extent: Default::default(),
             model: None,
             agent_id: id(agent),
             usage: TokenUsage {

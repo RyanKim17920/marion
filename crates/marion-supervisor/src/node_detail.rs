@@ -35,6 +35,8 @@ pub struct Inputs {
     pub launch_workspace: Option<Workspace>,
     /// What its ended runs spent, as the journal recorded them (`ReplayedNode::usage`, `turns`).
     pub recorded: Spent,
+    /// The journal's figure so far for its run in progress (`ReplayedNode::so_far`).
+    pub so_far: Option<Spent>,
     /// How the journal says it ended, for a node no contract speaks for (a root).
     pub ended: Ended,
     /// The repository config its latest generation's `Spawned` recorded as held back: what is
@@ -97,6 +99,7 @@ pub fn inputs(node: &ReplayedNode) -> Option<Inputs> {
             .or_else(|| node.task_id().cloned()),
         launch_workspace: node.launch_workspace.clone(),
         recorded: Spent::recorded(node),
+        so_far: Spent::so_far(node),
         ended: Ended::of(node),
         repo_config_held: node.repo_config_held.clone(),
     })
@@ -106,7 +109,8 @@ pub fn inputs(node: &ReplayedNode) -> Option<Inputs> {
 /// stream from `cursor` when one was asked for.
 ///
 /// Usage and per-turn spend are [`crate::spending::shown`]: the journal's record, with `live` — the
-/// run in progress its sink published — on top while the node runs. Neither reads its stream.
+/// run in progress its sink published — on top while the node runs, else the journal's figure so
+/// far for that run. Neither reads its stream.
 pub fn read(
     project: &ProjectDir,
     id: &AgentId,
@@ -123,7 +127,10 @@ pub fn read(
                 .ok()?;
         serde_json::from_slice::<TaskContract>(&bytes).ok()
     });
-    let spent = crate::spending::shown(i.exited, &i.recorded, live);
+    let spent = crate::spending::shown(
+        &i.recorded,
+        crate::spending::in_progress(i.exited, live, i.so_far.as_ref()),
+    );
     // A node that has ended is spoken for by its contract; one still running (or a resume of
     // one, beside an earlier run's contract) by its running generation's `Spawned`.
     let held = match (&contract, i.exited) {
@@ -501,6 +508,7 @@ mod tests {
                 path: "/checkout".into(),
             }),
             recorded: Spent::default(),
+            so_far: None,
             ended: Ended::default(),
         }
     }
