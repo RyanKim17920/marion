@@ -252,9 +252,15 @@ pub fn check_text(
             ),
         ));
     }
-    let types = crate::run::agent_types(tree).map_err(|e| LoadError::Read {
-        path: tree.join(crate::run::AGENT_TYPES_FILE),
-        why: e.to_string(),
+    // The file's own refusal already names the file: its path is taken from it, not said twice.
+    let types = crate::run::agent_types(tree).map_err(|e| match e {
+        crate::spawn::SpawnError::AgentTypesFile { path, error } => {
+            LoadError::Read { path, why: error }
+        }
+        e => LoadError::Read {
+            path: tree.join(crate::run::AGENT_TYPES_FILE),
+            why: e.to_string(),
+        },
     })?;
     let mut first_step = None;
     let mut missing: Vec<&str> = Vec::new();
@@ -508,6 +514,24 @@ mod tests {
                 .contains("step[1].on: no agent type is named `nosuch`"),
             "{e}"
         );
+    }
+
+    /// **A broken agent-types file is named once**: its own refusal names it, and the check's
+    /// error is that refusal, not the path again in front of it.
+    #[test]
+    fn a_broken_agent_types_file_is_named_once() {
+        let dir = marion_testsupport::scratch("wf-check-types");
+        let tree = dir.join("tree");
+        let file = repo_dir(&tree).join("plan.toml");
+        write(&file, PLAN);
+        write(&tree.join(crate::run::AGENT_TYPES_FILE), "not = [toml");
+        let e = check(&tree, &file).unwrap_err().to_string();
+        let named = tree
+            .join(crate::run::AGENT_TYPES_FILE)
+            .display()
+            .to_string();
+        assert_eq!(e.matches(&named).count(), 1, "{e}");
+        assert!(e.starts_with(&format!("{named}: ")), "{e}");
     }
 
     const ROLES: &str = "[[agent]]\nname = \"planner\"\nharness = \"claude\"\ndescription = \"p\"\n\
