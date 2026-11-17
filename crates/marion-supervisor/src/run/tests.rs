@@ -3071,6 +3071,50 @@ fn agent_types_refuse_a_tool_the_harness_cannot_launch() {
     assert!(e.contains("/r/.marion/agents.toml"), "{e}");
 }
 
+/// **The check gives the answer the launch will, on whichever lane the installed release runs.**
+/// The swe workflow's three types on opencode pass the check on the type's own row, and the launch
+/// of each maps its tools on `opencode run` (1.x, and an unread release) and on `opencode acp`
+/// (2.x) alike, read-only as a planner or reviewer step runs or not. An ACP agent no recipe gates
+/// is refused at the check, as its launch is.
+#[test]
+fn a_tool_check_answers_for_every_lane_an_opencode_type_runs_on() {
+    let types = "[[agent]]\nname = \"planner\"\nharness = \"opencode\"\ndescription = \"p\"\n\
+                 tools = [\"read\"]\n\n[[agent]]\nname = \"coder\"\nharness = \"opencode\"\n\
+                 description = \"c\"\ntools = [\"read\", \"write\", \"edit\", \"bash\"]\n\n\
+                 [[agent]]\nname = \"reviewer\"\nharness = \"opencode\"\ndescription = \"r\"\n\
+                 tools = [\"read\"]\n";
+    let path = PathBuf::from("/r/.marion/agents.toml");
+    let table = agent_types_text(path.clone(), types).expect("the swe types pass the check");
+    let release = |r: &str| marion_harness::spec::Release::Known(r.into());
+    for name in ["planner", "coder", "reviewer"] {
+        let ty = table.resolve(name).expect("resolves").clone();
+        for (at, harness) in [
+            (release("1.18.33"), marion_core::harness::Harness::OpenCode),
+            (
+                marion_harness::spec::Release::Unread,
+                marion_core::harness::Harness::OpenCode,
+            ),
+            (release("2.3.0"), marion_core::harness::Harness::Acp),
+        ] {
+            let lane = on_lane_at(ty.clone(), &at);
+            assert_eq!(lane.harness, harness, "{name} at {at:?}");
+            let adapter =
+                marion_harness::adapter_for_type(lane.harness, lane.acp_agent.as_deref()).unwrap();
+            for read_only in [lane.reads_only(), true] {
+                adapter
+                    .map_tools(&lane.tools, read_only)
+                    .unwrap_or_else(|e| panic!("{name} at {at:?} read-only {read_only}: {e}"));
+            }
+        }
+    }
+    let gated = "[[agent]]\nname = \"coder\"\nharness = \"acp:opencode\"\ndescription = \"c\"\n\
+                 tools = [\"read\", \"bash\"]\n";
+    agent_types_text(path.clone(), gated).expect("opencode acp gates its tools");
+    let ungated = gated.replace("acp:opencode", "acp:zed --acp");
+    let e = agent_types_text(path, &ungated).unwrap_err().to_string();
+    assert!(e.contains("no mapping for marion tool `read`"), "{e}");
+}
+
 /// **A node's config documents are the owner's alone.** They carry the node's capability token
 /// in the bridge declaration and, on an endpoint node, the user's key (opencode's provider
 /// block, cline's `providers.json`), so no other user on the machine may read them.
