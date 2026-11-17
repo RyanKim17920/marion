@@ -508,3 +508,98 @@ fn a_workflow_runs_status_and_spend_print_from_the_journal_without_a_supervisor(
         String::from_utf8_lossy(&unknown.stderr)
     );
 }
+
+/// **A node resumed after its supervisor was lost does not claim an exact spend**: its first
+/// lifetime has no exit on record, so whatever it spent after its last recorded usage (on an ACP
+/// lane, the whole turn in flight) is unknown, and `marion ls <id>` says its figures are a floor.
+#[test]
+fn a_node_resumed_after_a_lost_supervisor_shows_its_spend_as_a_floor() {
+    use marion_core::contract::{AgentId, ExitStatus, ProcessExit, TokenUsage};
+    use marion_core::journal::{
+        Exited, RecordKind, SpawnIntent, Spawned, UsageExtent, UsageRecorded,
+    };
+    let (_dir, repo, state, _fx) = bed("list-offline-lost-run");
+    let project = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    );
+    let node = AgentId("01a0e64e-6000-7000-8000-00000000000d".into());
+    let spawned = |pid| {
+        RecordKind::Spawned(Spawned {
+            agent_id: node.clone(),
+            harness_version: "2.3.0".into(),
+            model: None,
+            pid: Some(pid),
+            start_id: None,
+            provider: None,
+            route: None,
+            credential: None,
+            repo_config_held: Default::default(),
+        })
+    };
+    append(
+        &project,
+        vec![
+            RecordKind::SpawnIntent(SpawnIntent {
+                agent_id: node.clone(),
+                parent_id: None,
+                agent_type: "fixture-worker".into(),
+                harness: marion_core::harness::Harness::ALL[0],
+                depth: 0,
+                task_id: None,
+                timeout_secs: Some(300),
+                verification: vec![],
+                review_of: None,
+                race: None,
+                budget: None,
+                workflow: None,
+                trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
+            }),
+            // Lost mid-turn: no usage, no exit, then the resume's lifetime.
+            spawned(98_392),
+            spawned(98_685),
+            RecordKind::UsageRecorded(UsageRecorded {
+                model: None,
+                agent_id: node.clone(),
+                usage: TokenUsage {
+                    input: 834,
+                    output: 474,
+                    cache_read: 91_136,
+                    cache_write: 0,
+                    reasoning: None,
+                },
+                turns: vec![],
+                extent: UsageExtent::Whole,
+            }),
+            RecordKind::Exited(Exited {
+                agent_id: node.clone(),
+                status: ExitStatus::Ok,
+                exit: ProcessExit {
+                    code: Some(0),
+                    signal: None,
+                    description: "root exited with code 0".into(),
+                },
+            }),
+        ],
+    );
+    let shown = marion(&["ls", &node.0], &repo, &state);
+    let text = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    assert!(
+        text.contains("  tokens     834 in · 474 out · 91136 cached, or more\n"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("  cost       $") && l.ends_with(", or more")),
+        "{text}"
+    );
+    assert!(text.contains("  uncounted  "), "{text}");
+}

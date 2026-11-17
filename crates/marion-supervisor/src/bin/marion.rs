@@ -571,11 +571,15 @@ fn ls_one(target: &str, repo: &Path, state: &Path) -> ExitCode {
                 .as_ref()
                 .and_then(|id| nodes.iter().find(|n| n.agent_id == *id))
                 .and_then(own_cost);
+            let lost_runs = id
+                .as_ref()
+                .and_then(|id| Some(journal_of(repo, state)?.get(id)?.lost_runs))
+                .unwrap_or(0);
             // A task, a narrative and a stream line are node-authored text.
             let _ = marion_supervisor::printable::show(
                 &mut std::io::stdout(),
                 &marion_supervisor::printable::printable(&detail_text(
-                    &head, &detail, subtree, cost,
+                    &head, &detail, subtree, cost, lost_runs,
                 )),
             );
             ExitCode::SUCCESS
@@ -923,12 +927,15 @@ fn own_cost(n: &marion_core::proto::NodeSummary) -> Option<marion_core::price::C
 }
 
 /// A node's `head` line and its detail as the lines `marion ls <id>` prints: the tokens its
-/// harness reported and, where the summary priced them, what they cost.
+/// harness reported and, where the summary priced them, what they cost — each a floor, and said
+/// to be, where `lost_runs` of its lifetimes were lost with their supervisor
+/// ([`marion_core::registry::ReplayedNode::lost_runs`]).
 fn detail_text(
     head: &str,
     d: &marion_core::proto::result::NodeDetail,
     subtree: Option<&marion_supervisor::rollup::Totals>,
     cost: Option<marion_core::price::Cost>,
+    lost_runs: u32,
 ) -> String {
     use marion_core::contract::Workspace;
     let mut out = format!("{head}\n");
@@ -955,17 +962,25 @@ fn detail_text(
             &format!("{} {} · {} bytes · {}", m.at, m.from, m.len, m.outcome),
         );
     }
+    // A lost lifetime's last turn (or run) never reported its usage, so nothing here is exact.
+    let floor = if lost_runs > 0 { ", or more" } else { "" };
     if let Some(u) = d.usage {
         kv(
             "tokens",
             &format!(
-                "{} in · {} out · {} cached",
+                "{} in · {} out · {} cached{floor}",
                 u.input, u.output, u.cache_read
             ),
         );
     }
     if let Some(c) = cost {
-        kv("cost", &c.to_string());
+        kv("cost", &format!("{c}{floor}"));
+    }
+    if lost_runs > 0 && (d.usage.is_some() || cost.is_some()) {
+        kv(
+            "uncounted",
+            "what a run lost with its supervisor spent after its last recorded usage",
+        );
     }
     if let Some(w) = &d.workspace {
         let (path, branch) = match w {
@@ -7035,7 +7050,7 @@ mod tests {
             ..Default::default()
         };
         let head = marion_supervisor::tree::list_line(&node);
-        let text = detail_text(&head, &with, None, None);
+        let text = detail_text(&head, &with, None, None, 0);
         assert!(text.contains("  diff       +6 −3 · 1 files\n"), "{text}");
         assert!(
             text.contains("  merge      git merge --no-ff -- marion/t-1\n"),
@@ -7045,14 +7060,14 @@ mod tests {
             completion: Some(completion(None)),
             ..Default::default()
         };
-        assert!(!detail_text(&head, &without, None, None).contains("diff"));
-        assert!(!detail_text(&head, &without, None, None).contains("why"));
+        assert!(!detail_text(&head, &without, None, None, 0).contains("diff"));
+        assert!(!detail_text(&head, &without, None, None, 0).contains("why"));
         let failed = NodeDetail {
             failure: Some("login refused: API Error: 403 forbidden".into()),
             ..Default::default()
         };
         assert!(
-            detail_text(&head, &failed, None, None)
+            detail_text(&head, &failed, None, None, 0)
                 .contains("  why        login refused: API Error: 403 forbidden\n"),
             "a failed node says why"
         );
@@ -7074,18 +7089,34 @@ mod tests {
             spent_basis: Some(basis),
             ..node.clone()
         };
-        let listed = detail_text(&head, &used, None, own_cost(&priced(Basis::Listed)));
+        let listed = detail_text(&head, &used, None, own_cost(&priced(Basis::Listed)), 0);
         assert!(
             listed.contains("  tokens     1200 in · 300 out · 0 cached\n"),
             "{listed}"
         );
         assert!(listed.contains("  cost       $4.20\n"), "{listed}");
-        let guessed = detail_text(&head, &used, None, own_cost(&priced(Basis::Fallback)));
+        let guessed = detail_text(&head, &used, None, own_cost(&priced(Basis::Fallback)), 0);
         assert!(
             guessed.contains("  cost       $4.20 (estimate)\n"),
             "{guessed}"
         );
         assert_eq!(own_cost(&node), None, "an unpriced node states no cost");
-        assert!(!detail_text(&head, &used, None, own_cost(&node)).contains("cost"));
+        assert!(!detail_text(&head, &used, None, own_cost(&node), 0).contains("cost"));
+        assert!(!listed.contains("uncounted"), "{listed}");
+
+        // **A lifetime lost with its supervisor leaves a floor, and the text says so**: on a lane
+        // whose usage arrives at a turn's end, the turn a `kill -9` cut off never reported, so
+        // the figures are what was recorded, not what was spent.
+        let lost = detail_text(&head, &used, None, own_cost(&priced(Basis::Listed)), 1);
+        assert!(
+            lost.contains("  tokens     1200 in · 300 out · 0 cached, or more\n")
+                && lost.contains("  cost       $4.20, or more\n")
+                && lost.contains("  uncounted  what a run lost with its supervisor spent"),
+            "{lost}"
+        );
+        assert!(
+            !detail_text(&head, &NodeDetail::default(), None, None, 1).contains("uncounted"),
+            "no figure, nothing to qualify"
+        );
     }
 }
