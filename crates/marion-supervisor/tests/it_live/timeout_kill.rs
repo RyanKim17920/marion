@@ -189,12 +189,19 @@ fn a_timed_out_opencode_child_leaves_no_surviving_tool_call_descendant() {
         "this cell drives a REAL opencode child; put `opencode` ({}) on PATH",
         pinned_version("opencode")
     );
+    // The built-in type runs on the lane its release takes: `opencode run`'s launch-only sweep
+    // below 2.0.0, the ACP driver's expiry from it (the supervisor's own lane choice).
+    let opencode = marion_core::agent_type::builtin("opencode").expect("the built-in resolves");
+    let expiry = match marion_supervisor::run::on_headless_lane(opencode).harness {
+        marion_core::harness::Harness::Acp => Expiry::Driver,
+        _ => Expiry::TwoStepSweep,
+    };
     a_timed_out_child_leaves_no_surviving_tool_call_descendant(
         "s7-timeout-opencode",
         "opencode",
         Some(marion_core::agent_type::OPENCODE_DEFAULT_MODEL.into()),
         &format!("{OPENCODE_MARKER}: Start the long-running command and keep it running."),
-        Expiry::TwoStepSweep,
+        expiry,
         Bounds::QuietThenBudget,
         || None,
         opencode_bash_script,
