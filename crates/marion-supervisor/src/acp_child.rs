@@ -784,6 +784,7 @@ fn prompt_session(
                         read = upto;
                         after = feed
                             .after_line(after, &new, || agent.frames_since(agent.last_turn_line));
+                        agent.reported_at = after.reported_at().or(agent.reported_at);
                         armed = after != AfterReport::Unreported;
                     }
                     let answer = agent.responses.iter().find(|(k, _)| *k == id);
@@ -2769,6 +2770,9 @@ sleep 30"#;
         let run = run_acp_child(reporting.spec(&inv)).expect("the session ends");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(run.after_report, crate::inbox::AfterReport::Spent);
+        // Dated at the report's arrival, a whole grace before the turn was ended.
+        let reported = run.reported_at.expect("the report's arrival is kept").0;
+        assert!(reported.elapsed().unwrap() >= Duration::from_millis(300));
     }
 
     /// **A cancelled node's turn is ended by `session/cancel`**, and the session then ends by

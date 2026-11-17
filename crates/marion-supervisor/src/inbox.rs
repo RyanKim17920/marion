@@ -354,8 +354,12 @@ pub enum AfterReport {
     /// No report in the running turn.
     #[default]
     Unreported,
-    /// The node reported; the turn has until `until` to end.
-    Grace { until: std::time::Instant },
+    /// The node reported at `at`, the moment the line carrying its report arrived; the turn has
+    /// until `until` to end.
+    Grace {
+        until: std::time::Instant,
+        at: marion_core::encoding::SystemTime,
+    },
     /// The grace ran out with the turn still running, and the lane ended it.
     Spent,
 }
@@ -374,9 +378,21 @@ impl AfterReport {
             AfterReport::Unreported if line.contains(REPORT_ARGUMENT) && reported() => {
                 AfterReport::Grace {
                     until: std::time::Instant::now() + grace,
+                    at: marion_core::encoding::SystemTime(std::time::SystemTime::now()),
                 }
             }
             other => other,
+        }
+    }
+
+    /// **When the running turn's report arrived**: the instant its grace armed, while it runs.
+    /// A lane keeps it past the turn as `reported = after.reported_at().or(reported)`, so the
+    /// contract's `timestamps.reported` is the arrival of the last report any turn made — the
+    /// report whose narrative the contract states.
+    pub fn reported_at(self) -> Option<marion_core::encoding::SystemTime> {
+        match self {
+            AfterReport::Grace { at, .. } => Some(at),
+            AfterReport::Unreported | AfterReport::Spent => None,
         }
     }
 
@@ -384,7 +400,7 @@ impl AfterReport {
     /// is earlier.
     pub fn bound(self, clock: std::time::Instant) -> std::time::Instant {
         match self {
-            AfterReport::Grace { until } => clock.min(until),
+            AfterReport::Grace { until, .. } => clock.min(until),
             AfterReport::Unreported | AfterReport::Spent => clock,
         }
     }
@@ -393,7 +409,7 @@ impl AfterReport {
     pub fn bound_of(self, clock: Option<std::time::Instant>) -> Option<std::time::Instant> {
         match (self, clock) {
             (_, Some(clock)) => Some(self.bound(clock)),
-            (AfterReport::Grace { until }, None) => Some(until),
+            (AfterReport::Grace { until, .. }, None) => Some(until),
             (AfterReport::Unreported | AfterReport::Spent, None) => None,
         }
     }
@@ -402,7 +418,7 @@ impl AfterReport {
     /// out (the lane then ends the turn as reported), unchanged where it was the clock.
     pub fn expired(self, clock: Option<std::time::Instant>) -> Self {
         match self {
-            AfterReport::Grace { until }
+            AfterReport::Grace { until, .. }
                 if std::time::Instant::now() >= until && clock.is_none_or(|c| until < c) =>
             {
                 AfterReport::Spent
@@ -2261,10 +2277,16 @@ pub(crate) mod tests {
         assert_eq!(never, AfterReport::Unreported, "no `narrative`, no read");
         let unread = AfterReport::Unreported.after_line(r#"{"narrative":"x"}"#, grace, || false);
         assert_eq!(unread, AfterReport::Unreported, "the row says not yet");
+        let before = std::time::SystemTime::now();
         let armed = AfterReport::Unreported.after_line(r#"{"narrative":"x"}"#, grace, || true);
-        let AfterReport::Grace { until } = armed else {
+        let AfterReport::Grace { until, at } = armed else {
             panic!("armed: {armed:?}")
         };
+        // The report's arrival is the instant the grace armed, and a lane reads it from the state.
+        assert!(at.0 >= before && at.0 <= std::time::SystemTime::now());
+        assert_eq!(armed.reported_at(), Some(at));
+        assert_eq!(AfterReport::Unreported.reported_at(), None);
+        assert_eq!(AfterReport::Spent.reported_at(), None);
         assert_eq!(
             armed.after_line(r#"{"narrative":"y"}"#, grace, || panic!("read")),
             armed,

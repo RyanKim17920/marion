@@ -232,6 +232,13 @@ pub(crate) fn fold(earlier: ChildOutcome, later: ChildOutcome) -> ChildOutcome {
         signal: later.signal,
         timed_out: later.timed_out,
         after_report: later.after_report,
+        // The report's arrival goes with its narrative; the first output is the first generation's.
+        reported_at: if reported {
+            later.reported_at
+        } else {
+            earlier.reported_at
+        },
+        first_output: earlier.first_output.or(later.first_output),
         stderr: match (earlier.stderr.is_empty(), later.stderr.is_empty()) {
             (_, true) => earlier.stderr,
             (true, false) => later.stderr,
@@ -742,6 +749,38 @@ mod tests {
             ..ChildOutcome::default()
         };
         assert_eq!(fold(first, again).narrative.as_deref(), Some("second"));
+    }
+
+    /// **The report's arrival travels with its narrative, and the first output is the first
+    /// generation's**: a steered generation that says nothing more keeps the earlier report's
+    /// time, one that reports again replaces it.
+    #[test]
+    fn the_folded_outcome_dates_the_report_it_keeps() {
+        let at = |s| {
+            Some(marion_core::encoding::SystemTime(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(s),
+            ))
+        };
+        let reported = ChildOutcome {
+            narrative: Some("first".into()),
+            reported_at: at(10),
+            first_output: at(1),
+            ..ChildOutcome::default()
+        };
+        let quiet = ChildOutcome {
+            first_output: at(20),
+            ..ChildOutcome::default()
+        };
+        let f = fold(reported, quiet);
+        assert_eq!((f.reported_at, f.first_output), (at(10), at(1)));
+        let again = ChildOutcome {
+            narrative: Some("second".into()),
+            reported_at: at(30),
+            first_output: at(25),
+            ..ChildOutcome::default()
+        };
+        let f = fold(f, again);
+        assert_eq!((f.reported_at, f.first_output), (at(30), at(1)));
     }
 
     /// **Every generation's commits, and the last generation's silence.** A live codex child

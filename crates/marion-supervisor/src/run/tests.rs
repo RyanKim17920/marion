@@ -1165,6 +1165,7 @@ fn a_limit_never_switches_profiles_and_a_refused_login_does() {
         stopped: None,
         last_turn_at: 0,
         after_report: Default::default(),
+        reported_at: None,
     };
     let wt = scratch("run-profile-policy");
     let next = |run: &ChildRun| {
@@ -1561,6 +1562,9 @@ fn a_launch_only_turn_that_runs_on_after_its_report_is_ended_at_the_grace() {
         out.ended_early && !out.timed_out,
         "the grace, not the bound"
     );
+    // Dated at the report's arrival, a whole grace before the turn was ended.
+    let reported = watch.reported_at().expect("the report's arrival is kept").0;
+    assert!(reported.elapsed().unwrap() >= StdDuration::from_millis(300));
 }
 
 /// **A child that reported is verified however marion then stopped it**; one that never
@@ -4437,6 +4441,7 @@ fn a_childs_cause_is_kept_with_its_key_masked_and_its_controls_escaped() {
         stopped: None,
         last_turn_at: 0,
         after_report: Default::default(),
+        reported_at: None,
     };
     let cause = attempt_cause(adapter.as_ref(), &run, None, Some(&endpoint)).expect("a cause");
     let words = cause.words();

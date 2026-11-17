@@ -469,6 +469,7 @@ impl Session<'_> {
                         let new = d.frames_since(read);
                         read = upto;
                         after = feed.after_line(after, &new, || d.frames_since(d.last_turn_line));
+                        d.reported_at = after.reported_at().or(d.reported_at);
                         armed = after != crate::inbox::AfterReport::Unreported;
                     }
                     woken |= d.take_wake();
@@ -1146,6 +1147,9 @@ for line in sys.stdin:
         assert!(started.elapsed() < Duration::from_secs(10), "{run:?}");
         assert_eq!(run.after_report, crate::inbox::AfterReport::Spent);
         assert_eq!(bed.count("turn/interrupt"), 1, "ended the row's way");
+        // Dated at the report's arrival, a whole grace before the turn was ended.
+        let reported = run.reported_at.expect("the report's arrival is kept").0;
+        assert!(reported.elapsed().unwrap() >= Duration::from_millis(300));
     }
 
     /// **A message held for the boundary is the next turn** of the same process, journaled

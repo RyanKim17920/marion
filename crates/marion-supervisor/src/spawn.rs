@@ -1842,6 +1842,12 @@ pub struct ChildOutcome {
     /// [`crate::inbox::AfterReport::Spent`] where the turn ran on past the grace after its report
     /// and its lane ended it. Set by `run_spawn` from what the lane recorded.
     pub after_report: crate::inbox::AfterReport,
+    /// **When the report [`Self::narrative`] was taken from arrived** — the instant its turn's
+    /// [`crate::inbox::AfterReport`] armed, as the lane noted it. Set by `run_spawn`; `None` where
+    /// no turn reported, or the lane read no reports (a node with no inbox).
+    pub reported_at: Option<SystemTime>,
+    /// **When the node's stream first said anything**, from its session watch. Set by `run_spawn`.
+    pub first_output: Option<SystemTime>,
 }
 
 /// **How marion stopped a child that had already reported** ([`ChildOutcome::stop_after_report`]).
@@ -1908,6 +1914,8 @@ impl ChildOutcome {
             stderr,
             unreported_tail: None,
             after_report: Default::default(),
+            reported_at: None,
+            first_output: None,
         }
     }
 }
@@ -1974,6 +1982,7 @@ pub fn build_contract(
     // and a check needs two things: a workspace that can answer "what changed" (`changed`), and a
     // pair of scope lists to judge the answer against (`scope`). Either missing means no check
     // happened, and `false` is what says so.
+    let exited = now();
     let scope = Scope::new(ceiling, requested).ok();
     let scope_enforced = scope.is_some() && changed.is_some();
     let changed = changed.unwrap_or_default();
@@ -2166,11 +2175,17 @@ pub fn build_contract(
         scope_requested: requested.to_vec(),
         timeout,
         verification,
+        // The moments the lanes observed, not this assembly's: a node that reported and then
+        // hung reads as such. A report no lane timed (a node with no inbox reads none) is dated no
+        // later than the process's end, which is when the contract learns of it.
         timestamps: TaskTimestamps {
             spawned,
-            first_output: None,
-            reported: outcome.narrative.as_ref().map(|_| now()),
-            exited: Some(now()),
+            first_output: outcome.first_output,
+            reported: outcome
+                .narrative
+                .as_ref()
+                .map(|_| outcome.reported_at.unwrap_or(exited)),
+            exited: Some(exited),
         },
         completion: Some(completion),
         repo_config_held: Vec::new(),
@@ -2768,6 +2783,73 @@ mod tests {
             ..reported(true, crate::inbox::AfterReport::Unreported)
         };
         assert_eq!(contract(&unreported).status, ExitStatus::TimedOut);
+    }
+
+    /// **The contract dates a report by its arrival, not by its own assembly**: a node that
+    /// reported and then ran on until marion ended it reads as such, its first output is the one
+    /// its stream gave, and a report no lane timed is dated no later than the exit.
+    #[test]
+    fn a_contract_dates_the_report_and_first_output_when_they_happened() {
+        let timestamps = |outcome: &ChildOutcome| {
+            build_contract(
+                TaskId("t".into()),
+                AgentId("r".into()),
+                marion_core::Harness::Acp,
+                RepoIdentity {
+                    git_common_dir: Some("/r/.git".into()),
+                    head_branch: None,
+                },
+                None,
+                Workspace::Worktree {
+                    path: "/wt".into(),
+                    branch: "b".into(),
+                },
+                "do it",
+                &[],
+                &[Glob("**".into())],
+                &[Glob("**".into())],
+                Duration::from_secs(900),
+                now(),
+                outcome,
+                None,
+                None,
+                vec![],
+                vec![],
+            )
+            .timestamps
+        };
+        let ago = |s| SystemTime(std::time::SystemTime::now() - std::time::Duration::from_secs(s));
+        let hung = ChildOutcome {
+            narrative: Some("did it".into()),
+            after_report: crate::inbox::AfterReport::Spent,
+            reported_at: Some(ago(120)),
+            first_output: Some(ago(300)),
+            ..ChildOutcome::default()
+        };
+        let t = timestamps(&hung);
+        assert_eq!(t.reported, hung.reported_at);
+        assert_eq!(t.first_output, hung.first_output);
+        assert!(
+            t.reported.unwrap().0 < t.exited.unwrap().0,
+            "a report then a hang is told apart from the contract: {t:?}"
+        );
+        // No narrative: no report time, whatever a lane noted.
+        let unreported = ChildOutcome {
+            narrative: None,
+            ..hung
+        };
+        assert_eq!(timestamps(&unreported).reported, None);
+        // A report no lane timed is dated at the latest moment it can have arrived.
+        let untimed = ChildOutcome {
+            narrative: Some("did it".into()),
+            ..ChildOutcome::default()
+        };
+        let t = timestamps(&untimed);
+        assert_eq!(t.reported, t.exited);
+        assert_eq!(
+            t.first_output, None,
+            "a node that said nothing has no first output"
+        );
     }
 
     #[test]
