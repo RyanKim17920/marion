@@ -751,6 +751,19 @@ fn a_headless_opencode_type_runs_on_acp_from_release_two() {
     }
 }
 
+/// **A stated release decides the lane whatever is installed**: the seam a test pins so a root it
+/// prepares is the same on a machine with opencode 2.x on `PATH` as on one without it. The
+/// installed release is the default, and what every launch outside a test asks.
+#[test]
+fn a_stated_release_decides_the_lane_whatever_is_installed() {
+    use marion_harness::spec::Release;
+    let opencode = builtin("opencode").unwrap();
+    let stated = |r: Release| on_headless_lane_at(opencode.clone(), &LaneRelease::Stated(r));
+    assert_eq!(stated(Release::Unread), opencode);
+    assert_eq!(stated(Release::Known("2.3.0".into())).harness, Harness::Acp);
+    assert_eq!(LaneRelease::default(), LaneRelease::Installed);
+}
+
 /// **A launch is compiled against the release token, not the `--version` line.** opencode 2.x
 /// answers `opencode v2.2.6`; carried whole, no `FromRelease` floor parsed it and every 2.x launch
 /// rendered without `--standalone` (conformance on 2.2.6, 2026-11-16: `run --format json …`).

@@ -1145,6 +1145,9 @@ fn a_linked_worktree_resolves_to_its_main_repositorys_supervisor_and_journal() {
         resume: None,
         // Nothing is launched here — this probes only where a run's records land.
         bound_secs: marion_core::agent_type::DEFAULT_TIMEOUT_SECS,
+        lane_release: marion_supervisor::run::LaneRelease::Stated(
+            marion_harness::spec::Release::Unread,
+        ),
         profile: None,
     };
     let from_wt = marion_supervisor::root::prepare(&spec(&wt)).expect("a root prepares");

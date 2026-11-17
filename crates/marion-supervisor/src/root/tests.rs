@@ -682,6 +682,8 @@ fn root_spec(dir: &Path, agent_type: &str) -> RootSpec {
         // What `blocked_bound_secs(None, <type>)` resolves to for every type this fixture
         // drives — §3.1's default, stated rather than left to a `Default`.
         bound_secs: marion_core::agent_type::DEFAULT_TIMEOUT_SECS,
+        // The lane of a release no machine has installed: the same on every machine.
+        lane_release: crate::run::LaneRelease::Stated(marion_harness::spec::Release::Unread),
         profile: None,
     }
 }
@@ -789,6 +791,8 @@ fn a_roots_intent_records_the_bound_its_launch_was_resolved_to() {
         repo: repo.clone(),
         state: dir.join("state"),
         bound_secs: 300,
+        // The lane of a release no machine has installed: the same on every machine.
+        lane_release: crate::run::LaneRelease::Stated(marion_harness::spec::Release::Unread),
         ..root_spec(&dir, "claude")
     })
     .expect("the root compiles");
@@ -2961,7 +2965,11 @@ fn a_read_only_type_launches_as_a_root_as_it_launches_as_a_child() {
             spec.base_url = None;
         }
         let root = prepare(&spec);
-        match crate::run::read_only_launch(&crate::run::on_headless_lane(reader), false, false) {
+        match crate::run::read_only_launch(
+            &crate::run::on_headless_lane_at(reader, &spec.lane_release),
+            false,
+            false,
+        ) {
             Err(child) => {
                 let root = root.err().map(|e| e.to_string()).unwrap_or_default();
                 assert!(root.contains(&child.to_string()), "{h}: {root} / {child}");

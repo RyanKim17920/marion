@@ -52,6 +52,9 @@ fn a_resumed_root_holds_back_and_names_the_config_it_planted() {
         pane: false,
         resume,
         bound_secs: marion_core::agent_type::DEFAULT_TIMEOUT_SECS,
+        lane_release: marion_supervisor::run::LaneRelease::Stated(
+            marion_harness::spec::Release::Unread,
+        ),
         profile: None,
     };
     let first = prepare(&spec(None)).expect("the root compiles");

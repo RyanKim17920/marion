@@ -309,6 +309,9 @@ pub struct RootSpec {
     /// number the launch enforces and the number the journal reports are the same value, so
     /// `marion tree` cannot show a bound the run is not actually keeping to.
     pub bound_secs: u64,
+    /// The release a headless root's lane is chosen at: the installed one for every real launch;
+    /// a test states one so its outcome is the same on any machine.
+    pub lane_release: crate::run::LaneRelease,
     /// **The profile this root runs on**, overriding its agent type's `profile` and
     /// `profiles.toml`'s `[default]` — a caller's own choice, or on a resume the profile the
     /// session was recorded under. See [`crate::profiles::Launch::resolve`].
@@ -876,7 +879,7 @@ pub fn prepare_watched(
     // A headless root runs on its row's lane for the installed release; a pane is the row's TUI.
     let agent_type = match spec.pane {
         true => agent_type,
-        false => crate::run::on_headless_lane(agent_type),
+        false => crate::run::on_headless_lane_at(agent_type, &spec.lane_release),
     };
     // §6.1 step 7, first half, for a **root**: *"journal the spawn intent, start the process,
     // journal confirmation."* Written **the moment the node's type is known**, the first instant
