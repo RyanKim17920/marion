@@ -332,6 +332,17 @@ fn scratch_trust_store(test: &str) -> bool {
     set
 }
 
+/// One case of the test below: its tag, the row, the scripted turn, the tools every request must
+/// offer and withhold, and git's account of the worktree after it.
+type GatedCase = (
+    &'static str,
+    &'static str,
+    EditTurn,
+    Vec<&'static str>,
+    Vec<&'static str>,
+    Vec<PathBuf>,
+);
+
 /// **A type's declared tools hold an `opencode acp` node to them, by opencode's own refusal.** An
 /// `opencode acp` agent accepts `tools` because the recipe's documents deny every `permission` key
 /// only an undeclared verb needs ([`marion_harness::opencode::TOOL_GATE`]). Held to the real
@@ -355,7 +366,7 @@ fn a_declared_tool_set_holds_an_opencode_acp_node_to_it() {
     let landed = vec![PathBuf::from(GATED_FILE)];
     let reading = ["read", "glob", "grep", "list"];
     let writing = ["write", "edit", "opencode_worktree_create"];
-    let mut cases: Vec<(&str, &str, EditTurn, Vec<&str>, Vec<&str>, Vec<PathBuf>)> = vec![
+    let mut cases: Vec<GatedCase> = vec![
         (
             "gated-shell-write",
             "oc-shell",
