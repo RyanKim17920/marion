@@ -254,12 +254,41 @@ pub fn advertised(harness: Harness, version: &str) -> Capabilities {
     crate::adapter::harness_spec(harness).advertised.at(version)
 }
 
+/// **What the row's own run-time data measured for the shape these surfaces run in**: `interrupt`
+/// where its abort verb ends a running turn rather than killing the process, `steer` where its turn
+/// delivery hands a node a message. These are the facts marion acts on when it cancels or steers a
+/// node, so a capability line that left them out would contradict the row's own abort and
+/// delivery lines. Every other field is `false`: nothing else is read off the row here.
+pub fn measured(row: &crate::spec::HarnessSpec, s: &ExecutionSurfaces) -> Capabilities {
+    use crate::spec::{AbortVerb, NodeShape, TurnDelivery};
+    let shape = match s.control {
+        ControlTransport::TerminalInput => NodeShape::Interactive,
+        ControlTransport::Typed(_) | ControlTransport::LaunchOnly => NodeShape::Headless,
+    };
+    Capabilities {
+        interrupt: !matches!(crate::spec::abort_for(row, shape), AbortVerb::None { .. }),
+        steer: !matches!(
+            crate::spec::delivery_for(row, shape),
+            TurnDelivery::None { .. }
+        ),
+        ..Capabilities::NONE
+    }
+}
+
 /// §3.3's stage one, with the section's own signature.
 ///
-/// `advertised(harness, version)` met with `ceiling(surfaces)` — the meet is the whole point, and
+/// What the software claims ([`advertised`]), with what the row itself measured for this shape
+/// ([`measured`]), met with `ceiling(surfaces)` — the meet is the whole point, and
 /// `codex_can_resume_and_its_surface_is_what_says_it_cannot` is the row that proves it runs.
 pub fn static_caps(harness: Harness, version: &str, s: &ExecutionSurfaces) -> Capabilities {
-    advertised(harness, version).meet(Capabilities::ceiling(s))
+    let claimed = advertised(harness, version);
+    let measured = measured(crate::adapter::harness_spec(harness), s);
+    Capabilities {
+        interrupt: claimed.interrupt || measured.interrupt,
+        steer: claimed.steer || measured.steer,
+        ..claimed
+    }
+    .meet(Capabilities::ceiling(s))
 }
 
 /// `major.minor.patch` at or after `floor`. Anything that does not parse is **not** at or after it:
@@ -459,9 +488,55 @@ mod tests {
         let cc = adapter_for(Harness::ClaudeCode).unwrap().surfaces();
         assert_eq!(
             static_caps(Harness::ClaudeCode, "2.1.223", &cc).granted(),
-            vec!["interrupt", "permissions"],
-            "S1/S11 measured the interrupt protocol and S9 a real `can_use_tool` round-trip"
+            vec!["steer", "interrupt", "permissions"],
+            "S1/S11 measured the interrupt protocol, S9 a real `can_use_tool` round-trip, and S31 \
+             a stream-json `user` frame delivered mid-turn"
         );
+    }
+
+    /// **A row's capability line cannot contradict its own abort and delivery lines**, on every
+    /// row and both shapes: where the row ends a turn with a verb (not a kill), `interrupt` is
+    /// published, and where it hands a node a message, `steer` is — each wherever the surface can
+    /// carry it. The ACP protocol row is the case this was found on: its `session/cancel` abort
+    /// and its measured `session/prompt` delivery sat beside "not measured: steer, interrupt".
+    ///
+    /// Mutation: drop either `||` in `static_caps` and the ACP row fails here.
+    #[test]
+    fn a_rows_abort_and_delivery_are_its_interrupt_and_steer_on_every_row() {
+        use crate::spec::{AbortVerb, NodeShape, TurnDelivery, abort_for, delivery_for};
+        let mut derived = 0;
+        for h in Harness::ALL {
+            let a = adapter_for(h).unwrap();
+            let row = crate::adapter::harness_spec(h);
+            let keys = [
+                (NodeShape::Headless, Some(a.surfaces())),
+                (NodeShape::Interactive, a.pane_surfaces()),
+            ];
+            for (shape, s) in keys {
+                let Some(s) = s else { continue };
+                let got = static_caps(h, "9.9.9", &s);
+                let ceiling = Capabilities::ceiling(&s);
+                let aborts = !matches!(abort_for(row, shape), AbortVerb::None { .. });
+                let delivers = !matches!(delivery_for(row, shape), TurnDelivery::None { .. });
+                assert_eq!(
+                    got.interrupt,
+                    (aborts && ceiling.interrupt) || advertised(h, "9.9.9").meet(ceiling).interrupt,
+                    "{h} {shape:?}"
+                );
+                assert_eq!(
+                    got.steer,
+                    (delivers && ceiling.steer) || advertised(h, "9.9.9").meet(ceiling).steer,
+                    "{h} {shape:?}"
+                );
+                derived += usize::from(got != advertised(h, "9.9.9").meet(ceiling));
+            }
+        }
+        assert!(
+            derived > 0,
+            "no row gained a field, so the derivation is untested here"
+        );
+        let acp = static_caps(Harness::Acp, "1.0.0", &crate::acp::surfaces());
+        assert!(acp.interrupt && acp.steer, "{:?}", acp.granted());
     }
 
     /// `LaunchOnly` is §3.4's "no channel afterwards", and every control capability follows from

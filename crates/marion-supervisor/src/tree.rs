@@ -1594,9 +1594,10 @@ mod tests {
     #[test]
     fn a_pane_node_is_not_offered_what_only_its_headless_key_can_do() {
         // claude-code headless: §3.4's `Typed(StreamJson)`, and S9 measured a real `can_use_tool`
-        // round trip — so `permissions` is offered.
+        // round trip — so `permissions` is offered, and its row delivers a mid-turn `user` frame,
+        // so `steer` is.
         let headless = summary("a", Harness::ClaudeCode, false, Some("2.1.223"));
-        assert_eq!(offered(&headless), ["interrupt", "permissions"]);
+        assert_eq!(offered(&headless), ["steer", "interrupt", "permissions"]);
 
         // The same binary on a pane: §3.4's `opaque`, where marion "can write, but cannot address
         // a turn". The ceiling clips `permissions`, and `interrupt` survives because S1/S11

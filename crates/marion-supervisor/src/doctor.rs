@@ -3680,6 +3680,69 @@ mod tests {
         assert!(out.contains("[node]") && out.contains("[pane]"), "{out}");
     }
 
+    /// **No row's lines contradict each other on interrupt and steer**: a row whose abort line
+    /// names a verb for its shape (not "killed at once") does not list `interrupt` as unmeasured,
+    /// on every row doctor prints — the ACP agents' rows (opencode 2.x's headless lane among them)
+    /// were the ones that did, beside a `session/cancel` abort and a measured `session/prompt`
+    /// delivery, which now publish `interrupt` and `steer`.
+    #[test]
+    fn no_rows_abort_line_contradicts_its_capability_lines() {
+        let rows: Vec<Row> = caps_rows(None)
+            .into_iter()
+            .chain(caps_rows(Some(Harness::Acp)))
+            .collect();
+        let mut channelled = 0;
+        for r in &rows {
+            let line = |prefix: &str| {
+                r.report
+                    .notes
+                    .iter()
+                    .find(|n| n.starts_with(prefix))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let abort = line("abort: ");
+            let (headless, interactive) = abort
+                .trim_start_matches("abort: headless ")
+                .split_once(", interactive ")
+                .unwrap_or_default();
+            let verb = match r.role {
+                SurfaceRole::Node => headless,
+                SurfaceRole::Pane => interactive,
+            };
+            let unmeasured = line("not measured on this surface: ");
+            if !verb.is_empty()
+                && !verb.starts_with("none")
+                && Capabilities::ceiling(&r.surfaces).interrupt
+            {
+                channelled += 1;
+                assert!(
+                    r.capabilities.interrupt && !unmeasured.contains("interrupt"),
+                    "{} [{}]: {abort} beside {unmeasured}",
+                    r.report.harness.cli_name(),
+                    r.role.as_str()
+                );
+            }
+        }
+        assert!(
+            channelled > 0,
+            "no row has a channel abort, so this checked nothing"
+        );
+        let acp: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.report.harness == Harness::Acp && r.role == SurfaceRole::Node)
+            .collect();
+        assert!(!acp.is_empty());
+        for r in acp {
+            assert!(
+                r.capabilities.steer && r.capabilities.interrupt,
+                "an ACP node is steered with session/prompt and cancelled with session/cancel: \
+                 {:?}",
+                r.capabilities.granted()
+            );
+        }
+    }
+
     /// The pane row is the *same binary at a different key*, not a second contract test — so it
     /// must not inherit a verdict for an invocation it never named.
     #[test]
