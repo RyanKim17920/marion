@@ -432,9 +432,12 @@ fn on_headless_lane_rows(
         .filter(|r| r.role == SurfaceRole::Node)
         .map(|mut r| {
             // The row names the binary, at the release its own `--version` gave; the agent's
-            // `initialize` answer, which keyed the capabilities, stays in the notes.
+            // `initialize` answer, which keyed the capabilities, stays in the notes. The lane's
+            // note names the agent in place of the `acp` row's, so the row's label stays the
+            // harness's own.
             r.report.harness = h;
             r.report.harness_version.clone_from(&identity.version);
+            r.report.notes.retain(|n| !n.starts_with("acp agent: "));
             r.report.notes.insert(0, said.clone());
             r
         })
@@ -2271,16 +2274,11 @@ pub fn label(r: &Row) -> String {
 
 /// A row's harness, and for an ACP row the agent it probed (`acp agent: \`<id>\` …`).
 fn row_label(r: &Row) -> String {
-    // A built-in row on its ACP lane ([`on_headless_lane_rows`]) carries the agent's note too,
-    // and is still named by its own harness.
-    let agent = (r.report.harness == Harness::Acp)
-        .then(|| {
-            r.report
-                .notes
-                .iter()
-                .find_map(|n| n.strip_prefix("acp agent: `"))
-        })
-        .flatten()
+    let agent = r
+        .report
+        .notes
+        .iter()
+        .find_map(|n| n.strip_prefix("acp agent: `"))
         .and_then(|rest| rest.split('`').next());
     match agent {
         Some(a) => format!("{} {a}", r.report.harness.cli_name()),
