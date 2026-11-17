@@ -823,6 +823,15 @@ fn a_codex_child_at_max_depth_is_refused_a_grandchild_rather_than_running_one() 
 
 #[test]
 fn an_opencode_child_at_max_depth_is_refused_a_grandchild_rather_than_running_one() {
+    // The chain is shims of `opencode run`, and its nodes' tokens are read from the declarations
+    // that lane writes to disk; an `opencode acp` node's ride its `session/new` instead. The gate
+    // itself sits in `run_spawn` before any adapter compiles, so it is the same on either lane.
+    if !common::opencode_on_lane(
+        "an_opencode_child_at_max_depth_is_refused_a_grandchild_rather_than_running_one",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     refuses_a_grandchild(&OPENCODE);
 }
 
