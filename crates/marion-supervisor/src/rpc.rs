@@ -162,6 +162,10 @@ pub struct RpcRun {
     /// Where in [`Self::stdout`] the last prompt marion sent begins to be answered — 0 until a
     /// second one is sent. What the server wrote from here on is what it said in that turn.
     pub last_turn_at: usize,
+    /// Where the last turn stood toward the node's report when the lane cut it short
+    /// ([`crate::inbox::AfterReport::Spent`]: past the grace after the report). Set by the lane;
+    /// [`Driver::finish`] knows nothing of reports.
+    pub after_report: crate::inbox::AfterReport,
 }
 
 /// A spawned server with its stdout read line by line and its stderr drained, so a server request
@@ -475,6 +479,7 @@ impl<'a, P: Peer> Driver<'a, P> {
                 exit,
                 capture_truncated: !(stdout_complete && stderr_complete),
                 stopped: None,
+                after_report: Default::default(),
             },
             collected.len(),
         )

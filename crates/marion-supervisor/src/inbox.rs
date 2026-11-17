@@ -174,6 +174,8 @@ pub struct TurnFeed {
     /// key) — which marion does not answer with a request for a report, as the relaunch lane does
     /// not relaunch an involuntary stop. `None` reads no turn as failed.
     pub failures: Option<ReportReader>,
+    /// How long a turn may run on after the node's report ([`AfterReport`]): [`REPORT_GRACE`].
+    pub report_grace: std::time::Duration,
 }
 
 impl TurnFeed {
@@ -190,6 +192,7 @@ impl TurnFeed {
             owed_report: delivery.owed_report(),
             reports: None,
             failures: None,
+            report_grace: REPORT_GRACE,
         }
     }
 
@@ -229,6 +232,26 @@ impl TurnFeed {
     /// exemption), so it ends rather than wait, and the end goes to its nearest live ancestor.
     pub fn reported(&self, stretch: &str) -> bool {
         self.reports.as_ref().is_some_and(|r| r(stretch))
+    }
+
+    /// [`AfterReport::after_line`], the turn's stream (`turn`, read only when `line` may carry the
+    /// report) read the row's way. A feed that reads no report (a root's) never arms the grace.
+    pub fn after_line(
+        &self,
+        state: AfterReport,
+        line: &str,
+        turn: impl FnOnce() -> String,
+    ) -> AfterReport {
+        state.after_line(line, self.report_grace, || self.reported(&turn()))
+    }
+
+    /// The same feed, its turns given `grace` after a report rather than [`REPORT_GRACE`]: a test's
+    /// way to watch the grace run out without waiting a minute for it.
+    pub fn with_report_grace(self, grace: std::time::Duration) -> Self {
+        TurnFeed {
+            report_grace: grace,
+            ..self
+        }
     }
 
     /// A message that arrives mid-turn is written at once rather than held for the boundary.
@@ -301,6 +324,98 @@ impl TurnFeed {
 /// Why a message taken for a node's next turn was dropped at a boundary past the node's clock.
 pub const CLOCK_SPENT: &str =
     "the node's wall clock is spent, so no next turn can carry this message";
+
+/// **How long a turn may run on after the node's report** before marion ends it ([`AfterReport`]).
+///
+/// After `report` a well-behaved harness has one model round trip left: the tool's answer goes back
+/// to the model, which closes the turn with a line of text. Sixty seconds covers that round trip on
+/// a slow or loaded provider, and is short beside the default wall clock (900 s): a turn still
+/// running past it is a harness retrying or looping on work that is already reported (opencode 2.x
+/// retried a 503 for minutes after its report, backing off longer each time), and the contract
+/// already holds everything it will record.
+pub const REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// **The argument every `report` call carries** (its one required field): a line that does not
+/// name it cannot be the one that holds the report, so [`AfterReport::after_line`] reads the
+/// turn's stream only on a line that does.
+const REPORT_ARGUMENT: &str = "narrative";
+
+/// **Where a running turn stands toward the node's report** — the one rule every turn lane holds
+/// a turn to once it has reported: armed once, by the first line of the turn that the row reads as
+/// its report, then the turn has [`REPORT_GRACE`] to end on its own, after which the lane ends it
+/// the way it ends a turn at the wall clock (the row's abort, then the process tree) and records
+/// [`AfterReport::Spent`]. The grace is a deadline the lane's own wait already runs to
+/// ([`Self::bound`]), so it costs no timer of its own and no wakeup until it is due.
+///
+/// A new turn marion delivers starts [`AfterReport::Unreported`] again: a report concludes the turn
+/// it was made in, and a turn a steer asked for is work of its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AfterReport {
+    /// No report in the running turn.
+    #[default]
+    Unreported,
+    /// The node reported; the turn has until `until` to end.
+    Grace { until: std::time::Instant },
+    /// The grace ran out with the turn still running, and the lane ended it.
+    Spent,
+}
+
+impl AfterReport {
+    /// The state after the turn's stream gained `line`: [`Self::Grace`] for `grace` from now, the
+    /// first time a line that may carry the report finds the turn's stream (`reported`) holding
+    /// it; unchanged otherwise.
+    pub fn after_line(
+        self,
+        line: &str,
+        grace: std::time::Duration,
+        reported: impl FnOnce() -> bool,
+    ) -> Self {
+        match self {
+            AfterReport::Unreported if line.contains(REPORT_ARGUMENT) && reported() => {
+                AfterReport::Grace {
+                    until: std::time::Instant::now() + grace,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// **What a wait inside the turn runs to**: the node's `clock`, or the grace's end where that
+    /// is earlier.
+    pub fn bound(self, clock: std::time::Instant) -> std::time::Instant {
+        match self {
+            AfterReport::Grace { until } => clock.min(until),
+            AfterReport::Unreported | AfterReport::Spent => clock,
+        }
+    }
+
+    /// [`Self::bound`] for a lane whose clock may be absent (a root with no wall clock).
+    pub fn bound_of(self, clock: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        match (self, clock) {
+            (_, Some(clock)) => Some(self.bound(clock)),
+            (AfterReport::Grace { until }, None) => Some(until),
+            (AfterReport::Unreported | AfterReport::Spent, None) => None,
+        }
+    }
+
+    /// **A wait inside the turn reached its bound**: [`Self::Spent`] where the grace was what ran
+    /// out (the lane then ends the turn as reported), unchanged where it was the clock.
+    pub fn expired(self, clock: Option<std::time::Instant>) -> Self {
+        match self {
+            AfterReport::Grace { until }
+                if std::time::Instant::now() >= until && clock.is_none_or(|c| until < c) =>
+            {
+                AfterReport::Spent
+            }
+            other => other,
+        }
+    }
+
+    /// Whether the lane ended the turn on the grace.
+    pub fn spent(self) -> bool {
+        self == AfterReport::Spent
+    }
+}
 
 /// **Where the turn that just ended leaves the node's report** — what [`TurnFeed::boundary`]
 /// reads to decide whether to ask for one.
@@ -2132,6 +2247,54 @@ pub(crate) mod tests {
         assert!(turns.held(), "open and unsealed");
         assert_eq!(turns.take_or_seal(), None);
         assert!(!turns.held());
+    }
+
+    /// **The rule after a report, as one value**: armed once, only by a line that names the report's
+    /// argument and a turn the row reads as reported; it bounds a wait at the earlier of the clock
+    /// and the grace; and a wait that ran out is the grace's ([`AfterReport::Spent`]) only where
+    /// the grace was the earlier bound and has passed.
+    #[test]
+    fn a_turn_is_held_to_the_grace_only_once_it_has_reported() {
+        use std::time::{Duration, Instant};
+        let grace = Duration::from_millis(50);
+        let never = AfterReport::Unreported.after_line("a plain line", grace, || panic!("read"));
+        assert_eq!(never, AfterReport::Unreported, "no `narrative`, no read");
+        let unread = AfterReport::Unreported.after_line(r#"{"narrative":"x"}"#, grace, || false);
+        assert_eq!(unread, AfterReport::Unreported, "the row says not yet");
+        let armed = AfterReport::Unreported.after_line(r#"{"narrative":"x"}"#, grace, || true);
+        let AfterReport::Grace { until } = armed else {
+            panic!("armed: {armed:?}")
+        };
+        assert_eq!(
+            armed.after_line(r#"{"narrative":"y"}"#, grace, || panic!("read")),
+            armed,
+            "armed once"
+        );
+        let clock = Instant::now() + Duration::from_secs(60);
+        assert_eq!(armed.bound(clock), until);
+        assert_eq!(AfterReport::Unreported.bound(clock), clock);
+        assert_eq!(armed.bound_of(None), Some(until));
+        assert_eq!(AfterReport::Unreported.bound_of(None), None);
+        assert_eq!(armed.expired(Some(clock)), armed, "not yet passed");
+        std::thread::sleep(grace);
+        assert_eq!(armed.expired(Some(clock)), AfterReport::Spent);
+        assert_eq!(armed.expired(None), AfterReport::Spent);
+        let early = until - Duration::from_millis(1);
+        assert_eq!(
+            armed.expired(Some(early)),
+            armed,
+            "the clock was the earlier bound"
+        );
+        // A root's feed reads no report, so its turns never arm.
+        let feed = TurnFeed::new(
+            Arc::new(BoundInbox::new(Arc::new(recording().0), id("r"))),
+            TYPED,
+        );
+        assert_eq!(
+            feed.after_line(AfterReport::Unreported, r#"{"narrative":"x"}"#, || "x"
+                .into()),
+            AfterReport::Unreported
+        );
     }
 
     #[test]

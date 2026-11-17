@@ -12,7 +12,6 @@
 //! `ProcessExit.description`, never silent.
 
 use std::io::Read;
-use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -481,6 +480,9 @@ pub struct CommandOutput {
     pub code: Option<i32>,
     pub signal: Option<i32>,
     pub timed_out: bool,
+    /// The run was ended at an instant a line's hook asked for ([`LineStep::EndBy`]), before its
+    /// own bound.
+    pub ended_early: bool,
     /// A pipe was still open when the drain bound expired, so the captured bytes are a prefix of
     /// what the child wrote. Recorded, never silent (design §6.7).
     pub capture_truncated: bool,
@@ -780,7 +782,11 @@ pub fn run_verification(
 /// §5.4's evidence for one child: [`run_verification`] over `commands`, or nothing at all for a
 /// child marion cut short.
 ///
-/// **The condition is `timed_out`, and only that.** It is the one field both child drivers set
+/// **A child that had reported is verified however marion then stopped it**
+/// ([`ChildOutcome::stop_after_report`]): the work it reported is what the commands judge, and a
+/// turn that ran on after the report is not a reason to leave the contract without evidence.
+///
+/// **Otherwise the condition is `timed_out`, and only that.** It is the one field both child drivers set
 /// exactly when marion ended the run for its own reasons: `run_bounded` sets it on the deadline
 /// kill of a pty or headless child, and `acp_child::finish` sets it from `marion_cut_it_short`,
 /// the caller's attributed statement that the turn did not finish. Such a workspace is whatever
@@ -799,7 +805,7 @@ pub fn verification_evidence(
     commands: &[Command],
     under: Option<VerifyUnder<'_>>,
 ) -> Vec<CommandOutcome> {
-    if outcome.timed_out {
+    if outcome.timed_out && outcome.stop_after_report() == crate::spawn::StopAfterReport::No {
         vec![]
     } else {
         run_verification(commands, under)
@@ -819,8 +825,22 @@ pub fn verification_evidence(
 /// its capture: the harness names its session in its first frame, and a node whose supervisor is
 /// lost mid-run is exactly the node a resume needs that name for. Called on the caller's thread,
 /// between polls of the child, so the capture returned afterwards is still whole.
-/// A live stdout line's hook: `Break` ends the run now (marion kills the tree).
-pub(crate) type LineHook<'a> = &'a dyn Fn(&str) -> ControlFlow<()>;
+/// A live stdout line's hook, which says what the line asks of the run ([`LineStep`]).
+pub(crate) type LineHook<'a> = &'a dyn Fn(&str) -> LineStep;
+
+/// **What a live stdout line asks of the run it was read from** ([`LineHook`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineStep {
+    /// Nothing: the run goes on.
+    Continue,
+    /// End the run now (marion kills the tree).
+    Stop,
+    /// End the run at this instant if it has not ended by then and it is earlier than the run's
+    /// own bound (marion kills the tree, and the run's output says it ended so,
+    /// [`CommandOutput::ended_early`]): the grace a turn has after its report
+    /// ([`crate::inbox::AfterReport`]). The earliest one asked for holds.
+    EndBy(Instant),
+}
 
 pub(crate) fn run_bounded_watched(
     command: &mut SysCommand,
@@ -890,13 +910,18 @@ fn run_bounded_with(
     let lines_wake = on_line.map(|_| crate::wake::Pipe::new().ok().map(Arc::new));
     let stdout_drain = Drain::start_with_lines(stdout, lines_tx, lines_wake.clone().flatten());
     let stderr_drain = Drain::start(stderr);
-    // `Break` from the hook: the caller read a line that ends the run now. Every line is still
-    // delivered, so the live view misses nothing said before the kill.
-    let deliver_lines = || {
+    // `Stop` from the hook: the caller read a line that ends the run now; `EndBy`, one that ends
+    // it by an earlier instant than its bound. Every line is still delivered, so the live view
+    // misses nothing said before the kill.
+    let deliver_lines = |by: &mut Option<Instant>| {
         let mut stop = false;
         if let (Some(hook), Some(rx)) = (on_line, &lines_rx) {
             for line in rx.try_iter() {
-                stop |= hook(&line).is_break();
+                match hook(&line) {
+                    LineStep::Continue => {}
+                    LineStep::Stop => stop = true,
+                    LineStep::EndBy(at) => *by = Some(by.map_or(at, |b| b.min(at))),
+                }
             }
         }
         stop
@@ -923,25 +948,33 @@ fn run_bounded_with(
     // The child is waited on unreaped until the loop ends, so its pid names it alone while the
     // kill below, and a node's session sweep, address it.
     let mut exited = false;
-    let timed_out = loop {
+    // The earlier end a line asked for, if one did.
+    let mut early: Option<Instant> = None;
+    let (timed_out, ended_early) = loop {
         if let Some(Some(wake)) = &lines_wake {
             wake.drain();
         }
-        if deliver_lines() {
+        if deliver_lines(&mut early) {
             kill_tree(child.id() as i32);
-            break false;
+            break (false, false);
         }
         if exited {
-            break false;
+            break (false, false);
         }
-        if Instant::now() >= deadline {
+        let bound = early.filter(|e| *e < deadline);
+        if Instant::now() >= bound.unwrap_or(deadline) {
             kill_tree(child.id() as i32);
-            break true;
+            break (bound.is_none(), bound.is_some());
         }
         let lines = lines_wake
             .as_ref()
             .map(|wake| wake.as_ref().map(|w| w.fd()));
-        exited = crate::wake::step_child(&child, &exit, lines.as_slice(), Some(deadline))?;
+        exited = crate::wake::step_child(
+            &child,
+            &exit,
+            lines.as_slice(),
+            Some(bound.unwrap_or(deadline)),
+        )?;
     };
     // **A node is over, so is everything in its session.** The leader led a session of its own
     // (above), and a child it left behind keeps that session: copilot's npm launcher exits on
@@ -958,13 +991,14 @@ fn run_bounded_with(
     let (stderr, stderr_complete) = stderr_drain.finish(drain_deadline);
     // Whatever landed between the last poll and the drain's end, including a final unterminated
     // line: the live view sees every line the capture does.
-    let _ = deliver_lines();
+    let _ = deliver_lines(&mut early);
     Ok(CommandOutput {
         stdout,
         stderr,
         code: status.code(),
         signal: status.signal(),
         timed_out,
+        ended_early,
         capture_truncated: !(stdout_complete && stderr_complete),
     })
 }
@@ -1404,6 +1438,9 @@ struct ChildRun {
     /// Where in `stdout` the process's last delivered turn begins: 0 for a process that took one
     /// turn, later for a typed lane that took more. What the last turn said is from here on.
     last_turn_at: usize,
+    /// Where the last turn stood toward the node's report when its lane left it
+    /// ([`crate::inbox::AfterReport`]).
+    after_report: crate::inbox::AfterReport,
 }
 
 impl ChildRun {
@@ -1582,6 +1619,47 @@ pub(crate) fn clear_ready_marker(marker: Option<&Path>) {
     }
 }
 
+/// **The one turn of a `LaunchOnly` process, held to the rule every turn lane shares after a report**
+/// ([`crate::inbox::AfterReport`]): its stream is kept until it reports (and only until then), and
+/// the line that carries the report gives the instant the run must have ended by.
+pub(crate) struct ReportWatch {
+    grace: StdDuration,
+    after: std::cell::Cell<crate::inbox::AfterReport>,
+    turn: std::cell::RefCell<String>,
+}
+
+impl ReportWatch {
+    pub(crate) fn new(grace: StdDuration) -> Self {
+        ReportWatch {
+            grace,
+            after: Default::default(),
+            turn: Default::default(),
+        }
+    }
+
+    /// Take `line`: the grace's end, the one time a line arms it (`reported` reads the turn's
+    /// stream the row's way), and `None` otherwise.
+    pub(crate) fn line(&self, line: &str, reported: impl FnOnce(&str) -> bool) -> Option<Instant> {
+        let was = self.after.get();
+        if was != crate::inbox::AfterReport::Unreported {
+            return None;
+        }
+        let mut turn = self.turn.borrow_mut();
+        turn.push_str(line);
+        turn.push('\n');
+        let now = was.after_line(line, self.grace, || reported(&turn));
+        self.after.set(now);
+        match now {
+            crate::inbox::AfterReport::Grace { until } => {
+                // Read for the last time: what the turn says from here on is not kept twice.
+                *turn = String::new();
+                Some(until)
+            }
+            crate::inbox::AfterReport::Unreported | crate::inbox::AfterReport::Spent => None,
+        }
+    }
+}
+
 /// The `LaunchOnly` child, **unchanged**: the prompt is already in argv, so there is nothing to
 /// withhold and nothing to steer. codex, gemini and opencode all declare
 /// `launch_only_with_protocol_events()` and all take this path; §6.1 step 8 asserts their MCP
@@ -1607,20 +1685,23 @@ fn launch_only_child(
     // An endpoint node's key is scrubbed by the sink itself (`EventSink::scrub_key`), on this
     // live seam as on every other, before a line is kept.
     let stopped: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    let watch = ReportWatch::new(crate::inbox::REPORT_GRACE);
     let on_line = |line: &str| {
         if let Some(es) = events {
             es.record_line(line);
         }
         session.observe_line(line);
+        let armed = watch.line(line, |turn| adapter.reported(turn));
         let refusal = serde_json::from_str::<serde_json::Value>(line.trim())
             .ok()
             .and_then(|frame| adapter.auth_refusal(&frame));
-        match refusal {
-            Some(why) => {
+        match (refusal, armed) {
+            (Some(why), _) => {
                 stopped.borrow_mut().get_or_insert(why);
-                ControlFlow::Break(())
+                LineStep::Stop
             }
-            None => ControlFlow::Continue(()),
+            (None, Some(until)) => LineStep::EndBy(until),
+            (None, None) => LineStep::Continue,
         }
     };
     let output = run_bounded_watched(&mut cmd, bound, on_started, Some(&on_line));
@@ -1645,6 +1726,10 @@ fn launch_only_child(
         stopped: stopped.into_inner(),
         // One turn per process on this path: a next one is a new generation.
         last_turn_at: 0,
+        after_report: match output.ended_early {
+            true => crate::inbox::AfterReport::Spent,
+            false => crate::inbox::AfterReport::Unreported,
+        },
     })
 }
 
@@ -1771,6 +1856,7 @@ fn duplex_child(inv: &Invocation, child: ChildDuplex<'_>) -> Result<ChildRun, Sp
         denied_permissions: out.denied_permissions,
         stopped: out.stopped,
         last_turn_at: out.last_turn_at,
+        after_report: out.after_report,
     })
 }
 
@@ -3081,6 +3167,7 @@ pub fn run_spawn_watched(
                 // ACP's reader is code, and no refused-credential frame was measured on it.
                 stopped: None,
                 last_turn_at: r.last_turn_at,
+                after_report: r.after_report,
             })
             .map_err(SpawnError::from),
             // **codex over app-server**: the same driver as ACP under a thread vocabulary. The
@@ -3115,6 +3202,7 @@ pub fn run_spawn_watched(
                 denied_permissions: vec![],
                 stopped: r.stopped,
                 last_turn_at: r.last_turn_at,
+                after_report: r.after_report,
             })
             .map_err(SpawnError::from),
             LaunchPath::Duplex => duplex_child(
@@ -3240,6 +3328,7 @@ pub fn run_spawn_watched(
         req.report_schema.as_ref(),
     );
     outcome.unreported_tail = unreported_tail(adapter.as_ref(), run.last_turn());
+    outcome.after_report = run.after_report;
     note_stopped(&mut outcome, &run);
     // **The process has ended; nothing terminal is written yet.** The one instant at which "did
     // marion end this on a kill?" can be asked and answered for good — see
@@ -3372,6 +3461,7 @@ pub fn run_spawn_watched(
             );
             note_stopped(&mut later, &next);
             later.unreported_tail = unreported_tail(adapter.as_ref(), next.last_turn());
+            later.after_report = next.after_report;
             outcome = crate::continuation::fold(outcome, later);
             run = ChildRun {
                 capture_truncated: run.capture_truncated || next.capture_truncated,

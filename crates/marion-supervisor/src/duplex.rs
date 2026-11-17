@@ -595,6 +595,9 @@ pub struct DuplexOutcome {
     /// Where in [`Self::stdout`] the last turn marion delivered begins — 0 until a second turn is
     /// written. What the node wrote from here on is what it said in that turn.
     pub last_turn_at: usize,
+    /// Where the last turn stood toward the node's report when the driver left it:
+    /// [`crate::inbox::AfterReport::Spent`] where it ran past the grace and marion ended it.
+    pub after_report: crate::inbox::AfterReport,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -808,7 +811,7 @@ pub fn run_duplex(
     // Closing stdin is what ends a `--input-format stream-json` session — but not one retrying a
     // refused credential, which runs its whole backoff first: that one marion ends itself.
     drop(stdin);
-    if outcome.stopped.is_some() {
+    if outcome.stopped.is_some() || outcome.after_report.spent() {
         guard.end_now(&mut child);
     }
     // The leader's exit, observed unreaped; then the watchdog is disarmed, so its expiry kill can
@@ -1151,11 +1154,16 @@ fn drive(
     // boundary re-reads only a stream that grew, and a report once made stays made.
     let mut concluded = (false, 0);
     let mut phase = TurnPhase::InTurn { folded: false };
+    // The running turn's standing toward the report: its wait runs to the grace once it reported.
+    let mut after = crate::inbox::AfterReport::Unreported;
     loop {
         phase = match phase {
             TurnPhase::InTurn { folded } => {
-                let Some(event) = next_before(rx, abort_at) else {
-                    outcome.timed_out = true;
+                let Some(event) = next_before(rx, after.bound_of(abort_at)) else {
+                    // The grace, or the clock: the turn is ended the same way either way.
+                    after = after.expired(abort_at);
+                    outcome.after_report = after;
+                    outcome.timed_out = !after.spent();
                     return abort_turn(rx, stdin, spec, outcome);
                 };
                 match event {
@@ -1163,6 +1171,12 @@ fn drive(
                         let seen = handle_line(stdin, spec, outcome, &line)?;
                         if outcome.stopped.is_some() {
                             return Ok(());
+                        }
+                        if let Some(feed) = feed {
+                            after = feed.after_line(after, &line, || {
+                                let turn = outcome.stdout.get(outcome.last_turn_at..);
+                                turn.unwrap_or_default().to_string()
+                            });
                         }
                         match seen {
                             Seen::TurnEnded if folded => TurnPhase::Settling {
@@ -1233,6 +1247,7 @@ fn drive(
                             return Ok(());
                         }
                         outcome.last_turn_at = outcome.stdout.len();
+                        after = crate::inbox::AfterReport::Unreported;
                         TurnPhase::InTurn { folded: false }
                     }
                     Boundary::Hold => TurnPhase::Held,
@@ -2557,6 +2572,42 @@ exit 0"#
         assert!(!out.timed_out, "a reported node is not held to its bound");
         assert!(started.elapsed() < StdDuration::from_secs(10));
         assert_eq!(results(&out), ["REPORTED"]);
+    }
+
+    /// **A turn that runs on after its report is ended at the grace, not at the wall clock**: the
+    /// frame that carries the report arms it, the turn never ends, and the driver aborts it one
+    /// grace later and kills the tree, recording [`crate::inbox::AfterReport::Spent`] rather than a
+    /// timeout.
+    ///
+    /// Mutation: drop the `after_line` arm and the node runs to its fifteen-second bound.
+    #[test]
+    fn a_turn_that_runs_on_after_its_report_is_ended_at_the_grace() {
+        let dir = scratch("duplex-after-report");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let fx = fed(MidTurn::Queue);
+        let feed = fx
+            .feed
+            .clone()
+            .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")))
+            .with_report_grace(StdDuration::from_millis(300));
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"assistant","input":{{"narrative":"REPORTED"}}}}\n'
+sleep 30"#
+        );
+        let started = Instant::now();
+        let out = run_duplex(
+            SysCommand::new("sh").args(["-c", &script]),
+            &fed_spec(&marker, &feed, StdDuration::from_secs(15)),
+        )
+        .expect("the run returns");
+        assert!(started.elapsed() < StdDuration::from_secs(10));
+        assert_eq!(out.after_report, crate::inbox::AfterReport::Spent);
+        assert!(!out.timed_out, "the grace ended it, not the clock");
     }
 
     /// A hold is bounded by the node's wall clock: a child's end that never comes costs the node

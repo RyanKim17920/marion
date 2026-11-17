@@ -1838,9 +1838,39 @@ pub struct ChildOutcome {
     /// spawn declared a `report_schema` and that report's `data` matched it. Always `None` where no
     /// schema was declared.
     pub data: Option<serde_json::Value>,
+    /// **Where the last turn stood toward the report when the run ended**:
+    /// [`crate::inbox::AfterReport::Spent`] where the turn ran on past the grace after its report
+    /// and its lane ended it. Set by `run_spawn` from what the lane recorded.
+    pub after_report: crate::inbox::AfterReport,
+}
+
+/// **How marion stopped a child that had already reported** ([`ChildOutcome::stop_after_report`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAfterReport {
+    /// marion did not stop it after a report: it never reported, or it ended on its own.
+    No,
+    /// Its wall clock ran out after its report.
+    Clock,
+    /// Its turn ran on past [`crate::inbox::REPORT_GRACE`] after its report.
+    Grace,
 }
 
 impl ChildOutcome {
+    /// **Whether marion stopped this child after it had reported, and on what** — the one rule for
+    /// a stop that lands on reported work, on every lane: the report stands, verification runs
+    /// over what the child left, and the contract's exit description names the stop.
+    pub fn stop_after_report(&self) -> StopAfterReport {
+        match (
+            self.narrative.is_some(),
+            self.after_report.spent(),
+            self.timed_out,
+        ) {
+            (false, _, _) | (true, false, false) => StopAfterReport::No,
+            (true, true, _) => StopAfterReport::Grace,
+            (true, false, true) => StopAfterReport::Clock,
+        }
+    }
+
     /// Join what the harness's stream said with what marion observed of the process.
     ///
     /// `stderr` is kept printable ([`crate::printable::printable`]): it reaches the contract, the
@@ -1877,6 +1907,7 @@ impl ChildOutcome {
             timed_out: exit.timed_out,
             stderr,
             unreported_tail: None,
+            after_report: Default::default(),
         }
     }
 }
@@ -1959,8 +1990,13 @@ pub fn build_contract(
         }
     }
     // A child that never reported is Unreported even if everything else looks clean — the status
-    // is never silently promoted from a final message.
-    let status = if outcome.timed_out {
+    // is never silently promoted from a final message. **A child that reported keeps its report
+    // when marion then stops it** (its wall clock, or the grace after its report): the work it
+    // reported is finished, and only the turn that ran on was cut.
+    let after_report = outcome.stop_after_report();
+    let status = if after_report != StopAfterReport::No {
+        ExitStatus::Ok
+    } else if outcome.timed_out {
         ExitStatus::TimedOut
     } else if outcome.failure.is_some() {
         // Ahead of the `Unreported` arm on purpose: a child whose stream said *why* it failed has
@@ -1974,7 +2010,17 @@ pub fn build_contract(
     } else {
         ExitStatus::Ok
     };
-    let description = if outcome.timed_out {
+    let description = if after_report == StopAfterReport::Grace {
+        format!(
+            "child reported, then its turn ran on past the {} s marion allows after a report, so \
+             marion ended its process group; its report stands",
+            crate::inbox::REPORT_GRACE.as_secs()
+        )
+    } else if after_report == StopAfterReport::Clock {
+        "child reported, then its turn ran on to its timeout, so marion killed its process group; \
+         its report stands"
+            .into()
+    } else if outcome.timed_out {
         "child exceeded its timeout and its process group was killed".into()
     } else if let Some(signal) = outcome.signal {
         format!("child terminated by signal {signal}")
@@ -2654,6 +2700,74 @@ mod tests {
             vec![],
         );
         assert_eq!(c.completion.unwrap().status, ExitStatus::TimedOut);
+    }
+
+    /// **A child that reported keeps its report however marion then stopped it**: at its wall
+    /// clock, or at the grace after its report, the status is the report's and the description
+    /// names the stop — and a failure claim the turn made after the report (a 503 it retried)
+    /// does not demote it. A child that never reported still times out.
+    #[test]
+    fn a_reported_child_stopped_by_marion_keeps_its_report_and_names_the_stop() {
+        let contract = |outcome: &ChildOutcome| {
+            build_contract(
+                TaskId("t".into()),
+                AgentId("r".into()),
+                marion_core::Harness::Acp,
+                RepoIdentity {
+                    git_common_dir: Some("/r/.git".into()),
+                    head_branch: None,
+                },
+                Some(Oid("a".repeat(40))),
+                Workspace::Worktree {
+                    path: "/wt".into(),
+                    branch: "b".into(),
+                },
+                "do it",
+                &[],
+                &[Glob("**".into())],
+                &[Glob("**".into())],
+                Duration::from_secs(900),
+                now(),
+                outcome,
+                Some(vec![]),
+                None,
+                vec![],
+                vec![],
+            )
+            .completion
+            .unwrap()
+        };
+        let reported = |timed_out, after_report| ChildOutcome {
+            narrative: Some("did it".into()),
+            failure: Some("503 high demand".into()),
+            timed_out,
+            after_report,
+            signal: Some(9),
+            ..ChildOutcome::default()
+        };
+        let clock = contract(&reported(true, crate::inbox::AfterReport::Unreported));
+        assert_eq!(clock.status, ExitStatus::Ok);
+        assert!(
+            clock.exit.description.contains("ran on to its timeout")
+                && clock.exit.description.contains("its report stands"),
+            "{}",
+            clock.exit.description
+        );
+        let grace = contract(&reported(true, crate::inbox::AfterReport::Spent));
+        assert_eq!(grace.status, ExitStatus::Ok);
+        assert!(
+            grace
+                .exit
+                .description
+                .contains("past the 60 s marion allows after a report"),
+            "{}",
+            grace.exit.description
+        );
+        let unreported = ChildOutcome {
+            narrative: None,
+            ..reported(true, crate::inbox::AfterReport::Unreported)
+        };
+        assert_eq!(contract(&unreported).status, ExitStatus::TimedOut);
     }
 
     #[test]

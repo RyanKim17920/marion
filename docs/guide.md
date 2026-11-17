@@ -94,6 +94,11 @@ list` is its old name).
 tree, confirms it is gone and records the run as timed out. A permission the node asks for that
 no rule decides is refused at once, since marion has nobody to ask.
 
+A child that has reported is done: once its report lands, its turn has 60 seconds to end on its
+own (a harness retrying a failed request after its report runs on otherwise), and then marion ends
+its process tree. A child stopped after its report, by that grace or by its wall clock, keeps its
+report: its verification runs and its contract says what stopped it.
+
 A child's own clock never runs past what is left of its parent's, or its root's where the root
 has a wall clock. `--budget-usd <n>` caps, in US dollars, what a root and everything it spawns
 may spend together; at 80% the root is told to wrap up, and at the limit marion cancels the tree

@@ -2812,9 +2812,9 @@ fn launch_only_generation(
         match refusal {
             Some(why) => {
                 stopped.borrow_mut().get_or_insert(why);
-                std::ops::ControlFlow::Break(())
+                crate::run::LineStep::Stop
             }
-            None => std::ops::ControlFlow::Continue(()),
+            None => crate::run::LineStep::Continue,
         }
     };
     let out = run_bounded_watched(&mut cmd, bound, on_started, Some(&on_line));

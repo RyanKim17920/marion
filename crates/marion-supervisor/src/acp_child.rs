@@ -533,15 +533,28 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
             )?;
         }
     }
-    let answered = prompt_session(
+    let settled = prompt_session(
         &mut agent,
         &session,
         spec.prompt,
         deadline,
         spec.turns.as_ref(),
     )?;
+    let (mut run, _) = agent.finish(settled != Settled::Answered);
+    if let Settled::CutShort(after) = settled {
+        run.after_report = after;
+    }
+    Ok(run)
+}
 
-    Ok(agent.finish(!answered).0)
+/// **How [`prompt_session`] left the session.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// Every prompt was answered and the inbox sealed, or the agent ended on its own.
+    Answered,
+    /// marion cut the session short: at the wall clock, or ([`crate::inbox::AfterReport::Spent`])
+    /// at the grace a turn has after the node's report.
+    CutShort(crate::inbox::AfterReport),
 }
 
 /// §3.3's stage two: `initialize`, and the narrowed capabilities it answers with.
@@ -694,8 +707,11 @@ fn select_in_session(
 }
 
 /// `session/prompt` — the first, and every one the node's inbox then holds — and the turn's expiry.
-/// `false` when marion cut the session short: a prompt the agent never answered, or a hold that
-/// outlived the wall clock.
+/// [`Settled::CutShort`] when marion cut the session short: a prompt the agent never answered, a
+/// hold that outlived the wall clock, or a turn that ran on past [`crate::inbox::REPORT_GRACE`]
+/// after the node's report ([`crate::inbox::AfterReport`], the rule every turn lane shares: the
+/// prompt's wait runs to the grace once a frame of the turn holds the report, and the prompt is
+/// then cancelled as it is at the clock).
 ///
 /// Every prompt in flight settles before a boundary: the next queued message is then sent as a
 /// prompt of its own, an empty inbox still owed a background child's end is waited on, and one
@@ -714,7 +730,8 @@ fn prompt_session(
     prompt: &str,
     deadline: Instant,
     turns: Option<&crate::inbox::TurnFeed>,
-) -> Result<bool, AcpChildError> {
+) -> Result<Settled, AcpChildError> {
+    use crate::inbox::AfterReport;
     let mut last_id = FIRST_PROMPT_ID;
     send(
         agent,
@@ -726,30 +743,55 @@ fn prompt_session(
     }
     let folding = turns.filter(|f| f.folds());
     let mut pending = vec![last_id];
+    // The running turn's standing toward the report, and how many of its frames that was read over.
+    let mut after = AfterReport::Unreported;
+    let mut read = agent.frame_count();
     loop {
         while let Some(&id) = pending.first() {
             let mut sent = Vec::new();
-            let answered = agent.settle_while(id, deadline, |agent| {
-                let Some(feed) = folding.filter(|_| agent.take_wake()) else {
-                    return;
-                };
-                while let Some(msg) = feed.source.take_next() {
-                    last_id += 1;
-                    if send_turn(agent, feed, session, last_id, &msg, VIA_MID_TURN) {
-                        sent.push(last_id);
+            // Re-entered once, with the grace as its bound, when a frame arms it.
+            let answered = loop {
+                let mut armed = false;
+                let got = agent.settle_until(after.bound(deadline), |agent| {
+                    if let Some(feed) = folding.filter(|_| agent.take_wake()) {
+                        while let Some(msg) = feed.source.take_next() {
+                            last_id += 1;
+                            if send_turn(agent, feed, session, last_id, &msg, VIA_MID_TURN) {
+                                sent.push(last_id);
+                            }
+                        }
                     }
+                    if let Some(feed) = turns.filter(|_| after == AfterReport::Unreported)
+                        && agent.frame_count() > read
+                    {
+                        let new = agent.frames_since(read);
+                        read = agent.frame_count();
+                        after = feed
+                            .after_line(after, &new, || agent.frames_since(agent.last_turn_line));
+                        armed = after != AfterReport::Unreported;
+                    }
+                    let answer = agent.responses.iter().find(|(k, _)| *k == id);
+                    match answer {
+                        Some((_, f)) => Some(Some(f.clone())),
+                        None => armed.then_some(None),
+                    }
+                });
+                match got {
+                    Some(Some(frame)) => break Some(frame),
+                    Some(None) => continue,
+                    None => break None,
                 }
-            });
+            };
             pending.remove(0);
             pending.extend(sent);
             if answered.is_none() {
                 let _ = agent.write(&acp::cancel_notification(session));
                 agent.settle(last_id, Instant::now() + CANCEL_GRACE);
-                return Ok(false);
+                return Ok(Settled::CutShort(after.expired(Some(deadline))));
             }
         }
         let Some(feed) = turns else {
-            return Ok(true);
+            return Ok(Settled::Answered);
         };
         // The shared rule, §7.6's grace turn included (`TurnFeed::boundary`).
         let since = agent.frames_since(agent.last_turn_line);
@@ -764,9 +806,11 @@ fn prompt_session(
             Boundary::Deliver(msg) | Boundary::AskForReport(msg) => {
                 last_id += 1;
                 if !send_turn(agent, feed, session, last_id, &msg, VIA_NEXT_TURN) {
-                    return Ok(true);
+                    return Ok(Settled::Answered);
                 }
                 pending.push(last_id);
+                after = AfterReport::Unreported;
+                read = agent.frame_count();
             }
             // Owed a background child's end: wait for the inbox, bounded by the wall clock.
             Boundary::Hold => loop {
@@ -774,18 +818,18 @@ fn prompt_session(
                     break;
                 }
                 if Instant::now() >= deadline {
-                    return Ok(false);
+                    return Ok(Settled::CutShort(AfterReport::Unreported));
                 }
                 if agent.exited() {
-                    return Ok(true);
+                    return Ok(Settled::Answered);
                 }
                 // Answered while waiting: an agent may still ask marion something between turns.
                 agent.classify();
                 agent.wait_event(deadline);
             },
             // Idle at the clock with a turn waiting: no prompt to cancel.
-            Boundary::Expired => return Ok(false),
-            Boundary::End => return Ok(true),
+            Boundary::Expired => return Ok(Settled::CutShort(AfterReport::Unreported)),
+            Boundary::End => return Ok(Settled::Answered),
         }
     }
 }
@@ -2654,5 +2698,33 @@ exit 0"#;
             "a reported agent is not held to its bound"
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// **A prompt that runs on after its report is cancelled at the grace, not at the clock**
+    /// (opencode 2.x retried a 503 for minutes after `report`): the update that carries the report
+    /// arms it, the prompt is never answered, and the session is cut one grace later, recording
+    /// [`crate::inbox::AfterReport::Spent`].
+    ///
+    /// Mutation: drop the arm in `prompt_session` and the session waits out its 20 s bound.
+    #[test]
+    fn a_prompt_that_runs_on_after_its_report_is_cancelled_at_the_grace() {
+        let dir = scratch("acp-after-report");
+        let fx = fed(MidTurn::Queue);
+        let script = r#"read -r prompt
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"rawInput":{"narrative":"REPORTED"}}}}'
+sleep 30"#;
+        let inv = fed_agent(&dir, script);
+        let reporting = Fed {
+            feed: fx
+                .feed
+                .clone()
+                .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")))
+                .with_report_grace(Duration::from_millis(300)),
+            ..fx
+        };
+        let started = Instant::now();
+        let run = run_acp_child(reporting.spec(&inv)).expect("the session ends");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(run.after_report, crate::inbox::AfterReport::Spent);
     }
 }
