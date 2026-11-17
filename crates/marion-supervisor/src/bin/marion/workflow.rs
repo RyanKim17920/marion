@@ -141,13 +141,17 @@ pub fn run(
         "list" => {
             // Never empty: the built-ins are always listed.
             for f in workflow_file::all(repo, user) {
+                // Why it is invalid goes last, after where it is from, so a long reason runs on
+                // rather than into the next column.
+                let mut why = None;
                 let state = match (workflow_file::check_found(repo, &f), &f.path) {
                     // The first clause only: a missing agent type's refusal goes on to list
                     // every type and the rows to add, which `show` and `check` print whole.
                     (Err(e), _) => {
-                        let why = short(&e);
-                        let first = why.lines().next().unwrap_or_default();
-                        format!("invalid: {}", first.split("; ").next().unwrap_or(first))
+                        let e = short(&e);
+                        let first = e.lines().next().unwrap_or_default();
+                        why = Some(first.split("; ").next().unwrap_or(first).to_string());
+                        "invalid".to_string()
                     }
                     (Ok(_), _) if f.source == Source::User => "yours".to_string(),
                     (Ok(_), None) => "ready".to_string(),
@@ -163,11 +167,12 @@ pub fn run(
                     }
                 };
                 say(format!(
-                    "{:<16} {:<8} {:<22} {}",
+                    "{:<16} {:<8} {:<22} {}{}",
                     f.name,
                     f.source.word(),
                     state,
-                    f.whence()
+                    f.whence(),
+                    why.map(|w| format!(" — {w}")).unwrap_or_default()
                 ));
             }
             ExitCode::SUCCESS
@@ -463,7 +468,9 @@ mod tests {
         let lines: Vec<&str> = listed.lines().collect();
         assert_eq!(lines.len(), 4, "{listed}");
         assert!(
-            lines[0].starts_with("broken") && lines[0].contains("invalid: schema"),
+            lines[0].starts_with("broken")
+                && lines[0].contains(" invalid ")
+                && lines[0].contains(" — schema"),
             "{listed}"
         );
         assert!(
@@ -477,8 +484,8 @@ mod tests {
 
         assert_eq!(
             lines[3],
-            "swe              built-in invalid: step[0].on: no agent type is named `planner`, \
-             `coder`, `reviewer` marion's built-in swe",
+            "swe              built-in invalid                marion's built-in swe — step[0].on: \
+             no agent type is named `planner`, `coder`, `reviewer`",
             "{listed}"
         );
 
