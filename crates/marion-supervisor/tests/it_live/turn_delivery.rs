@@ -12,9 +12,10 @@
 //!    `stream-json:next-turn`, and reaches the model once — the bridge's channel frame is not a
 //!    second copy.
 //!
-//! Both again on a real **`opencode acp`** root, the ACP row's typed turn: the steer is written as
-//! a second `session/prompt` mid-turn and opencode folds it (`acp:mid-turn`), and the ended child —
-//! a real codex, so an opencode parent with a codex child — is its next prompt (`acp:next-turn`).
+//! Both again on a real **`opencode acp`** root, the ACP row's typed turn: the steer is queued
+//! while the turn runs (the agent's `MidTurn::Queue`) and is its next prompt (`acp:next-turn`), and
+//! the ended child — a real codex, so an opencode parent with a codex child — is its next prompt
+//! too (`acp:next-turn`).
 //!
 //! # Running it
 //!
@@ -411,13 +412,14 @@ const OC_STEER_ROOT: &str = "MARION-TD-OC-STEER-ROOT-2f77";
 const OC_STEER_PREFIX: &str = "tdocsteer";
 const OC_STEER_TEXT: &str = "MARION-TD-OC-STEER-TEXT-81ad: also mention the docs";
 
-/// **An operator's steer into a running `opencode acp` node is folded into its running turn.**
-/// The ACP row's refinement for opencode is `MidTurn::Fold` (S31 `p0a/acp-opencode-fold`), so marion
-/// writes the message as a second `session/prompt` while the first is in flight: written while the
-/// turn's second request is held, it is in the third request — after the second call's result,
-/// the same turn — and not in the held one, and it is journaled delivered once, `acp:mid-turn`.
+/// **An operator's steer into a running `opencode acp` node is queued and is its next prompt.**
+/// The opencode agent's `MidTurn::Queue` holds a message written mid-turn until the turn ends,
+/// because 2.x refuses a second `session/prompt` while one runs (conformance P-midturn, 2.2.6).
+/// Written while the turn's second request is held, it is in neither the held request nor the
+/// third — the rest of the same turn — but in a later request, and it is journaled delivered once,
+/// `acp:next-turn`, only after the turn it arrived in.
 #[test]
-fn a_steer_into_a_running_acp_opencode_node_is_read_in_the_next_request_of_the_same_turn() {
+fn a_steer_into_a_running_acp_opencode_node_is_queued_as_its_next_prompt() {
     let first = format!("{OC_STEER_PREFIX}_00");
     let second = format!("{OC_STEER_PREFIX}_01");
     let (f, s) = (first.clone(), second.clone());
@@ -459,9 +461,16 @@ fn a_steer_into_a_running_acp_opencode_node_is_read_in_the_next_request_of_the_s
         panic!("node/steer was refused: {outcome:?}")
     };
     assert_eq!(body["queued"], json!(true), "{body}");
-    wait_until("the steer to be delivered mid-turn", || {
-        !delivered(&bed, &root).is_empty()
+    wait_until("the steer to be queued", || {
+        bed.records().iter().any(|k| {
+            matches!(k,
+            RecordKind::MessageQueued(q) if q.agent_id == root)
+        })
     });
+    assert!(
+        delivered(&bed, &root).is_empty(),
+        "a steer is not written into a running opencode turn: 2.x refuses a second prompt"
+    );
     hold.release();
     finish(run, RUN_BOUND, &bed.dir.join("run.stderr"));
 
@@ -472,29 +481,36 @@ fn a_steer_into_a_running_acp_opencode_node_is_read_in_the_next_request_of_the_s
         .collect();
     let held = root_requests
         .iter()
-        .find(|r| !carries(&r["body"], &second))
+        .position(|r| !carries(&r["body"], &second))
         .expect("the held second request is logged");
     assert!(
-        !carries(&held["body"], OC_STEER_TEXT),
+        !carries(&root_requests[held]["body"], OC_STEER_TEXT),
         "the steer cannot be in the request that was already in flight"
     );
-    let next = root_requests
+    let third = root_requests
         .iter()
-        .find(|r| carries(&r["body"], &second))
+        .position(|r| carries(&r["body"], &second))
         .expect("the turn went on to a third request");
     assert!(
-        carries(&next["body"], OC_STEER_TEXT),
-        "opencode folds the second prompt into its running loop: the model reads the steer in \
-         the request that carries the second call's result (request log: {})",
+        !carries(&root_requests[third]["body"], OC_STEER_TEXT),
+        "a queued steer is not folded into the turn it arrived in (request log: {})",
         bed.server.reqlog_path().display()
+    );
+    let read = root_requests
+        .iter()
+        .position(|r| carries(&r["body"], OC_STEER_TEXT))
+        .expect("the model reads the steer in the next turn");
+    assert!(
+        read > third,
+        "the steer is read only after the turn it arrived in"
     );
     assert_eq!(
         delivered(&bed, &root)
             .into_iter()
             .map(|(_, via)| via)
             .collect::<Vec<_>>(),
-        ["acp:mid-turn"],
-        "delivered once, into the running turn"
+        ["acp:next-turn"],
+        "delivered once, as the node's next prompt"
     );
 }
 
