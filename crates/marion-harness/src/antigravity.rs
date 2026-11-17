@@ -244,6 +244,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     readiness: Readiness::Ungated,
     // Nothing measured beyond what the row compiles: `--conversation` is the row's resume
     // grammar (s32), not this table's supervisor-driven `resume`. `false` is "not measured".
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // Measured on 1.2.8 (s32): in the default `request-review` mode a headless `write_to_file` is
     // auto-denied; `--mode accept-edits` is what a `write` compiles.

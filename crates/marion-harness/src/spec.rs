@@ -230,6 +230,9 @@ pub struct HarnessSpec {
     pub model: ModelForm,
     /// Whether the first turn waits on the bridge's readiness marker (§6.1 step 8).
     pub readiness: Readiness,
+    /// **What drives a headless node of this row**: the row's own headless argv, or, from a
+    /// release on, an ACP agent running the same binary ([`HeadlessLane`]).
+    pub headless_lane: HeadlessLane,
     /// What the harness's software claims before any surface clips it
     /// ([`crate::caps::advertised`]): every `true` names its measurement in the row.
     pub advertised: Advertised,
@@ -1587,6 +1590,41 @@ impl Release {
         match self {
             Release::Known(r) => Some(r),
             Release::Unread => None,
+        }
+    }
+}
+
+/// **Which lane drives a headless node of a row**, as data keyed on the release the row's program
+/// answers ([`Release`]), so a release whose own headless subcommand cannot carry marion's contract
+/// is driven another way under the same name, and every earlier one keeps the row's argv.
+///
+/// Only a headless node moves: a pane is the row's TUI on every release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessLane {
+    /// The row's own headless argv, on every release.
+    Own,
+    /// **From `floor` on, the ACP refinement row `agent` drives the node** (`crate::acp::AGENTS`;
+    /// a row whose release is this row's, so the version gate, the update switch and the boot are
+    /// this row's by construction, and only the transport differs). An unread release keeps the
+    /// row's own lane, whose launch then refuses it ([`Refusal::UnreadRelease`]) where the argv
+    /// reads one.
+    AcpFrom {
+        agent: &'static str,
+        floor: (u64, u64, u64),
+        note: &'static str,
+    },
+}
+
+impl HeadlessLane {
+    /// The ACP agent that drives a headless node at `release`, or `None` where the row's own argv
+    /// does.
+    pub fn acp_agent_at(self, release: &Release) -> Option<&'static str> {
+        match self {
+            HeadlessLane::Own => None,
+            HeadlessLane::AcpFrom { agent, floor, .. } => release
+                .known()
+                .is_some_and(|r| crate::caps::at_least(r, floor))
+                .then_some(agent),
         }
     }
 }

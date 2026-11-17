@@ -234,6 +234,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     axes: AxesRule::Split,
     model: ModelForm::AsGiven,
     readiness: Readiness::Ungated,
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // v0.22.2's default toolsets carry the file and terminal tools, and nothing marion compiles
     // withholds them.

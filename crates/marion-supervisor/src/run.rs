@@ -1158,6 +1158,47 @@ pub fn launch_release(
     }
 }
 
+/// **The agent type a headless launch of `ty` runs as**: `ty` itself, unless its row drives a
+/// headless node of the installed release through an ACP agent on the same binary
+/// ([`marion_harness::spec::HeadlessLane`]) — opencode 2.x through `opencode acp` — and then `ty`
+/// bound to that agent under the protocol's row, its name and every other field unchanged, so the
+/// journal, the contract and a resume all name the lane the node ran on. The release is the row's
+/// program's cached `--version` ([`harness_version`]); one that did not answer keeps the row's
+/// own lane, whose launch refuses it. Asked once per launch, before anything reads the harness.
+pub fn on_headless_lane(
+    ty: marion_core::agent_type::AgentType,
+) -> marion_core::agent_type::AgentType {
+    let row = marion_harness::adapter::harness_spec(ty.harness);
+    if ty.acp_agent.is_some() || row.headless_lane == marion_harness::spec::HeadlessLane::Own {
+        return ty;
+    }
+    let release = row
+        .program
+        .map_or(marion_harness::spec::Release::Unread, |p| {
+            release_in(&harness_version(p, ty.harness))
+        });
+    on_lane_at(ty, &release)
+}
+
+/// [`on_headless_lane`] at a release already read.
+pub(crate) fn on_lane_at(
+    ty: marion_core::agent_type::AgentType,
+    release: &marion_harness::spec::Release,
+) -> marion_core::agent_type::AgentType {
+    let lane = marion_harness::adapter::harness_spec(ty.harness).headless_lane;
+    match lane
+        .acp_agent_at(release)
+        .filter(|_| ty.acp_agent.is_none())
+    {
+        Some(agent) => marion_core::agent_type::AgentType {
+            harness: marion_core::harness::Harness::Acp,
+            acp_agent: Some(agent.to_string()),
+            ..ty
+        },
+        None => ty,
+    }
+}
+
 /// **The release a `--version` answer names, as an [`Arg::FromRelease`] floor compares it**: the
 /// `major.minor.patch` token ([`marion_harness::probe::version_in`], the reading every version gate
 /// makes), not the whole line. opencode 2.x answers `opencode v2.2.6`, which no floor parses, so
@@ -2395,7 +2436,8 @@ pub fn run_spawn_watched(
             *allow_wider_children,
         )?,
     };
-    let agent_type = snapshot.launch_type(&req.agent_type)?;
+    // A child is always headless, so its row's lane for the installed release decides how it runs.
+    let agent_type = on_headless_lane(snapshot.launch_type(&req.agent_type)?);
     // What the operator passes this type's nodes past the inherit filter, read now so a broken
     // file refuses before any side effect.
     let passthrough =

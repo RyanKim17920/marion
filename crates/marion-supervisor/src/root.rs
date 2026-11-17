@@ -876,6 +876,11 @@ pub fn prepare_watched(
         Err(SpawnError::UnknownAgentType(name)) => Err(RootError::UnknownAgentType(name)),
         other => other.map_err(RootError::Run),
     }?;
+    // A headless root runs on its row's lane for the installed release; a pane is the row's TUI.
+    let agent_type = match spec.pane {
+        true => agent_type,
+        false => crate::run::on_headless_lane(agent_type),
+    };
     snapshot
         .write(&project, &agent_id)
         .map_err(RootError::Run)?;

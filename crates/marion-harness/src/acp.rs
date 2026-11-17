@@ -238,6 +238,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     //   saw in a `session/new` result), and marion has driven none of them against a live
     //   agent. §3.3's *degrade visibly*: a `false` here is "marion has not measured it", and
     //   the honest cost is an understated tool rather than a greyed-in action that then fails.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities {
             fork: true,
@@ -925,13 +926,19 @@ pub enum CannedRecipe {
 }
 
 impl CannedRecipe {
-    /// **The read-only switch the recipe's documents carry**: opencode's row's own, linked rather
-    /// than copied, because both documents (the config file and `OPENCODE_CONFIG_CONTENT`) are the
-    /// ones that row's switch rides on `opencode run`, read by the same binary.
-    pub fn read_only(self) -> ReadOnly {
+    /// **The built-in row whose documents the recipe writes**, read by the same binary that row
+    /// launches: what the agent's switches and tool names are linked to, never copied from.
+    pub fn row(self) -> &'static HarnessSpec {
         match self {
-            CannedRecipe::OpencodeConfigDocument => opencode::SPEC.read_only,
+            CannedRecipe::OpencodeConfigDocument => &opencode::SPEC,
         }
+    }
+
+    /// **The read-only switch the recipe's documents carry**: its row's own ([`Self::row`]),
+    /// because both documents (the config file and `OPENCODE_CONFIG_CONTENT`) are the ones that
+    /// row's switch rides on `opencode run`.
+    pub fn read_only(self) -> ReadOnly {
+        self.row().read_only
     }
 }
 
@@ -3223,6 +3230,53 @@ mod tests {
             ..spec::Fields::default()
         };
         apply_updates(&binding, &mut f).map(|()| f)
+    }
+
+    /// **A row's headless lane is an ACP agent running the row's own binary, from a release on**:
+    /// opencode's from 2.0.0, every earlier release and an unread one keeping `opencode run`, and
+    /// every other row its own argv. The agent's release is the row's, so the gate, the update
+    /// switch and the boot one row states are what the agent's launch reads.
+    #[test]
+    fn a_headless_lane_moves_to_an_acp_agent_on_the_same_binary_only_from_its_floor() {
+        let at = |r: &str| spec::Release::Known(r.into());
+        let lane = crate::opencode::SPEC.headless_lane;
+        for (release, agent) in [
+            (at("1.17.3"), None),
+            (at("1.18.33"), None),
+            (at("1.19.5"), None),
+            (spec::Release::Unread, None),
+            (at("2.0.0"), Some(OPENCODE.id)),
+            (at("2.2.6"), Some(OPENCODE.id)),
+            (at("2.3.0"), Some(OPENCODE.id)),
+        ] {
+            assert_eq!(lane.acp_agent_at(&release), agent, "{release:?}");
+        }
+        for h in Harness::ALL {
+            let row = crate::adapter::harness_spec(h);
+            match row.headless_lane {
+                spec::HeadlessLane::Own => {}
+                spec::HeadlessLane::AcpFrom { agent, note, .. } => {
+                    let a = super::agent(agent).unwrap_or_else(|| panic!("{h}: no agent {agent}"));
+                    assert_eq!(
+                        a.release,
+                        Release::Row(h),
+                        "{h}: {agent} runs another binary"
+                    );
+                    assert_eq!(
+                        a.updates,
+                        AgentUpdates::Twin(h),
+                        "{h}: {agent}'s update switch"
+                    );
+                    assert_eq!(a.boot, row.boot, "{h}: {agent}'s boot");
+                    assert!(!note.trim().is_empty(), "{h}: a lane with no measurement");
+                }
+            }
+        }
+        let moved: Vec<Harness> = Harness::ALL
+            .into_iter()
+            .filter(|h| crate::adapter::harness_spec(*h).headless_lane != spec::HeadlessLane::Own)
+            .collect();
+        assert_eq!(moved, [Harness::OpenCode]);
     }
 
     /// **A read-only `opencode acp` node is held by its row's own switch**, which its documents

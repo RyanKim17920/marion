@@ -288,6 +288,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // watched `isError`, a provider 500 and `--auto-approve false`, none of which is one of the
     // ten; `--id` exists and exits 1 headless, so `resume` is measured *absent* rather than
     // unmeasured, and the answer is the same `false`.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // Measured on 3.0.61 (`tests/fixtures/s27/`): `editor` and `run_commands` are among the 26
     // tools every launch offers, and nothing marion compiles withholds them.
