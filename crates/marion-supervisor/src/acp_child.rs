@@ -742,6 +742,10 @@ fn prompt_session(
 ) -> Result<Settled, AcpChildError> {
     use crate::inbox::AfterReport;
     let mut last_id = FIRST_PROMPT_ID;
+    // The running turn's standing toward the report, and how many frames preceded what it has been
+    // read over: counted before the prompt goes, so a frame the agent writes at once is still read.
+    let mut after = AfterReport::Unreported;
+    let mut read = agent.frame_count();
     send(
         agent,
         &acp::prompt_request(last_id, session, prompt),
@@ -752,9 +756,6 @@ fn prompt_session(
     }
     let folding = turns.filter(|f| f.folds());
     let mut pending = vec![last_id];
-    // The running turn's standing toward the report, and how many of its frames that was read over.
-    let mut after = AfterReport::Unreported;
-    let mut read = agent.frame_count();
     loop {
         while let Some(&id) = pending.first() {
             let mut sent = Vec::new();
@@ -776,8 +777,11 @@ fn prompt_session(
                     if let Some(feed) = turns.filter(|_| after == AfterReport::Unreported)
                         && agent.frame_count() > read
                     {
+                        // Counted first: a frame landing between the two reads is read again
+                        // next time, never skipped.
+                        let upto = agent.frame_count();
                         let new = agent.frames_since(read);
-                        read = agent.frame_count();
+                        read = upto;
                         after = feed
                             .after_line(after, &new, || agent.frames_since(agent.last_turn_line));
                         armed = after != AfterReport::Unreported;
@@ -823,7 +827,8 @@ fn prompt_session(
                 }
                 pending.push(last_id);
                 after = AfterReport::Unreported;
-                read = agent.frame_count();
+                // The count before the prompt went ([`send_turn`]), so its first frames are read.
+                read = agent.last_turn_line;
             }
             // Owed a background child's end: wait for the inbox, bounded by the wall clock.
             Boundary::Hold => loop {
