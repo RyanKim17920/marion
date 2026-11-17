@@ -8,8 +8,6 @@
 //!
 //! No allowlist: the rule has no tracked debt, so any finding fails the check.
 
-use syn::spanned::Spanned;
-
 use crate::scan::{Axis, Scanner};
 
 pub const FIX: &str = "\
