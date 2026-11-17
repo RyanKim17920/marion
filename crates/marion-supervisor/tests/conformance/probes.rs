@@ -873,8 +873,18 @@ fn p_approval(c: &mut Ctx<'_>) -> Outcome {
             }
         }),
         // No mode set is marion's own default for every built-in: the agent's own permission ask
-        // then reaches marion, and marion answers it with the agent's allow option.
-        Approval::SessionMode { .. } => Box::new(|_: &mut Launch| {}),
+        // then reaches marion, and marion answers it with the agent's allow option. An agent whose
+        // own default runs the tool unasked would never put that answer to the test, so where the
+        // row of the binary it runs states the operator config that contests the default, its
+        // documents carry it: the agent then asks, and only marion's answer runs `report`.
+        Approval::SessionMode { .. } => {
+            let contest = session_contest(c.t);
+            Box::new(move |l: &mut Launch| {
+                if let Some(c) = contest {
+                    contest_documents(&l.files, c);
+                }
+            })
+        }
         Approval::OperatorAllowlist { rule, file, .. } => {
             return Outcome::unsupported(
                 P,
@@ -902,6 +912,9 @@ fn p_approval(c: &mut Ctx<'_>) -> Outcome {
         Approval::DeclarationKey {
             contest: Some(c), ..
         } => format!("; operator config contesting it: {c}"),
+        Approval::SessionMode { .. } => session_contest(c.t).map_or(String::new(), |c| {
+            format!("; operator config contesting the agent's default: {c}")
+        }),
         _ => String::new(),
     };
     s.log.note(format!(
@@ -975,6 +988,17 @@ fn p_approval(c: &mut Ctx<'_>) -> Outcome {
         }
     );
     Outcome::judged(P, granted && ungranted_ok, expected, observed)
+}
+
+/// The operator config that makes an ACP agent ask where its default would not: the `contest` of
+/// the built-in row whose binary the agent runs ([`acp::Binding::twin`]), where that row's grant is
+/// a declaration key whose harness runs the tool unasked by default. `None` for any other agent.
+fn session_contest(t: &Target) -> Option<&'static str> {
+    let twin = acp::Binding::refined(t.acp_agent()?).twin()?;
+    match twin.approval {
+        Approval::DeclarationKey { contest, .. } => contest,
+        _ => None,
+    }
 }
 
 fn strip_flag(args: &mut Vec<String>, flag: &str, takes_value: bool) {
@@ -2475,6 +2499,30 @@ pub fn fixture_dir(out: &Path, selector: &str, version: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **P-approval contests an ACP agent's allow-by-default with its binary's own row's
+    /// contest**, so an ask reaches marion: `opencode acp` carries the `opencode` row's `marion_*:
+    /// ask`; an agent whose twin's grant is not a contested declaration key, or which has no twin,
+    /// carries none, and is judged as before.
+    #[test]
+    fn p_approval_contests_an_acp_agent_only_through_its_twin_rows_contest() {
+        let contests: std::collections::BTreeMap<String, Option<&str>> = target::all()
+            .into_iter()
+            .filter_map(|(selector, built)| Some((selector, session_contest(&built.ok()?))))
+            .filter(|(selector, _)| selector.starts_with("acp:"))
+            .collect();
+        let want = match marion_harness::opencode::SPEC.approval {
+            Approval::DeclarationKey { contest, .. } => contest,
+            other => panic!("opencode's grant moved: {}", other.kind()),
+        };
+        assert!(want.is_some());
+        assert_eq!(contests["acp:opencode"], want);
+        for (selector, contest) in &contests {
+            if selector != "acp:opencode" {
+                assert_eq!(*contest, None, "{selector}");
+            }
+        }
+    }
 
     /// P-flags passes with nothing absent; on a listed release whatever is absent is the bar; on
     /// any other, only a flag the bar's help named fails it; with no bar, it cannot say.

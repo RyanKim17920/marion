@@ -1005,8 +1005,10 @@ pub const OPENCODE: Agent = Agent {
         mode: true,
     },
     note: "S21: initialize, session/new, session/prompt and a real `marion_report` tool call, \
-           against opencode 1.17.3. Its canned recipe is inferred from S13 over the same binary, \
-           not measured on the `acp` subcommand",
+           against opencode 1.17.3; the canned recipe was since measured on `acp` itself (the \
+           conformance battery on 1.19.3, 2.2.6 and 2.3.0). It runs every tool unasked by \
+           default and asks over `session/request_permission` where its config says `ask` \
+           (P-approval, 2026-11-16, 1.18.33, 2.2.6 and 2.3.0: one ask, answered allow-once)",
 };
 
 /// `@agentclientprotocol/claude-agent-acp` — an ACP Registry **shim**, not a vendor's own server.
