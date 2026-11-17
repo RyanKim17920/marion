@@ -589,10 +589,11 @@ fn workflow_help() -> String {
          \x20 list          every workflow, where it is, and whether it may run\n\
          \x20 show <name>   what a workflow runs, step by step\n\
          \x20 check <file>  check a file and say what it would run\n\
-         \x20 run <name>    run it and print how each step ended; --input name=text gives an\n\
-         \x20               input (--task <text> is --input task=<text>), --detach returns once\n\
-         \x20               it has started. It exits 1 unless the run succeeds. --budget-usd <n>\n\
-         \x20               and --wall <45m> replace the workflow's own budget and clock.\n\
+         \x20 run <name>    run it, then print how each step ended and what it spent; --input\n\
+         \x20               name=text gives an input (--task <text> is --input task=<text>),\n\
+         \x20               --detach returns once it has started. It exits 1 unless the run\n\
+         \x20               succeeds. --budget-usd <n> and --wall <45m> replace the workflow's\n\
+         \x20               own budget and clock.\n\
          \x20 status <id>   a run's steps, their state, and its spend against its budget\n\
          \x20 cancel <id>   stop a run: it starts nothing more, its running agents are\n\
          \x20               cancelled keeping their work, and it closes cancelled; --force\n\

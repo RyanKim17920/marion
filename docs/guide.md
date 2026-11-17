@@ -505,7 +505,7 @@ run's `wall`.
 marion workflow list                      # every workflow, and whether it may run
 marion workflow show ship                 # what it runs (a built-in's text too, to copy)
 marion workflow check .marion/workflows/ship.toml   # what it would run
-marion workflow run ship --task "add rate limiting"  # watch it; exits 1 unless it succeeds
+marion workflow run ship --task "add rate limiting"  # watch it, then each step and the spend; exits 1 unless it succeeds
 marion workflow run ship --task "…" --detach         # return once it has started
 marion workflow run swe --task "…" --budget-usd 5 --wall 45m  # this run's budget and clock
 marion workflow status <run id>           # its steps, their state, and its spend against its budget
