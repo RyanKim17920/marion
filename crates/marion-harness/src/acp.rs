@@ -1843,6 +1843,14 @@ impl Binding {
         self.canned().map(CannedRecipe::read_only)
     }
 
+    /// The sandbox rule of the row whose documents and env the agent's recipe renders
+    /// ([`CannedRecipe::row`]): that row was measured running under marion's sandbox with exactly
+    /// those, and the agent is the same binary reading them. `None` where no recipe is measured,
+    /// and the protocol row's refusal then applies.
+    pub fn os_sandbox(&self) -> Option<crate::os_sandbox::OsSandboxRule> {
+        self.canned().map(|r| r.row().os_sandbox)
+    }
+
     /// The tool gate this agent's binary carries in the documents its recipe writes
     /// ([`CannedRecipe::tool_gate`]), with the row whose tool names it maps through; `None` where
     /// no recipe is measured, and a declared tool is then refused by name.
@@ -2878,6 +2886,15 @@ impl HarnessAdapter for AcpAdapter {
             .as_ref()
             .and_then(Binding::read_only)
             .unwrap_or(self.spec().read_only)
+    }
+
+    /// The bound agent's recipe row's rule ([`Binding::os_sandbox`]); the protocol row's refusal
+    /// for any other command.
+    fn os_sandbox_rule(&self) -> crate::os_sandbox::OsSandboxRule {
+        self.binding
+            .as_ref()
+            .and_then(Binding::os_sandbox)
+            .unwrap_or(self.spec().os_sandbox)
     }
 
     /// The row of the binary whose documents gate the agent's tools ([`Binding::tool_gate`]), so

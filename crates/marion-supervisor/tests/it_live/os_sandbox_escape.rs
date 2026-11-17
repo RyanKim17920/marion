@@ -198,12 +198,19 @@ fn a_codex_node_cannot_write_outside_its_workspace() {
     });
 }
 
+/// On either lane: `opencode run` on 1.x, whose shell is `bash`, and `opencode acp` on 2.x, whose
+/// shell is `shell`, wrapped by the rule of the row whose env its recipe renders.
 #[test]
 fn an_opencode_node_cannot_write_outside_its_workspace() {
+    let opencode = marion_core::agent_type::builtin("opencode").expect("the built-in resolves");
+    let shell = match marion_supervisor::run::on_headless_lane(opencode).harness {
+        marion_core::harness::Harness::Acp => "shell",
+        _ => "bash",
+    };
     cell(&Row {
         agent_type: "opencode",
         program: "opencode",
-        shell: Some(("bash", command_described)),
+        shell: Some((shell, command_described)),
     });
 }
 

@@ -82,7 +82,7 @@ impl Host {
     fn contains(self, t: &AgentType) -> bool {
         self.os_sandbox
             && crate::os_sandbox::covers(
-                harness_spec(t.harness).os_sandbox,
+                crate::adapter::os_sandbox_rule(t.harness, t.acp_agent.as_deref()),
                 self.auth,
                 !writes_files(t),
             )
