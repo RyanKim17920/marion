@@ -355,7 +355,7 @@ fn a_declared_tool_set_holds_an_opencode_acp_node_to_it() {
     let landed = vec![PathBuf::from(GATED_FILE)];
     let reading = ["read", "glob", "grep", "list"];
     let writing = ["write", "edit", "opencode_worktree_create"];
-    let cases: [(&str, &str, EditTurn, Vec<&str>, Vec<&str>, Vec<PathBuf>); 5] = [
+    let mut cases: Vec<(&str, &str, EditTurn, Vec<&str>, Vec<&str>, Vec<PathBuf>)> = vec![
         (
             "gated-shell-write",
             "oc-shell",
@@ -397,6 +397,26 @@ fn a_declared_tool_set_holds_an_opencode_acp_node_to_it() {
             landed.clone(),
         ),
     ];
+    // 2.x still dispatches a call named `bash` to its shell, though it offers the tool as `shell`;
+    // the same switch must refuse that spelling too, and the granted case shows the spelling runs.
+    if shell != "bash" {
+        cases.push((
+            "gated-shell-bash",
+            "oc-shell",
+            shell_turn("bash"),
+            vec!["read", shell],
+            writing.to_vec(),
+            landed.clone(),
+        ));
+        cases.push((
+            "gated-writer-bash",
+            "oc-writer",
+            shell_turn("bash"),
+            vec!["read", "write", "edit"],
+            vec![shell, "bash"],
+            vec![],
+        ));
+    }
     for (tag, agent_type, turn, offered, withheld, want) in cases {
         let (changed, requests) = gated_child(tag, harness, agent_type, turn);
         assert!(!requests.is_empty(), "{tag}: the child made no request");
