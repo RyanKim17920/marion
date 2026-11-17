@@ -270,6 +270,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "Edit"),
         (agent_type::TOOL_BASH, "Bash"),
     ],
+    read_granted_by: &[],
     spelling: Spelling::Fixed(ToolSpelling::McpDoubleUnderscore),
     // `--mcp-config` names a document in both auth modes: live mode drops three env vars and
     // changes nothing about where the declaration lives.

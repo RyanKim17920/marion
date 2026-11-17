@@ -158,11 +158,17 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // and `edit` and `bash` → the same extension's `edit` and `shell` (s26 item: `--with-builtin
     // developer` gives exactly `edit read_image shell tree write`). `read` is absent on purpose: the
     // extension has no read-only tool, and the `--with-builtin` it would compile carries `shell`
-    // and `write` too.
+    // and `write` too. Beside `write`, `edit` or `bash` that same extension is already granted, and
+    // its `shell` and `tree` read, so there `read` is satisfied by it (`read_granted_by`).
     tool_names: &[
         (agent_type::TOOL_WRITE, "write"),
         (agent_type::TOOL_EDIT, "edit"),
         (agent_type::TOOL_BASH, "shell"),
+    ],
+    read_granted_by: &[
+        agent_type::TOOL_WRITE,
+        agent_type::TOOL_EDIT,
+        agent_type::TOOL_BASH,
     ],
     // `<extension>__<tool>`, a double underscore and no `mcp` prefix — measured in `tools[]` and in
     // `toolCall.value.name` (`goose-report.stdout.jsonl`).

@@ -103,6 +103,15 @@ pub struct HarnessSpec {
     /// Answering does not imply compiling: on codex and opencode a declared `write` names a tool
     /// the harness already grants unconditionally, and the row's argv carries nothing for it.
     pub tool_names: &'static [(&'static str, &'static str)],
+    /// **The verbs whose grant on this harness already reads**, for a row whose [`Self::tool_names`]
+    /// maps no `read` of its own: a writable launch that declares `read` beside one of these is
+    /// satisfied by that grant, and argv carries nothing more for it (codex's `workspace-write`
+    /// sandbox, whose shell is how it reads; goose's developer extension, granted as one unit with
+    /// `shell` and `tree` in it). `read` alone is still refused, so no reader takes such a node for
+    /// read-only — and a type whose tools are `read` alone is launched read-only anyway
+    /// ([`ReadOnly::satisfies_read`]). Empty on every row that maps `read` or measured no such
+    /// grant.
+    pub read_granted_by: &'static [&'static str],
     /// How this harness's model spells one of marion's own tools.
     pub spelling: Spelling,
     /// Which channel the MCP declaration travels on, under each auth mode.

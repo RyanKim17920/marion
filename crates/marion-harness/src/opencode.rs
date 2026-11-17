@@ -280,6 +280,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "edit"),
         (agent_type::TOOL_BASH, "bash"),
     ],
+    read_granted_by: &[],
     // `<serverName>_<toolName>` (S13, verified live). The JSON-RPC `tools/call` opencode then makes
     // carries the **unprefixed** `report`: that is the MCP wire layer, not the model-facing name.
     spelling: Spelling::Fixed(ToolSpelling::ServerUnderscoreTool),

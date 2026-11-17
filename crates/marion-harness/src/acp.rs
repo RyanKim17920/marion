@@ -95,6 +95,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // `initialize` or `session/new` names, grants or withholds a tool of the agent's own, and the
     // agent's tool list is a fact about a vendor this row is deliberately blind to.
     tool_names: &[],
+    read_granted_by: &[],
     spelling: Spelling::PerAgent,
     // The one route that is a pipe rather than a file or an environ: `session/new`'s `mcpServers`.
     mcp: McpRoutes {

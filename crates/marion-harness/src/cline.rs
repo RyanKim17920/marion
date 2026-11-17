@@ -142,6 +142,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "editor"),
         (agent_type::TOOL_BASH, "run_commands"),
     ],
+    read_granted_by: &[],
     // `<serverName>__<toolName>` — measured in `tools[]` and in `content_start.toolName`
     // (`cline-report-ok.provider-request-1.json`, `cline-report-ok.stdout.jsonl`).
     spelling: Spelling::Fixed(ToolSpelling::ServerDoubleUnderscoreTool),

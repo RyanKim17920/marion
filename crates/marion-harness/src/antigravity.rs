@@ -116,6 +116,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_READ, "view_file"),
         (agent_type::TOOL_WRITE, WRITE_TOOL),
     ],
+    read_granted_by: &[],
     spelling: Spelling::Fixed(ToolSpelling::ServerSlashTool),
     // One route: the root's document. There is no canned route to state a second one for; the
     // adapter refuses a canned launch by name.

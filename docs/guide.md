@@ -602,6 +602,12 @@ opencode's config `permission` block, the tool list elsewhere) and the node keep
 nothing else. Where a row has no switch that refuses a write, such a launch (a reviewer you
 named explicitly excepted) is refused by name rather than run writable.
 
+A type's `tools` are checked against its harness whenever the file is read, so `marion trust
+allow`, `marion workflow check` and `marion workflow list` name a tool the harness cannot launch
+before a run starts. On codex and goose, which have no read tool of their own, `read` beside
+`write`, `edit` or `bash` is satisfied by that grant (codex's `workspace-write` sandbox, goose's
+developer extension), so the coder above runs on either; `read` alone is launched read-only.
+
 Delegation stops at depth 3 (the root is depth 0): `max_depth` is a field of every agent type,
 3 by default, and `.marion/agents.toml` does not set it yet. A node cannot exit while one of its
 descendants is still running.

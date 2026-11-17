@@ -1011,14 +1011,32 @@ pub trait HarnessAdapter {
     /// the two harnesses that do nothing with the result — because the refusal is the part that is
     /// owed to a declaration on all four.
     fn native_tools(&self, spec: &LaunchSpec) -> Result<Vec<String>, HarnessError> {
+        self.map_tools(&spec.tools, spec.extra.read_only)
+    }
+
+    /// [`Self::native_tools`] over a declaration alone: `tools` launched read-only or not. What a
+    /// check run before any launch (`marion workflow check`, `marion trust allow`) asks, so a tool
+    /// the launch would refuse is refused there first, by the same rule.
+    fn map_tools(&self, tools: &[String], read_only: bool) -> Result<Vec<String>, HarnessError> {
         let mut out: Vec<String> = Vec::new();
-        for t in &spec.tools {
+        for t in tools {
             // A read-only launch's `read`, on a row with no read tool whose read-only switch
             // refuses every write: the switch is what grants it, and argv carries nothing more.
-            if spec.extra.read_only
+            if read_only
                 && t == marion_core::agent_type::TOOL_READ
                 && self.spec().read_only.satisfies_read()
                 && !self.spec().tool_names.iter().any(|(verb, _)| verb == t)
+            {
+                continue;
+            }
+            // A writable launch's `read`, on a row with no read tool whose grant for another
+            // declared verb already reads: that grant is the read, and argv carries nothing more.
+            if !read_only
+                && t == marion_core::agent_type::TOOL_READ
+                && !self.spec().tool_names.iter().any(|(verb, _)| verb == t)
+                && tools
+                    .iter()
+                    .any(|other| self.spec().read_granted_by.contains(&other.as_str()))
             {
                 continue;
             }
@@ -3146,6 +3164,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// **The coder the guide documents, `["read", "write", "edit", "bash"]`, launches writable on
+    /// every row that maps or grants each of those verbs** — codex and goose among them, whose
+    /// `read` is their write grant's (`read_granted_by`) — and every other row refuses it by the
+    /// name of a verb it lacks, which `marion workflow check` and `marion trust allow` say before a
+    /// run starts. `read` alone, writable, is still refused where nothing grants it.
+    #[test]
+    fn the_documented_coder_maps_on_every_row_that_grants_its_tools() {
+        let coder: Vec<String> = agent_type::TOOL_VOCABULARY
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        for h in Harness::ALL {
+            let row = harness_spec(h);
+            let a = launch_adapter(h).unwrap();
+            let granted = |verb: &str| {
+                row.tool_names.iter().any(|(v, _)| *v == verb)
+                    || (verb == agent_type::TOOL_READ
+                        && coder
+                            .iter()
+                            .any(|other| row.read_granted_by.contains(&other.as_str())))
+            };
+            match a.map_tools(&coder, false) {
+                Ok(_) => assert!(
+                    coder.iter().all(|v| granted(v)),
+                    "{h}: the coder answered with a verb nothing grants"
+                ),
+                Err(HarnessError::UnsupportedTool { harness, tool }) => {
+                    assert_eq!(harness, h);
+                    assert!(!granted(&tool), "{h}: `{tool}` is granted yet refused");
+                }
+                Err(e) => panic!("{h}: the coder refused other than by name: {e}"),
+            }
+            // The data is coherent: a row with a read tool of its own states no other grant of it,
+            // and each verb said to grant reading is one the row maps.
+            let maps = |verb: &str| row.tool_names.iter().any(|(v, _)| *v == verb);
+            assert!(
+                !maps(agent_type::TOOL_READ) || row.read_granted_by.is_empty(),
+                "{h}: maps `read` and also says another grant reads"
+            );
+            for verb in row.read_granted_by {
+                assert!(maps(verb), "{h}: `{verb}` grants reading but is not mapped");
+            }
+        }
+        for h in [Harness::Codex, Harness::Goose, Harness::ClaudeCode] {
+            assert!(
+                launch_adapter(h).unwrap().map_tools(&coder, false).is_ok(),
+                "{h}: the documented coder must launch"
+            );
+        }
+        let read = vec![agent_type::TOOL_READ.to_string()];
+        assert!(matches!(
+            CodexAdapter.map_tools(&read, false),
+            Err(HarnessError::UnsupportedTool { .. })
+        ));
     }
 
     /// **Every built-in's declaration is satisfiable by its own harness's adapter.**

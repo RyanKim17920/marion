@@ -150,6 +150,10 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // the network. A reader of `tools: [read]` would take a codex node for read-only when it is
     // nothing of the kind. On a read-only launch the row's sandbox switch makes it exactly that,
     // so there `read` is satisfied by the switch (`ReadOnly::satisfies_read`), not by this list.
+    // On a writable launch that also declares `write`, `edit` or `bash`, the `workspace-write`
+    // sandbox those compile is a shell that reads, so `read` beside them is satisfied by that
+    // grant (`read_granted_by`): the documented coder, `["read", "write", "edit", "bash"]`, runs
+    // here as it does on every row that maps `read`, and claims nothing it does not have.
     //
     // `edit` and `bash` are satisfied the same way: `apply_patch` and `exec_command` are in the
     // declaration under every sandbox mode (s14), and the sandbox is what bounds them.
@@ -157,6 +161,11 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_WRITE, "sandbox:workspace-write"),
         (agent_type::TOOL_EDIT, "sandbox:workspace-write"),
         (agent_type::TOOL_BASH, "sandbox:workspace-write"),
+    ],
+    read_granted_by: &[
+        agent_type::TOOL_WRITE,
+        agent_type::TOOL_EDIT,
+        agent_type::TOOL_BASH,
     ],
     // Flat, as on Claude Code: S6 measured codex running **code mode**, where a model reaches marion
     // by writing `await tools.mcp__marion__report({…})`. The `{"name","namespace"}` pair is codex's

@@ -2140,8 +2140,39 @@ pub fn agent_types_text(path: PathBuf, text: &str) -> Result<AgentTypes, SpawnEr
         error: e.to_string(),
     })?;
     check_providers(&types, crate::credentials::user_registry)
+        .and_then(|()| check_tools(&types))
         .map_err(|error| SpawnError::AgentTypesFile { path, error })?;
     Ok(types)
+}
+
+/// Every row's `tools` are ones its harness provides, by the rule its launch maps them with
+/// ([`marion_harness::HarnessAdapter::map_tools`]): read-only for a type that may only read, as it
+/// is always launched, else writable. Without this a type whose harness cannot provide a tool is
+/// trusted, listed and checked as ready, and refused only at spawn. A harness this process cannot
+/// build an adapter for (an unloaded row, an ACP type naming no agent) is left to the launch,
+/// which says why in its own words.
+fn check_tools(types: &AgentTypes) -> Result<(), String> {
+    for t in types.user() {
+        let Ok(adapter) = marion_harness::adapter_for_type(t.harness, t.acp_agent.as_deref())
+        else {
+            continue;
+        };
+        if let Err(e @ marion_harness::HarnessError::UnsupportedTool { .. }) =
+            adapter.map_tools(&t.tools, t.reads_only())
+        {
+            return Err(format!(
+                "agent type {:?} declares tools = [{}], which its harness cannot launch: {e}. \
+                 Drop the tool from the row or put the type on a harness that provides it",
+                t.name,
+                t.tools
+                    .iter()
+                    .map(|x| format!("\"{x}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every row's `provider` is one the user's registry knows. `registry` is called only when some

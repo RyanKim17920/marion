@@ -518,6 +518,32 @@ mod tests {
         builtin("swe").expect("swe is built in")
     }
 
+    /// **The rows a missing role is told to add check clean on codex, and a tool the harness lacks
+    /// is refused by the check, not at spawn**: the guide's coder, `tools = ["read", "write",
+    /// "edit", "bash"]`, on codex; the same row on hermes names the tool it cannot launch.
+    #[test]
+    fn a_role_rows_tools_are_checked_against_its_harness_before_a_run() {
+        let dir = marion_testsupport::scratch("wf-tools");
+        let tree = dir.join("tree");
+        let tools = "tools = [\"read\", \"write\", \"edit\", \"bash\"]\n";
+        let roles = ROLES.replace(
+            "description = \"c\"\n",
+            &format!("description = \"c\"\n{tools}"),
+        );
+        write(&tree.join(crate::run::AGENT_TYPES_FILE), &roles);
+        let found = find(&tree, None, "swe").unwrap();
+        check_found(&tree, &found).unwrap_or_else(|e| panic!("{e}"));
+        write(
+            &tree.join(crate::run::AGENT_TYPES_FILE),
+            &roles.replace("harness = \"codex\"", "harness = \"hermes\""),
+        );
+        let e = check_found(&tree, &found).unwrap_err().to_string();
+        assert!(
+            e.contains("agent type \"coder\"") && e.contains("no mapping for marion tool"),
+            "{e}"
+        );
+    }
+
     /// **A built-in is found last**: the operator's file shadows the repository's, which shadows
     /// the built-in, and a listing shows the built-in only where neither defines its name.
     #[test]

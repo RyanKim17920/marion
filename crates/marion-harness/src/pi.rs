@@ -144,6 +144,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "edit"),
         (agent_type::TOOL_BASH, "bash"),
     ],
+    read_granted_by: &[],
     // The names marion's own extension registers: Claude Code's spelling, passed to the provider
     // verbatim and repeated in `tool_execution_start.toolName` (item 2).
     spelling: Spelling::Fixed(ToolSpelling::McpDoubleUnderscore),

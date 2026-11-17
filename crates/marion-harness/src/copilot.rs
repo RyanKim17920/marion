@@ -195,6 +195,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "apply_patch"),
         (agent_type::TOOL_BASH, "bash"),
     ],
+    read_granted_by: &[],
     // `<server>-<tool>`, a hyphen — the fifth spelling of one tool (s24, in `tools[]` and
     // `toolName` alike). The permission pattern for the same tool is a *different* string
     // ([`permission_pattern`]).
