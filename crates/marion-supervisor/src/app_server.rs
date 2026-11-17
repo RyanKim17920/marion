@@ -407,6 +407,8 @@ impl Session<'_> {
     /// the session.
     fn run(&mut self, node: &mut Driver<'_>, prompt: &str) -> Result<End, AppServerError> {
         let first = self.id();
+        // Counted before the turn starts, so a frame the server writes at once is still read.
+        let mut read = node.frame_count();
         send(
             node,
             &self.c.turn_request(first, &self.thread, prompt),
@@ -428,7 +430,6 @@ impl Session<'_> {
         // The running turn's standing toward the report, and how many of its frames that was read
         // over: its wait runs to the grace once a frame holds the report (`AfterReport`).
         let mut after = crate::inbox::AfterReport::Unreported;
-        let mut read = node.frame_count();
         loop {
             let mut woken = false;
             // Re-entered once, with the grace as its bound, when a frame arms it.
@@ -443,8 +444,11 @@ impl Session<'_> {
                         .filter(|_| after == crate::inbox::AfterReport::Unreported)
                         && d.frame_count() > read
                     {
+                        // Counted first: a frame landing between the two reads is read again
+                        // next time, never skipped.
+                        let upto = d.frame_count();
                         let new = d.frames_since(read);
-                        read = d.frame_count();
+                        read = upto;
                         after = feed.after_line(after, &new, || d.frames_since(d.last_turn_line));
                         armed = after != crate::inbox::AfterReport::Unreported;
                     }
