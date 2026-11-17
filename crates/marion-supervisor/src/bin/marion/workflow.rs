@@ -234,7 +234,15 @@ fn run_workflow(args: &WorkflowArgs, repo: &Path, state: &Path) -> Result<ExitCo
         marion_supervisor::mcp::wait_bound(None).saturating_mul(u32::from(opened.steps.max(1)));
     match courier::await_workflow(&sock, &project, &opened.wf_id, bound) {
         Ok(courier::WorkflowDelivered::Closed(result)) => {
-            marion_supervisor::printable::out_text(&result.scoreboard());
+            let nodes = marion_supervisor::tree::snapshot(repo, state).unwrap_or_else(|e| {
+                err!("marion: could not read what the run spent: {e}");
+                Vec::new()
+            });
+            marion_supervisor::printable::out_text(&closing(
+                &result,
+                &nodes,
+                std::time::SystemTime::now(),
+            ));
             Ok(
                 if result.outcome == marion_core::workflow::Outcome::Succeeded {
                     ExitCode::SUCCESS
@@ -258,6 +266,25 @@ fn run_workflow(args: &WorkflowArgs, repo: &Path, state: &Path) -> Result<ExitCo
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+/// **What `workflow run` prints when the run closes**: its scoreboard, then what it spent against
+/// its budget in the words `marion workflow status` uses — or nothing more where no step node was
+/// read, since a spend of $0 there would be a guess.
+fn closing(
+    result: &marion_core::workflow::WorkflowResult,
+    nodes: &[marion_core::proto::NodeSummary],
+    now: std::time::SystemTime,
+) -> String {
+    let mut text = result.scoreboard();
+    let ran = nodes
+        .iter()
+        .any(|n| n.workflow.as_ref().is_some_and(|b| b.wf_id == result.wf_id));
+    if ran {
+        let s = marion_supervisor::tree::WorkflowSummary::of(&result.wf_id, nodes, now);
+        text.push_str(&format!("\nworkflow {}: {}", result.name, s.spend_words()));
+    }
+    text
 }
 
 /// `marion workflow status`: the run's steps with their state, and its spend against its budget —
@@ -449,6 +476,75 @@ mod tests {
             assert!(parse(&argv(bad)).is_err(), "{bad:?}");
         }
         assert_eq!(parse(&argv(&["status", "wf-1"])).unwrap().rest, ["wf-1"]);
+    }
+
+    /// **A closed run's last line is what it spent against its budget**, in `workflow status`'s
+    /// words, and a run with no step node read says nothing it cannot know.
+    #[test]
+    fn a_closed_run_ends_with_its_spend() {
+        use marion_core::workflow::{Outcome, StepRow, StepVerdict, WorkflowId, WorkflowResult};
+        let wf = WorkflowId("wf-1".into());
+        let result = WorkflowResult {
+            wf_id: wf.clone(),
+            name: "swe".into(),
+            outcome: Outcome::Succeeded,
+            steps: vec![StepRow {
+                id: "plan".into(),
+                kind: "agent".into(),
+                verdict: Some(StepVerdict::Succeeded),
+                nodes: vec![],
+                branch: None,
+                note: None,
+                work: None,
+            }],
+        };
+        let step = marion_core::proto::NodeSummary {
+            spent_usd: Some(marion_core::price::Usd::from_micros(420_000)),
+            spent_basis: Some(marion_core::price::Basis::Listed),
+            run: None,
+            widened: vec![],
+            budget: None,
+            changed: None,
+            agent_id: marion_core::contract::AgentId("019f-a".into()),
+            parent_id: None,
+            name: None,
+            agent_type: "planner".into(),
+            harness: marion_core::harness::Harness::ALL[0],
+            harness_version: None,
+            depth: 0,
+            state: marion_core::node::NodeState::Exited(marion_core::contract::ExitStatus::Ok),
+            reap_state: marion_core::node::ReapState::Live,
+            timeout: marion_core::encoding::Duration::from_secs(60),
+            pane: false,
+            started_at: None,
+            ended_at: None,
+            tokens: Some(1000),
+            attention: None,
+            endpoint: None,
+            race: None,
+            cancel: None,
+            review_of: None,
+            review: None,
+            workflow: Some(marion_core::proto::model::WorkflowBadge {
+                wf_id: wf,
+                step: 0,
+                round: 0,
+                verdict: None,
+                closed: Some(Outcome::Succeeded),
+                name: "swe".into(),
+                steps: 1,
+                step_id: "plan".into(),
+                budget_usd: Some(marion_core::price::Usd::from_micros(5_000_000)),
+            }),
+        };
+        let now = std::time::SystemTime::now();
+        let text = closing(&result, std::slice::from_ref(&step), now);
+        assert!(text.starts_with(&result.scoreboard()), "{text}");
+        assert!(
+            text.ends_with("\nworkflow swe: budget $0.42 of $5.00"),
+            "{text}"
+        );
+        assert_eq!(closing(&result, &[], now), result.scoreboard());
     }
 
     /// **`run` takes a budget and a clock of its own**, read as every `--budget-usd` and as a
