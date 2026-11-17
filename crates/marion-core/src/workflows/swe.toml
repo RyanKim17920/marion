@@ -7,10 +7,11 @@
 #   name = "planner"
 #   harness = "<harness>"
 #   description = "plans a change"
-#   tools = ["read", "write", "edit", "bash"]
+#   tools = ["read"]
 #
-# and the same for coder and reviewer, then `marion trust allow .marion/agents.toml`. A row gets
-# only the tools it lists; the planner and reviewer steps run read-only whatever their rows list. To change this workflow, save a copy as
+# and the same for reviewer; coder writes, so its row lists ["read", "write", "edit", "bash"].
+# Then `marion trust allow .marion/agents.toml`. A row gets only the tools it lists; the planner
+# and reviewer steps run read-only whatever their rows list. To change this workflow, save a copy as
 # ~/.config/marion/workflows/swe.toml (`marion workflow show swe` prints it) and edit that: your
 # own file wins over the one built into marion.
 #

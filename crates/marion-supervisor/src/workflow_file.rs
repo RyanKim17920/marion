@@ -264,12 +264,23 @@ pub fn check_text(
     })?;
     let mut first_step = None;
     let mut missing: Vec<&str> = Vec::new();
+    let mut writers: Vec<&str> = Vec::new();
     for (i, step) in workflow.steps.iter().enumerate() {
+        // A reviewer and a parallel step's agents only read; a race's and a writing agent step's
+        // may change files.
+        let writes = match &step.kind {
+            StepKind::Agent { read_only, .. } => !read_only,
+            StepKind::Race { .. } => true,
+            StepKind::Parallel { .. } | StepKind::Review { .. } | StepKind::Land { .. } => false,
+        };
         for c in step.kind.agents() {
             let t = c.agent_type.as_str();
             if types.resolve(t).is_none() && !missing.contains(&t) {
                 first_step.get_or_insert(i);
                 missing.push(t);
+            }
+            if writes && !writers.contains(&t) {
+                writers.push(t);
             }
         }
     }
@@ -277,16 +288,22 @@ pub fn check_text(
         return Ok(workflow);
     };
     let named: Vec<String> = missing.iter().map(|t| format!("`{t}`")).collect();
-    // A file's row gets no tool it does not list, so each row lists the whole vocabulary; a
-    // read-only step still withholds writes from it.
-    let tools = marion_core::agent_type::TOOL_VOCABULARY
+    // Least privilege: a type only the workflow's read-only steps use is offered `read` alone; a
+    // type some step may write with is offered the whole vocabulary.
+    let every_tool = marion_core::agent_type::TOOL_VOCABULARY
         .iter()
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    let read_only = format!("\"{}\"", marion_core::agent_type::TOOL_READ);
     let rows: String = missing
         .iter()
         .map(|t| {
+            let tools = if writers.contains(t) {
+                &every_tool
+            } else {
+                &read_only
+            };
             format!(
                 "\n[[agent]]\nname = \"{t}\"\nharness = \"<harness>\"\ndescription = \"{t}\"\n\
                  tools = [{tools}]"
@@ -629,13 +646,22 @@ mod tests {
             "{e}"
         );
         assert!(e.contains("Add them to .marion/agents.toml"), "{e}");
-        for t in ["planner", "coder", "reviewer"] {
+        // The planner and the reviewer only read, so their rows offer `read` alone.
+        for (t, tools) in [
+            ("planner", "\"read\""),
+            ("coder", "\"read\", \"write\", \"edit\", \"bash\""),
+            ("reviewer", "\"read\""),
+        ] {
             assert!(
                 e.contains(&format!(
                     "[[agent]]\nname = \"{t}\"\nharness = \"<harness>\"\ndescription = \"{t}\"\n\
-                     tools = [\"read\", \"write\", \"edit\", \"bash\"]"
+                     tools = [{tools}]"
                 )),
                 "{e}"
+            );
+            assert!(
+                !e.contains(&format!("description = \"{t}\"\ntools = [{tools}, ")),
+                "{t} offered more than {tools}: {e}"
             );
             assert_eq!(e.matches(&format!("`{t}`")).count(), 1, "{t} once: {e}");
         }
