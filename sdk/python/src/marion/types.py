@@ -385,6 +385,10 @@ class NodeStatus:
     #: ``"LaunchFailed"``: marion abandoned the launch before the node's process existed, which is
     #: final, with no ``exit_status``); ``None`` otherwise.
     attention: Optional[str] = None
+    #: The axes the operator's opt-in let this node exceed its caller on (``"containment"``
+    #: where it runs uncontained under a sandboxed caller); empty for a node within its caller's
+    #: authority, and from an older supervisor.
+    widened: tuple[str, ...] = ()
 
     @classmethod
     def from_wire(cls, v: Mapping[str, Any]) -> "NodeStatus":
@@ -403,6 +407,7 @@ class NodeStatus:
             spent_basis=v.get("spent_basis"),
             run=v.get("run"),
             attention=v.get("attention"),
+            widened=tuple(str(a) for a in v.get("widened") or ()),
         )
 
 
