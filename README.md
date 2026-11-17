@@ -105,7 +105,7 @@ it costs nothing and uses nobody's login; its last results are in
 |---|---|---|
 | Claude Code (`claude`) | `claude -p` with stream-json in and out, or its TUI in a pane | listed releases pass the conformance battery (last run: 2.1.308, every probe) |
 | Codex (`codex`) | `codex app-server` turns over JSON-RPC, or its TUI in a pane | listed releases pass the battery (last run: 0.163.0, every probe); the one harness with live-model verification on record |
-| opencode | `opencode run --format json` per turn, or `opencode acp` | 1.x passes the battery (last run: 1.19.3); 2.x (2.2.6, 2.3.0) is not admitted: `run` sends its first request without an MCP server that takes over 2 s to start (P-tools) |
+| opencode | 1.x: `opencode run --format json` per turn; 2.x: `opencode acp`, under the same name | 1.x passes the battery (last run: 1.19.3); 2.2.6 and 2.3.0 pass every probe on the `acp` lane, recorded locally and not yet in the row's verified list (`opencode run` on 2.x fails P-tools, which is why 2.x moved lanes) |
 | pi | `pi --mode rpc`, with marion's tools through its own extension | passes the battery (last run: 0.99.1) |
 | goose | `goose run` with stream-json, one turn, no resume | passes the battery (last run: 1.55.0) |
 | Copilot CLI (`copilot`) | `copilot -p` with JSON output, one launch per turn | last run (1.0.89) fails one probe: a process outlives SIGTERM |
@@ -113,7 +113,7 @@ it costs nothing and uses nobody's login; its last results are in
 | Cline (`cline`) | `cline --json`, one turn, no resume | last run (3.0.66) fails three probes: tools, lifecycle, errors |
 | Antigravity (`agy`) | `agy -p` with stream-json, on your own login only | no automated checks: it has no canned route |
 | Hermes Agent (`hermes`) | `hermes chat -q` with stream-json | held: marion refuses every launch until its login switch is measured |
-| any ACP agent (`acp:<command>`) | the Agent Client Protocol over stdio | opencode's ACP mode fails one probe, activity (its usage leaves requests out), on 1.19.3, 2.2.6 and 2.3.0; approval goes unexercised, as it never asks; the other ACP rows have no automated checks |
+| any ACP agent (`acp:<command>`) | the Agent Client Protocol over stdio | opencode's ACP mode passes every probe on 2.2.6 and 2.3.0, including approval (marion answers its ask); on 1.18.33 it fails activity, as 1.x ACP usage counts only a turn's last step; the other ACP rows have no automated checks |
 
 Per-harness versions, resume and steer behaviour, and the ACP agents table are in
 [the guide](docs/guide.md#harness-detail).
