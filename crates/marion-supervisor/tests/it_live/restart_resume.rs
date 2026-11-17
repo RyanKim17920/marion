@@ -466,6 +466,7 @@ fn a_node_resumes_into_the_same_id_after_its_supervisor_is_sigkilled_and_a_new_c
     // file rather than a pipe, because nobody reads a pipe while the journal is being watched and
     // a live view that filled one would stall the run it was showing.
     let resume_stderr = dir.join("resume.stderr");
+    let resume_stdout = dir.join("resume.stdout");
     let mut resume = Command::new(env!("CARGO_BIN_EXE_marion"))
         .args([
             "resume",
@@ -481,7 +482,7 @@ fn a_node_resumes_into_the_same_id_after_its_supervisor_is_sigkilled_and_a_new_c
             "--canned",
         ])
         .current_dir(&*dir)
-        .stdout(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&resume_stdout).expect("a stdout file"))
         .stderr(std::fs::File::create(&resume_stderr).expect("a stderr file"))
         .spawn()
         .expect("marion resume starts");
@@ -624,9 +625,12 @@ fn a_node_resumes_into_the_same_id_after_its_supervisor_is_sigkilled_and_a_new_c
         !stderr.contains("no display plane") && !stderr.contains("nobody can approve a permission"),
         "a headless resume must neither try to attach nor detach from a running node:\n{stderr}"
     );
+    // The live view names no frame it does not read, so the second life's stream is checked where
+    // `run` writes it whole: stdout, when stdout is not a terminal.
+    let stdout = std::fs::read_to_string(&resume_stdout).unwrap_or_default();
     assert!(
-        stderr.contains("frame     turn/completed"),
-        "the resume rendered the second life's stream as `run` would:\n{stderr}"
+        stdout.contains("turn/completed"),
+        "the resume wrote the second life's stream as `run` would:\n{stdout}"
     );
 
     // ---- teardown -----------------------------------------------------------------------------

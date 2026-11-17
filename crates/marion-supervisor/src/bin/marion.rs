@@ -2042,6 +2042,9 @@ fn render_event(event: StreamEvent<'_>, out: &mut dyn Write) -> io::Result<()> {
 #[derive(Default)]
 struct LiveView {
     pending: Option<(AcpChunk, String)>,
+    /// The ids of the calls [`render_by_row`] already showed, so a call's later units do not
+    /// print it again.
+    calls: std::collections::BTreeSet<String>,
 }
 
 impl LiveView {
@@ -2056,7 +2059,8 @@ impl LiveView {
         // Asked into a scratch buffer: a known frame is rendered by [`Self::event`], which holds
         // ACP's chunks across frames.
         let mut row: Vec<u8> = Vec::new();
-        if !render_known_frame(frame, &mut Vec::new())? && render_by_row(harness, frame, &mut row)?
+        if !render_known_frame(frame, &mut Vec::new())?
+            && render_by_row(harness, frame, &mut self.calls, &mut row)?
         {
             self.flush(out)?;
             return out.write_all(&row);
@@ -2228,11 +2232,13 @@ fn mcp_result_text(text: &str) -> Option<String> {
 /// One parsed frame, by its `type`; each kind has a renderer of its own. A JSON-RPC frame is
 /// ACP's and has no `type`, so its shape is read first. A frame of a JSON-RPC server with no
 /// `jsonrpc` member (codex's app-server, S36 P2) is named by its `method`.
+///
+/// **A frame of no shape the console reads writes nothing here.** It used to be named by kind
+/// (`frame     turn.started`, `frame     system/hook_started`), and a codex run printed a dozen
+/// such lines that said nothing a watcher could act on. It is not lost: the journal's
+/// `events.jsonl` keeps every frame, and stdout carries the raw stream when it is not a terminal.
 fn render_frame(frame: &Value, out: &mut dyn Write) -> io::Result<()> {
-    if render_known_frame(frame, out)? {
-        return Ok(());
-    }
-    render_unknown_frame(frame, out)
+    render_known_frame(frame, out).map(|_| ())
 }
 
 /// [`render_frame`]'s shapes, each by its own renderer; `false`, having written nothing, for a
@@ -2250,8 +2256,8 @@ fn render_known_frame(frame: &Value, out: &mut dyn Write) -> io::Result<bool> {
         "system" if subtype == "init" => render_session_init(frame, out),
         "control_request" => render_control_request(frame, out),
         // The item-stream shape (codex `exec --json`): a finished message or reasoning item is
-        // the root's words, like an `assistant` text or `thinking` block. Other items keep the
-        // generic one-line name below.
+        // the root's words, like an `assistant` text or `thinking` block. Other items are read
+        // by the harness's row, or not shown.
         "item.completed" if frame["item"]["type"] == "agent_message" => say(
             out,
             "root",
@@ -2296,9 +2302,17 @@ fn render_known_frame(frame: &Value, out: &mut dyn Write) -> io::Result<bool> {
 /// nothing, where the row reads none from it.
 ///
 /// [`ActivityRule`]: marion_harness::grammar::ActivityRule
+///
+/// **One line per call, not per frame.** A row whose calls arrive as several units under one id
+/// (codex's `item.started`, then `item.completed`) is read one frame at a time here, so `seen`
+/// holds the ids already shown across the stream; a later unit of a shown call writes nothing.
+/// A call is `MARION` when the row's own stream grammar reads the frame as a call to one of
+/// marion's verbs ([`marion_harness::adapter::HarnessAdapter::marion_calls`]): codex names an MCP
+/// tool by bare verb and its server in another field, so a name prefix alone cannot tell.
 fn render_by_row(
     harness: marion_core::harness::Harness,
     frame: &Value,
+    seen: &mut std::collections::BTreeSet<String>,
     out: &mut dyn Write,
 ) -> io::Result<bool> {
     use marion_harness::grammar::{Activity, activity_stream};
@@ -2309,23 +2323,48 @@ fn render_by_row(
         return Ok(false);
     };
     let marion_prefix = adapter.marion_tool_name("");
-    let mut wrote = false;
-    for item in activity_stream(rule, std::slice::from_ref(frame)) {
+    let items = activity_stream(rule, std::slice::from_ref(frame));
+    let raw = frame.to_string();
+    let marion_verbs: Vec<String> = adapter
+        .marion_calls(&raw)
+        .into_iter()
+        .map(|c| c.verb)
+        .collect();
+    // A provider fault the row reads (codex's `error` and `turn.failed` frames), in its words: the
+    // console names no unread frame, so this is the only line such a frame gets.
+    let errors = adapter
+        .spec()
+        .stream
+        .map_or_else(Vec::new, |g| marion_harness::grammar::error_lines(g, &raw));
+    for line in &errors {
+        say(out, "error", line)?;
+    }
+    let read = !items.is_empty() || !errors.is_empty();
+    for item in items {
         match item.item {
             Activity::Call(call) => {
+                if let Some(id) = &call.id
+                    && !seen.insert(id.clone())
+                {
+                    continue;
+                }
                 let args = call_args(&call.args);
-                match call.name.strip_prefix(marion_prefix.as_str()) {
-                    Some(verb) => say(out, "MARION", format!("{verb}  {args}").trim_end())?,
-                    None => say(out, "tool", format!("{}  {args}", call.name).trim_end())?,
+                let verb = call
+                    .name
+                    .strip_prefix(marion_prefix.as_str())
+                    .unwrap_or(&call.name);
+                if marion_verbs.iter().any(|v| v == verb) {
+                    say(out, "MARION", format!("{verb}  {args}").trim_end())?;
+                } else {
+                    say(out, "tool", format!("{}  {args}", call.name).trim_end())?;
                 }
             }
             Activity::Said(text) => say(out, "root", &text)?,
             // The call's line already said what it was; its end is the tool result's news.
-            Activity::Ended(_) => continue,
+            Activity::Ended(_) => {}
         }
-        wrote = true;
     }
-    Ok(wrote)
+    Ok(read)
 }
 
 /// The `system/init` frame as one `session` line: model, tool count and each MCP server's status.
@@ -2385,21 +2424,6 @@ fn render_control_request(frame: &Value, out: &mut dyn Write) -> io::Result<()> 
     )
 }
 
-/// Rule 1. Not a dump and not silence: the kind, and its subtype when it has one.
-fn render_unknown_frame(frame: &Value, out: &mut dyn Write) -> io::Result<()> {
-    let subtype = frame["subtype"].as_str().unwrap_or_default();
-    let kind = frame["type"]
-        .as_str()
-        .or_else(|| frame["method"].as_str())
-        .unwrap_or_default();
-    let body = match (kind, subtype) {
-        ("", _) => "a stdout frame with no `type` or `method` field".to_string(),
-        (other, "") => other.to_string(),
-        (other, s) => format!("{other}/{s}"),
-    };
-    say(out, "frame", &body)
-}
-
 /// One [`ChildEvent`], as the line a watcher sees.
 ///
 /// **These are the minutes that used to be blank.** The root's own frames stop at
@@ -2410,12 +2434,12 @@ fn render_unknown_frame(frame: &Value, out: &mut dyn Write) -> io::Result<()> {
 fn render_child(event: &ChildEvent, out: &mut dyn Write) -> io::Result<()> {
     match event {
         ChildEvent::Started {
+            agent_id,
             agent_type,
             harness,
             depth,
             pid,
-            ..
-        } => render_child_started(agent_type, harness.as_ref(), *depth, *pid, out),
+        } => render_child_started(agent_id, agent_type, harness.as_ref(), *depth, *pid, out),
         ChildEvent::Aborted {
             agent_type, reason, ..
         } => say(
@@ -2450,11 +2474,17 @@ fn render_child(event: &ChildEvent, out: &mut dyn Write) -> io::Result<()> {
 /// A child with no intent record is a real case, not a defect: its intent may predate this
 /// watch's cursor. Naming it "a child" is honest; inventing an agent type would not be.
 fn child_name(agent_type: &Option<String>) -> String {
-    agent_type.clone().unwrap_or_else(|| "a child".into())
+    agent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| "a child".into(), str::to_string)
 }
 
-/// The `CHILD … started` line: the facts the intent record had, and only those.
+/// The `CHILD … started` line: the facts the intent record had, and only those. A child with no
+/// agent type is told apart by its node id, and a line with no facts has no `()`.
 fn render_child_started(
+    agent_id: &marion_core::contract::AgentId,
     agent_type: &Option<String>,
     harness: Option<&marion_core::harness::Harness>,
     depth: Option<u32>,
@@ -2462,6 +2492,10 @@ fn render_child_started(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let mut facts = Vec::new();
+    let named = agent_type.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if !named {
+        facts.push(agent_id.0.clone());
+    }
     if let Some(h) = harness {
         facts.push(h.to_string());
     }
@@ -2471,10 +2505,14 @@ fn render_child_started(
     if let Some(p) = pid {
         facts.push(format!("pid {p}"));
     }
+    let name = child_name(agent_type);
+    if facts.is_empty() {
+        return say(out, "CHILD", &format!("{name} started"));
+    }
     say(
         out,
         "CHILD",
-        &format!("{} started ({})", child_name(agent_type), facts.join(", ")),
+        &format!("{name} started ({})", facts.join(", ")),
     )
 }
 
@@ -4572,15 +4610,70 @@ mod tests {
             bash[0].starts_with("tool") && bash[0].contains("bash"),
             "{bash:?}"
         );
-        assert_eq!(
-            shown_from(Harness::Pi, r#"{"type":"turn_start"}"#),
-            ["frame     turn_start"]
+        // A frame neither the console nor the row reads is kept in the journal, not shown.
+        assert!(shown_from(Harness::Pi, r#"{"type":"turn_start"}"#).is_empty());
+    }
+
+    /// **A codex call is one line, and marion's own verbs read as `MARION`.** Live: every codex
+    /// tool line printed twice (its `item.started`, then its `item.completed`), and `report` on
+    /// marion's server showed as `tool report`, because codex names an MCP tool by its bare verb
+    /// with the server in a field of its own. The frames are app-server 0.155.1 P4's
+    /// (`tests/fixtures/app-server-0.155.1/p4-items.jsonl`), cut to the fields read.
+    #[test]
+    fn a_codex_call_prints_once_and_a_marion_verb_is_marked() {
+        use marion_core::harness::Harness;
+        let started = r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"call_p4_report","server":"marion","tool":"report","status":"inProgress","arguments":{"narrative":"p4 report"},"result":null,"error":null}}}"#;
+        let completed = r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"call_p4_report","server":"marion","tool":"report","status":"completed","arguments":{"narrative":"p4 report"},"result":{"content":[{"type":"text","text":"report recorded"}]},"error":null}}}"#;
+        let other = r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"call_docs","server":"docs","tool":"report","status":"inProgress","arguments":{}}}}"#;
+        let shell_started = r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-1","command":"/bin/zsh -lc 'echo hello-p4'","status":"inProgress","exitCode":null}}}"#;
+        let shell_done = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"exec-1","command":"/bin/zsh -lc 'echo hello-p4'","status":"completed","exitCode":0}}}"#;
+        let mut view = LiveView::default();
+        let mut buf: Vec<u8> = Vec::new();
+        for frame in [started, completed, other, shell_started, shell_done] {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            view.vendor(Harness::Codex, &v, &mut buf).unwrap();
+        }
+        let lines: Vec<String> = String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .collect();
+        assert_eq!(lines.len(), 3, "one line per call: {lines:?}");
+        assert!(
+            lines[0].starts_with("MARION") && lines[0].contains("report"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("tool") && lines[1].contains("report"),
+            "a same-named tool on another server is not marion's: {lines:?}"
+        );
+        assert!(
+            lines[2].starts_with("tool") && lines[2].contains("echo hello-p4"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("frame")),
+            "a later unit of a shown call writes no `frame` line either: {lines:?}"
+        );
+    }
+
+    /// A provider fault codex's row reads is shown in codex's words, not as a bare frame kind.
+    #[test]
+    fn a_codex_error_frame_is_shown_in_its_words() {
+        let lines = shown_from(
+            marion_core::harness::Harness::Codex,
+            r#"{"method":"error","params":{"error":{"message":"Reconnecting... 1/5","additionalDetails":"unexpected status 401"}}}"#,
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("error") && lines[0].contains("unexpected status 401"),
+            "{lines:?}"
         );
     }
 
     /// **A root's answer is shown as its words**, on the item-stream shape too (codex `exec
     /// --json`): `marion run codex --prompt "say hello"` rendered "frame item.completed" and never
-    /// the "Hello!" the root said. Other item kinds keep their one-line name.
+    /// the "Hello!" the root said. A frame the console does not read writes nothing.
     #[test]
     fn an_item_stream_message_is_rendered_as_the_roots_words() {
         assert_eq!(
@@ -4593,10 +4686,8 @@ mod tests {
             shown(r#"{"type":"item.completed","item":{"id":"i","type":"reasoning","text":"abc"}}"#),
             ["think     (3 characters of reasoning)"]
         );
-        assert_eq!(
-            shown(r#"{"type":"turn.started"}"#),
-            ["frame     turn.started"]
-        );
+        assert!(shown(r#"{"type":"turn.started"}"#).is_empty());
+        assert!(shown(r#"{"type":"system","subtype":"hook_started"}"#).is_empty());
     }
 
     /// The event a person runs `marion run` to watch: the root stopping working alone. It is marked
@@ -4737,14 +4828,16 @@ mod tests {
         assert!(lines[0].contains("denied"), "{:?}", lines[0]);
     }
 
-    /// **Rule 1: no frame kind is silent, and rule 2: none is a JSON dump.**
+    /// **No frame kind is a JSON dump, and a kind the console does not read is quiet.**
     ///
     /// The table is every `type`/`subtype` pair the recorded fixtures contain, plus two kinds that
-    /// exist nowhere — a plausible future one and a frame with no `type` at all. Each must produce
-    /// at least one line, and no line may be long enough to be a paste of the frame. The 30 kB
-    /// `initialize` `control_response` is in here for exactly that reason.
+    /// exist nowhere — a plausible future one and a frame with no `type` at all. No line may be
+    /// long enough to be a paste of the frame; the 30 kB `initialize` `control_response` is in here
+    /// for exactly that reason. A kind the console reads gives a line and any other gives none: a
+    /// live codex run printed a dozen bare `frame` lines (hooks, warnings) that said nothing a
+    /// watcher could act on. The journal keeps every frame, and stdout carries them raw.
     #[test]
-    fn every_frame_kind_including_one_nobody_has_seen_produces_a_line_and_never_a_json_dump() {
+    fn no_frame_kind_is_a_json_dump_and_an_unread_kind_is_quiet() {
         let catalogue = &[
             r#"{"type":"system","subtype":"init","model":"claude-opus-5","tools":["Task","Bash"],
                 "mcp_servers":[{"name":"marion","status":"connected"}],"cwd":"/repo"}"#,
@@ -4771,12 +4864,16 @@ mod tests {
             r#"{"type":"a_kind_from_a_future_cli","subtype":"nobody_has_measured_this"}"#,
             r#"{"session_id":"no type field at all"}"#,
         ];
+        // The kinds the console reads: the session, and the control traffic marion answers.
+        let read = |frame: &str| {
+            frame.contains(r#""subtype":"init""#) || frame.contains(r#""type":"control_"#)
+        };
         for frame in catalogue {
             let lines = shown(frame);
-            assert!(
-                !lines.is_empty() && lines.iter().any(|l| !l.trim().is_empty()),
-                "an unhandled frame kind rendered as silence, which reads exactly like nothing \
-                 having happened:\n{frame}"
+            assert_eq!(
+                lines.iter().any(|l| !l.trim().is_empty()),
+                read(frame),
+                "a read kind gives a line and an unread one none: {lines:?}\n{frame}"
             );
             for line in &lines {
                 assert!(
@@ -4954,7 +5051,25 @@ mod tests {
             depth: None,
             pid: None,
         });
-        assert!(anonymous[0].contains("a child started"), "{anonymous:?}");
+        assert_eq!(anonymous, ["CHILD     a child started (a-2)"]);
+        // An empty agent type is no name either (live: "CHILD a child started ()"), and a named
+        // child with no other fact has no empty brackets.
+        let blank = child_lines(&ChildEvent::Started {
+            agent_id: agent("a-3"),
+            agent_type: Some(String::new()),
+            harness: Some(marion_core::harness::Harness::Codex),
+            depth: None,
+            pid: None,
+        });
+        assert_eq!(blank, ["CHILD     a child started (a-3, codex)"]);
+        let bare = child_lines(&ChildEvent::Started {
+            agent_id: agent("a-4"),
+            agent_type: Some("codex".into()),
+            harness: None,
+            depth: None,
+            pid: None,
+        });
+        assert_eq!(bare, ["CHILD     codex started"]);
     }
 
     /// The same truncate-success / keep-failure rule the rest of this renderer follows, and it
