@@ -572,10 +572,14 @@ fn ls_one(target: &str, repo: &Path, state: &Path) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            err!("marion: {e}");
-            ExitCode::FAILURE
-        }
+        // No node by that id: it may name a workflow run, which has none of its own.
+        Err(e) => forest(repo, state, false)
+            .ok()
+            .and_then(|nodes| workflow_status(target, &nodes))
+            .unwrap_or_else(|| {
+                err!("marion: {e}");
+                ExitCode::FAILURE
+            }),
     }
 }
 
@@ -997,17 +1001,42 @@ fn detail_text(
 
 /// The forest, one [`marion_supervisor::tree::list_line`] per node, filtered to the nodes that
 /// need the operator under `attention`: `marion list`, and `marion ls` without a terminal.
-fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
+/// **Every node of the project**: the live snapshot while a supervisor serves, the journal's
+/// record once nobody does — said so on stderr where `note`, as a command's first read does.
+fn forest(
+    repo: &Path,
+    state: &Path,
+    note: bool,
+) -> Result<Vec<marion_core::proto::NodeSummary>, String> {
     use marion_supervisor::tree;
-    // The live snapshot while a supervisor serves; the journal's record once nobody does.
-    let nodes = tree::JournalView::open(repo, state).and_then(|view| match view {
+    tree::JournalView::open(repo, state).and_then(|view| match view {
         Some(view) => {
-            err!("{FROM_JOURNAL}");
+            if note {
+                err!("{FROM_JOURNAL}");
+            }
             Ok(view.nodes())
         }
         None => tree::snapshot(repo, state),
-    });
-    let nodes = match nodes {
+    })
+}
+
+/// **A workflow run's status** ([`marion_supervisor::tree::workflow_status_lines`]), for `marion
+/// workflow status` and `marion ls <wf id>`: `None` where no step node names a run `target` starts.
+fn workflow_status(target: &str, nodes: &[marion_core::proto::NodeSummary]) -> Option<ExitCode> {
+    use marion_supervisor::tree;
+    let wf_id = tree::resolve_workflow(target, nodes)?;
+    let mut out = io::stdout().lock();
+    for line in tree::workflow_status_lines(&wf_id, nodes, std::time::SystemTime::now()) {
+        if out_to!(out, "{}", marion_supervisor::printable::printable(&line)).is_err() {
+            break;
+        }
+    }
+    Some(ExitCode::SUCCESS)
+}
+
+fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
+    use marion_supervisor::tree;
+    let nodes = match forest(repo, state, true) {
         Ok(nodes) => nodes,
         Err(e) => {
             err!("marion: {e}");
@@ -1016,10 +1045,20 @@ fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
     };
     let rollup = marion_supervisor::rollup::Rollup::build(&nodes);
     let mut out = io::stdout().lock();
+    let now = std::time::SystemTime::now();
+    let mut runs: Vec<&marion_core::workflow::WorkflowId> = Vec::new();
     for node in nodes
         .iter()
         .filter(|n| !attention || tree::attention_of(n).is_some())
     {
+        // A workflow run has no node of its own: its header line goes above its first step.
+        if let Some(wf) = node.workflow.as_ref().filter(|b| !runs.contains(&&b.wf_id)) {
+            runs.push(&wf.wf_id);
+            let head = tree::workflow_list_line(&wf.wf_id, &nodes, now);
+            if out_to!(out, "{}", marion_supervisor::printable::printable(&head)).is_err() {
+                return ExitCode::SUCCESS;
+            }
+        }
         let mut line = tree::list_line(node);
         if let Some(t) = rollup
             .get(&node.agent_id)

@@ -28,7 +28,11 @@ const MAX_LABEL: usize = 120;
 fn unknown_run(run_id: &RunId) -> RpcError {
     RpcError::not_found(
         &run_id.0,
-        format!("this project's journal records no run `{}`.", run_id.0),
+        format!(
+            "this project's journal records no run `{}`. A workflow run is not a run: \
+             `marion workflow status <id>` shows one.",
+            run_id.0
+        ),
         "run",
     )
 }

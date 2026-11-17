@@ -1978,6 +1978,64 @@ fn a_workflow_preview_marks_a_spend_resting_on_the_fallback_rate() {
     );
 }
 
+/// **`marion workflow status` (and `ls <wf id>`) prints what the header row and preview show**:
+/// the run's line, its spend against its budget in the preview's words, then each step's node in
+/// step order. A run is named by its id or a start of it only it has.
+#[test]
+fn the_workflow_status_lines_are_the_header_row_and_preview_as_text() {
+    use crate::tree::{resolve_workflow, workflow_status_lines};
+    use marion_core::workflow::WorkflowId;
+    let nodes = vec![
+        step("gate2", 2, 1, "gate", NodeState::Running, 1_000_000),
+        step(
+            "plan",
+            0,
+            0,
+            "plan",
+            NodeState::Exited(ExitStatus::Ok),
+            400_000,
+        ),
+    ];
+    let wf = WorkflowId(WF.into());
+    let lines = workflow_status_lines(&wf, &nodes, std::time::SystemTime::now());
+    assert_eq!(
+        lines[0],
+        format!("● running workflow ship · 3/4 gate r2 · Σ$1.40/$2.00 {WF}")
+    );
+    assert_eq!(lines[1], "  budget $1.40 of $2.00");
+    assert_eq!(
+        lines[2],
+        format!("  step 1/4 plan  {}", crate::tree::list_line(&nodes[1]))
+    );
+    assert!(
+        lines[3].starts_with("  step 3/4 gate r2  ● running "),
+        "{lines:?}"
+    );
+    assert_eq!(lines.len(), 4, "{lines:?}");
+
+    assert_eq!(resolve_workflow(WF, &nodes), Some(wf.clone()));
+    assert_eq!(resolve_workflow(&WF[..8], &nodes), Some(wf.clone()));
+    assert_eq!(resolve_workflow("nope", &nodes), None);
+    let other = |id: &str| NodeSummary {
+        workflow: step(id, 0, 0, "plan", NodeState::Running, 0)
+            .workflow
+            .map(|b| marion_core::proto::model::WorkflowBadge {
+                wf_id: WorkflowId(format!("{WF}-{id}")),
+                budget_usd: None,
+                ..b
+            }),
+        ..step(id, 0, 0, "plan", NodeState::Running, 0)
+    };
+    let two = vec![other("a"), other("b")];
+    assert_eq!(resolve_workflow(WF, &two), None, "a start two runs share");
+    let unbudgeted = crate::tree::WorkflowSummary::of(
+        &WorkflowId(format!("{WF}-a")),
+        &two,
+        std::time::SystemTime::now(),
+    );
+    assert_eq!(unbudgeted.spend_words(), "spent $0.00 (no budget)");
+}
+
 // ------------------------------------------------------------------ effects and their words
 
 #[test]

@@ -354,14 +354,12 @@ fn preview(home: &Home, now: std::time::SystemTime) -> Option<Preview> {
         let s = workflow_summary(run, &w.nodes, now);
         let mut facts = Vec::new();
         if let Some(b) = s.budget {
-            // A `Cost`, so a figure resting on the fallback rate reads `$4.20 (estimate)`.
-            let spent = s.spent.unwrap_or_default();
-            let ink = if spent.usd >= b {
+            let ink = if s.spent.unwrap_or_default().usd >= b {
                 Ink::Warn
             } else {
                 Ink::Plain
             };
-            facts.push(vec![(format!("budget {spent} of {b}"), ink)]);
+            facts.push(vec![(s.spend_words(), ink)]);
         }
         return Some(Preview {
             who: format!("workflow {}", short_id(run)),

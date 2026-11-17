@@ -510,6 +510,7 @@ marion workflow check .marion/workflows/ship.toml   # what it would run
 marion workflow run ship --task "add rate limiting"  # watch it; exits 1 unless it succeeds
 marion workflow run ship --task "…" --detach         # return once it has started
 marion workflow run swe --task "…" --budget-usd 5 --wall 45m  # this run's budget and clock
+marion workflow status <run id>           # its steps, their state, and its spend against its budget
 marion workflow cancel <run id>           # start nothing more, cancel what runs, keep its work
 ```
 
@@ -517,7 +518,8 @@ In the home screen a run is one header row over its steps, `workflow ship · 3/4
 tokens and its clock in the row's columns and its dollar spend against its budget in the preview. Each
 step's agent
 says its step, a race step's seats sit under the race's own header, and Enter on the run's header
-goes to the step running now. From an MCP client, `marion mcp` offers a `workflow` tool listing the
+goes to the step running now. Outside the screen, `marion workflow status <run id>` (or `marion ls
+<run id>`) prints the same run, and `marion ls --plain` heads its steps with the run's line. From an MCP client, `marion mcp` offers a `workflow` tool listing the
 workflows that may run; `wait`, `status` and `cancel` take the run's id. An agent marion started is
 never offered it.
 

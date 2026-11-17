@@ -266,6 +266,91 @@ impl WorkflowSummary {
             None => Tone::Live,
         }
     }
+
+    /// The run's state as one word: how it closed, or `running`.
+    pub fn state_word(&self) -> &'static str {
+        self.closed.map_or("running", |o| o.word())
+    }
+
+    /// **What the run spent, against its budget**: `budget $1.40 of $20.00`, or
+    /// `spent $1.40 (no budget)`. A [`marion_core::price::Cost`], so a figure resting on the
+    /// fallback rate reads `$1.40 (estimate)`. The one spelling the preview, `marion workflow
+    /// status` and `workflow run`'s last line print.
+    pub fn spend_words(&self) -> String {
+        let spent = self.spent.unwrap_or_default();
+        match self.budget {
+            Some(b) => format!("budget {spent} of {b}"),
+            None => format!("spent {spent} (no budget)"),
+        }
+    }
+}
+
+/// The workflow run `target` names among `nodes`' step badges: its whole id, or a start of one
+/// that only it has. `None` where no run matches, or more than one does.
+pub fn resolve_workflow(
+    target: &str,
+    nodes: &[NodeSummary],
+) -> Option<marion_core::workflow::WorkflowId> {
+    let mut runs: Vec<&marion_core::workflow::WorkflowId> = nodes
+        .iter()
+        .filter_map(|n| n.workflow.as_ref().map(|b| &b.wf_id))
+        .filter(|id| id.0.starts_with(target))
+        .collect();
+    runs.sort();
+    runs.dedup();
+    match runs.as_slice() {
+        [one] => Some((*one).clone()),
+        many => many
+            .iter()
+            .find(|id| id.0 == target)
+            .map(|id| (*id).clone()),
+    }
+}
+
+/// **A workflow run as one `marion ls` line**: `<glyph> <state> <label> <wf id>`, the header
+/// `ls --plain` prints above the run's step nodes, as the tree's header row heads them.
+pub fn workflow_list_line(
+    wf_id: &marion_core::workflow::WorkflowId,
+    nodes: &[NodeSummary],
+    now: std::time::SystemTime,
+) -> String {
+    let s = WorkflowSummary::of(wf_id, nodes, now);
+    format!(
+        "{} {} {} {}",
+        s.tone().glyph(),
+        s.state_word(),
+        s.label(),
+        wf_id.0
+    )
+}
+
+/// **A workflow run's status, as `marion workflow status` and `marion ls <wf id>` print it**: its
+/// [`workflow_list_line`], what it spent against its budget, then each step's nodes in step order,
+/// each as its `marion ls` line. Read off the step nodes, as the home screen's header row and
+/// preview are, so the screen and the command cannot disagree.
+pub fn workflow_status_lines(
+    wf_id: &marion_core::workflow::WorkflowId,
+    nodes: &[NodeSummary],
+    now: std::time::SystemTime,
+) -> Vec<String> {
+    let s = WorkflowSummary::of(wf_id, nodes, now);
+    let mut steps: Vec<(&NodeSummary, &marion_core::proto::model::WorkflowBadge)> = nodes
+        .iter()
+        .filter_map(|n| Some((n, n.workflow.as_ref().filter(|b| &b.wf_id == wf_id)?)))
+        .collect();
+    steps.sort_by_key(|(_, b)| (b.step, b.round));
+    let mut lines = vec![
+        workflow_list_line(wf_id, nodes, now),
+        format!("  {}", s.spend_words()),
+    ];
+    for (n, b) in steps {
+        let mut step = format!("step {}/{} {}", u16::from(b.step) + 1, s.steps, b.step_id);
+        if b.round > 0 {
+            step.push_str(&format!(" r{}", u16::from(b.round) + 1));
+        }
+        lines.push(format!("  {step}  {}", list_line(n)));
+    }
+    lines
 }
 
 /// The tree id of a race's header row. Not an agent id: nothing is launched or attached by it, and
