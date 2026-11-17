@@ -552,7 +552,15 @@ fn home_on(repo: PathBuf, state: PathBuf) -> ExitCode {
 /// ([`marion_supervisor::tree::JournalView`]), printed by the same [`detail_text`] — a node on a
 /// retired harness too, headed by its [`marion_supervisor::tree::retired_line`].
 fn ls_one(target: &str, repo: &Path, state: &Path) -> ExitCode {
-    match node_detail(target, repo, state) {
+    // A task id names its node: it is the handle a backgrounded spawn gave its parent.
+    let found =
+        node_detail(target, repo, state).or_else(|e| match marion_supervisor::tree::agent_of_task(
+            repo, state, target,
+        ) {
+            Some(agent) => node_detail(&agent.0, repo, state),
+            None => Err(e),
+        });
+    match found {
         Ok((head, id, detail, nodes)) => {
             let rollup = marion_supervisor::rollup::Rollup::build(&nodes);
             let subtree = id

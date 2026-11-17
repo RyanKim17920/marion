@@ -353,6 +353,34 @@ pub fn workflow_status_lines(
     lines
 }
 
+/// **The node a task id names**, from the project's journal: a backgrounded spawn hands its parent
+/// the child's task id as its handle, and that is the id a parent's operator has to hand. Whole or
+/// as an unambiguous prefix; `None` where no node's task matches, or more than one does.
+pub fn agent_of_task(repo: &Path, state_dir: &Path, task: &str) -> Option<AgentId> {
+    let project =
+        marion_core::paths::ProjectDir::new(state_dir, &crate::socket::project_root(repo));
+    let replay = crate::journal::read(&project).ok()?;
+    agent_of_task_in(&replay, task)
+}
+
+/// [`agent_of_task`] over a journal already read.
+pub fn agent_of_task_in(replay: &marion_core::registry::Replay, task: &str) -> Option<AgentId> {
+    let tasks = || {
+        replay
+            .nodes()
+            .iter()
+            .filter_map(|n| Some((n.task_id()?.0.as_str(), &n.agent_id)))
+    };
+    if let Some((_, agent)) = tasks().find(|(t, _)| *t == task) {
+        return Some(agent.clone());
+    }
+    let mut hits = tasks().filter(|(t, _)| !task.is_empty() && t.starts_with(task));
+    match (hits.next(), hits.next()) {
+        (Some((_, agent)), None) => Some(agent.clone()),
+        _ => None,
+    }
+}
+
 /// **A workflow run that made no node, from its own journal records**: its opening, each step
 /// decided with its note (a step that failed before its node existed says why there), and how it
 /// closed. What `marion workflow status` prints where no step node names the run, which is a run

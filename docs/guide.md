@@ -33,7 +33,7 @@ marion run codex --prompt "…" --budget-usd 5        # cancel the tree past $5 
 marion run codex --prompt "…" --verify "cargo test"     # in its own worktree, checked at the end
 marion race --prompt "…" --on claude,codex --verify "cargo test"  # keep the seat that passes
 marion ls                                 # the home screen; in a pipe, list's lines
-marion ls <id>                            # one node's detail
+marion ls <id>                            # one node's detail (its agent id or its task id)
 marion ls <id> --follow                   # its output as it comes, until it ends
 marion ls --attention                     # only the nodes that need you
 marion diff <id>                          # what its branch changed, raw, no pager

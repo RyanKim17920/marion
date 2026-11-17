@@ -646,7 +646,7 @@ fn ls_help() -> String {
          Show the agent tree. On a terminal it opens the home screen; piped, or\n\
          with --attention, it prints one agent per line. With an <id> it prints that agent's\n\
          detail: its task, the messages it was sent, its tokens, where it worked and how it\n\
-         ended.\n\
+         ended. A task id (the handle a background spawn gives its parent) names its agent too.\n\
          \n\
          \x20 --attention          only the agents that need you: blocked, failed, timed out,\n\
          \x20                      ended without reporting, or orphaned\n\
