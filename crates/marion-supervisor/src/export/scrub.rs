@@ -69,7 +69,7 @@ fn is_line_separator(c: char) -> bool {
 /// sequence, and their 8-bit forms), and every other control character but the line feed and the
 /// tab. Format characters stay: Persian's zero-width non-joiner, an emoji's joiner and a bidi mark
 /// are part of the text.
-fn without_escapes(text: &str) -> String {
+pub(crate) fn without_escapes(text: &str) -> String {
     #[derive(Clone, Copy, PartialEq)]
     enum In {
         Text,

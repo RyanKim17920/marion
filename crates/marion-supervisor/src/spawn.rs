@@ -1992,8 +1992,11 @@ pub fn build_contract(
         None => description,
     };
     // **Only a child that did not finish `Ok` shows its stderr here**: this is the first line its
-    // parent reads, and a clean run's stderr is the harness's chatter, never the result.
-    let stderr = outcome.stderr.trim();
+    // parent reads, and a clean run's stderr is the harness's chatter, never the result. Without
+    // its escape sequences and control characters, taken before the preview is: a harness's
+    // colours would otherwise reach `marion ls` as raw bytes, and a cut could split a sequence.
+    let stderr = crate::export::scrub::without_escapes(&outcome.stderr);
+    let stderr = stderr.trim();
     let description = if stderr.is_empty() || status == ExitStatus::Ok {
         description
     } else {
@@ -2939,6 +2942,41 @@ mod tests {
                 .exit
                 .description
                 .ends_with("; stderr: why it stopped")
+        );
+    }
+
+    /// **A failed child's stderr reaches its description without a terminal's escapes**: colours,
+    /// a title-setting OSC and stray controls are taken out before the preview is cut, so
+    /// `marion ls`'s reason reads as text and a cut never leaves half a sequence. A stderr that
+    /// was nothing but escapes adds nothing.
+    #[test]
+    fn a_failed_childs_stderr_preview_carries_no_escape_sequence() {
+        let failed = |stderr: String| {
+            verified_contract(
+                ChildOutcome {
+                    exit_code: Some(1),
+                    stderr,
+                    ..ChildOutcome::default()
+                },
+                vec![],
+                vec![],
+            )
+            .completion
+            .unwrap()
+            .exit
+            .description
+        };
+        let d = failed(
+            "\u{1b}[1;31mError:\u{1b}[0m model \u{1b}]0;title\u{7}not found\r\u{8}\n".into(),
+        );
+        assert!(d.ends_with("; stderr: Error: model not found"), "{d:?}");
+        assert!(!d.chars().any(|c| c.is_control()), "{d:?}");
+        let long = format!("{}\u{1b}[31mtail", "x".repeat(510));
+        let d = failed(long);
+        assert!(!d.contains('\u{1b}') && !d.contains("[31"), "{d:?}");
+        assert_eq!(
+            failed("\u{1b}[2J\u{1b}[H".into()),
+            "child exited with code 1"
         );
     }
 
