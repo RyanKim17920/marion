@@ -1252,6 +1252,7 @@ pub fn finished_project(project: &marion_core::paths::ProjectDir) -> FinishedPro
         spawned(&child),
         running(&child),
         RecordKind::UsageRecorded(UsageRecorded {
+            extent: Default::default(),
             model: None,
             agent_id: child.clone(),
             usage: TokenUsage {

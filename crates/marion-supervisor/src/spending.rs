@@ -46,13 +46,35 @@ impl Spent {
             model: None,
         }
     }
+
+    /// The journal's figure so far for `node`'s run in progress, if one was written
+    /// ([`ReplayedNode::so_far`]) — the run's spend to a view with no live figure for it.
+    pub fn so_far(node: &ReplayedNode) -> Option<Spent> {
+        node.so_far.as_ref().map(|s| Spent {
+            usage: Some(s.usage),
+            turns: s.turns.clone(),
+            model: s.model.clone(),
+        })
+    }
 }
 
-/// What a view shows a node as having spent: every run the journal recorded, and while the node
-/// runs, the run in progress on top of them — its earlier runs (a resume) are recorded, the
-/// current one is not yet. An ended node's figure is the journal's alone.
-pub fn shown(exited: bool, recorded: &Spent, live: Option<&Spent>) -> Spent {
-    match live.filter(|_| !exited) {
+/// **The run in progress, as a view counts it**: the figure its sink published while the node
+/// runs — the newest, and this run's whole so far — else the journal's figure so far for it, which
+/// is all a view has once the supervisor that ran it is gone, or once the node ended before its
+/// run's whole figure was journaled.
+pub fn in_progress<'a>(
+    exited: bool,
+    live: Option<&'a Spent>,
+    so_far: Option<&'a Spent>,
+) -> Option<&'a Spent> {
+    live.filter(|_| !exited).or(so_far)
+}
+
+/// What a view shows a node as having spent: every run the journal recorded, and the run in
+/// progress ([`in_progress`]) on top of them — its earlier runs (a resume) are recorded, the
+/// current one is not yet.
+pub fn shown(recorded: &Spent, in_progress: Option<&Spent>) -> Spent {
+    match in_progress {
         None => recorded.clone(),
         Some(live) => {
             let mut turns: Vec<u64> = recorded.turns.iter().chain(&live.turns).copied().collect();
@@ -156,13 +178,13 @@ impl Spending {
 
     /// [`shown`]'s total for `node`, without copying any turns: what a row carries.
     pub fn shown_total(&self, node: &ReplayedNode) -> Option<u64> {
-        let exited = node.state.is_terminal();
-        let live = if exited {
+        let live = if node.state.is_terminal() {
             None
         } else {
             self.lock().get(&node.agent_id).and_then(|s| s.usage)
         };
-        add_usage_claims(node.usage, live).map(|u| u.total())
+        let run = live.or(node.so_far.as_ref().map(|s| s.usage));
+        add_usage_claims(node.usage, run).map(|u| u.total())
     }
 
     /// What `node` has cost, as a row carries it: every run the journal recorded, priced at each
@@ -177,6 +199,7 @@ impl Spending {
                 .filter(|s| s.usage.is_some())
                 .map(Spent::cost)
         };
+        let live = live.or_else(|| Spent::so_far(node).map(|s| s.cost()));
         match (node.usage, live) {
             (None, None) => None,
             (_, live) => Some(node.cost.plus(live.unwrap_or_default())),
@@ -267,12 +290,35 @@ mod tests {
             usage: Some(tokens(7)),
             turns: vec![3, 4],
         };
-        let running = shown(false, &recorded, Some(&live));
+        let running = shown(&recorded, in_progress(false, Some(&live), None));
         assert_eq!(running.usage, Some(tokens(107)));
         assert_eq!(running.turns, vec![100, 3, 4]);
-        assert_eq!(shown(true, &recorded, Some(&live)), recorded);
-        assert_eq!(shown(false, &recorded, None), recorded);
-        assert_eq!(shown(false, &Spent::default(), None), Spent::default());
+        assert_eq!(
+            shown(&recorded, in_progress(true, Some(&live), None)),
+            recorded
+        );
+        assert_eq!(shown(&recorded, in_progress(false, None, None)), recorded);
+        assert_eq!(shown(&Spent::default(), None), Spent::default());
+        // The journal's figure so far stands in for the run where no live figure does — a
+        // restarted supervisor's view, or a node that ended before its run's whole was written —
+        // and never beside a live one, which already counts it.
+        let so_far = Spent {
+            model: None,
+            usage: Some(tokens(5)),
+            turns: vec![5],
+        };
+        assert_eq!(
+            shown(&recorded, in_progress(false, None, Some(&so_far))).usage,
+            Some(tokens(105))
+        );
+        assert_eq!(
+            shown(&recorded, in_progress(true, Some(&live), Some(&so_far))).usage,
+            Some(tokens(105))
+        );
+        assert_eq!(
+            shown(&recorded, in_progress(false, Some(&live), Some(&so_far))).usage,
+            Some(tokens(107))
+        );
 
         let long = Spent {
             model: None,
@@ -280,7 +326,7 @@ mod tests {
             turns: vec![1; MAX_RECORDED_TURNS],
         };
         assert_eq!(
-            shown(false, &recorded, Some(&long)).turns.len(),
+            shown(&recorded, Some(&long)).turns.len(),
             MAX_RECORDED_TURNS
         );
     }

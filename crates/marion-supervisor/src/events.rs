@@ -223,6 +223,10 @@ pub struct EventSink {
     asked: RefCell<Option<String>>,
     /// Where the run's figure is published as it moves ([`Self::publishing_to`]).
     publish: Option<(AgentId, std::sync::Arc<crate::spending::Spending>)>,
+    /// Where the run's figure so far is journaled at each usage unit ([`Self::journaling_to`]),
+    /// and the last figure journaled there, so an unmoved one is not written again.
+    checkpoint: Option<(marion_core::paths::ProjectDir, AgentId)>,
+    checkpointed: RefCell<Option<TokenUsage>>,
 }
 
 impl EventSink {
@@ -273,6 +277,8 @@ impl EventSink {
             model: (model_rule, RefCell::new(None)),
             asked: RefCell::new(None),
             publish: None,
+            checkpoint: None,
+            checkpointed: RefCell::new(None),
         }
     }
 
@@ -327,6 +333,47 @@ impl EventSink {
     ) -> Self {
         self.publish = spending.map(|s| (agent_id.clone(), s));
         self
+    }
+
+    /// Journal the run's figure so far to `project`'s journal under `agent_id`
+    /// ([`marion_core::journal::UsageExtent::SoFar`]) each time a usage unit moves it — a turn's or
+    /// a step's total, never a request still in flight — so a supervisor killed mid-run leaves its
+    /// node's spend on the record. One record per unit, through the journal's batched writer: no
+    /// timer, no fsync of its own. The run's closing record is still [`crate::journal::record_usage`]'s.
+    pub fn journaling_to(
+        mut self,
+        project: &marion_core::paths::ProjectDir,
+        agent_id: &AgentId,
+    ) -> Self {
+        self.checkpoint = Some((project.clone(), agent_id.clone()));
+        self
+    }
+
+    /// The figure so far, journaled where [`Self::journaling_to`] said, if a usage unit just moved
+    /// it to a figure not yet journaled.
+    fn checkpoint(&self) {
+        let Some((project, id)) = &self.checkpoint else {
+            return;
+        };
+        if self
+            .usage
+            .borrow()
+            .as_ref()
+            .is_none_or(UsageMeter::mid_turn)
+        {
+            return;
+        }
+        let spent = self.spent();
+        if spent.usage.is_none() || *self.checkpointed.borrow() == spent.usage {
+            return;
+        }
+        *self.checkpointed.borrow_mut() = spent.usage;
+        crate::journal::record_usage_as(
+            project,
+            id,
+            spent,
+            marion_core::journal::UsageExtent::SoFar,
+        );
     }
 
     /// The process this sink was recording has ended: what it spent is settled, and the next
@@ -436,6 +483,9 @@ impl EventSink {
         }
         if let (true, Some((id, spending))) = (moved, &self.publish) {
             spending.publish(id, self.spent());
+        }
+        if moved {
+            self.checkpoint();
         }
         let mut d = match ev {
             StreamEvent::Frame(json) if self.is_own_initialize_reply(json) => {
@@ -2238,6 +2288,61 @@ mod tests {
             None,
             "copilot's row reads no token count"
         );
+    }
+
+    /// **A run's spend is on the journal as it goes, so a supervisor killed mid-run keeps it**: each
+    /// usage unit journals the run's figure so far, a journal rebuilt with no closing record still
+    /// counts the latest of them, and the closing record replaces them rather than adding to them.
+    /// A unit that does not move the figure journals nothing more.
+    ///
+    /// Mutations: journal the so-far records as whole ones and the rebuilt figure doubles; never
+    /// journal them and the killed run reads as no claim.
+    #[test]
+    fn a_runs_figure_so_far_survives_a_lost_supervisor_and_is_counted_once() {
+        let dir = scratch("events-usage-so-far");
+        let project = marion_core::paths::ProjectDir::new(&dir.join("state"), Path::new("/repo"));
+        std::fs::create_dir_all(project.journal().parent().unwrap()).unwrap();
+        let result = |input: u64, output: u64| {
+            format!(
+                "{{\"type\":\"complete\",\"input_tokens\":{input},\
+                 \"output_tokens\":{output}}}"
+            )
+        };
+        let s = EventSink::new(
+            EventWriter::open_path(&dir.join("goose.jsonl"), &node()).unwrap(),
+            Harness::Goose,
+            "unused".into(),
+        )
+        .journaling_to(&project, &node());
+        let rebuilt = || {
+            crate::registry::Registry::boot_path(&project.journal())
+                .unwrap()
+                .tree()
+                .get(&node())
+                .cloned()
+                .expect("the node's records replay")
+        };
+        s.record_line(&result(100, 20));
+        s.record_line(&result(100, 20));
+        s.end_generation();
+        s.record_line(&result(30, 2));
+        let journal = std::fs::read_to_string(project.journal()).unwrap();
+        assert_eq!(journal.matches("\"so_far\"").count(), 2, "{journal}");
+
+        // The supervisor is gone: no closing record, and the run's figure is still there, once.
+        let lost = rebuilt();
+        assert_eq!(lost.usage, None, "no run has ended");
+        let kept = lost.on_record().usage.expect("the figure so far is kept");
+        assert_eq!((kept.input, kept.output), (130, 22));
+        assert!(lost.on_record().cost.usd > marion_core::price::Usd::ZERO);
+
+        // The run ends after all: its whole figure replaces the figures so far.
+        crate::journal::record_usage(&project, &node(), s.spent());
+        let ended = rebuilt();
+        assert_eq!(ended.so_far, None);
+        let whole = ended.on_record().usage.unwrap();
+        assert_eq!((whole.input, whole.output), (130, 22), "not doubled");
+        assert_eq!(ended.usage, Some(whole));
     }
 
     /// **The model a node ran is the one its stream names**, the latest naming winning, and a row

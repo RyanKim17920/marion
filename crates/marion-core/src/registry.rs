@@ -56,6 +56,16 @@ pub struct ReplayedContract {
     pub changed: Option<u32>,
 }
 
+/// [`ReplayedNode::on_record`]: a node's spend as the journal states it, its run in progress up
+/// to its last figure so far included.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpentOnRecord {
+    pub usage: Option<crate::contract::TokenUsage>,
+    pub cost: crate::price::Cost,
+    /// Oldest first, the latest [`crate::journal::MAX_RECORDED_TURNS`].
+    pub turns: Vec<u64>,
+}
+
 /// One node of the replayed tree.
 ///
 /// The immutable half is the [`SpawnIntent`] itself, held whole rather than copied field by field
@@ -193,6 +203,11 @@ pub struct ReplayedNode {
     /// What those runs cost: each run's tokens priced at the model its record names
     /// ([`crate::price`]). Zero, with no basis, while no run has recorded one.
     pub cost: crate::price::Cost,
+    /// **The run in progress's figure so far**, its latest [`crate::journal::UsageExtent::SoFar`]
+    /// record, until the run's whole figure replaces it. Not in [`Self::usage`], [`Self::cost`]
+    /// or [`Self::turns`], which a view adds the running run's live figure to; a reader with no
+    /// live figure (a supervisor that restarted, an offline view) asks [`Self::on_record`].
+    pub so_far: Option<crate::journal::UsageRecorded>,
     /// **This process lifetime was cancelled**: who asked, and whether marion had to kill it
     /// after its grace ([`CancelView::forced`]). `None` for a node never cancelled; a resume
     /// clears it with the rest of the lifetime.
@@ -254,6 +269,7 @@ impl ReplayedNode {
             usage: None,
             turns: Vec::new(),
             cost: Default::default(),
+            so_far: None,
             cancel: None,
         }
     }
@@ -394,6 +410,32 @@ impl ReplayedNode {
         self.reap_state == ReapState::Live && !self.fate_on_record()
     }
 
+    /// **Everything the journal says this node spent**: its ended runs, and the run in progress
+    /// as far as its last figure so far — what a reader with no live figure for the run shows, so a
+    /// supervisor killed mid-run loses only what its node spent since that figure.
+    pub fn on_record(&self) -> SpentOnRecord {
+        let Some(s) = &self.so_far else {
+            return SpentOnRecord {
+                usage: self.usage,
+                cost: self.cost,
+                turns: self.turns.clone(),
+            };
+        };
+        let mut turns: Vec<u64> = self.turns.iter().chain(&s.turns).copied().collect();
+        turns.drain(
+            ..turns
+                .len()
+                .saturating_sub(crate::journal::MAX_RECORDED_TURNS),
+        );
+        SpentOnRecord {
+            usage: crate::contract::add_usage_claims(self.usage, Some(s.usage)),
+            cost: self
+                .cost
+                .plus(crate::price::cost(s.model.as_deref(), Some(&s.usage))),
+            turns,
+        }
+    }
+
     /// **Whether the journal shows marion deciding this node's fate** — an exit observed or a reap
     /// confirmed. The observed half of `fate_on_record`: a reap *intent* or an abort says
     /// what marion meant to do, not what it saw happen, so neither counts here.
@@ -501,9 +543,15 @@ impl ReplayedNode {
         }
     }
 
-    /// One record per run, so a resumed node's runs add, and their turns follow one another in a
-    /// window as bounded as each record's.
+    /// One whole record per run, so a resumed node's runs add, and their turns follow one another
+    /// in a window as bounded as each record's. A run's figure so far replaces the one before it,
+    /// and its whole figure replaces both, so a run is counted once.
     fn fold_usage_recorded(&mut self, u: crate::journal::UsageRecorded) {
+        if u.extent == crate::journal::UsageExtent::SoFar {
+            self.so_far = Some(u);
+            return;
+        }
+        self.so_far = None;
         self.usage = crate::contract::add_usage_claims(self.usage, Some(u.usage));
         self.cost = self
             .cost
@@ -2804,6 +2852,7 @@ mod tests {
         use crate::price::{Basis, Usd};
         let run = |model: Option<&str>, output| {
             RecordKind::UsageRecorded(crate::journal::UsageRecorded {
+                extent: Default::default(),
                 model: model.map(str::to_string),
                 agent_id: id("a-1"),
                 usage: crate::contract::TokenUsage {
@@ -2848,6 +2897,7 @@ mod tests {
     fn usage_records_round_trip_and_a_nodes_runs_add_on_replay() {
         let spent = |input, output| {
             RecordKind::UsageRecorded(crate::journal::UsageRecorded {
+                extent: Default::default(),
                 model: None,
                 agent_id: id("a-1"),
                 usage: crate::contract::TokenUsage {
@@ -2896,6 +2946,70 @@ mod tests {
 
         let silent = replay(&encode(&record(0, intent())).unwrap());
         assert_eq!(silent.get(&id("a-1")).unwrap().usage, None);
+    }
+
+    /// **A run's figures so far replace one another, its whole replaces them, and each run counts
+    /// once**: a journal ending on a figure so far (a supervisor killed mid-run) keeps the latest
+    /// one beside the ended runs; the run's whole, when it comes, is counted instead of it, never
+    /// beside it; and a lost run settled at its last figure (what a resume writes) adds to the next
+    /// run's. The wire spells the so-far extent and leaves the whole's out, as earlier builds wrote.
+    #[test]
+    fn a_runs_figures_so_far_are_kept_until_its_whole_replaces_them() {
+        use crate::journal::UsageExtent::{SoFar, Whole};
+        let spent = |extent, input| {
+            RecordKind::UsageRecorded(crate::journal::UsageRecorded {
+                extent,
+                model: None,
+                agent_id: id("a-1"),
+                usage: crate::contract::TokenUsage {
+                    input,
+                    ..Default::default()
+                },
+                turns: vec![input],
+            })
+        };
+        assert!(
+            serde_json::to_string(&spent(SoFar, 1))
+                .unwrap()
+                .contains(r#""extent":"so_far""#)
+        );
+        assert!(
+            !serde_json::to_string(&spent(Whole, 1))
+                .unwrap()
+                .contains("extent")
+        );
+        let fold = |kinds: Vec<RecordKind>| {
+            let mut bytes = Vec::new();
+            for (seq, kind) in std::iter::once(intent()).chain(kinds).enumerate() {
+                bytes.extend(encode(&record(seq as u64, kind)).unwrap());
+            }
+            replay(&bytes).get(&id("a-1")).unwrap().clone()
+        };
+        let input = |n: &ReplayedNode| n.on_record().usage.map(|u| u.input);
+
+        // An ended run, then a run killed after two figures so far: the latest is kept, once.
+        let lost = fold(vec![spent(Whole, 100), spent(SoFar, 5), spent(SoFar, 9)]);
+        assert_eq!(lost.usage.map(|u| u.input), Some(100), "only ended runs");
+        assert_eq!(input(&lost), Some(109));
+        assert_eq!(lost.on_record().turns, vec![100, 9]);
+        let cost = |n: &ReplayedNode| n.on_record().cost.usd;
+        assert_eq!(
+            cost(&lost),
+            fold(vec![spent(Whole, 100), spent(Whole, 9)]).cost.usd
+        );
+
+        // The run ends after all: its whole replaces the figures so far.
+        let ended = fold(vec![spent(Whole, 100), spent(SoFar, 9), spent(Whole, 12)]);
+        assert_eq!((ended.so_far.clone(), input(&ended)), (None, Some(112)));
+
+        // A resume settles the lost run at its figure so far, then the new run goes its own way.
+        let resumed = fold(vec![
+            spent(SoFar, 9),
+            spent(Whole, 9),
+            spent(SoFar, 4),
+            spent(Whole, 7),
+        ]);
+        assert_eq!(input(&resumed), Some(16));
     }
 
     /// **The harness's own name for the conversation**, journaled as its own record. It cannot

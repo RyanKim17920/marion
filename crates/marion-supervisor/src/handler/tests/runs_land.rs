@@ -99,6 +99,7 @@ fn ended(agent: &str) -> RecordKind {
 /// a dollar a million.
 fn spent(agent: &str, micros: u64) -> RecordKind {
     RecordKind::UsageRecorded(UsageRecorded {
+        extent: Default::default(),
         model: Some("claude-haiku-4-5".into()),
         agent_id: id(agent),
         usage: TokenUsage {

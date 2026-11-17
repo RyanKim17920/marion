@@ -2693,6 +2693,24 @@ impl RegistryHandle {
             session.as_deref(),
             &p.prompt,
         )?;
+        // **The run marion lost is over, and its figure so far is all it will ever say.** Settled as
+        // that run's whole before the new one starts, so the new run's figures so far replace
+        // nothing of it, and its budget and its resume baseline (`usage` above) count it.
+        if let Some(so_far) = node.so_far.clone() {
+            self.journal_now(RecordKind::UsageRecorded(
+                marion_core::journal::UsageRecorded {
+                    extent: marion_core::journal::UsageExtent::Whole,
+                    ..so_far
+                },
+            ))
+            .map_err(|e| {
+                RpcError::internal(format!(
+                    "marion could not settle `{}`'s last run's spend before resuming it, so it \
+                     started nothing: {e}",
+                    node.agent_id.0
+                ))
+            })?;
+        }
         let (agent_id, state) = if depth == 0 {
             self.relaunch_root(me, &node, &env, &prompt, repo, session)?
         } else {
@@ -2812,7 +2830,7 @@ impl RegistryHandle {
             resume: Some(crate::root::RootResume {
                 agent_id: node.agent_id.clone(),
                 session,
-                usage: node.usage,
+                usage: node.on_record().usage,
                 trust: node
                     .intent
                     .as_ref()
@@ -3085,7 +3103,7 @@ impl RegistryHandle {
                 agent_id: node.agent_id.clone(),
                 session,
                 workspace,
-                usage: node.usage,
+                usage: node.on_record().usage,
                 trust: node
                     .intent
                     .as_ref()
