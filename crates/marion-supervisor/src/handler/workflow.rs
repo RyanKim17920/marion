@@ -453,6 +453,7 @@ impl RegistryHandle {
                 part: u8::try_from(part).unwrap_or(u8::MAX),
             },
             base: base.clone(),
+            task: spec.task().map(str::to_string),
         };
         // A race's seats share its allowance as a parallel step's nodes do.
         let nodes = match &def.kind {
@@ -647,6 +648,7 @@ impl RegistryHandle {
                     part,
                 },
                 base,
+                task: spec.task().map(str::to_string),
             }
         };
         let limits = match limits(values, step, 1) {

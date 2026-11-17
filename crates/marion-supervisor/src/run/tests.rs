@@ -237,6 +237,7 @@ fn only_a_caller_in_a_marion_worktree_hands_its_child_its_uncommitted_work() {
         &repo,
         &TaskId("t-child".into()),
         &child,
+        "do it",
         Some("marion/caller"),
     )
     .unwrap();
@@ -253,6 +254,7 @@ fn only_a_caller_in_a_marion_worktree_hands_its_child_its_uncommitted_work() {
         &repo,
         &TaskId("t-sibling".into()),
         &sibling,
+        "do it",
         None,
     )
     .unwrap();
@@ -334,6 +336,7 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
                 &repo,
                 &task_id,
                 &agent_id,
+                "carry on",
                 None
             ),
             Err(SpawnError::NotAGitRepo { .. })
@@ -356,6 +359,7 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
         &repo,
         &task_id,
         &agent_id,
+        "carry on",
         None,
     )
     .expect("the recorded tree needs no repository question asked of it");
@@ -378,6 +382,7 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
         &repo,
         &task_id,
         &agent_id,
+        "carry on",
         None,
     )
     .map(|(w, ..)| w);
@@ -1956,6 +1961,41 @@ fn a_worktree_branch_is_the_short_id_and_the_tasks_first_words() {
         legacy_worktree_branch(&TaskId("01a0e64e-433c".into())),
         "marion/01a0e64e-433c"
     );
+}
+
+/// **A branch is named from the operator's task, not the words wrapped round it**: a type's
+/// `prompt_prefix` and marion's own instructions come after the name is taken, and a workflow
+/// step's role preamble gives way to the run's task. Was: `marion/…-you-are-the-coder-carry`.
+#[test]
+fn a_branch_is_named_from_the_task_not_its_prefix_or_its_role() {
+    let agent = AgentId("01a0e64e-433f-7ed8-aa38-c369b4e5918c".into());
+    let task = "add rate limiting";
+    let mut ty = builtin("codex").unwrap();
+    ty.prompt_prefix = Some("Project review policy: be strict.".into());
+    let prefixed = SpawnRequest {
+        prompt: child_prompt(&ty, task, Isolation::Worktree, None),
+        ..request("codex", None)
+    };
+    assert!(prefixed.prompt.starts_with("Project review policy"));
+    let named = worktree_branch(&agent, branch_words(&prefixed, task));
+    assert_eq!(named, "marion/433f-add-rate-limiting");
+
+    let step = SpawnRequest {
+        prompt: format!("You are the coder. Carry out the task.\n\nThe task:\n{task}"),
+        workflow: Some(StepLaunch {
+            seat: marion_core::workflow::WorkflowSeat {
+                wf_id: marion_core::workflow::WorkflowId("wf".into()),
+                step: 1,
+                round: 0,
+                part: 0,
+            },
+            base: None,
+            task: Some(task.into()),
+        }),
+        ..request("codex", None)
+    };
+    let named = worktree_branch(&agent, branch_words(&step, &step.prompt));
+    assert_eq!(named, "marion/433f-add-rate-limiting");
 }
 
 /// **A readable name already taken falls back to the task's own id**, which no other task

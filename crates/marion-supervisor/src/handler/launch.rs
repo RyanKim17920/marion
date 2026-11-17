@@ -1692,6 +1692,7 @@ impl RegistryHandle {
                         ..s.seat.clone()
                     },
                     base: s.base.clone(),
+                    task: s.task.clone(),
                 });
                 let sent = sent_task(&req);
                 let (agent_id, state) = self.launch_child(
@@ -3196,7 +3197,11 @@ impl RegistryHandle {
                 .intent
                 .as_ref()
                 .and_then(|i| i.workflow.clone())
-                .map(|seat| crate::run::StepLaunch { seat, base: None }),
+                .map(|seat| crate::run::StepLaunch {
+                    seat,
+                    base: None,
+                    task: None,
+                }),
             // A resumed member stays in its run, and its contract keeps the base it was cut from;
             // its recorded tree is where it resumes, so no commit is cut again.
             run: node.intent.as_ref().and_then(|i| i.run.clone()),

@@ -38,6 +38,15 @@ pub fn write_spec(project: &ProjectDir, id: &WorkflowId, spec: &Spec) -> std::io
     crate::private_fs::write_atomic(&dir.spec(), &bytes)
 }
 
+impl Spec {
+    /// **The operator's task**: the value of the first input the workflow declares, which a
+    /// step's prompt wraps in its role's words. `None` for a workflow that declares none.
+    pub fn task(&self) -> Option<&str> {
+        let first = self.workflow.inputs.first()?;
+        self.inputs.get(first).map(String::as_str)
+    }
+}
+
 pub fn read_spec(project: &ProjectDir, id: &WorkflowId) -> Option<Spec> {
     serde_json::from_slice(&std::fs::read(project.workflow(id).spec()).ok()?).ok()
 }
@@ -897,6 +906,25 @@ prompt = "impl"
         format!(
             "{PLAN_IMPL}\n[[step]]\nid = \"gate\"\nkind = \"review\"\nof = \"impl\"\nmax_rounds = {rounds}\n"
         )
+    }
+
+    /// **A run's task is its first declared input's value**: what each step's branch is named
+    /// from, whatever role words its prompt wraps round it. None where the workflow declares none.
+    #[test]
+    fn a_runs_task_is_its_first_declared_input() {
+        let mut fx = Fx::new(
+            "wf-task",
+            "schema = 1\nname = \"t\"\ninputs = [\"task\", \"area\"]\n[[step]]\nid = \"a\"\n\
+             kind = \"agent\"\non = \"codex\"\nprompt = \"You are the coder: {input.task}\"\n",
+        );
+        assert_eq!(fx.spec.task(), None, "no value given yet");
+        fx.spec.inputs.insert("area".into(), "db".into());
+        fx.spec
+            .inputs
+            .insert("task".into(), "add rate limiting".into());
+        assert_eq!(fx.spec.task(), Some("add rate limiting"));
+        fx.spec.workflow.inputs.clear();
+        assert_eq!(fx.spec.task(), None);
     }
 
     /// **A drive asked for while one runs is never lost**: the second asker is turned away, the

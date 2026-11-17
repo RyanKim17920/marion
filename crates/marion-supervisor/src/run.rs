@@ -263,6 +263,9 @@ pub struct SpawnRequest {
 pub struct StepLaunch {
     pub seat: marion_core::workflow::WorkflowSeat,
     pub base: Option<marion_core::contract::Oid>,
+    /// The operator's task the run was given ([`crate::workflow::Spec::task`]), which the step's
+    /// prompt wraps in its role's words: what the node's branch is named from.
+    pub task: Option<String>,
 }
 
 impl SpawnRequest {
@@ -2640,6 +2643,7 @@ pub fn run_spawn_watched(
         &env.project_root,
         task_id,
         &agent_id,
+        branch_words(req, task),
         carry_branch.as_deref(),
     )?;
     // The tree this child's own children branch from is the one it runs in.
@@ -3804,6 +3808,7 @@ fn select_workspace(
     project_root: &Path,
     task_id: &TaskId,
     agent_id: &AgentId,
+    words: &str,
     carry_branch: Option<&str>,
 ) -> Result<
     (
@@ -3869,7 +3874,7 @@ fn select_workspace(
                 tree_in(project, project_root, &req.repo),
                 &wt,
                 &[
-                    worktree_branch(agent_id, &req.prompt),
+                    worktree_branch(agent_id, words),
                     legacy_worktree_branch(task_id),
                 ],
                 at,
@@ -4208,6 +4213,17 @@ pub(crate) fn worktree_branch(agent_id: &AgentId, prompt: &str) -> String {
         s if s.is_empty() => format!("marion/{short}"),
         s => format!("marion/{short}-{s}"),
     }
+}
+
+/// **What a node's branch is named from: the operator's task, never the words wrapped round it.**
+/// A workflow step's is the run's task, which its prompt wraps in the step's role; anyone else's is
+/// `task`, the prompt as the caller asked it, before the agent type's `prompt_prefix` and marion's
+/// own instructions are added.
+fn branch_words<'a>(req: &'a SpawnRequest, task: &'a str) -> &'a str {
+    req.workflow
+        .as_ref()
+        .and_then(|w| w.task.as_deref())
+        .unwrap_or(task)
 }
 
 /// The branch a task's worktree was cut on before names were readable, and the fallback when a
