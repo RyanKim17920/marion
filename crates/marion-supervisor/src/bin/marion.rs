@@ -1033,11 +1033,12 @@ fn forest(
     })
 }
 
-/// **A workflow run's status**, for `marion workflow status` and `marion ls <wf id>`: read off its
-/// step nodes ([`marion_supervisor::tree::workflow_status_lines`]), else, for a run no step node
-/// names (its first step failed before it launched one), off the journal's own workflow records
-/// ([`marion_supervisor::tree::workflow_record_lines`]). `None` where neither knows a run `target`
-/// starts.
+/// **A workflow run's status**, for `marion workflow status` and `marion ls <wf id>`: every step
+/// of the run from the journal's workflow records ([`marion_supervisor::workflow::recorded_steps`]),
+/// headed and followed by its step nodes ([`marion_supervisor::tree::workflow_status_lines`]),
+/// else, for a run no step node names (its first step failed before it launched one), headed by
+/// its own records ([`marion_supervisor::tree::workflow_record_lines`]). `None` where neither
+/// knows a run `target` starts.
 fn workflow_status(
     target: &str,
     repo: &Path,
@@ -1045,9 +1046,24 @@ fn workflow_status(
     nodes: &[marion_core::proto::NodeSummary],
 ) -> Option<ExitCode> {
     use marion_supervisor::tree;
+    let project =
+        marion_core::paths::ProjectDir::new(state, &marion_supervisor::socket::project_root(repo));
+    let replay = journal_of(repo, state);
+    let steps = |run: &marion_core::registry::ReplayedWorkflow| {
+        replay.as_ref().map_or_else(Vec::new, |r| {
+            marion_supervisor::workflow::recorded_steps(&project, run, r.nodes(), r.races())
+        })
+    };
     let lines = match tree::resolve_workflow(target, nodes) {
-        Some(wf_id) => tree::workflow_status_lines(&wf_id, nodes, std::time::SystemTime::now()),
-        None => tree::workflow_record_lines(&journal_of(repo, state)?, target)?,
+        Some(wf_id) => {
+            let recorded = replay.as_ref().and_then(|r| r.workflow(&wf_id));
+            let steps = recorded.map(steps).unwrap_or_default();
+            tree::workflow_status_lines(&wf_id, nodes, std::time::SystemTime::now(), &steps)
+        }
+        None => {
+            let run = tree::recorded_workflow(replay.as_ref()?, target)?;
+            tree::workflow_record_lines(run, &steps(run))
+        }
     };
     let mut out = io::stdout().lock();
     for line in lines {

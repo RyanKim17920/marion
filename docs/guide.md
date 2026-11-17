@@ -535,7 +535,9 @@ tokens and its clock in the row's columns and its dollar spend against its budge
 step's agent
 says its step, a race step's seats sit under the race's own header, and Enter on the run's header
 goes to the step running now. Outside the screen, `marion workflow status <run id>` (or `marion ls
-<run id>`) prints the same run, and `marion ls --plain` heads its steps with the run's line. From an MCP client, `marion mcp` offers a `workflow` tool listing the
+<run id>`) prints the same run with every step of its recipe in `workflow run`'s words (its
+verdict, skipped ones too, else running or pending) and each step's agents under it, and `marion ls
+--plain` heads its steps with the run's line. From an MCP client, `marion mcp` offers a `workflow` tool listing the
 workflows that may run; `wait`, `status` and `cancel` take the run's id. An agent marion started is
 never offered it.
 

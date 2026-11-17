@@ -567,6 +567,67 @@ pub fn result(
     races: &[ReplayedRace],
     outcome: marion_core::workflow::Outcome,
 ) -> WorkflowResult {
+    WorkflowResult {
+        wf_id: id.clone(),
+        name: spec.workflow.name.clone(),
+        outcome,
+        steps: step_rows(project, spec, run, nodes, races),
+    }
+}
+
+/// **Every step of a run as the scoreboard reads it**: the closed run's written scoreboard; for
+/// one still open, the same rows [`result`] would build from its spec and journal so far; and,
+/// where the spec is gone too, what the journal alone records of each step — its id, verdict,
+/// note and nodes, with its kind unknown (`?`). What `marion workflow status` prints a run's
+/// steps from, so it shows every step `workflow run` does, run or not.
+pub fn recorded_steps(
+    project: &ProjectDir,
+    run: &ReplayedWorkflow,
+    nodes: &[ReplayedNode],
+    races: &[ReplayedRace],
+) -> Vec<StepRow> {
+    if let Some(result) = read_result(project, &run.wf_id) {
+        return result.steps;
+    }
+    if let Some(spec) = read_spec(project, &run.wf_id) {
+        return step_rows(project, &spec, run, nodes, races);
+    }
+    let ids = run
+        .opened
+        .as_ref()
+        .map_or(&[][..], |o| o.step_ids.as_slice());
+    let decided = run.decided.iter().map(|d| usize::from(d.step) + 1).max();
+    let count = ids.len().max(decided.unwrap_or(0));
+    (0..count)
+        .map(|i| {
+            let s = u8::try_from(i).unwrap_or(u8::MAX);
+            let decision = run.decision(s);
+            StepRow {
+                id: ids.get(i).cloned().unwrap_or_else(|| "?".into()),
+                kind: "?".into(),
+                verdict: decision.map(|d| d.verdict),
+                nodes: run
+                    .nodes
+                    .iter()
+                    .filter(|(seat, _)| seat.step == s)
+                    .map(|(_, a)| a.clone())
+                    .collect(),
+                branch: None,
+                note: decision.and_then(|d| d.note.clone()),
+                work: None,
+            }
+        })
+        .collect()
+}
+
+/// [`result`]'s rows: one per step of `spec`, read off the run's journal so far.
+fn step_rows(
+    project: &ProjectDir,
+    spec: &Spec,
+    run: &ReplayedWorkflow,
+    nodes: &[ReplayedNode],
+    races: &[ReplayedRace],
+) -> Vec<StepRow> {
     let values = RunValues {
         spec,
         project,
@@ -574,8 +635,7 @@ pub fn result(
         nodes,
         races,
     };
-    let steps = spec
-        .workflow
+    spec.workflow
         .steps
         .iter()
         .enumerate()
@@ -606,13 +666,7 @@ pub fn result(
                 }),
             }
         })
-        .collect();
-    WorkflowResult {
-        wf_id: id.clone(),
-        name: spec.workflow.name.clone(),
-        outcome,
-        steps,
-    }
+        .collect()
 }
 
 #[cfg(test)]
@@ -906,6 +960,65 @@ prompt = "impl"
         format!(
             "{PLAN_IMPL}\n[[step]]\nid = \"gate\"\nkind = \"review\"\nof = \"impl\"\nmax_rounds = {rounds}\n"
         )
+    }
+
+    /// **Every step of the recipe is a row, decided or not**, from the best record there is: the
+    /// spec and journal while the run is open, its written scoreboard once it closed, and the
+    /// journal alone (kind unknown) where the spec is gone. `workflow status` printed only the
+    /// steps that ran a node, so a skipped step and a land step were missing from it.
+    #[test]
+    fn a_runs_recorded_steps_are_every_step_of_its_recipe() {
+        let mut fx = Fx::new("wf-recorded", &with_review(1));
+        fx.node("p1", 0);
+        fx.passed("p1");
+        fx.decide(0, StepVerdict::Succeeded);
+        fx.decide(1, StepVerdict::Skipped);
+        let r = fx.replay();
+        let run = r.workflow(&fx.wf).unwrap().clone();
+        let words = |rows: &[StepRow]| -> Vec<(String, String, Option<StepVerdict>)> {
+            rows.iter()
+                .map(|s| (s.id.clone(), s.kind.clone(), s.verdict))
+                .collect()
+        };
+        let want = |kind: &str| {
+            vec![
+                (
+                    "plan".to_string(),
+                    kind.replace('*', "agent"),
+                    Some(StepVerdict::Succeeded),
+                ),
+                (
+                    "impl".to_string(),
+                    kind.replace('*', "agent"),
+                    Some(StepVerdict::Skipped),
+                ),
+                ("gate".to_string(), kind.replace('*', "review"), None),
+            ]
+        };
+        // No spec on disk and no result: the journal alone.
+        let journal_only = recorded_steps(&fx.project, &run, r.nodes(), &fx.races);
+        assert_eq!(words(&journal_only), want("?"));
+        assert_eq!(journal_only[0].nodes, vec![id("p1")]);
+        // The spec the run was opened with: the rows `result` builds.
+        write_spec(&fx.project, &fx.wf, &fx.spec).unwrap();
+        let open = recorded_steps(&fx.project, &run, r.nodes(), &fx.races);
+        assert_eq!(words(&open), want("*"));
+        // Closed: its written scoreboard, exactly as `workflow run` printed it.
+        let mut closed = result(
+            &fx.project,
+            &fx.spec,
+            &fx.wf,
+            &run,
+            r.nodes(),
+            &fx.races,
+            marion_core::workflow::Outcome::Succeeded,
+        );
+        closed.steps[2].note = Some("written".into());
+        write_result(&fx.project, &closed).unwrap();
+        assert_eq!(
+            recorded_steps(&fx.project, &run, r.nodes(), &fx.races),
+            closed.steps
+        );
     }
 
     /// **A run's task is its first declared input's value**: what each step's branch is named
