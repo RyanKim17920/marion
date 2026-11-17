@@ -379,6 +379,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
         },
         status: None,
         kind: None,
+        attempt: None,
         words: &["/event/error/message"],
     }],
     file_changes: None,

@@ -267,7 +267,7 @@ fn node(out: &mut String, i: usize, n: &NodeReport) {
 
 fn action(out: &mut String, l: &ActionLine) {
     match l.kind {
-        ActionKind::Call | ActionKind::Files => {
+        ActionKind::Call | ActionKind::Files | ActionKind::Retry => {
             let _ = writeln!(out, "{:>8}  {}", esc(&l.at), esc(&l.text));
         }
         // A call's end, under the call it ends: its outcome and how long it took.

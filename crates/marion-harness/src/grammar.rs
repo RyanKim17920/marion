@@ -456,11 +456,17 @@ pub enum Failure {
 /// fields (claude's `error_status` and `error: "authentication_failed"`), and the harness's words
 /// at the first non-empty of `words` (where a status the unit does not carry as a field is usually
 /// spelled out).
+///
+/// `attempt` is where a unit that announces a **retry** of the failed request states which
+/// attempt it is (opencode's `retry` frame and its ACP `_meta["opencode/retry"]`): a report with
+/// one is the harness still trying, which a live view shows as such ([`ErrorReport::shown`]),
+/// not the run's failure. `None` on a rule whose units are not retries.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ErrorRule {
     pub at: Where,
     pub status: Option<&'static str>,
     pub kind: Option<&'static str>,
+    pub attempt: Option<&'static str>,
     pub words: &'static [&'static str],
 }
 
@@ -472,7 +478,39 @@ pub struct ErrorReport {
     pub line: String,
     /// The harness's own sentence in the unit, where it wrote one — what a notice quotes.
     pub words: Option<String>,
+    /// Which retry of the request this report announces, where its rule reads one
+    /// ([`ErrorRule::attempt`]); `None` for an error that is not a retry.
+    pub attempt: Option<u64>,
     pub frame: Value,
+}
+
+impl ErrorReport {
+    /// **The line a live view shows for it**: a retry says it is one and which attempt, first,
+    /// so a cut line keeps it (`retrying (attempt 4): HTTP 503 provider.internal: …`); any other
+    /// error is its line.
+    pub fn shown(&self) -> String {
+        match self.attempt {
+            Some(n) => format!("retrying (attempt {n}): {}", self.line),
+            None => self.line.clone(),
+        }
+    }
+}
+
+/// **Every error rule that reads `harness`'s stream**: its row's grammar's, and on the ACP row
+/// every agent row's ([`crate::acp::Agent::errors`]). A reader of an ACP node's frames knows the
+/// protocol, not which agent wrote them, and each agent's rules are keyed on frames only that
+/// agent writes (`_meta["opencode/retry"]`), so reading them all reads exactly the agent's own.
+/// What the console, a node's status peek and its activity page all read retries by.
+pub fn stream_error_rules(harness: marion_core::harness::Harness) -> Vec<&'static ErrorRule> {
+    match harness {
+        marion_core::harness::Harness::Acp => crate::acp::AGENTS
+            .iter()
+            .flat_map(|a| a.errors.iter())
+            .collect(),
+        h => crate::adapter::harness_spec(h)
+            .stream
+            .map_or_else(Vec::new, |g| g.errors.iter().collect()),
+    }
 }
 
 /// Where a harness lists the paths it changed: the array at `list` in each unit of `at`, each
@@ -1410,10 +1448,13 @@ pub fn frame_error_reports(g: &StreamGrammar, frames: &[Value]) -> Vec<ErrorRepo
 
 /// [`frame_error_reports`] under `rules` alone, for a reader whose error rules are not a stream
 /// grammar's: an ACP agent's ([`crate::acp::Agent::errors`]), read off protocol frames.
-pub fn rule_error_reports(rules: &[ErrorRule], frames: &[Value]) -> Vec<ErrorReport> {
+pub fn rule_error_reports<R: std::borrow::Borrow<ErrorRule>>(
+    rules: &[R],
+    frames: &[Value],
+) -> Vec<ErrorReport> {
     let mut out: Vec<ErrorReport> = Vec::new();
     for frame in frames {
-        for rule in rules {
+        for rule in rules.iter().map(R::borrow) {
             for unit in units(std::slice::from_ref(frame), &rule.at) {
                 let head: Vec<String> = [
                     rule.status
@@ -1436,6 +1477,10 @@ pub fn rule_error_reports(rules: &[ErrorRule], frames: &[Value]) -> Vec<ErrorRep
                     out.push(ErrorReport {
                         line,
                         words: said,
+                        attempt: rule
+                            .attempt
+                            .and_then(|p| unit.pointer(p))
+                            .and_then(Value::as_u64),
                         frame: frame.clone(),
                     });
                 }

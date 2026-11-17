@@ -27,7 +27,8 @@ use marion_core::proto::params::ActivityCursor;
 use marion_core::proto::result::{ActionKind, ActionLine, ActivityPage};
 use marion_harness::adapter::adapter_for;
 use marion_harness::grammar::{
-    Activity, CallShape, RecentActivity, activity_stream, recent_activity,
+    Activity, ActivityRule, CallShape, ErrorReport, RecentActivity, activity_stream,
+    recent_activity, rule_error_reports, stream_error_rules,
 };
 use serde_json::Value;
 
@@ -66,7 +67,11 @@ pub fn peek(events: &Path, harness: Harness) -> String {
             }
             let over = a.calls.len().saturating_sub(MAX_CALLS);
             a.calls.drain(..over);
-            return render(&a);
+            let shown = render(&a);
+            return match retrying(harness, rule, &frames) {
+                Some(line) => cap_bytes(format!("{shown}\n{line}"), PEEK_CAP),
+                None => shown,
+            };
         }
         limit = (limit * 4).min(TAIL_BYTES);
     }
@@ -176,7 +181,7 @@ pub fn page(
             _ => None,
         })
         .unzip();
-    let lines = activity_stream(rule, &frames)
+    let mut lines: Vec<(usize, ActionLine)> = activity_stream(rule, &frames)
         .into_iter()
         .map(|i| {
             let (kind, text, id) = match i.item {
@@ -191,20 +196,67 @@ pub fn page(
                 Activity::Ended(e) => (ActionKind::Ended, outcome(e.ok, e.exit), Some(e.id)),
                 Activity::Said(t) => (ActionKind::Said, capped(&one_line(&t)), None),
             };
-            ActionLine {
+            let line = ActionLine {
                 at: times[i.frame].clone(),
                 kind,
                 text,
                 id,
-            }
+            };
+            (i.frame, line)
         })
         .collect();
+    lines.extend(retries(harness, &frames).into_iter().map(|(at, r)| {
+        let line = ActionLine {
+            at: times[at].clone(),
+            kind: ActionKind::Retry,
+            text: capped(&one_line(&r.shown())),
+            id: Some(retry_id(&r)),
+        };
+        (at, line)
+    }));
+    // Stable: a retry read off the frame a call was also read off follows it.
+    lines.sort_by_key(|(at, _)| *at);
     ActivityPage {
         from: start,
         next: start + whole as u64,
-        lines,
+        lines: lines.into_iter().map(|(_, l)| l).collect(),
         unread: None,
     }
+}
+
+/// **The retries `frames` announce**, each with the index of the frame it was read off: the
+/// reports of the harness's own error rules ([`stream_error_rules`]) that carry an attempt, the
+/// latest attempt at each fault only, so a storm of retries is one line on a page, and [`fold`]
+/// keeps it one line across pages by its id.
+fn retries(harness: Harness, frames: &[Value]) -> Vec<(usize, ErrorReport)> {
+    let rules = stream_error_rules(harness);
+    let mut out: Vec<(usize, ErrorReport)> = Vec::new();
+    if rules.is_empty() {
+        return out;
+    }
+    for (at, frame) in frames.iter().enumerate() {
+        for r in rule_error_reports(&rules, std::slice::from_ref(frame)) {
+            if r.attempt.is_some() {
+                out.retain(|(_, earlier)| earlier.line != r.line);
+                out.push((at, r));
+            }
+        }
+    }
+    out
+}
+
+/// **The retry the node is in**, as a peek line: the latest attempt `frames` announce, unless the
+/// harness has since shown activity, which means the request went through.
+fn retrying(harness: Harness, rule: &ActivityRule, frames: &[Value]) -> Option<String> {
+    let (at, r) = retries(harness, frames).pop()?;
+    activity_stream(rule, &frames[at + 1..])
+        .is_empty()
+        .then(|| capped(&format!("- {}", one_line(&r.shown()))))
+}
+
+/// A retry line's id: its fault, so every attempt at the same fault revises one line.
+fn retry_id(r: &ErrorReport) -> String {
+    format!("retry: {}", r.line)
 }
 
 /// A call's end as a person reads it: `✓` for a success, `exit N` for a command that exited
@@ -969,6 +1021,67 @@ mod tests {
             "Recent activity (oldest first):\n\
              - marion_report({\"narrative\":\"hello from acp\"})\n- last said: Reported."
         );
+    }
+
+    /// **A node stuck retrying says so.** opencode 2.x's retries (live run s5, 2026-11-17, 503
+    /// "high demand" through attempt 6) were in the node's stream and nowhere in its status or
+    /// preview. The page shows the retry as one line at its latest attempt, which [`fold`] keeps
+    /// one line across pages, and the peek names it until the harness shows activity again.
+    #[test]
+    fn a_retrying_acp_node_shows_its_latest_attempt_in_its_page_and_peek() {
+        use crate::events::{EventSink, EventWriter};
+        let retry = |n: u32| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"_meta":{{"opencode/retry":{{"attempt":{n},"error":{{"message":"This model is currently experiencing high demand.","status":503,"type":"provider.internal"}}}}}},"sessionUpdate":"session_info_update"}}}}}}"#
+            )
+        };
+        let cleared = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"_meta":{"opencode/retry":null},"sessionUpdate":"session_info_update"}}}"#;
+        let said = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}"#;
+        let dir = marion_testsupport::scratch("activity-retry");
+        let path = dir.join("events.jsonl");
+        let write = |lines: &[String]| {
+            let s = EventSink::new(
+                EventWriter::open_path(&path, &marion_core::contract::AgentId("r".into())).unwrap(),
+                Harness::Acp,
+                "unused".into(),
+            );
+            for l in lines {
+                s.record_line(l);
+            }
+        };
+        write(&[retry(2), cleared.into(), retry(3), cleared.into(), retry(4)]);
+        let expected = "retrying (attempt 4): HTTP 503 provider.internal: This model is \
+                        currently experiencing high demand.";
+        let got = page(&path, Harness::Acp.into(), ActivityCursor::Tail, None);
+        let retries: Vec<&ActionLine> = got
+            .lines
+            .iter()
+            .filter(|l| l.kind == ActionKind::Retry)
+            .collect();
+        assert_eq!(retries.len(), 1, "{got:?}");
+        assert_eq!(retries[0].text, expected);
+        let mut held = got.lines.clone();
+        fold(
+            &mut held,
+            vec![ActionLine {
+                text: "later".into(),
+                ..retries[0].clone()
+            }],
+        );
+        assert_eq!(
+            held.iter().filter(|l| l.kind == ActionKind::Retry).count(),
+            1
+        );
+        let peeked = peek(&path, Harness::Acp);
+        assert!(peeked.ends_with(&format!("\n- {expected}")), "{peeked}");
+
+        // Once the request goes through, the peek no longer says it is retrying.
+        write(&[said.into()]);
+        let peeked = peek(&path, Harness::Acp);
+        assert!(!peeked.contains("retrying"), "{peeked}");
+        // Another harness's rules do not read opencode's ACP notice.
+        let frame: Value = serde_json::from_str(&retry(2)).unwrap();
+        assert!(super::retries(Harness::Codex, &[frame]).is_empty());
     }
 
     #[test]

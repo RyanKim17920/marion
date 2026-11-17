@@ -187,7 +187,10 @@ Setup, `?` lists every key with the command it stands for, and `q` or `^c` quits
   matches, Enter goes to one and Esc goes back.
 - **The preview** shows the agent's harness and id, what it needs from you, how it ended (status,
   tokens in and out, its own first line, the branch it landed with `+added -removed`), its
-  subtree against its budget, and its output, which Page Up/Down scroll and End follows.
+  subtree against its budget, and its output, which Page Up/Down scroll and End follows. A harness
+  retrying a request its provider refused shows one line for it, `retrying (attempt 4): HTTP 503
+  …`, kept at the latest attempt; `marion run` prints a line per attempt, and a parent's `status`
+  on the child names the retry until the child shows activity again.
 - **Keys on an agent:** Enter attaches to a pane agent (`^] d` comes back) and fills the body with
   a headless one's output (Esc goes back); `x` cancels after asking (again to kill). On a race's
   row, Enter goes to the winner; on a workflow's, Enter goes to the step it is on.

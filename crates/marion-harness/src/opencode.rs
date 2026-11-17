@@ -531,6 +531,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: Some("/error/data/statusCode"),
             kind: None,
+            attempt: None,
             words: &["/error/data/message", "/error/name"],
         },
         ErrorRule {
@@ -541,6 +542,8 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: Some("/error/status"),
             kind: Some("/error/type"),
+            // A `retry` frame's own count; an `error` frame has none, and is the run's failure.
+            attempt: Some("/attempt"),
             words: &["/error/message"],
         },
     ],
@@ -1907,6 +1910,21 @@ mod tests {
             ["HTTP 429 provider.rate-limit: rate limit exceeded"]
         );
         assert_eq!(lines(v1), ["HTTP 401: Incorrect API key provided: dummy."]);
+        // A retry says which attempt it is; an error is not a retry.
+        let shown = |s: &str| -> Vec<String> {
+            crate::grammar::error_reports(&STREAM, s)
+                .iter()
+                .map(crate::grammar::ErrorReport::shown)
+                .collect()
+        };
+        assert_eq!(
+            shown(retry),
+            ["retrying (attempt 2): HTTP 429 provider.rate-limit: rate limit exceeded"]
+        );
+        assert_eq!(
+            shown(auth),
+            ["HTTP 401 provider.auth: Incorrect API key provided: dummy."]
+        );
         let failure = |s: &str| crate::grammar::stream_failure(&STREAM, s);
         assert_eq!(
             failure(auth).as_deref(),

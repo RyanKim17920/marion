@@ -497,6 +497,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: Some("/data/statusCode"),
             kind: None,
+            attempt: None,
             words: &["/data/errorMessage"],
         },
         ErrorRule {
@@ -507,6 +508,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: Some("/data/statusCode"),
             kind: None,
+            attempt: None,
             words: &["/data/message", "/data/errorType"],
         },
     ],

@@ -2067,9 +2067,14 @@ impl LiveView {
         // Asked into a scratch buffer: a known frame is rendered by [`Self::event`], which holds
         // ACP's chunks across frames.
         let mut row: Vec<u8> = Vec::new();
-        if !render_known_frame(frame, &mut Vec::new())?
-            && render_by_row(harness, frame, &mut self.calls, &mut row)?
-        {
+        let read = if render_known_frame(frame, &mut Vec::new())? {
+            // A frame of a shape the console knows that the harness's error rules read as a
+            // retry (an ACP agent's `session_info_update` notice) is that retry's line.
+            render_errors(harness, frame, true, &mut self.calls, &mut row)?
+        } else {
+            render_by_row(harness, frame, &mut self.calls, &mut row)?
+        };
+        if read {
             self.flush(out)?;
             return out.write_all(&row);
         }
@@ -2195,6 +2200,10 @@ fn render_acp_update(update: &Value, out: &mut dyn Write) -> io::Result<()> {
             )
         }
         "tool_call_update" => render_acp_tool_update(update, out),
+        // The session's metadata (a title, an agent's `_meta`): a retry it announces is read by
+        // the agent's error rules first ([`render_errors`]); the rest, such as opencode clearing
+        // its retry notice, says nothing a watcher can act on, and `events.jsonl` keeps it.
+        "session_info_update" => Ok(()),
         "" => say(out, "acp", "a `session/update` with no `sessionUpdate`"),
         other => say(out, "acp", &format!("a `{other}` update")),
     }
@@ -2341,18 +2350,8 @@ fn render_by_row(
         .collect();
     // A provider fault the row reads (codex's `error` and `turn.failed` frames), in its words: the
     // console names no unread frame, so this is the only line such a frame gets.
-    let errors = adapter
-        .spec()
-        .stream
-        .map_or_else(Vec::new, |g| marion_harness::grammar::error_lines(g, &raw));
-    // **One line per fault, too**: codex reports a refused model twice, as its `error`
-    // notification and again in the failed turn, so a line already shown is not shown again.
-    for line in &errors {
-        if seen.insert(format!("error\u{0}{line}")) {
-            say(out, "error", line)?;
-        }
-    }
-    let read = !items.is_empty() || !errors.is_empty();
+    let errors = render_errors(harness, frame, false, seen, out)?;
+    let read = !items.is_empty() || errors;
     for item in items {
         match item.item {
             Activity::Call(call) => {
@@ -2378,6 +2377,34 @@ fn render_by_row(
         }
     }
     Ok(read)
+}
+
+/// **The provider faults `frame` reports**, read by the harness's own error rules
+/// ([`marion_harness::grammar::stream_error_rules`], the ones a node's status and preview read
+/// retries by), one `error` line each; a retry says so and which attempt it is. `false`, having
+/// written nothing, for a frame no rule reads. With `retries_only`, only a report of a retry
+/// counts: a frame the console already renders keeps its own line for any other fault.
+///
+/// **One line per fault**: codex reports a refused model twice, as its `error` notification and
+/// again in the failed turn, and a retrying harness may announce one attempt more than once, so a
+/// line already shown is not shown again; a new attempt is a new line.
+fn render_errors(
+    harness: marion_core::harness::Harness,
+    frame: &Value,
+    retries_only: bool,
+    seen: &mut std::collections::BTreeSet<String>,
+    out: &mut dyn Write,
+) -> io::Result<bool> {
+    use marion_harness::grammar::{rule_error_reports, stream_error_rules};
+    let mut reports = rule_error_reports(&stream_error_rules(harness), std::slice::from_ref(frame));
+    reports.retain(|r| !retries_only || r.attempt.is_some());
+    for r in &reports {
+        let line = r.shown();
+        if seen.insert(format!("error\u{0}{line}")) {
+            say(out, "error", &line)?;
+        }
+    }
+    Ok(!reports.is_empty())
 }
 
 /// The `system/init` frame as one `session` line: model, tool count and each MCP server's status.
@@ -4713,6 +4740,41 @@ mod tests {
             lines[0].starts_with("error") && lines[0].contains("unexpected status 401"),
             "{lines:?}"
         );
+    }
+
+    /// **A retry is said, once per attempt.** opencode 2.x's ACP lane announces each retry of a
+    /// refused request as a `session_info_update` carrying `_meta["opencode/retry"]`, then clears
+    /// it with `null`; the console showed only `acp a \`session_info_update\` update` for each
+    /// (live run s5, 2026-11-17, 503 "high demand"). Each attempt is now one line naming it, an
+    /// attempt announced twice is shown once, and the clearing frames say nothing.
+    #[test]
+    fn an_acp_agents_retry_is_one_line_per_attempt() {
+        let retry = |n: u32| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"_meta":{{"opencode/retry":{{"attempt":{n},"error":{{"message":"This model is currently experiencing high demand.","status":503,"type":"provider.internal"}},"nextRetryAt":"2026-11-17T05:48:31.512Z"}}}},"sessionUpdate":"session_info_update"}}}}}}"#
+            )
+        };
+        let cleared = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"_meta":{"opencode/retry":null},"sessionUpdate":"session_info_update"}}}"#;
+        let frames = [retry(2), cleared.into(), retry(3), retry(3), cleared.into()];
+        let mut buf: Vec<u8> = Vec::new();
+        let mut view = LiveView::default();
+        for frame in &frames {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            view.vendor(marion_core::harness::Harness::Acp, &v, &mut buf)
+                .unwrap();
+        }
+        view.flush(&mut buf).unwrap();
+        let shown = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), 2, "{shown}");
+        for (line, n) in lines.iter().zip([2, 3]) {
+            assert!(
+                line.starts_with(&format!(
+                    "error     retrying (attempt {n}): HTTP 503 provider.internal: This model"
+                )),
+                "{shown}"
+            );
+        }
     }
 
     /// **One fault is one line**: codex's app-server reports a refused model as its `error`
