@@ -559,10 +559,16 @@ fn ls_one(target: &str, repo: &Path, state: &Path) -> ExitCode {
                 .as_ref()
                 .filter(|id| rollup.has_children(id))
                 .and_then(|id| rollup.get(id));
+            let cost = id
+                .as_ref()
+                .and_then(|id| nodes.iter().find(|n| n.agent_id == *id))
+                .and_then(own_cost);
             // A task, a narrative and a stream line are node-authored text.
             let _ = marion_supervisor::printable::show(
                 &mut std::io::stdout(),
-                &marion_supervisor::printable::printable(&detail_text(&head, &detail, subtree)),
+                &marion_supervisor::printable::printable(&detail_text(
+                    &head, &detail, subtree, cost,
+                )),
             );
             ExitCode::SUCCESS
         }
@@ -891,12 +897,21 @@ fn live_node(
     })
 }
 
-/// A node's `head` line and its detail as the lines `marion ls <id>` prints. Tokens only, never a
-/// price.
+/// What one node's own runs cost, priced the way every view prices it (the rollup's `Own`), so a
+/// fallback-priced figure carries its `(estimate)` mark. `None` where the summary states no price.
+fn own_cost(n: &marion_core::proto::NodeSummary) -> Option<marion_core::price::Cost> {
+    use marion_supervisor::rollup::{Own, Totals};
+    n.spent_usd?;
+    Some(Totals::of(&Own::of_summary(n)).cost())
+}
+
+/// A node's `head` line and its detail as the lines `marion ls <id>` prints: the tokens its
+/// harness reported and, where the summary priced them, what they cost.
 fn detail_text(
     head: &str,
     d: &marion_core::proto::result::NodeDetail,
     subtree: Option<&marion_supervisor::rollup::Totals>,
+    cost: Option<marion_core::price::Cost>,
 ) -> String {
     use marion_core::contract::Workspace;
     let mut out = format!("{head}\n");
@@ -931,6 +946,9 @@ fn detail_text(
                 u.input, u.output, u.cache_read
             ),
         );
+    }
+    if let Some(c) = cost {
+        kv("cost", &c.to_string());
     }
     if let Some(w) = &d.workspace {
         let (path, branch) = match w {
@@ -6572,7 +6590,7 @@ mod tests {
             ..Default::default()
         };
         let head = marion_supervisor::tree::list_line(&node);
-        let text = detail_text(&head, &with, None);
+        let text = detail_text(&head, &with, None, None);
         assert!(text.contains("  diff       +6 −3 · 1 files\n"), "{text}");
         assert!(
             text.contains("  merge      git merge --no-ff -- marion/t-1\n"),
@@ -6582,16 +6600,47 @@ mod tests {
             completion: Some(completion(None)),
             ..Default::default()
         };
-        assert!(!detail_text(&head, &without, None).contains("diff"));
-        assert!(!detail_text(&head, &without, None).contains("why"));
+        assert!(!detail_text(&head, &without, None, None).contains("diff"));
+        assert!(!detail_text(&head, &without, None, None).contains("why"));
         let failed = NodeDetail {
             failure: Some("login refused: API Error: 403 forbidden".into()),
             ..Default::default()
         };
         assert!(
-            detail_text(&head, &failed, None)
+            detail_text(&head, &failed, None, None)
                 .contains("  why        login refused: API Error: 403 forbidden\n"),
             "a failed node says why"
         );
+
+        // **What the tokens cost**, through the one cost display: a leaf with no budget shows its
+        // dollars, a fallback-priced figure says it is an estimate, and no price is no line.
+        use marion_core::price::{Basis, Usd};
+        let used = NodeDetail {
+            usage: Some(marion_core::contract::TokenUsage {
+                input: 1200,
+                output: 300,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let priced = |basis| marion_core::proto::NodeSummary {
+            tokens: Some(1500),
+            spent_usd: Some(Usd::from_micros(4_200_000)),
+            spent_basis: Some(basis),
+            ..node.clone()
+        };
+        let listed = detail_text(&head, &used, None, own_cost(&priced(Basis::Listed)));
+        assert!(
+            listed.contains("  tokens     1200 in · 300 out · 0 cached\n"),
+            "{listed}"
+        );
+        assert!(listed.contains("  cost       $4.20\n"), "{listed}");
+        let guessed = detail_text(&head, &used, None, own_cost(&priced(Basis::Fallback)));
+        assert!(
+            guessed.contains("  cost       $4.20 (estimate)\n"),
+            "{guessed}"
+        );
+        assert_eq!(own_cost(&node), None, "an unpriced node states no cost");
+        assert!(!detail_text(&head, &used, None, own_cost(&node)).contains("cost"));
     }
 }
