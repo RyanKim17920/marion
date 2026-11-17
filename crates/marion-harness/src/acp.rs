@@ -3284,6 +3284,16 @@ impl HarnessAdapter for AcpAdapter {
     fn activity(&self) -> Option<&'static grammar::ActivityRule> {
         Some(&ACTIVITY)
     }
+
+    /// The bound agent's own rules ([`Binding::errors`]); unbound — a reader that knows the
+    /// protocol and not which agent wrote the frames — every agent row's, each keyed on frames
+    /// only its agent writes (`_meta["opencode/retry"]`), so they read exactly that agent's own.
+    fn error_rules(&self) -> Vec<&'static grammar::ErrorRule> {
+        match &self.binding {
+            Some(b) => b.errors().iter().collect(),
+            None => AGENTS.iter().flat_map(|a| a.errors.iter()).collect(),
+        }
+    }
 }
 
 /// This row's entry in [`crate::adapter::ROWS`]: bound to the agent a launch names, or — from a
