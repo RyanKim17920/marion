@@ -2305,7 +2305,8 @@ fn render_known_frame(frame: &Value, out: &mut dyn Write) -> io::Result<bool> {
 ///
 /// **One line per call, not per frame.** A row whose calls arrive as several units under one id
 /// (codex's `item.started`, then `item.completed`) is read one frame at a time here, so `seen`
-/// holds the ids already shown across the stream; a later unit of a shown call writes nothing.
+/// holds the ids already shown across the stream; a later unit of a shown call writes nothing,
+/// and an error line already shown is not written again.
 /// A call is `MARION` when the row's own stream grammar reads the frame as a call to one of
 /// marion's verbs ([`marion_harness::adapter::HarnessAdapter::marion_calls`]): codex names an MCP
 /// tool by bare verb and its server in another field, so a name prefix alone cannot tell.
@@ -2336,8 +2337,12 @@ fn render_by_row(
         .spec()
         .stream
         .map_or_else(Vec::new, |g| marion_harness::grammar::error_lines(g, &raw));
+    // **One line per fault, too**: codex reports a refused model twice, as its `error`
+    // notification and again in the failed turn, so a line already shown is not shown again.
     for line in &errors {
-        say(out, "error", line)?;
+        if seen.insert(format!("error\u{0}{line}")) {
+            say(out, "error", line)?;
+        }
     }
     let read = !items.is_empty() || !errors.is_empty();
     for item in items {
@@ -4669,6 +4674,34 @@ mod tests {
             lines[0].starts_with("error") && lines[0].contains("unexpected status 401"),
             "{lines:?}"
         );
+    }
+
+    /// **One fault is one line**: codex's app-server reports a refused model as its `error`
+    /// notification and again on the failed turn, and the console showed `error modelNotFound: …`
+    /// twice. A different fault still gets its own line.
+    #[test]
+    fn a_codex_fault_reported_twice_is_shown_once() {
+        let frames = [
+            r#"{"method":"error","params":{"error":{"message":"The 'm' model is not supported.","codexErrorInfo":"modelNotFound"}}}"#,
+            r#"{"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"The 'm' model is not supported.","codexErrorInfo":"modelNotFound"}}}}"#,
+            r#"{"method":"error","params":{"error":{"message":"Reconnecting... 1/5"}}}"#,
+        ];
+        let mut buf: Vec<u8> = Vec::new();
+        let mut view = LiveView::default();
+        for frame in frames {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            view.vendor(marion_core::harness::Harness::Codex, &v, &mut buf)
+                .unwrap();
+        }
+        view.flush(&mut buf).unwrap();
+        let shown = String::from_utf8(buf).unwrap();
+        let errors: Vec<&str> = shown.lines().filter(|l| l.starts_with("error")).collect();
+        assert_eq!(errors.len(), 2, "{shown}");
+        assert!(
+            errors[0].contains("modelNotFound: The 'm' model"),
+            "{shown}"
+        );
+        assert!(errors[1].contains("Reconnecting"), "{shown}");
     }
 
     /// **A root's answer is shown as its words**, on the item-stream shape too (codex `exec
