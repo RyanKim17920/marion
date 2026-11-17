@@ -177,6 +177,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "edit"),
         (agent_type::TOOL_BASH, "run_shell_command"),
     ],
+    read_granted_by: &[],
     // `mcp__<server>__<tool>` — Claude Code's spelling, measured in `tools[]`, in `tool_use.name`
     // and in `permission_denials[].tool_name`.
     spelling: Spelling::Fixed(ToolSpelling::McpDoubleUnderscore),

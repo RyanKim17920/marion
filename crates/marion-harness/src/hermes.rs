@@ -93,6 +93,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // No verb maps: which `-t` toolsets withhold writes is unmeasured, so the node runs on
     // Hermes' own tools and a declared verb is refused by name.
     tool_names: &[],
+    read_granted_by: &[],
     // `mcp__<server>__<tool>` (`tools/mcp_tool_schema.py`: "the convention shared by Claude Code,
     // Codex and OpenCode").
     spelling: Spelling::Fixed(ToolSpelling::McpDoubleUnderscore),

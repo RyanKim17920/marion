@@ -19,6 +19,7 @@ tools = [
   ["edit", "edit"],
   ["bash", "shell"],
 ]
+read-granted-by = ["write", "edit", "bash"]
 argv = [
   "refuse-untrusted-any-auth",
   { lit = "run" },

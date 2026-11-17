@@ -130,6 +130,10 @@ pub const TOOL_WRITE: &str = "write";
 /// is that switch and the launch compiles (`ReadOnly::satisfies_read`). A type whose tools are
 /// `read` alone is always launched read-only (`AgentType::reads_only`), on every harness.
 ///
+/// **And beside `write`, `edit` or `bash`**, whose `workspace-write` sandbox is a shell that
+/// reads: there `read` claims nothing the node lacks, so the row says that grant is its read
+/// (`HarnessSpec::read_granted_by`) and a coder declaring all four launches on codex as anywhere.
+///
 /// **Why refusal and not a recorded `Unavailable { harness, verb }` in the compiled spec.** That
 /// third option is accept-and-ignore wearing a better name *in this codebase*, because nothing
 /// would read it: `marion doctor` does not exist, and §3.1's `tools:` is an allowlist whose whole

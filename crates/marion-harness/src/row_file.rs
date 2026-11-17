@@ -758,6 +758,10 @@ pub struct RowDto {
     /// `[verb, native]` pairs, in order.
     #[serde(default)]
     pub tools: Vec<(String, String)>,
+    /// Verbs whose grant already reads, for a row with no `read` of its own
+    /// ([`HarnessSpec::read_granted_by`]).
+    #[serde(default)]
+    pub read_granted_by: Vec<String>,
     pub spelling: ToolSpellingDto,
     pub mcp: McpRoutesDto,
     #[serde(default)]
@@ -1729,6 +1733,7 @@ impl RowDto {
                     .map(|(v, n)| (leak(v), leak(n)))
                     .collect(),
             ),
+            read_granted_by: leak_strs(self.read_granted_by),
             spelling: Spelling::Fixed(self.spelling.spelling()),
             mcp: McpRoutes {
                 canned: self.mcp.canned.route(),

@@ -254,19 +254,14 @@ fn a_reviewer_whose_file_is_gone_is_an_unknown_type_and_nothing_is_journaled() {
     );
 }
 
-/// **A row that promises a tool its harness cannot provide is refused by name, and the name
-/// survives to every reader.** goose has no `read` tool: its row maps none, and its read-only
-/// switch is its tool list, so a read-only launch cannot answer `read` either (asserted below off
-/// the row, so this stays a pair that is genuinely unmappable). A spawn on such a row must fail
-/// *before any process exists* with a sentence that names the tool and the harness — in the error
-/// the parent's `spawn` reads, and in the journal's `SpawnAborted` beside the intent. Before this,
-/// the journal carried only the generic "marion left the spawn path" reason, and the supervisor's
-/// `agent/spawn` answer carried nothing at all.
-///
-/// It was written on codex `read`, which a read-only codex node now answers with its process-wide
-/// read-only switch, so that launch went ahead: against the dead canned endpoint below, codex
-/// retried until the node's 60 s bound killed it. The bound here is short, so a pair that starts
-/// mapping fails this test in seconds rather than a minute.
+/// **A row that promises a tool its harness cannot provide is refused by name, before any intent
+/// is journaled.** goose has no `read` tool: its row maps none, and its read-only switch is its tool
+/// list, so a read-only launch cannot answer `read` either (asserted below off the row, so this
+/// stays a pair that is genuinely unmappable). The table is checked with the rule the launch maps
+/// tools by, so the spawn fails when the file is read, with a sentence that names the tool, the
+/// harness and the file — the same refusal `marion workflow check` and `marion trust allow` give
+/// before a run starts — and nothing reaches the journal. Before that check, the refusal came at
+/// `compile`, after `marion trust allow`, `workflow check` and `list` had all said ready.
 #[test]
 fn a_row_granting_a_tool_its_harness_lacks_is_refused_by_name_before_any_process() {
     let row = marion_harness::adapter::harness_spec(Harness::Goose);
@@ -299,32 +294,14 @@ fn a_row_granting_a_tool_its_harness_lacks_is_refused_by_name_before_any_process
         &TaskId("no-read".into()),
         &root_caller(),
     )
-    .expect_err("goose has no `read` tool, so the launch is refused");
+    .expect_err("goose has no `read` tool, so the table is refused");
     let msg = err.to_string();
     assert!(
-        msg.contains("`read`") && msg.contains("goose"),
-        "the refusal names the tool and the harness: {msg}"
+        matches!(err, SpawnError::AgentTypesFile { .. })
+            && msg.contains("`read`")
+            && msg.contains("goose")
+            && msg.contains(AGENT_TYPES_FILE),
+        "the refusal names the tool, the harness and the file: {msg}"
     );
-
-    let bytes = std::fs::read(env.project_dir.journal()).expect("the intent was journaled");
-    let replay = marion_core::registry::replay(&bytes);
-    let nodes = replay.nodes();
-    assert_eq!(nodes.len(), 1, "one node, the refused one: {nodes:?}");
-    let node = &nodes[0];
-    assert_eq!(
-        node.intent.as_ref().map(|i| i.agent_type.as_str()),
-        Some("reviewer")
-    );
-    assert!(
-        !node.spawn_confirmed && node.pid.is_none(),
-        "nothing was journaled as Spawned: {node:?}"
-    );
-    let reason = node
-        .spawn_aborted
-        .as_deref()
-        .expect("the intent is resolved by a SpawnAborted beside it");
-    assert!(
-        reason.contains("`read`") && reason.contains("goose"),
-        "the journal's refusal carries the adapter's own sentence: {reason}"
-    );
+    assert!(journaled_intents(&env.project_dir).is_empty());
 }

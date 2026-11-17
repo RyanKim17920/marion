@@ -2971,6 +2971,37 @@ fn agent_types_reads_the_trees_file_or_refuses_by_name() {
     assert!(agent_types(&repo).unwrap().resolve("reviewer").is_some());
 }
 
+/// **A tool a type's harness cannot launch is refused when the table is read**, not at spawn: the
+/// guide's coder (`read, write, edit, bash`) reads on codex, whose write sandbox is its read, and a
+/// harness that maps none of them is named with the tool it lacks — so `marion workflow check`,
+/// `marion trust allow` and every listing say so before a run starts.
+#[test]
+fn agent_types_refuse_a_tool_the_harness_cannot_launch() {
+    let row = |harness: &str, tools: &str| {
+        format!(
+            "[[agent]]\nname = \"coder\"\nharness = \"{harness}\"\ndescription = \"c\"\n\
+             tools = [{tools}]\n"
+        )
+    };
+    let coder = "\"read\", \"write\", \"edit\", \"bash\"";
+    let path = PathBuf::from("/r/.marion/agents.toml");
+    for harness in ["codex", "claude", "opencode", "goose"] {
+        let types = agent_types_text(path.clone(), &row(harness, coder))
+            .unwrap_or_else(|e| panic!("{harness}: {e}"));
+        assert!(types.resolve("coder").is_some());
+    }
+    // A reader on codex is launched read-only, where its sandbox switch is the read.
+    agent_types_text(path.clone(), &row("codex", "\"read\"")).unwrap();
+    let e = agent_types_text(path.clone(), &row("hermes", coder))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("agent type \"coder\"") && e.contains("no mapping for marion tool `read`"),
+        "{e}"
+    );
+    assert!(e.contains("/r/.marion/agents.toml"), "{e}");
+}
+
 /// **A node's config documents are the owner's alone.** They carry the node's capability token
 /// in the bridge declaration and, on an endpoint node, the user's key (opencode's provider
 /// block, cline's `providers.json`), so no other user on the machine may read them.
