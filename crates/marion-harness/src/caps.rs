@@ -12,7 +12,8 @@
 //!
 //! §3.3: *"`ExecutionSurfaces` sets the ceiling; caps may only sit at or below it."* That could
 //! have been a rule each table entry was trusted to obey. It is not: [`static_caps`] is
-//! [`advertised`] **met** with [`Capabilities::ceiling`], so a table entry that over-claims is
+//! [`advertised`] (with the `interrupt` and `steer` the row's own abort and delivery measured,
+//! [`measured`]) **met** with [`Capabilities::ceiling`], so a table entry that over-claims is
 //! clipped rather than believed. §9's M1 note is the case that makes this load-bearing rather than
 //! decorative:
 //!
