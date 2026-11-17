@@ -727,7 +727,7 @@ of it out. What a node on your login still changes, and why each is needed:
 | `codex` | `sandbox_mode="workspace-write"`, `features.shell_snapshot=false` (each a `-c` pair, never a write to your `config.toml`) | the write scope the contract records (an untrusted worktree would resolve read-only); a shell snapshot writes the node's whole environment, keys included, to disk every session. `features.plugins` is yours in a trusted and an untrusted repository alike; only a canned config turns it off |
 | `copilot` | `--disable-builtin-mcps` | the GitHub MCP server's tools are hidden from the model by the agent type's `--available-tools`; started anyway, it is a server holding your GitHub token in every node |
 | `goose` | `--no-profile` | goose has no per-tool grant: your profile's extensions (its `developer` among them) would hand a read-only agent `write` and `shell`. Built-ins come only as the agent type declares them |
-| `opencode` | a session store of the node's own (`OPENCODE_DB`), and the models fetch, LSP download, auto-update and sharing switched off | resume finds the node's session in its own store; work a spawned node has no use for |
+| `opencode` | a session store of the node's own (`OPENCODE_DB`), and the models fetch, LSP download, auto-update and sharing switched off (sharing through the config's `share: "disabled"`, which 2.x reads where it no longer reads `OPENCODE_DISABLE_SHARE`) | resume finds the node's session in its own store; work a spawned node has no use for |
 | `pi` | `--tools`, on a node not granted writes (a reviewer, a planner) | the agent type's grant; pi's list also decides which of your extensions' tools are offered, so a node granted writes runs on pi's normal tool set, your extensions' tools included |
 | every row | the credential filter above | a key a node's login does not read stays out of every command its model runs |
 
@@ -882,7 +882,7 @@ per harness on your login, which makes a model call.
 |---|---|---|---|---|---|
 | `claude` | 2.1.220 – 2.1.301 | `-p` stream-json, or a pane | `--resume` | folded into the running turn | yes |
 | `codex` | 0.146.0 – 0.159.2 | `app-server` turns over JSON-RPC, or a pane | `thread/resume` | folded into the running turn (`turn/steer`) | yes |
-| `opencode` | 1.17.3 – 1.18.33; 2.x not yet admitted | `run --format json` | `--session` | next generation (native: pasted) | yes |
+| `opencode` | 1.17.3 – 1.18.33; 2.2.6 and 2.3.0 pass locally | 1.x: `run --format json`; from 2.0.0: `acp` (the `acp:opencode` lane) | 1.x: `--session`; 2.x: `session/load` | 1.x: next generation; 2.x: queued, sent as the next prompt (native: pasted) | yes |
 | `pi` | 0.80.2, 0.99.1 | `--mode rpc`; marion's tools through its own `-e` extension | `--session` | folded into the running turn | yes |
 | `copilot` | 1.0.83, 1.0.89 | `-p` | `--resume=` | next generation (native: pasted) | yes |
 | `qwen` | 0.23.0, 0.24.7 | `-p` stream-json | `--resume` | next generation | disabled: interactive surface unmeasured |
@@ -910,9 +910,17 @@ Known gaps: a pi child cannot call `spawn`, and is offered no tool your extensio
 no canned route, so it is tested only live; `opencode run` names its session only once its first
 response streams, so a node whose supervisor dies during its first request has nothing to resume.
 
+A headless `opencode` node picks its lane from the installed release: below 2.0.0 it runs
+`opencode run`, from 2.0.0 `opencode acp`, with the same type, name, approval, read-only denials
+and isolation (conformance 2026-11-16 on 2.2.6 and 2.3.0, where `run` fails P-tools and `acp`
+passes every probe). On the 2.x lane, an opencode type that names `tools` and a named opencode
+profile are refused, as the ACP lane has no tool-name map or profile carrier yet; a pane is
+unchanged.
+
 ### opencode against claude and codex
 
-opencode is tested in all three of its shapes. Each `yes` is a test that drives the real binary
+opencode is tested in all three of its shapes; the `run` column is the 1.x headless lane and the
+`acp-opencode` column is also what a headless `opencode` node runs from 2.0.0. Each `yes` is a test that drives the real binary
 against the canned provider, or for `status` and usage a reader held to a real capture
 (`MILESTONES.md`, s36):
 
@@ -979,7 +987,7 @@ once pointed at a model provider through its own configuration. **Refused** rows
 
 | row | command | built-in type | session/new | notes |
 |---|---|---|---|---|
-| `opencode` | `opencode acp` | `acp-opencode` | opened | tool call measured; canned recipe |
+| `opencode` | `opencode acp` | `acp-opencode` | opened | tool call measured; canned recipe; title agent off so usage counts every request; battery passes on 2.2.6 and 2.3.0 (1.18.33 fails activity) |
 | `claude-acp` | `npx -y @agentclientprotocol/claude-agent-acp@0.66.0` | `acp-claude-acp` | opened (your claude login) | tool call measured; live file write 2026-09-27 |
 | `codex-acp` | `codex-acp` | `acp-codex-acp` | opened (your codex login) | tool call measured; live file write 2026-09-27 |
 | `copilot` | `copilot --acp` | `acp-copilot` | opened (your login) | bridge only through `--additional-mcp-config` |
