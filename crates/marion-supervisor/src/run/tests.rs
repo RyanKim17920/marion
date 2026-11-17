@@ -235,9 +235,11 @@ fn only_a_caller_in_a_marion_worktree_hands_its_child_its_uncommitted_work() {
         &agent_type,
         &project,
         &repo,
-        &TaskId("t-child".into()),
         &child,
-        "do it",
+        &[
+            worktree_branch(&child, "do it"),
+            legacy_worktree_branch(&TaskId("t-child".into())),
+        ],
         Some("marion/caller"),
     )
     .unwrap();
@@ -252,9 +254,11 @@ fn only_a_caller_in_a_marion_worktree_hands_its_child_its_uncommitted_work() {
         &agent_type,
         &project,
         &repo,
-        &TaskId("t-sibling".into()),
         &sibling,
-        "do it",
+        &[
+            worktree_branch(&sibling, "do it"),
+            legacy_worktree_branch(&TaskId("t-sibling".into())),
+        ],
         None,
     )
     .unwrap();
@@ -334,9 +338,11 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
                 &agent_type,
                 &project,
                 &repo,
-                &task_id,
                 &agent_id,
-                "carry on",
+                &[
+                    worktree_branch(&agent_id, "carry on"),
+                    legacy_worktree_branch(&task_id)
+                ],
                 None
             ),
             Err(SpawnError::NotAGitRepo { .. })
@@ -357,9 +363,11 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
         &agent_type,
         &project,
         &repo,
-        &task_id,
         &agent_id,
-        "carry on",
+        &[
+            worktree_branch(&agent_id, "carry on"),
+            legacy_worktree_branch(&task_id),
+        ],
         None,
     )
     .expect("the recorded tree needs no repository question asked of it");
@@ -380,9 +388,11 @@ fn a_resume_takes_the_recorded_workspace_instead_of_cutting_a_second_one() {
         &agent_type,
         &project,
         &repo,
-        &task_id,
         &agent_id,
-        "carry on",
+        &[
+            worktree_branch(&agent_id, "carry on"),
+            legacy_worktree_branch(&task_id),
+        ],
         None,
     )
     .map(|(w, ..)| w);

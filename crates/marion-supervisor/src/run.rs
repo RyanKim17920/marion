@@ -2664,9 +2664,11 @@ pub fn run_spawn_watched(
         &agent_type,
         &env.project_dir,
         &env.project_root,
-        task_id,
         &agent_id,
-        branch_words(req, task),
+        &[
+            worktree_branch(&agent_id, branch_words(req, task)),
+            legacy_worktree_branch(task_id),
+        ],
         carry_branch.as_deref(),
     )?;
     // The tree this child's own children branch from is the one it runs in.
@@ -3829,9 +3831,8 @@ fn select_workspace(
     agent_type: &AgentType,
     project: &ProjectDir,
     project_root: &Path,
-    task_id: &TaskId,
     agent_id: &AgentId,
-    words: &str,
+    branches: &[String],
     carry_branch: Option<&str>,
 ) -> Result<
     (
@@ -3896,10 +3897,7 @@ fn select_workspace(
             let (base, branch) = crate::spawn::make_worktree_at(
                 tree_in(project, project_root, &req.repo),
                 &wt,
-                &[
-                    worktree_branch(agent_id, words),
-                    legacy_worktree_branch(task_id),
-                ],
+                branches,
                 at,
                 carry_onto,
             )?;
