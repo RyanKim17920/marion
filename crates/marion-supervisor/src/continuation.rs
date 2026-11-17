@@ -231,6 +231,7 @@ pub(crate) fn fold(earlier: ChildOutcome, later: ChildOutcome) -> ChildOutcome {
         exit_code: later.exit_code,
         signal: later.signal,
         timed_out: later.timed_out,
+        after_report: later.after_report,
         stderr: match (earlier.stderr.is_empty(), later.stderr.is_empty()) {
             (_, true) => earlier.stderr,
             (true, false) => later.stderr,

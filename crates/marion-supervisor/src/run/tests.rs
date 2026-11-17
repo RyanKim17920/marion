@@ -1164,6 +1164,7 @@ fn a_limit_never_switches_profiles_and_a_refused_login_does() {
         denied_permissions: vec![],
         stopped: None,
         last_turn_at: 0,
+        after_report: Default::default(),
     };
     let wt = scratch("run-profile-policy");
     let next = |run: &ChildRun| {
@@ -1500,7 +1501,7 @@ fn stdout_lines_reach_the_hook_while_the_child_runs_and_the_capture_stays_whole(
     );
     let on_line = |line: &str| {
         seen.borrow_mut().push((line.to_string(), marker.exists()));
-        ControlFlow::Continue(())
+        LineStep::Continue
     };
     let out = run_bounded_with(
         SysCommand::new("sh").args(["-c", &script]),
@@ -1526,6 +1527,58 @@ fn stdout_lines_reach_the_hook_while_the_child_runs_and_the_capture_stays_whole(
         "first\nsecond\nthird-no-newline"
     );
     assert!(!out.capture_truncated);
+}
+
+/// **A one-turn process that runs on after its report is killed at the grace, not its bound**
+/// (the `LaunchOnly` lane, and every generation of a continuation): the line that carries the
+/// report arms [`ReportWatch`], whose instant the run is then ended by, as `ended_early` rather
+/// than a timeout. Lines before the report do not arm it, and a later report line arms nothing
+/// twice.
+#[test]
+fn a_launch_only_turn_that_runs_on_after_its_report_is_ended_at_the_grace() {
+    let watch = ReportWatch::new(StdDuration::from_millis(300));
+    let read = |turn: &str| turn.contains("REPORTED");
+    assert_eq!(watch.line(r#"{"narrative":"draft"}"#, read), None);
+    let on_line = |line: &str| match watch.line(line, read) {
+        Some(until) => LineStep::EndBy(until),
+        None => LineStep::Continue,
+    };
+    let started = Instant::now();
+    let out = run_bounded_with(
+        SysCommand::new("sh").args([
+            "-c",
+            r#"printf '{"input":{"narrative":"REPORTED"}}\n'; printf '{"narrative":"again"}\n'; sleep 30"#,
+        ]),
+        StdDuration::from_secs(20),
+        kill_process_tree,
+        AfterExit::EndSession,
+        None,
+        Some(&on_line),
+    )
+    .unwrap();
+    assert!(started.elapsed() < StdDuration::from_secs(10));
+    assert!(
+        out.ended_early && !out.timed_out,
+        "the grace, not the bound"
+    );
+}
+
+/// **A child that reported is verified however marion then stopped it**; one that never
+/// reported and was cut at its clock is not, as before.
+#[test]
+fn a_reported_child_cut_at_its_clock_is_still_verified() {
+    let dir = scratch("verify-after-report");
+    let commands = verification_commands(&["true".to_string()], &dir, None);
+    let cut = |narrative: Option<&str>| ChildOutcome {
+        narrative: narrative.map(str::to_string),
+        timed_out: true,
+        ..ChildOutcome::default()
+    };
+    assert_eq!(
+        verification_evidence(&cut(Some("did it")), &commands, None).len(),
+        1
+    );
+    assert!(verification_evidence(&cut(None), &commands, None).is_empty());
 }
 
 #[test]
@@ -4383,6 +4436,7 @@ fn a_childs_cause_is_kept_with_its_key_masked_and_its_controls_escaped() {
         denied_permissions: vec![],
         stopped: None,
         last_turn_at: 0,
+        after_report: Default::default(),
     };
     let cause = attempt_cause(adapter.as_ref(), &run, None, Some(&endpoint)).expect("a cause");
     let words = cause.words();
