@@ -887,6 +887,7 @@ mod tests {
         node.cancel = Some(marion_core::registry::CancelView {
             by: CancelBy::Budget {
                 basis: marion_core::price::Basis::Listed,
+                priced: Default::default(),
                 owner: AgentId("r".into()),
                 scope: marion_core::budget::BudgetScope::Tree,
                 spent: marion_core::price::Usd::from_micros(2),

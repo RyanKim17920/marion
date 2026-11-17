@@ -230,6 +230,9 @@ pub enum FailureCause {
         limit: crate::price::Usd,
         /// How the spend was priced: a fallback-priced figure is an estimate, and says so.
         basis: crate::price::Basis,
+        /// The models it was priced at, and whether a subscription login ran any of it.
+        #[serde(default, skip_serializing_if = "crate::price::Priced::is_empty")]
+        priced: crate::price::Priced,
     },
 }
 
@@ -261,11 +264,14 @@ impl FailureCause {
                 spent,
                 limit,
                 basis,
+                priced,
                 ..
             } => format!(
-                "{} budget spent: {spent} of {limit} ({BUDGET_COUNTS}){}",
+                "{} budget spent: {spent} of {limit} ({BUDGET_COUNTS}{}){}{}",
                 scope.word(),
-                basis.note()
+                priced.models_note(),
+                basis.note(),
+                priced.subscription_note()
             ),
         }
     }
@@ -691,12 +697,32 @@ mod tests {
             spent: crate::price::Usd::from_micros(3_100_000),
             limit: crate::price::Usd::from_micros(3_000_000),
             basis: crate::price::Basis::Listed,
+            priced: Default::default(),
         }
         .words();
         assert_eq!(
             words,
             "own budget spent: $3.10 of $3.00 (input, output, cache-read and cache-write tokens, \
              each at its model's rate)"
+        );
+        // **It names the models it priced, and on a subscription login that it is an estimate.**
+        let words = FailureCause::Budget {
+            owner: AgentId("a".into()),
+            scope: crate::budget::BudgetScope::Tree,
+            spent: crate::price::Usd::from_micros(70_000),
+            limit: crate::price::Usd::from_micros(50_000),
+            basis: crate::price::Basis::Listed,
+            priced: crate::price::Priced {
+                models: vec!["gpt-5-codex".into(), "o4-mini".into()],
+                subscription: true,
+            },
+        }
+        .words();
+        assert_eq!(
+            words,
+            "tree budget spent: $0.07 of $0.05 (input, output, cache-read and cache-write tokens, \
+             each at its model's rate: gpt-5-codex, o4-mini); on a subscription login this is an \
+             API-equivalent estimate, not what you are billed"
         );
         let all = TokenUsage {
             input: 1,

@@ -3636,6 +3636,7 @@ fn record_cancelled(
             spent,
             limit,
             basis,
+            priced,
         } = by
         {
             completion.failure_cause = Some(marion_core::contract::FailureCause::Budget {
@@ -3644,6 +3645,7 @@ fn record_cancelled(
                 spent: *spent,
                 limit: *limit,
                 basis: *basis,
+                priced: priced.clone(),
             });
         }
         completion.exit.description = ended_on_cancel("node", by, &completion.exit.description);

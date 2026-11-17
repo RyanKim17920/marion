@@ -113,7 +113,8 @@ dollar figure in `marion ls` or a preview (`$4.20 (estimate)`); a row of your ow
 harness whose stream never names it (`opencode run`, `codex exec`) is priced at the launch's
 `--model`, and without one at the fallback rate. On a
 subscription login the figure is an API-equivalent estimate, not what you are billed. Budgets are
-refused on a harness whose stream reports no usage. A stop says what it counted, and an ended
+refused on a harness whose stream reports no usage. A stop says what it counted and the models it
+priced, and on a subscription login that its figure is an API-equivalent estimate; an ended
 agent's preview and `marion ls <id>` show the tokens and what they cost.
 
 To price a model the built-in table lacks (one newer than your marion, a self-hosted model, a
