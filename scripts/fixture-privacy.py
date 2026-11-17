@@ -30,6 +30,9 @@ local by design: a committed list of the operator's names would be the leak it g
 replayed at recorded byte offsets, so a scrub must not move a single byte.
 """
 
+# Postponed annotations keep `Path | None` legal on macOS's system Python 3.9.
+from __future__ import annotations
+
 import json
 import os
 import re
