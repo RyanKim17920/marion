@@ -852,13 +852,21 @@ fn launch_failed_reason(why: Option<&str>) -> String {
 /// harness with no root surface — each of which already names the directory and the remedy.
 /// Dropping that on the floor and answering "the launch failed" is a refusal an operator cannot
 /// act on.
-fn root_launch_failed(agent_id: &AgentId, why: Option<&str>) -> RpcError {
+///
+/// **What it says of the record is what the journal holds**: a root refused once its type resolved
+/// is journaled as failed, which `marion ls` shows; one refused before that left no record.
+fn root_launch_failed(agent_id: &AgentId, why: Option<&str>, journaled: bool) -> RpcError {
     let why = launch_failed_reason(why);
+    let record = if journaled {
+        "`marion ls` lists it as failed, with this reason"
+    } else {
+        "nothing was journaled for it"
+    };
     RpcError::of(
         FailureKind::Internal,
         Some(&agent_id.0),
         format!(
-            "root `{}` was journaled and its launch failed before any process existed: {why}",
+            "root `{}` failed to launch before any process existed: {why}. {record}.",
             agent_id.0
         ),
         "§7.2",
@@ -2537,6 +2545,10 @@ impl RegistryHandle {
             Ok(_) => Err(root_launch_failed(
                 agent_id,
                 self.owned_failure(agent_id).as_deref(),
+                {
+                    self.live.refresh();
+                    self.live.read(|r| r.tree().get(agent_id).is_some())
+                },
             )),
             Err(_) => Err(launch_bound_expired(Some(agent_id))),
         }
