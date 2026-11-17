@@ -239,6 +239,9 @@ struct Tree {
     /// The child has named its session on the journal by the time it is parked — every tree but
     /// the one parked on opencode's first request, which prints no frame until it is answered.
     named_before_kill: bool,
+    /// The root runs under marion's sandbox and its child's row is not measured under it (every
+    /// ACP agent), so the spawn needs the operator's opt-in or it is refused before it launches.
+    allow_wider_children: bool,
     script: fn() -> Script,
 }
 
@@ -248,6 +251,7 @@ const CODEX_TREE: Tree = Tree {
     wire: WIRE,
     hold_from: 2,
     named_before_kill: true,
+    allow_wider_children: false,
     script: codex_script,
 };
 
@@ -257,6 +261,7 @@ const OPENCODE_TREE: Tree = Tree {
     wire: "openai",
     hold_from: 3,
     named_before_kill: true,
+    allow_wider_children: false,
     script: opencode_script,
 };
 
@@ -278,6 +283,7 @@ const ACP_OPENCODE_TREE: Tree = Tree {
     wire: "openai",
     hold_from: 3,
     named_before_kill: true,
+    allow_wider_children: true,
     script: acp_opencode_script,
 };
 
@@ -291,6 +297,7 @@ const PI_TREE: Tree = Tree {
     wire: "openai",
     hold_from: 2,
     named_before_kill: false,
+    allow_wider_children: false,
     script: pi_script,
 };
 
@@ -341,6 +348,10 @@ fn park_a_live_tree(dir: &Path, repo: &Path, state: &Path, tree: &Tree) -> Parke
             "--timeout",
             ROOT_TIMEOUT,
         ])
+        .args(
+            tree.allow_wider_children
+                .then_some("--allow-wider-children"),
+        )
         .current_dir(dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
