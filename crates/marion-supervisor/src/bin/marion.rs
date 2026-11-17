@@ -552,14 +552,14 @@ fn home_on(repo: PathBuf, state: PathBuf) -> ExitCode {
 /// ([`marion_supervisor::tree::JournalView`]), printed by the same [`detail_text`] — a node on a
 /// retired harness too, headed by its [`marion_supervisor::tree::retired_line`].
 fn ls_one(target: &str, repo: &Path, state: &Path) -> ExitCode {
-    // A task id names its node: it is the handle a backgrounded spawn gave its parent.
-    let found =
-        node_detail(target, repo, state).or_else(|e| match marion_supervisor::tree::agent_of_task(
-            repo, state, target,
-        ) {
-            Some(agent) => node_detail(&agent.0, repo, state),
+    // A task id names its node: it is the handle a backgrounded spawn gave its parent. The first
+    // read has already said where it read from, so the second does not say it again.
+    let found = node_detail(target, repo, state, true).or_else(|e| {
+        match marion_supervisor::tree::agent_of_task(repo, state, target) {
+            Some(agent) => node_detail(&agent.0, repo, state, false),
             None => Err(e),
-        });
+        }
+    });
     match found {
         Ok((head, id, detail, nodes)) => {
             let rollup = marion_supervisor::rollup::Rollup::build(&nodes);
@@ -580,24 +580,27 @@ fn ls_one(target: &str, repo: &Path, state: &Path) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        // No node by that id: it may name a workflow run, which has none of its own.
-        Err(e) => forest(repo, state, false)
-            .ok()
-            .and_then(|nodes| workflow_status(target, &nodes))
-            .unwrap_or_else(|| {
+        // No node by that id: it may name a workflow run, which has none of its own, and may
+        // have made no step node at all.
+        Err(e) => {
+            let nodes = forest(repo, state, false).unwrap_or_default();
+            workflow_status(target, repo, state, &nodes).unwrap_or_else(|| {
                 err!("marion: {e}");
                 ExitCode::FAILURE
-            }),
+            })
+        }
     }
 }
 
 /// One node's list line, id, detail and the forest it is in: from the serving supervisor, or as the
-/// journal and its contract left it when nobody serves the project (saying so on stderr).
+/// journal and its contract left it when nobody serves the project (saying so on stderr where
+/// `note`, as a command's first read does).
 #[allow(clippy::type_complexity)]
 fn node_detail(
     target: &str,
     repo: &Path,
     state: &Path,
+    note: bool,
 ) -> Result<
     (
         String,
@@ -611,7 +614,9 @@ fn node_detail(
     let offline = tree::JournalView::open(repo, state);
     offline.and_then(|view| match view {
         Some(view) => {
-            err!("{FROM_JOURNAL}");
+            if note {
+                err!("{FROM_JOURNAL}");
+            }
             let nodes = view.nodes();
             match view.retired(target) {
                 Some((line, d)) => Ok((line, None, d, nodes)),
@@ -718,7 +723,7 @@ fn landed_main(argv: &[String], what: Landed) -> Result<ExitCode, Exit> {
     let Some((repo, state)) = resolve_project(&args.place) else {
         return Ok(ExitCode::FAILURE);
     };
-    let ran = node_detail(&args.agent_id, &repo, &state).and_then(|(_, id, d, _)| {
+    let ran = node_detail(&args.agent_id, &repo, &state, true).and_then(|(_, id, d, _)| {
         let branch = || {
             d.completion
                 .as_ref()
@@ -1028,18 +1033,36 @@ fn forest(
     })
 }
 
-/// **A workflow run's status** ([`marion_supervisor::tree::workflow_status_lines`]), for `marion
-/// workflow status` and `marion ls <wf id>`: `None` where no step node names a run `target` starts.
-fn workflow_status(target: &str, nodes: &[marion_core::proto::NodeSummary]) -> Option<ExitCode> {
+/// **A workflow run's status**, for `marion workflow status` and `marion ls <wf id>`: read off its
+/// step nodes ([`marion_supervisor::tree::workflow_status_lines`]), else, for a run no step node
+/// names (its first step failed before it launched one), off the journal's own workflow records
+/// ([`marion_supervisor::tree::workflow_record_lines`]). `None` where neither knows a run `target`
+/// starts.
+fn workflow_status(
+    target: &str,
+    repo: &Path,
+    state: &Path,
+    nodes: &[marion_core::proto::NodeSummary],
+) -> Option<ExitCode> {
     use marion_supervisor::tree;
-    let wf_id = tree::resolve_workflow(target, nodes)?;
+    let lines = match tree::resolve_workflow(target, nodes) {
+        Some(wf_id) => tree::workflow_status_lines(&wf_id, nodes, std::time::SystemTime::now()),
+        None => tree::workflow_record_lines(&journal_of(repo, state)?, target)?,
+    };
     let mut out = io::stdout().lock();
-    for line in tree::workflow_status_lines(&wf_id, nodes, std::time::SystemTime::now()) {
+    for line in lines {
         if out_to!(out, "{}", marion_supervisor::printable::printable(&line)).is_err() {
             break;
         }
     }
     Some(ExitCode::SUCCESS)
+}
+
+/// The project's journal, read whole, or `None` where it cannot be read.
+fn journal_of(repo: &Path, state: &Path) -> Option<marion_core::registry::Replay> {
+    let project =
+        marion_core::paths::ProjectDir::new(state, &marion_supervisor::socket::project_root(repo));
+    marion_supervisor::journal::read(&project).ok()
 }
 
 fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
@@ -1076,6 +1099,19 @@ fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
         }
         if out_to!(out, "{}", marion_supervisor::printable::printable(&line)).is_err() {
             // A closed stdout — `marion list | head -1` — is the reader's decision, not a failure.
+            return ExitCode::SUCCESS;
+        }
+    }
+    // A run whose first step failed before it launched a node has no step to head: its
+    // journal record is its line. None needs the operator, so the attention list leaves it out.
+    let nodeless = match attention {
+        true => Vec::new(),
+        false => journal_of(repo, state)
+            .map(|replay| tree::nodeless_workflow_lines(&replay, &nodes))
+            .unwrap_or_default(),
+    };
+    for line in nodeless {
+        if out_to!(out, "{}", marion_supervisor::printable::printable(&line)).is_err() {
             return ExitCode::SUCCESS;
         }
     }

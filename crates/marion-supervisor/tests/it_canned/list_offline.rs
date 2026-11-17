@@ -205,7 +205,9 @@ fn ls_of_a_finished_node_prints_its_contract_from_the_journal_without_a_supervis
 }
 
 /// **A task id names its node**: it is the handle a backgrounded spawn gives its parent, so the
-/// id a parent's operator is shown, and `marion ls <task id>` prints that node as its agent id does.
+/// id a parent's operator is shown, and `marion ls <task id>` prints that node as its agent id does,
+/// saying once that nobody serves the project, though it read the journal twice (as a node, then
+/// as a task; live run s4, 2026-11-17, said it twice).
 #[test]
 fn ls_of_a_task_id_prints_the_node_it_names() {
     let (_dir, repo, state, fx) = bed("list-offline-task");
@@ -215,12 +217,14 @@ fn ls_of_a_task_id_prints_the_node_it_names() {
         .expect("the fixture's branch is its task id");
     let by_agent = marion(&["ls", &fx.child.0], &repo, &state);
     let by_task = marion(&["ls", task], &repo, &state);
-    assert!(
-        by_task.status.success(),
-        "{}",
-        String::from_utf8_lossy(&by_task.stderr)
-    );
+    let said = String::from_utf8_lossy(&by_task.stderr);
+    assert!(by_task.status.success(), "{said}");
     assert_eq!(by_task.stdout, by_agent.stdout);
+    assert_eq!(
+        said.matches("no supervisor is serving").count(),
+        1,
+        "{said}"
+    );
 }
 
 const WF: &str = "01a0e64e-5000-7000-8000-00000000000b";
@@ -371,25 +375,36 @@ fn a_workflow_run_that_made_no_node_prints_its_state_and_why_it_failed() {
         ],
     );
     let before = contents(&state);
-    for target in [&wf.0[..13], wf.0.as_str()] {
-        let status = marion(&["workflow", "status", target], &repo, &state);
-        let shown = String::from_utf8_lossy(&status.stdout);
-        assert!(
-            status.status.success(),
-            "{target}: {}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-        let shown: Vec<&str> = shown.lines().collect();
-        assert_eq!(
-            shown,
-            [
-                format!("workflow lf {} — failed", wf.0).as_str(),
-                "  step 1/1 only  failed",
-                &format!("    {why}"),
-            ],
-            "{target}"
-        );
+    let head = format!("workflow lf {} — failed", wf.0);
+    // `marion ls <id>` reads the run as `workflow status` does (one function): it said "no node
+    // in this project's forest", and said nobody serves the project twice.
+    for args in [["workflow", "status"].as_slice(), ["ls"].as_slice()] {
+        for target in [&wf.0[..13], wf.0.as_str()] {
+            let argv: Vec<&str> = args.iter().copied().chain([target]).collect();
+            let status = marion(&argv, &repo, &state);
+            let shown = String::from_utf8_lossy(&status.stdout);
+            let said = String::from_utf8_lossy(&status.stderr);
+            assert!(status.status.success(), "{argv:?}: {said}");
+            let shown: Vec<&str> = shown.lines().collect();
+            assert_eq!(
+                shown,
+                [
+                    head.as_str(),
+                    "  step 1/1 only  failed",
+                    &format!("    {why}"),
+                ],
+                "{argv:?}"
+            );
+            assert!(
+                said.matches("no supervisor is serving").count() <= 1,
+                "{argv:?}: {said}"
+            );
+        }
     }
+    // And `ls --plain` lists it, though no step node heads it.
+    let list = marion(&["ls", "--plain"], &repo, &state);
+    let listed = String::from_utf8_lossy(&list.stdout);
+    assert!(listed.lines().any(|l| l == head), "{listed}");
     assert_untouched(&state, &before);
 }
 
