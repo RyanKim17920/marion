@@ -307,10 +307,11 @@ fn a_root_is_rendered_to_stderr_while_it_runs_and_stdout_stays_a_frame_stream() 
         stderr.contains("the child reported: done"),
         "the tool result is shown:\n{stderr}"
     );
+    // A frame kind the view does not read is not named on stderr — a run of them buried the
+    // lines a watcher acts on — and it is not lost: the transcript above carries it.
     assert!(
-        stderr.contains("a_kind_from_a_future_cli"),
-        "a frame kind marion has no handling for must still produce a line — silence is \
-         indistinguishable from nothing having happened:\n{stderr}"
+        !stderr.contains("a_kind_from_a_future_cli") && stdout.contains("a_kind_from_a_future_cli"),
+        "a frame kind marion has no handling for is on stdout and not in the view:\n{stderr}"
     );
     assert!(
         stderr.contains("this line is not json at all"),
