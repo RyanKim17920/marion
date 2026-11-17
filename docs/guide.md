@@ -817,7 +817,10 @@ only; canned runs keep marion's own isolation.
   node reads as unknown), and steers, attaches to or ends only the nodes below it; starting a root,
   resuming, quitting and answering permission requests are yours alone. The key is a file of your own user, so a node
   running with no OS sandbox could still read it; the supervisor therefore also refuses the key
-  from any process running inside a live node's process tree.
+  from any process running inside a live node's process tree. A node's token is checked the other
+  way, against the node's own process tree, but that check only records today: a token presented
+  from outside its node's tree is journaled (`ForeignPeer`) and named on the supervisor's log,
+  and still accepted.
 - **Each node has file and process limits.** Every node starts with at most 8192 open files and a
   4096-process cap on your user (`RLIMIT_NPROC`), never raised above what you already have.
   Raise them under `[limits]` (`max_open_files`, `max_processes`) in

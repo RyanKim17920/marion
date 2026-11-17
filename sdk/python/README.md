@@ -49,8 +49,9 @@ The same file is `examples/plan_build_review.py`.
 
 - Inside a marion node (`MARION_AGENT_ID` and `MARION_NODE_TOKEN_FILE` set, or `agent_id=` and
   `token_file=` passed), it speaks for that node, and its spawns are that node's children. The
-  supervisor checks that the connection comes from that node's own process tree, so the token is
-  useless anywhere else.
+  supervisor checks whether the connection comes from that node's own process tree; today a token
+  presented from anywhere else is journaled (`ForeignPeer`) and named on the supervisor's log, but
+  not refused, so treat a node's token as good to any process that can read it.
 - Otherwise it speaks for the operator, with the key in `<state>/operator.key`. Its spawns sit at
   the top of the tree.
 
