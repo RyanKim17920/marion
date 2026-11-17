@@ -118,7 +118,11 @@ dollar figure in `marion ls` or a preview (`$4.20 (estimate)`); a row of your ow
 harness whose stream never names it (`opencode run`, `codex exec`) is priced at the launch's
 `--model`, and without one at the fallback rate. On a
 subscription login the figure is an API-equivalent estimate, not what you are billed. Budgets are
-refused on a harness whose stream reports no usage. A stop says what it counted and the models it
+refused on a harness whose stream reports no usage. marion counts spend as soon as the harness
+states it: per model request on `claude`, `opencode run`, pi and codex's app-server, but only at
+the end of each turn on an ACP lane (opencode 2.x and every `acp` agent) and `codex exec`, and only
+at the end of the run on goose, cline, hermes and agy, so on those a budget is checked once the
+turn or run in flight ends and can be overrun by it. A stop says what it counted and the models it
 priced, and on a subscription login that its figure is an API-equivalent estimate; an ended
 agent's preview and `marion ls <id>` show the tokens and what they cost.
 
