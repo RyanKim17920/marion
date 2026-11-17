@@ -16,7 +16,9 @@ npm install /path/to/marion/sdk/typescript     # in your project
 ```
 
 The package is `@ryankim17920/marion-sdk`. The supervisor must already be running for the
-repository (start `marion` there once).
+repository: `connect()` does not start one. Any `marion` command that needs a supervisor starts
+one, and it stays up while a client is connected; `marion runs list` in the repository is one that
+changes nothing. With none serving, `connect()` throws an error naming that command.
 
 ## Example
 

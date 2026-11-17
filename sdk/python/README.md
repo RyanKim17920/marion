@@ -14,7 +14,10 @@ From a checkout of this repository:
 pip install ./sdk/python
 ```
 
-The supervisor must already be running for the repository (start `marion` there once).
+The supervisor must already be running for the repository: `connect()` does not start one. Any
+`marion` command that needs a supervisor starts one, and it stays up while a client is connected;
+`marion runs list` in the repository is one that changes nothing. With none serving, `connect()`
+raises `ConnectionLost` naming that command.
 
 ## Example
 

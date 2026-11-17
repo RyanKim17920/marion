@@ -10,6 +10,7 @@ import { inspect } from "node:util";
 import * as marion from "../src/index.ts";
 import { Identity } from "../src/client.ts";
 import { errorFromWire } from "../src/errors.ts";
+import * as paths from "../src/paths.ts";
 import { nodeStatusFromWire } from "../src/types.ts";
 import { Wire } from "../src/wire.ts";
 import {
@@ -703,5 +704,37 @@ describe("secrets", () => {
     await using client = await marion.connect(fake.connectOptions);
     const text = inspect(client, { depth: 10, showHidden: true });
     assert.ok(!text.includes(FAKE_OPERATOR_KEY), text);
+  });
+});
+
+describe("no supervisor", () => {
+  // `connect()` starts no supervisor; with none serving, it names the command that does.
+  test("no socket names the command that starts a supervisor", async () => {
+    await using fake = new FakeSupervisor(); // Never started: its key is written, nothing listens.
+    const repo = fs.realpathSync(fake.dir);
+    await assert.rejects(marion.connect(fake.connectOptions), (e: Error) => {
+      assert.ok(e instanceof marion.NotFound, String(e));
+      assert.match(e.message, /no supervisor is serving/);
+      assert.ok(e.message.includes(`\`marion runs list --repo ${repo} --state-dir ${fake.state}\``), e.message);
+      return true;
+    });
+  });
+
+  test("no operator key names the command too", async () => {
+    await using fake = new FakeSupervisor();
+    fs.rmSync(`${fake.state}/operator.key`);
+    await assert.rejects(marion.connect(fake.connectOptions), (e: Error) => {
+      assert.ok(e instanceof marion.NotFound, String(e));
+      assert.match(e.message, /no supervisor has started/);
+      assert.match(e.message, /marion runs list --repo/);
+      return true;
+    });
+  });
+
+  test("a path is quoted as one shell word only where it needs to be", () => {
+    assert.equal(paths.shellQuote("/tmp/a-b_c.d"), "/tmp/a-b_c.d");
+    assert.equal(paths.shellQuote("/tmp/a b"), "'/tmp/a b'");
+    assert.equal(paths.shellQuote("it's"), `'it'"'"'s'`);
+    assert.equal(paths.shellQuote(""), "''");
   });
 });

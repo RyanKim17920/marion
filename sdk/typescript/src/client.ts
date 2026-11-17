@@ -10,7 +10,7 @@
 import * as net from "node:net";
 import * as path from "node:path";
 
-import { ConnectionLost, InvalidFrame, NodeAborted, ProtocolMismatch, Refused } from "./errors.ts";
+import { ConnectionLost, InvalidFrame, NodeAborted, NotFound, ProtocolMismatch, Refused } from "./errors.ts";
 import type { ReportData, ReportSchema } from "./output.ts";
 import * as paths from "./paths.ts";
 import { PROTOCOL_VERSION } from "./protocol.ts";
@@ -145,6 +145,8 @@ export interface Place {
   socket: string;
   repo: string;
   identity: Identity;
+  /** The command that starts a supervisor for this place, for the refusal when none is serving. */
+  start?: string;
 }
 
 function nonEmpty(v: string | undefined): string | undefined {
@@ -173,17 +175,46 @@ function place(options: ConnectOptions): Place {
   } else {
     socket = options.socketPath;
   }
+  const start = paths.startCommand(repo, nonEmpty(options.stateDir) === undefined ? undefined : state);
   const identity =
     agentId !== undefined && tokenFile !== undefined
       ? new Identity(agentId, paths.readSecretFile(tokenFile, "node token file", uid))
-      : new Identity(null, paths.readSecretFile(path.join(state, "operator.key"), "operator key", uid));
-  return { socket, repo, identity };
+      : new Identity(null, operatorKey(path.join(state, "operator.key"), start, uid));
+  return { socket, repo, identity, start };
 }
 
-function dial(socket: string): Promise<net.Socket> {
+/** The operator key at `file`; where there is none, no supervisor ever started with this state
+ * directory, and the refusal names the command that starts one. */
+function operatorKey(file: string, start: string, uid: number): string {
+  try {
+    return paths.readSecretFile(file, "operator key", uid);
+  } catch (e) {
+    if (!(e instanceof NotFound)) throw e;
+    throw new NotFound(
+      `there is no operator key at ${file}: no supervisor has started with this state directory. ` +
+        `Start one with \`${start}\`, then connect again.`,
+    );
+  }
+}
+
+/** What to say when nothing is serving `at`: the SDK does not start a supervisor, and says which
+ * command does. */
+function absent(at: Place): string {
+  return (
+    `no supervisor is serving ${at.repo} (nothing is listening at ${at.socket}). The SDK does not ` +
+    `start one; \`${at.start ?? "marion runs list"}\` does, then connect again.`
+  );
+}
+
+function dial(at: Place): Promise<net.Socket> {
+  const socket = at.socket;
   return new Promise((resolve, reject) => {
     const s = net.createConnection({ path: socket });
-    const onError = (e: Error): void => {
+    const onError = (e: NodeJS.ErrnoException): void => {
+      if (e.code === "ENOENT" || e.code === "ECONNREFUSED") {
+        reject(new ConnectionLost(absent(at)));
+        return;
+      }
       reject(new ConnectionLost(`marion could not connect to the supervisor at ${socket}: ${e.message}`));
     };
     s.once("error", onError);
@@ -198,8 +229,14 @@ function dial(socket: string): Promise<net.Socket> {
  * {@link paths.checkSocket}) and before a byte of the key leaves. */
 async function openWire(at: Place, onNotification: NotificationListener, onClosed: ClosedListener): Promise<Wire> {
   const uid = paths.ownUid();
-  const before = paths.checkSocket(at.socket, uid);
-  const w = new Wire(await dial(at.socket), onNotification, onClosed);
+  let before: paths.SocketIdentity;
+  try {
+    before = paths.checkSocket(at.socket, uid);
+  } catch (e) {
+    if (e instanceof NotFound) throw new NotFound(absent(at));
+    throw e;
+  }
+  const w = new Wire(await dial(at), onNotification, onClosed);
   let after: paths.SocketIdentity;
   try {
     after = paths.checkSocket(at.socket, uid);
@@ -780,7 +817,8 @@ export class Run implements AsyncDisposable {
  * Inside a marion node (`MARION_AGENT_ID` and `MARION_NODE_TOKEN_FILE` set, or `agentId` and
  * `tokenFile` given) it speaks for that node, and its spawns are that node's children. Otherwise
  * it speaks for the operator, with the key in `<state>/operator.key`. The supervisor must already
- * be running.
+ * be running: this does not start one, and with none serving it throws `NotFound` or
+ * `ConnectionLost` naming the command that does (`marion runs list --repo <repo>`).
  */
 export async function connect(options: ConnectOptions = {}): Promise<Client> {
   const client = new Client(place(options));
