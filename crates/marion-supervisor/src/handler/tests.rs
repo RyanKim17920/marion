@@ -545,17 +545,17 @@ fn a_recorded_type_is_resumed_only_under_the_harness_it_was_journaled_with() {
     };
     std::fs::write(&file, row("codex")).unwrap();
     assert_eq!(
-        recorded_type(None, &repo, &intent).unwrap().harness,
+        recorded_type(None, &repo, &intent, None).unwrap().harness,
         Harness::Codex
     );
     std::fs::write(&file, row("claude")).unwrap();
-    let e = recorded_type(None, &repo, &intent).unwrap_err();
+    let e = recorded_type(None, &repo, &intent, None).unwrap_err();
     assert!(
         e.message.contains("journaled as codex") && e.message.contains("now says claude"),
         "{e}"
     );
     std::fs::remove_file(&file).unwrap();
-    let e = recorded_type(None, &repo, &intent).unwrap_err();
+    let e = recorded_type(None, &repo, &intent, None).unwrap_err();
     assert_eq!(e.kind(), Some(FailureKind::NotFound), "{e}");
     // A built-in is resolved regardless of the file, and the file's own refusal is its own.
     let builtin = SpawnIntent {
@@ -564,12 +564,94 @@ fn a_recorded_type_is_resumed_only_under_the_harness_it_was_journaled_with() {
         ..intent.clone()
     };
     assert_eq!(
-        recorded_type(None, &repo, &builtin).unwrap().harness,
+        recorded_type(None, &repo, &builtin, None).unwrap().harness,
         Harness::ClaudeCode
     );
     std::fs::write(&file, "[[agent]\n").unwrap();
-    let e = recorded_type(None, &repo, &builtin).unwrap_err();
+    let e = recorded_type(None, &repo, &builtin, None).unwrap_err();
     assert!(e.message.contains("agents.toml"), "{e}");
+}
+
+/// **A headless node is compared on the lane it ran on.** A plain `opencode` node of 2.x is driven
+/// through `opencode acp` and journaled as `acp`; its resume at a 2.x release is the same lane and
+/// resolves, its resume on a 1.x release (whose lane is `opencode run`) is refused by naming both
+/// lanes, the release and the floor, and so is a 1.x node's resume on 2.x. A pane is the row's
+/// TUI on every release, and none of it blames `.marion/agents.toml`, which names no built-in.
+#[test]
+fn a_headless_node_resumes_only_on_the_lane_its_installed_release_still_picks() {
+    use crate::run::LaneRelease;
+    use marion_harness::spec::Release;
+    let root = scratch("handler-recorded-lane");
+    let repo = marion_testsupport::fixture_repo(&root);
+    let at = |r: &str| LaneRelease::Stated(Release::Known(r.into()));
+    let acp = SpawnIntent {
+        budget: None,
+        review_of: None,
+        agent_id: id("o"),
+        parent_id: None,
+        agent_type: "opencode".into(),
+        harness: Harness::Acp,
+        depth: 0,
+        task_id: None,
+        timeout_secs: Some(60),
+        verification: vec![],
+        race: None,
+        workflow: None,
+        trust: Default::default(),
+        run: None,
+        base: None,
+        report_schema: None,
+    };
+    let ty = recorded_type(None, &repo, &acp, Some(&at("2.3.0"))).unwrap();
+    assert_eq!(
+        (ty.harness, ty.acp_agent.as_deref()),
+        (Harness::OpenCode, None),
+        "the row's own type comes back, for the relaunch to put on its lane again"
+    );
+    let e = recorded_type(None, &repo, &acp, Some(&at("1.18.33"))).unwrap_err();
+    assert!(
+        e.message.contains("ran on its acp lane")
+            && e.message.contains("opencode 1.18.33")
+            && e.message.contains("on its opencode lane")
+            && e.message.contains("2.0.0 or later")
+            && !e.message.contains("agents.toml"),
+        "{e}"
+    );
+    let run = SpawnIntent {
+        harness: Harness::OpenCode,
+        ..acp.clone()
+    };
+    assert_eq!(
+        recorded_type(None, &repo, &run, Some(&at("1.18.33")))
+            .unwrap()
+            .harness,
+        Harness::OpenCode
+    );
+    let e = recorded_type(None, &repo, &run, Some(&at("2.2.6"))).unwrap_err();
+    assert!(
+        e.message.contains("ran on its opencode lane")
+            && e.message.contains("before 2.0.0")
+            && !e.message.contains("agents.toml"),
+        "{e}"
+    );
+    let e = recorded_type(
+        None,
+        &repo,
+        &run,
+        Some(&LaneRelease::Stated(Release::Unread)),
+    )
+    .ok()
+    .map(|t| t.harness);
+    assert_eq!(
+        e,
+        Some(Harness::OpenCode),
+        "an unread release keeps the row's lane"
+    );
+    // A pane is the row's TUI whatever is installed.
+    assert_eq!(
+        recorded_type(None, &repo, &run, None).unwrap().harness,
+        Harness::OpenCode
+    );
 }
 
 /// Build a handle over a journal file, plus the recording sink a subscriber would be.
@@ -9566,6 +9648,49 @@ mod owns_nodes {
             2,
             "replay folds the second spawn as generation two"
         );
+    }
+
+    /// **A plain `opencode` root that ran on its ACP lane resumes, through the type check that
+    /// refused every one.** Its intent says `acp` (a 2.x launch rewrites the type before it
+    /// journals), and the comparison used to be against the row's own `opencode`. With a 2.x
+    /// installed the relaunch is on the same lane and comes back as generation two; with a 1.x
+    /// installed, whose lane is `opencode run`, it is refused by naming both lanes and the floor,
+    /// never `.marion/agents.toml`. Canned auth throughout: the relaunch reaches no provider.
+    #[test]
+    fn resume_relaunches_a_plain_opencode_root_journaled_on_its_acp_lane() {
+        if !marion_testsupport::harness_available("opencode") {
+            return;
+        }
+        let mut records = lost_root("ses_lane", None, None);
+        let RecordKind::SpawnIntent(i) = &mut records[0] else {
+            panic!("the fixture opens with the intent")
+        };
+        i.agent_type = "opencode".into();
+        i.harness = Harness::Acp;
+        let RecordKind::Spawned(s) = &mut records[1] else {
+            panic!("the fixture's second record is the launch")
+        };
+        // A canned ACP session's model rides opencode's config document, so it must be named.
+        s.model = Some(agent_type::OPENCODE_DEFAULT_MODEL.into());
+        let RecordKind::SessionObserved(s) = &mut records[2] else {
+            panic!("the fixture's third record is the session")
+        };
+        s.harness = Harness::Acp;
+        let fx = orphaning("resume-oc-lane", records);
+        let lane = crate::run::on_headless_lane(agent_type::builtin("opencode").unwrap()).harness;
+        match (lane, resume(&fx, id("root"), "carry on from here")) {
+            (Harness::Acp, Ok(r)) => {
+                assert_eq!((r.agent_id, r.spawn_generation), (id("root"), 2));
+                settle(&fx, &id("root"));
+            }
+            (Harness::OpenCode, Err(e)) => assert!(
+                e.message.contains("ran on its acp lane")
+                    && e.message.contains("2.0.0 or later")
+                    && !e.message.contains("agents.toml"),
+                "{e}"
+            ),
+            (lane, other) => panic!("lane {lane}: {other:?}"),
+        }
     }
 
     /// **A resume relaunches a lost child into its own id, under its own parent.**
