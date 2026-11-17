@@ -2861,6 +2861,16 @@ impl HarnessAdapter for AcpAdapter {
         self.binding.as_ref().and_then(Binding::anonymous_as)
     }
 
+    /// The row of the binary the agent runs ([`Binding::twin`]), whose profiles are directories
+    /// that binary logged into: `opencode acp` runs on an `opencode` profile. The protocol's own
+    /// name, which states no carrier, for an agent with no built-in twin.
+    fn profile_harness(&self) -> Harness {
+        self.binding
+            .as_ref()
+            .and_then(Binding::twin)
+            .map_or(Harness::Acp, |row| row.harness)
+    }
+
     /// The bound agent's switch where its recipe's documents carry one ([`Binding::read_only`]),
     /// which `fields` and `config_files` render; the protocol row's scope-only rule otherwise.
     fn read_only_rule(&self) -> spec::ReadOnly {
@@ -2982,6 +2992,9 @@ impl HarnessAdapter for AcpAdapter {
         };
         apply_updates(binding, &mut f)?;
         apply_login_guard(binding, spec, &mut f)?;
+        // A profile is the binary's, carried by its row's variable on every auth the carrier
+        // applies under (live only).
+        f.profile_carrier = binding.twin().and_then(|row| row.profile);
         // The agent type's approval mode rides the session too, set by the driver after the model.
         f.session_mode = spec.extra.approval_mode.clone();
         Ok(f)

@@ -436,6 +436,14 @@ pub trait HarnessAdapter {
         self.spec().read_only
     }
 
+    /// **The harness whose profiles a node of this adapter runs on**: whose `profiles.toml`
+    /// entries it may name, and whose [`crate::profile::ProfileCarrier`] points it at one. Its own,
+    /// or on the ACP adapter the row of the binary its agent runs ([`crate::acp::Binding::twin`]):
+    /// a profile is a directory that binary was logged into, whichever subcommand reads it.
+    fn profile_harness(&self) -> Harness {
+        self.harness()
+    }
+
     /// The ACP adapter's: the row id an agent's `initialize` naming no agent is read as
     /// ([`crate::acp::Binding::anonymous_as`]). `None` on every other adapter, which speaks no
     /// handshake.
@@ -7859,6 +7867,60 @@ mod tests {
                 assert!(lane.map_tools(&unknown, false).is_err(), "{h} {unknown:?}");
             }
         }
+    }
+
+    /// **An ACP agent runs on the profiles of the binary it runs, carried by that binary's own
+    /// variable**: `opencode acp` on an `opencode` profile, through `XDG_DATA_HOME`, as `opencode
+    /// run` is, and under live auth only. An agent with no built-in twin names the protocol, which
+    /// states no carrier, so a profile there is refused as on any carrier-less harness.
+    #[test]
+    fn an_acp_agent_runs_on_its_binarys_profiles_through_that_rows_carrier() {
+        let carrier = opencode::SPEC.profile.expect("opencode states a carrier");
+        assert_eq!(acp_adapter().profile_harness(), Harness::OpenCode);
+        assert_eq!(
+            adapter_for_type(Harness::Acp, Some("zed --acp"))
+                .unwrap()
+                .profile_harness(),
+            Harness::Acp
+        );
+        for h in Harness::ALL {
+            if h != Harness::Acp {
+                assert_eq!(launch_adapter(h).unwrap().profile_harness(), h);
+            }
+        }
+        let profiled = |auth| LaunchSpec {
+            auth,
+            extra: Extras {
+                profile_dir: Some("~/profiles/opencode-work".into()),
+                ..acp_spec().extra
+            },
+            ..acp_spec()
+        };
+        let var = |inv: &Invocation| {
+            inv.env
+                .iter()
+                .filter(|(k, _)| k == carrier.env)
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+        let live = acp_adapter()
+            .compile(&profiled(Auth::Inherited), &ctx())
+            .unwrap();
+        assert_eq!(
+            var(&live),
+            ["~/profiles/opencode-work"],
+            "the directory exactly as stored, once"
+        );
+        let canned = acp_adapter()
+            .compile(&profiled(Auth::Canned), &ctx())
+            .unwrap();
+        assert!(
+            !var(&canned).contains(&"~/profiles/opencode-work".to_string()),
+            "a canned node keeps its own isolation: {:?}",
+            canned.env
+        );
+        let unprofiled = acp_adapter().compile(&acp_spec(), &ctx()).unwrap();
+        assert!(var(&unprofiled).is_empty(), "{:?}", unprofiled.env);
     }
 
     /// **The copilot refinement: the bridge on argv, the session block empty.** S25 measured copilot
