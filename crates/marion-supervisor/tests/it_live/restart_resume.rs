@@ -698,6 +698,17 @@ fn a_lost_acp_opencode_child_loads_its_own_session_under_its_parent_and_takes_it
 #[test]
 #[ignore = "drives a real opencode binary and a detached supervisor; run deliberately"]
 fn an_opencode_child_lost_during_its_first_request_resumes_the_session_its_title_names() {
+    // Only `opencode run` names its session as late as its first response: on the 2.x lane,
+    // `opencode acp` names it in the `session/new` answer, before any request, so a child held on
+    // its first request has already journaled it, which is the case the test above covers.
+    let lane = marion_supervisor::run::on_headless_lane(
+        marion_core::agent_type::builtin("opencode").expect("a built-in"),
+    )
+    .harness;
+    if lane != marion_core::harness::Harness::OpenCode {
+        eprintln!("skipped: the opencode first on PATH runs a headless node on `opencode acp`");
+        return;
+    }
     a_lost_child_resumes(
         &OPENCODE_FIRST_REQUEST_TREE,
         "restart-resume-oc-first-request-e2e",
