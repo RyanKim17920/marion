@@ -438,7 +438,7 @@ fn an_undescribable_node_is_named_rather_than_filled_in() {
     assert_eq!(summarize(&orphan, false), Err(Unprojectable::NoIntent));
     let e = Unprojectable::NoIntent.as_error(&id("no-intent"));
     assert_eq!(e.kind(), Some(FailureKind::Internal));
-    assert!(e.message.contains("SpawnIntent"), "{e}");
+    assert!(e.message.contains("no spawn record"), "{e}");
 
     // (2) an agent type this build does not have — so §3.1's bound has no source.
     let unknown = node_of(&[line(0, 1, intent("a", None, "codex-turbo", 0))], "a");
@@ -2262,7 +2262,7 @@ fn node_kill_journals_its_intent_before_the_signal_and_its_confirmation_after() 
     let exit = node.exit.as_ref().unwrap();
     assert_eq!(exit.signal, Some(9));
     assert!(
-        exit.description.contains("node/kill"),
+        exit.description.contains("the operator killed this node"),
         "{}",
         exit.description
     );

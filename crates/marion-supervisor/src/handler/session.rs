@@ -75,8 +75,8 @@ impl ReadScope {
                 &id.0,
                 format!(
                     "this project's journal records no node `{}`{then}. The registry is current \
-                     as of {records} records read; a node spawned by another process appears here \
-                     once its `SpawnIntent` is on disk (§6.1 step 7).",
+                     as of {records} records read; a node another process is starting appears \
+                     here once its spawn is journaled. Check the id with `marion ls`.",
                     id.0
                 ),
                 "§3.2",

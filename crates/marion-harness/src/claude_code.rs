@@ -551,7 +551,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         prompt: "this harness's prompt is written after launch as a user frame, never compiled \
                  into argv: 2.1.220 does not hold turn one for an --mcp-config server, so an argv \
                  prompt takes that turn with tools: [] and the run exits 0 having called nothing. \
-                 Leave LaunchSpec.prompt empty and write the frame after §6.1 step 8's readiness \
+                 Leave LaunchSpec.prompt empty and write the frame after the bridge readiness \
                  gate",
         marker: "a headless node's prompt is written after launch, so the bridge readiness marker \
                  is required: without it the first turn goes out with tools: [] and nothing \

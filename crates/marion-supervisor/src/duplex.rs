@@ -319,8 +319,8 @@ pub fn unsupported_request_response(request_id: &str, subtype: &str) -> String {
             "subtype": "error",
             "request_id": request_id,
             "error": format!(
-                "marion does not implement the `{subtype}` control_request (design §11 item 14: \
-                 unmeasured, no fixture exists). Answered rather than dropped, so the session is \
+                "marion does not implement the `{subtype}` control_request (it has not been \
+                 measured against a real session yet). Answered rather than dropped, so the session is \
                  not left waiting for a control_response that would never arrive."
             ),
         },
@@ -1491,7 +1491,8 @@ mod tests {
         assert!(v["response"]["response"].is_null(), "no invented payload");
         let msg = v["response"]["error"].as_str().unwrap();
         assert!(msg.contains("request_user_dialog"), "{msg}");
-        assert!(msg.contains("§11 item 14"), "{msg}");
+        assert!(msg.contains("does not implement"), "{msg}");
+        assert!(!msg.contains('§'), "{msg}");
         // A subtype-less request still gets an answer, since the hang is what matters.
         let v: Value = serde_json::from_str(&unsupported_request_response("d-2", "")).unwrap();
         assert_eq!(v["response"]["request_id"], "d-2");

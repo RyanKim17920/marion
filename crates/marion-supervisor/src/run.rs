@@ -3628,8 +3628,7 @@ pub(crate) fn ended_on_cancel(
     observed: &str,
 ) -> String {
     format!(
-        "marion ended this {what} on a cancel by {} (node/cancel, node/kill or session/quit \
-         KillTree); {observed}",
+        "marion ended this {what} on a cancel by {}; {observed}",
         by.describe()
     )
 }

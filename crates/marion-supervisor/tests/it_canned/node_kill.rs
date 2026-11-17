@@ -377,7 +377,10 @@ fn a_running_root_killed_over_the_socket_ends_cancelled_and_stays_cancelled() {
         ExitStatus::Cancelled,
         "the stream closes as the kill"
     );
-    assert!(description.contains("kill"), "{description}");
+    assert!(
+        description.contains("on a cancel by the operator"),
+        "{description}"
+    );
     // Its search line is written before the bookend, once, saying what the journal says.
     let lines = bed.search_lines_of(&victim);
     assert_eq!(lines.len(), 1, "{lines:?}");

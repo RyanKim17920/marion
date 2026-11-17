@@ -549,8 +549,9 @@ impl RegistryHandle {
             if !self.stopped_reported.swap(true, Ordering::SeqCst) {
                 eprintln!(
                     "marion-supervisor: this project's journal stopped being followable and this \
-                     supervisor is answering §5.7 from the tree as it stood before that point: \
-                     {reason}. It will not exit while that reading holds (§7.4, §11 item 29)."
+                     supervisor decides whether it may exit from the tree as it stood before \
+                     that point: {reason}. It will not exit on its own while that holds; end \
+                     its process once its nodes are done."
                 );
             }
             return Some(ResidentReason::RegistryStopped);
@@ -631,7 +632,7 @@ impl RegistryHandle {
                 format!(
                     "the confirmed kill list does not equal the supervisor's current non-terminal \
                      set; confirmed {stated:?}, current {expected:?}. Nothing was signalled. Render \
-                     the list again and confirm that exact set (§7.3.2)."
+                     the list again and confirm that exact set."
                 ),
                 "§7.3.2",
             ));
@@ -700,7 +701,8 @@ impl RegistryHandle {
             return Err(RpcError::internal(format!(
                 "marion journaled the kill intent for `{}` and signalled its per-node process \
                  tree, but could not observe its PID dead; the intent remains unconfirmed and \
-                 the supervisor will not exit (§6.7, §5.7)",
+                 the supervisor will not exit while it may still run. Check the process yourself \
+                 and stop it if it is still alive",
                 node.agent_id.0
             )));
         }
@@ -835,8 +837,8 @@ impl RegistryHandle {
         if let Some(node) = reaping.iter().find(|n| n.pid.is_none()) {
             return Err(RpcError::conflict(
                 &node.agent_id.0,
-                "the idle node has no recorded PID, so marion cannot perform and confirm §7.2's \
-                 reap without inventing an observation. Nothing was reaped.",
+                "the idle node has no recorded PID, so marion cannot stop it and confirm it \
+                 stopped without inventing an observation. Nothing was reaped.",
                 "§7.2",
             ));
         }
@@ -861,7 +863,8 @@ impl RegistryHandle {
                 return Err(RpcError::internal(format!(
                     "marion journaled the reap intent for `{}` and signalled its per-node process \
                      tree, but could not observe PID {pid} dead; the intent remains unconfirmed and \
-                     the supervisor will not exit (§7.2, §5.7)",
+                     the supervisor will not exit while it may still run. Check PID {pid} yourself \
+                     and stop it if it is still alive",
                     node.agent_id.0
                 )));
             }
@@ -956,8 +959,10 @@ impl KillBy {
 
     fn signalled(self) -> &'static str {
         match self {
-            KillBy::QuitKillTree => "marion sent SIGKILL for confirmed session/quit KillTree",
-            KillBy::NodeKill => "marion sent SIGKILL for the operator's node/kill",
+            KillBy::QuitKillTree => {
+                "marion sent SIGKILL: the client quit and confirmed stopping the whole tree"
+            }
+            KillBy::NodeKill => "marion sent SIGKILL: the operator killed this node",
             KillBy::Stop(StopReason::RaceDecided) => {
                 "marion sent SIGKILL: its race was decided by an earlier seat"
             }

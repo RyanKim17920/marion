@@ -338,9 +338,8 @@ impl RegistryHandle {
             }),
             None => Err(RpcError::refused(
                 "caller",
-                "a node may steer or cancel only a node below it in the tree (§5.4), and marion \
-                 could not \
-                 establish that of this caller: either its token is not one this supervisor minted \
+                "a node may steer or cancel only a node below it in the tree, and marion could \
+                 not establish that of this caller: either its token is not one this supervisor minted \
                  for the node it names, or the target is not its descendant. One refusal for every \
                  case, so it says nothing about which.",
                 "§5.4",
@@ -687,7 +686,7 @@ mod tests {
         ];
         let first = forbidden[0].1.clone().expect_err("refused");
         assert_eq!(first.kind(), Some(FailureKind::Refused));
-        assert!(first.message.contains("§5.4"), "{first}");
+        assert!(first.message.contains("only a node below it"), "{first}");
         for (case, r) in forbidden {
             assert_eq!(
                 r.expect_err(case),

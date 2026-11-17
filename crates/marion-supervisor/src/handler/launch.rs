@@ -130,8 +130,8 @@ pub(super) fn caught<T, E>(
         Err(payload) => {
             eprintln!(
                 "marion-supervisor: the thread running the {what} node panicked, which is a defect \
-                 in marion: {}. The node is resolved as a failed run so this supervisor can still \
-                 exit (§5.7); its journal records end with the abort the unwind wrote.",
+                 in marion: {}. The node is recorded as a failed run so this supervisor can still \
+                 exit; its journal records end with the abort the unwind wrote.",
                 panic_text(&payload)
             );
             Err(panicked(what))
@@ -421,14 +421,11 @@ pub(super) fn check_project(env: &crate::run::Env, repo: &Path) -> Result<(), Rp
         return Err(RpcError::refused(
             "repo",
             format!(
-                "this supervisor serves the project keyed at {}, and {} keys to {}. §2 keys a \
-                     supervisor and its state on the project root — the git common dir — so one \
-                     socket serves one repository and every linked worktree of it, and no other. A \
-                     root created here would be journaled under the project it named while this \
-                     supervisor kept following its own, so marion would report a node that no \
-                     `tree/subscribe` on this socket could ever show. Dial the supervisor for that \
-                     repository instead; refused before the node is claimed, so nothing was written \
-                     under either project.",
+                "this supervisor serves the project keyed at {}, and {} keys to {}. A supervisor \
+                     serves one repository (and every linked worktree of it) and no other, so a \
+                     node started here for another repository would never show in this \
+                     project's tree. Run marion from inside that repository instead. Nothing was \
+                     written under either project.",
                 env.project_dir.path().display(),
                 repo.display(),
                 named.path().display(),
@@ -660,12 +657,14 @@ fn sent_task(req: &crate::run::SpawnRequest) -> Option<marion_core::proto::resul
 pub(super) fn unminted_token(agent: &AgentId) -> RpcError {
     RpcError::refused(
         &agent.0,
-        "this supervisor did not mint that node token, so it cannot tell the caller it claims to \
-         be from any other process that can reach this socket. §5.4 binds a capability token to an \
-         `AgentId`; the supervisor holds the binding and there is no round trip that could \
-         establish one for a node it does not own. A node whose supervisor has restarted is in \
-         this case and it is not a mistake the caller made — its parent is `Orphaned` (§7.2) and \
-         needs an operator, not a retry.",
+        format!(
+            "this supervisor did not mint that node token for node `{}`, so it cannot tell that \
+             the caller is that node. Check that the node id and its token belong together: a \
+             wrong or mistyped id is the usual cause. A token also stops working when the node's \
+             supervisor restarts; such a node cannot reconnect, and `marion ls` shows it as \
+             orphaned.",
+            agent.0
+        ),
         "§5.4, §6.1",
     )
 }
@@ -697,7 +696,7 @@ fn check_operator_contracted(
             format!(
                 "a spawn with no `caller` and a worktree is a contracted node the operator asked \
                  for: it runs in its own worktree under a contract, and `{field}` belongs to a \
-                 root in the operator's checkout. Refused rather than dropped (§11 item 23)."
+                 root in the operator's checkout. Drop `{field}` from this spawn."
             ),
             "§6.6, §9, §11 item 23",
         )),
@@ -715,9 +714,10 @@ pub(super) fn root_spawn_authorized(peer: Peer) -> Result<(), RpcError> {
                 "this connection's peer runs as uid {uid} and this supervisor runs as uid {own}. A \
                  spawn with no `caller` creates a **root**, which is the one call on this socket \
                  that starts work rather than describing it, and marion authorizes it by \
-                 filesystem permission on the socket: §2's path is under `<state>` (or \
-                 `/tmp/marion-<uid>`), created 0700 with the socket 0600, so another user reaching \
-                 it means the permissions are not what marion set."
+                 filesystem permission on the socket: its directory under `<state>` (or \
+                 `/tmp/marion-<uid>`) is created 0700 with the socket 0600, so another user \
+                 reaching it means the permissions are not what marion set. Check who owns the \
+                 socket's directory and run marion as that user."
             ),
             "§2, §5.4",
         )),
@@ -750,7 +750,7 @@ fn spawn_refused_before_the_node_existed() -> RpcError {
         "marion refused this spawn before it minted a node: the agent type is not a built-in and \
          not a row of the tree's .marion/agents.toml, or the requested writable scope is outside \
          that type's ceiling. Nothing was journaled and nothing was started, so there is no node \
-         to look up. (§3.1, §5.4)",
+         to look up. Name a built-in type or add a row for it to .marion/agents.toml.",
         "§3.1",
     )
 }
@@ -825,10 +825,8 @@ pub(super) fn spawn_failed_before_the_process_existed(
         FailureKind::Internal,
         Some(&agent_id.0),
         format!(
-            "node `{}` was journaled and its launch failed before any process existed: {}. Its \
-             `SpawnIntent` is resolved by a `SpawnAborted` beside it, which after §11 item 28 step \
-             1 is evidence that **no process exists**, not merely consistent with it (§7.2). A \
-             worktree may be left behind; a process is not.",
+            "node `{}` failed to launch before any process started: {}. Nothing is left \
+             running, though a worktree may be left behind.",
             agent_id.0,
             launch_failed_reason(why)
         ),
@@ -1063,10 +1061,9 @@ impl RegistryHandle {
         let (type_name, depth) = self.live.read(|r| {
             let node = r.tree().get(&c.agent_id).ok_or_else(|| {
                 RpcError::internal(format!(
-                    "this supervisor owns node `{}` and its journal has no `SpawnIntent` for it, \
-                     so §6.1 step 2's gates have no agent type and no depth to read. Refusing \
-                     rather than assuming a default: an assumed `max_depth` is a constant \
-                     pretending to be a lookup.",
+                    "this supervisor owns node `{}` but its journal has no spawn record for it, \
+                     so marion cannot read the node's agent type or depth to check this spawn's \
+                     limits. Refused rather than guessed; this is a defect in marion.",
                     c.agent_id.0
                 ))
             })?;
@@ -1116,13 +1113,9 @@ impl RegistryHandle {
                 return Err(RpcError::refused(
                     "repo",
                     "a spawn with no `caller` is a client creating a root, and only the client \
-                     knows which tree the root is of. §2 keys this supervisor on `git rev-parse \
-                     --git-common-dir`, so it serves a repository *and every linked worktree of \
-                     it* over one socket and one journal — `<state>/<project-hash>` names the \
-                     project, never the working tree, and no derivation here could recover which \
-                     of them was meant. A worktree branched from the wrong tree's HEAD is a real \
-                     branch off real commits with nothing reporting a problem, so the field is \
-                     required rather than defaulted to the supervisor's own project root.",
+                     knows which tree the root is of. One supervisor serves a repository *and \
+                     every linked worktree of it*, so it cannot tell which of them was meant. \
+                     Name the working tree in `repo`.",
                     "§2, §6.6",
                 ));
             }
@@ -1168,13 +1161,10 @@ impl RegistryHandle {
                 "isolation",
                 format!(
                     "a spawn without a `caller` creates a **root**, and a root's workspace is not a \
-                     choice: it is the operator's own checkout at the `repo` this call names, which \
-                     is what §9's change record measures. `isolation: {:?}` is therefore either a \
-                     description of what marion already does or a request to run the operator's own \
-                     run somewhere else. Refused rather than dropped, because a parameter that is \
-                     accepted and not acted on tells the caller their choice was honoured (§11 item \
-                     23). `isolation` belongs on a child spawn, where the parent really is choosing \
-                     between §6.6's two workspaces.",
+                     choice: it is the operator's own checkout at the `repo` this call names. \
+                     `isolation: {:?}` would be ignored, so it is refused instead. Drop it here; \
+                     `isolation` belongs on a child spawn, where the parent chooses between a \
+                     worktree and its own directory.",
                     iso.as_wire()
                 ),
                 "§6.6, §9, §11 item 23",
@@ -1190,10 +1180,9 @@ impl RegistryHandle {
         if p.caller.is_none() && p.allow_concurrent_writes.is_some() && !operator_contracted(p) {
             return Err(RpcError::refused(
                 "allow_concurrent_writes",
-                "a spawn without a `caller` creates a root, and §6.6's write-conflict rule is about \
-                 a *child* sharing a caller's cwd. A root has no parent to share with, so there is \
-                 no guard here to lift and nothing for this field to permit. Refused rather than \
-                 dropped (§11 item 23).",
+                "a spawn without a `caller` creates a root, and the write-conflict rule this field \
+                 lifts is about a *child* sharing a caller's directory. A root has no parent to \
+                 share with, so the field would be ignored; drop it from this spawn.",
                 "§6.6, §11 item 23",
             ));
         }
@@ -1228,11 +1217,11 @@ impl RegistryHandle {
         Err(RpcError::refused(
             field,
             format!(
-                "a spawn without a `caller` creates a **root**, and §9 gives a root no contract: it \
-                 runs in the operator's own checkout, and nothing would check `{field}` against \
-                 it. Refused rather than dropped, because a caller told nothing would believe its \
-                 checks ran (§11 item 23). State it on a child spawn, whose worktree and contract \
-                 are what it is checked against."
+                "a spawn without a `caller` creates a **root**, and a root has no task contract: \
+                 it runs in the operator's own checkout, and nothing would check `{field}` \
+                 against it. Refused rather than ignored, so no caller believes its checks ran. \
+                 State it on a child spawn, whose worktree and contract are what it is checked \
+                 against."
             ),
             "§6.7, §9, §11 item 23",
         ))
@@ -1245,12 +1234,10 @@ impl RegistryHandle {
         if p.caller.is_some() && p.no_change_record.is_some() {
             return Err(RpcError::refused(
                 "no_change_record",
-                "a spawn with a `caller` must not state `no_change_record`: §9's change record is \
+                "a spawn with a `caller` must not state `no_change_record`: the change record is \
                  a root's, because only a root runs in the operator's own checkout. A child runs \
-                 in a worktree marion made for it (§6.6) and its writes are judged against that \
-                 worktree's own scope, so there is no snapshot of anybody's tree here to decline. \
-                 Refused rather than dropped, because a parameter that is accepted and not acted \
-                 on tells the caller their choice was honoured (§11 item 23).",
+                 in a worktree marion made for it and its writes are judged against that \
+                 worktree's own scope, so the field would be ignored; drop it from this spawn.",
                 "§9, §11 item 23",
             ));
         }
@@ -2635,7 +2622,7 @@ impl RegistryHandle {
                             "`{}` was still running its own process and marion journaled the intent \
                              to kill it before resuming, but could not observe its PID dead; the \
                              intent remains unconfirmed and marion will not start a second process \
-                             against one transcript (§6.7, §8)",
+                             against one transcript. Stop that process, then resume again.",
                             node.agent_id.0
                         )));
                     }
@@ -2998,8 +2985,8 @@ impl RegistryHandle {
                 RpcError::refused(
                     "agent_id",
                     format!(
-                        "`{}` is a child with no task on its intent, so §9's contract for its \
-                         second life would name nothing. Refused by name.",
+                        "`{}` is a child whose spawn record names no task, so a resumed run \
+                         would have no task contract to report against. It cannot be resumed.",
                         node.agent_id.0
                     ),
                     "§9",

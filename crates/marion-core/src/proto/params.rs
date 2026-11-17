@@ -328,8 +328,8 @@ pub enum UnspecifiedPolicy {}
 
 /// The sentence a `policy/set` call is refused with. A constant so the test asserts the same text
 /// the wire carries.
-pub const POLICY_SET_UNSPECIFIED: &str = "policy/set names no policy this build implements: §2 lists the method and no design section \
-     specifies a policy key, so accepting one would be an accept-and-ignore (§11 item 23)";
+pub const POLICY_SET_UNSPECIFIED: &str = "policy/set names no policy this build implements: the method exists in the protocol but no \
+     policy key is defined yet, so any key would be accepted and ignored. It is refused instead";
 
 impl Serialize for UnspecifiedPolicy {
     fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
@@ -1208,7 +1208,7 @@ mod tests {
             e.to_string().contains("policy/set names no policy"),
             "the refusal must be a sentence, got: {e}"
         );
-        assert!(e.to_string().contains("§11 item 23"), "{e}");
+        assert!(e.to_string().contains("accepted and ignored"), "{e}");
     }
 
     /// **A node token never reaches a debug print.** `SpawnCaller` rides every child spawn and

@@ -832,7 +832,7 @@ pub fn check_child_profile(
             "a spawn with a `caller` must not state `profile`: which login a node runs on is the \
              operator's choice, made on the agent type's `profile` or in profiles.toml, and a node \
              that could choose its children's account could move work to another account when its \
-             own hit a usage limit. Refused rather than dropped (§11 item 23).",
+             own hit a usage limit. Drop `profile` from this spawn.",
             "profiles, §11 item 23",
         ));
     }

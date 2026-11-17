@@ -136,7 +136,7 @@ pub enum SpawnError {
     /// `false` and absence are not refused in either mode: `false` is exactly what marion does.
     #[error(
         "spawn refused: `allow_concurrent_writes: true` has nothing to permit under `isolation: \
-         {isolation:?}`. It is §6.6's escape hatch from the shared-cwd write-conflict rule — it \
+         {isolation:?}`. It is the escape hatch from the shared-cwd write-conflict rule — it \
          lets a child share a directory with a live write-capable sibling — and marion gives a \
          `worktree` child its own tree, so it has no sibling to share with and no guard to lift. \
          Pass `isolation: \"shared-cwd\"` if you meant the child to run in the caller's own \
@@ -312,7 +312,7 @@ pub enum SpawnError {
     /// §3.4's third control transport, which is not a launch path on either axis.
     #[error(
         "{0} drives its node through a terminal, and marion MUST NOT give a headless node a pty \
-         on stdin (§5.2). There is no child launch path for that surface, so the spawn is refused \
+         on stdin. There is no child launch path for that surface, so the spawn is refused \
          rather than pushed down one that does not fit it."
     )]
     UnsupportedChildSurface(marion_core::harness::Harness),
@@ -329,10 +329,9 @@ pub enum SpawnError {
     /// It names the socket because that is the whole diagnosis — the path is derived, so an
     /// operator reading it can tell "no supervisor" from "the wrong project's supervisor".
     #[error(
-        "marion could not use this project's supervisor, which is what runs a child since §11 item \
-         28 step 5: {why} ({}). Nothing was started and nothing was journaled. There is \
-         deliberately no in-process fallback — a bridge that quietly ran the child itself would \
-         leave a live node no supervisor owned, could kill, or could hand to a re-attaching client.",
+        "marion could not reach this project's supervisor, which is what runs a child: {why} \
+         ({}). Nothing was started and nothing was journaled. The supervisor that ran this node \
+         has probably exited, and a node cannot outlive its supervisor; start the work again.",
         socket.display()
     )]
     SupervisorUnreachable { socket: PathBuf, why: String },

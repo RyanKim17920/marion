@@ -308,7 +308,7 @@ pub fn socket_paths(state: &Path, canonical_root: &Path, uid: u32) -> SocketPath
         overflow: Some(format!(
             "{} is {len} bytes and a unix socket path may be at most {MAX_SOCKET_PATH_BYTES} \
              (sun_path is {SUN_PATH_MAX} including its NUL), so marion put this project's socket \
-             under /tmp instead (§2). The per-child MCP bridge derives the same path by the same \
+             under /tmp instead. The per-child MCP bridge derives the same path by the same \
              rule, so nothing has to be told.",
             primary.display()
         )),
@@ -803,7 +803,8 @@ impl Sentry {
             "the supervisor lock {} is no longer the file this process holds, or {} is no longer \
              the socket it bound. This platform intentionally publishes no native descriptor \
              socket until process-wide spawn/receive exclusion exists. Removing a project's state \
-             directory can permit a second supervisor, so this one stands down (§5.7).",
+             directory can permit a second supervisor, so this one stands down. The next marion \
+             command starts a fresh one.",
             self.lock_path.display(),
             self.socket.display(),
         );
@@ -815,7 +816,7 @@ impl Sentry {
              the flock that makes one supervisor per project is an agreement about inodes. A \
              second supervisor can be started at those names against no opposition, so this one \
              stands down rather than serve a socket nobody can dial over a journal it can no \
-             longer append its own exit to (§5.7).",
+             longer append its own exit to. The next marion command starts a fresh one.",
             self.lock_path.display(),
             self.socket.display(),
             self.native_bootstrap_socket.display()
@@ -855,7 +856,7 @@ fn remove_if_still(path: &Path, want: Option<FileId>) {
 pub enum SocketError {
     #[error(
         "marion could not resolve a state directory: none of $MARION_STATE_DIR, $XDG_STATE_HOME \
-         or $HOME is set (§4.3). It has nowhere to put this project's socket, and guessing one \
+         or $HOME is set. It has nowhere to put this project's socket, and guessing one \
          would put a supervisor somewhere a second invocation would not look."
     )]
     NoStateDir,

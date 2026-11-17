@@ -625,7 +625,7 @@ impl RegistryHandle {
                     "node `{}` has exited and marion has no `{}` for it, so there is nothing to \
                      replay and nothing more will be written. This is **not** an empty transcript: \
                      it is a node whose stream was never recorded — the recorder could not open the \
-                     file, or this node ran under a build that did not record one (§4.1). Reporting \
+                     file, or this node ran under a build that did not record one. Reporting \
                      it as a node that said nothing would be a claim marion cannot make.",
                     id.0,
                     events_path.display()
@@ -1246,7 +1246,7 @@ impl RegistryHandle {
                  until somebody presses return, so a contracted child in a pane is a task that can \
                  only time out — and the contract would record that as the child's failure. Spawn \
                  it without a pane and watch its structured events through `node/attach`, or start \
-                 it as a root. Refused rather than dropped (§11 item 23).",
+                 it as a root.",
                 "§9 M3, §11 item 23",
             ));
         }
