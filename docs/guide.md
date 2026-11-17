@@ -389,7 +389,8 @@ and test against it in the same line (`./serve & sleep 1; ./test`).
 
 A child spawned with `isolation: "worktree"` works in its own git worktree on its own branch,
 named for the node's short id and the first words of its task (`marion/433f-add-a-top-n-option`;
-where that name is taken, `marion/<task_id>`). Branches made by earlier versions keep their
+where that name is taken, `marion/<task_id>`). The task is the one it was given, before its agent
+type's `prompt_prefix`; a workflow step's is the run's task, not its role's words. Branches made by earlier versions keep their
 `marion/<task_id>` names, and resume finds either kind from the contract. When it finishes, marion commits everything it changed onto that branch
 (authored as your configured git user, or `marion <marion@localhost>` if none is set, with hooks
 and signing skipped), removes the worktree directory, and keeps the branch. The child's task
