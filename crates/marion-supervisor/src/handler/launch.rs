@@ -826,10 +826,11 @@ fn moved_harness(
     let name = &intent.agent_type;
     let journaled = intent.harness;
     let row = marion_harness::adapter::harness_spec(ty.harness);
+    // A lane change: one side is the row's own lane and the other the one it moves to from its
+    // floor, so the node ran on the moved lane exactly when it was not journaled as the row.
+    let own_lane = [journaled, ran_as].contains(&ty.harness);
     let lane = match (headless, row.headless_lane) {
-        (Some(at), marion_harness::spec::HeadlessLane::AcpFrom { floor, .. })
-            if [ty.harness, marion_core::harness::Harness::Acp].contains(&journaled) =>
-        {
+        (Some(at), marion_harness::spec::HeadlessLane::AcpFrom { floor, .. }) if own_lane => {
             Some((at, floor))
         }
         _ => None,
@@ -842,9 +843,9 @@ fn moved_harness(
                 format!("{program}, whose `--version` did not answer,")
             }
         };
-        let side = match journaled == marion_core::harness::Harness::Acp {
-            true => format!("{major}.{minor}.{patch} or later"),
-            false => format!("before {major}.{minor}.{patch}"),
+        let side = match journaled == ty.harness {
+            true => format!("before {major}.{minor}.{patch}"),
+            false => format!("{major}.{minor}.{patch} or later"),
         };
         return format!(
             "`{name}` ran on its {journaled} lane and the installed {installed} runs a headless \
