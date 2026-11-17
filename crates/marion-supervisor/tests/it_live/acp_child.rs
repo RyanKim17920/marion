@@ -166,6 +166,14 @@ fn runs_on_opencode_acp_and_reports(agent_type: &str, tag: &str) {
         comp.scope_enforced,
         "a worktree child affords the diff, so §6.7 records that the check ran"
     );
+    // What a budget is charged with: the session's own `session/prompt` usage, read for this
+    // agent as for every ACP agent.
+    assert!(
+        comp.usage
+            .is_some_and(|u| u.input + u.cache_read + u.output > 0),
+        "the child's spend is read off its stream: {:?}",
+        comp.usage
+    );
 
     // **Recorded as it ran, and resumable.** The child's frames reach its `events.jsonl` while the
     // turn runs, as every other child's do, and the `sessionId` its `session/new` answered with is
