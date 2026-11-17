@@ -312,7 +312,7 @@ pub struct ModelName {
 ///
 /// Values are compared as text so that a boolean or a number can be matched (`("/is_error",
 /// "true")`, `("/exitCode", "0")`).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Where {
     /// What the **frame** must satisfy.
     pub frame: &'static [Cond],
@@ -456,7 +456,7 @@ pub enum Failure {
 /// fields (claude's `error_status` and `error: "authentication_failed"`), and the harness's words
 /// at the first non-empty of `words` (where a status the unit does not carry as a field is usually
 /// spelled out).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ErrorRule {
     pub at: Where,
     pub status: Option<&'static str>,
@@ -1399,9 +1399,15 @@ pub fn error_lines(g: &StreamGrammar, stdout: &str) -> Vec<String> {
 
 /// [`error_reports`] over frames already parsed — a live reader's one frame at a time.
 pub fn frame_error_reports(g: &StreamGrammar, frames: &[Value]) -> Vec<ErrorReport> {
+    rule_error_reports(g.errors, frames)
+}
+
+/// [`frame_error_reports`] under `rules` alone, for a reader whose error rules are not a stream
+/// grammar's: an ACP agent's ([`crate::acp::Agent::errors`]), read off protocol frames.
+pub fn rule_error_reports(rules: &[ErrorRule], frames: &[Value]) -> Vec<ErrorReport> {
     let mut out: Vec<ErrorReport> = Vec::new();
     for frame in frames {
-        for rule in g.errors {
+        for rule in rules {
             for unit in units(std::slice::from_ref(frame), &rule.at) {
                 let head: Vec<String> = [
                     rule.status

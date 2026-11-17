@@ -713,7 +713,10 @@ fn a_harness_version_is_its_first_non_blank_line() {
 #[test]
 fn a_launch_release_is_the_version_token_of_the_answer() {
     use marion_harness::spec::{Fields, Release, Shape, render};
-    assert_eq!(release_in("opencode v2.2.6"), Release::Known("2.2.6".into()));
+    assert_eq!(
+        release_in("opencode v2.2.6"),
+        Release::Known("2.2.6".into())
+    );
     assert_eq!(release_in("1.19.3"), Release::Known("1.19.3".into()));
     assert_eq!(
         release_in("2.1.223 (Claude Code)"),
