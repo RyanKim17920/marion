@@ -122,7 +122,8 @@ refused on a harness whose stream reports no usage. marion counts spend as soon 
 states it: per model request on `claude`, `opencode run`, pi and codex's app-server, but only at
 the end of each turn on an ACP lane (opencode 2.x and every `acp` agent) and `codex exec`, and only
 at the end of the run on goose, cline, hermes and agy, so on those a budget is checked once the
-turn or run in flight ends and can be overrun by it. A stop says what it counted and the models it
+turn or run in flight ends and can be overrun by it, and a supervisor killed meanwhile never learns
+what it spent (see `marion resume` below). A stop says what it counted and the models it
 priced, and on a subscription login that its figure is an API-equivalent estimate; an ended
 agent's preview and `marion ls <id>` show the tokens and what they cost.
 
@@ -159,7 +160,10 @@ lost root under the same id against the same harness session, recorded as a seco
 A child whose harness had written no session yet (pi writes one only once the model has replied)
 starts again in its own tree with its task, then the resume message. The spend survives too:
 marion journals each run's figure so far whenever a turn or step completes, so the budget, `ls`
-and the export still count a killed run's cost, once, and the resumed run adds to it.
+and the export still count a killed run's cost, once, and the resumed run adds to it. What the
+killed run spent after that figure is lost for good: the turn in flight on a lane that reports
+usage only at a turn's end (an ACP lane, `codex exec`), the whole run on goose, cline, hermes and
+agy. `marion ls <id>` then shows its tokens and cost as a floor (`, or more`).
 
 **The first `marion claude` in a folder** shows Claude Code's own dialogs: whether you trust the
 folder, then a one-time "Loading development channels" warning, because marion loads its channel

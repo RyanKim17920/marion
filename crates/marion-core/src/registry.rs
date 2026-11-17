@@ -94,6 +94,12 @@ pub struct ReplayedNode {
     /// records were about", which nothing else on the node says once [`Self::pid`] has been
     /// overwritten.
     pub spawn_generation: u32,
+    /// **How many of its process lifetimes ended with no exit on record** — lost with the
+    /// supervisor that ran them, before a later lifetime started. What such a lifetime spent is
+    /// counted only as far as it recorded it: a turn in flight on a lane whose usage arrives at the
+    /// turn's end (or a run on one whose usage arrives at the run's end) is lost for good, so
+    /// [`Self::usage`] and [`Self::cost`] are then a floor, not the node's spend.
+    pub lost_runs: u32,
     pub harness_version: Option<String>,
     pub model: Option<String>,
     pub pid: Option<i32>,
@@ -234,6 +240,7 @@ impl ReplayedNode {
             retired: None,
             spawn_confirmed: false,
             spawn_generation: 0,
+            lost_runs: 0,
             harness_version: None,
             model: None,
             pid: None,
@@ -580,6 +587,10 @@ impl ReplayedNode {
     /// the *process* — the intent, the contracts, the denials, the root readings, the record count,
     /// when it first appeared — is left exactly as the earlier records built it.
     fn fold_spawned(&mut self, s: Spawned) {
+        // A lifetime before this one that never exited was lost, not ended.
+        if self.spawn_generation > 0 && !self.state.is_terminal() {
+            self.lost_runs += 1;
+        }
         self.spawn_confirmed = true;
         self.spawn_generation += 1;
         self.harness_version = Some(s.harness_version);
@@ -3010,6 +3021,52 @@ mod tests {
             spent(Whole, 7),
         ]);
         assert_eq!(input(&resumed), Some(16));
+    }
+
+    /// **A lifetime lost with its supervisor is counted, and an ended one is not**: a resume after
+    /// a `kill -9` (no exit between the two `Spawned`) makes the node's recorded spend a floor;
+    /// a resume of a node that exited does not.
+    #[test]
+    fn a_lifetime_lost_before_its_resume_is_counted() {
+        let spawned = |pid| {
+            RecordKind::Spawned(Spawned {
+                agent_id: id("a-1"),
+                harness_version: "1".into(),
+                model: None,
+                pid: Some(pid),
+                start_id: None,
+                provider: None,
+                route: None,
+                credential: None,
+                repo_config_held: Default::default(),
+            })
+        };
+        let exited = || {
+            RecordKind::Exited(crate::journal::Exited {
+                agent_id: id("a-1"),
+                status: crate::contract::ExitStatus::Ok,
+                exit: crate::contract::ProcessExit {
+                    code: Some(0),
+                    signal: None,
+                    description: "exited".into(),
+                },
+            })
+        };
+        let fold = |kinds: Vec<RecordKind>| {
+            let mut bytes = Vec::new();
+            for (seq, kind) in std::iter::once(intent()).chain(kinds).enumerate() {
+                bytes.extend(encode(&record(seq as u64, kind)).unwrap());
+            }
+            replay(&bytes).get(&id("a-1")).unwrap().clone()
+        };
+        assert_eq!(fold(vec![spawned(1)]).lost_runs, 0, "running, not lost");
+        assert_eq!(fold(vec![spawned(1), spawned(2), exited()]).lost_runs, 1);
+        assert_eq!(fold(vec![spawned(1), exited(), spawned(2)]).lost_runs, 0);
+        assert_eq!(
+            fold(vec![spawned(1), spawned(2), spawned(3)]).lost_runs,
+            2,
+            "each lost lifetime counts"
+        );
     }
 
     /// **The harness's own name for the conversation**, journaled as its own record. It cannot
