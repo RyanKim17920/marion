@@ -425,6 +425,14 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // given only the canned plumbing default ([`OpenCodeAdapter::model_ref`]) — one parse three
     // consumers share, so it stays the hook's.
     model: ModelForm::Hook,
+    // The prompt rides argv, so marion has no first turn to withhold. **1.x waits for marion's
+    // server; 2.x waits two seconds at most**: its `MCP.awaitStartup` waits for a pending server
+    // only until `attempt.started + 2000` ms, a constant no config key, flag or variable moves
+    // (2.2.6 `By=2000`, 2.3.0 `D_=2000`), and the first request then goes out without the
+    // server's tools. Conformance P-tools on 2.2.6 and 2.3.0 (2026-11-16): with the bridge 4 s
+    // slow the first request came 2.4 s after the spawn with no `marion_report`, where 1.19.3
+    // waited. The `acp` subcommand does not share it: `session/new` attaches its servers before it
+    // answers (P-tools PASS on both releases).
     readiness: Readiness::Ungated,
     // S31 `p0b/opencode`: `opencode run --session <id>` continues the first run's session on
     // 1.18.32, once `OPENCODE_DB` is a file (`:memory:` failed with `Session not found`) —
