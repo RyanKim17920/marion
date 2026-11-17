@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 use marion_core::harness::Harness;
 use marion_harness::adapter_for;
 use marion_supervisor::run::run_bounded;
-use marion_testsupport::{scratch, write_executable};
+use marion_testsupport::{pinned_version, scratch, write_executable};
 
 /// Generous. The bound exists so a hung `marion` fails loudly instead of wedging the suite.
 const RUN_BOUND: Duration = Duration::from_secs(60);
@@ -190,7 +190,9 @@ fn reached_the_bridge(node: &Node) -> String {
 /// same probe a child gets), so every stub here is invoked twice. Answering that argv on the first
 /// line keeps the probe from reaching `prologue` or the recording: a pid written there would be a
 /// second grandchild for the leak test to count, and a body that parks would park the probe for
-/// its whole bound.
+/// its whole bound. The answer is the row's pinned release: the launch compiles release-dependent
+/// argv and picks the headless lane from it, refusing a release it cannot read, and this stub
+/// stands in for the 1.x `opencode run` root.
 ///
 /// # `prologue` runs before the recording, and that ordering is load-bearing
 ///
@@ -213,11 +215,12 @@ fn stub_harness(dir: &Path, node: &Node, prologue: &str, body: &str) -> PathBuf 
         &program,
         format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = --version ]; then echo 0.0.0-stub; exit 0; fi\n\
+             if [ \"$1\" = --version ]; then echo {version}; exit 0; fi\n\
              {prologue}\n\
              for a in \"$@\"; do echo \"ARG=$a\"; done > '{argv}'\n\
              env > '{env}'\n\
              {body}\n",
+            version = pinned_version(node.program),
             argv = dir.join("argv.txt").display(),
             env = dir.join("env.txt").display(),
         ),
