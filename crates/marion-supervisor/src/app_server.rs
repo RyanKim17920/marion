@@ -19,7 +19,10 @@
 //! 7. on the wall clock's expiry, an **interrupt** of the running turn, repeated without awaiting
 //!    its answer (P7: a second interrupt of an interrupted turn is never answered), then marion
 //!    kills the turn's processes itself (P7: app-server leaves a running command running), and the
-//!    group.
+//!    group;
+//! 8. on a cancel ([`crate::inbox::Inboxes::abort`]), where the row's headless abort is the channel's,
+//!    one interrupt of the running turn, its answer awaited for half the row's grace, then the same
+//!    kill, so the session ends by marion's shutdown before the canceller's grace runs out.
 //!
 //! The transcript is the server's stdout and nothing else, as on ACP: every frame it wrote, in
 //! order, which the row's stream grammar reads — an item that completes after its turn included.
@@ -31,6 +34,7 @@ use serde_json::Value;
 
 use marion_harness::Invocation;
 use marion_harness::rpc_channel::{RpcChannel, Startup};
+use marion_harness::spec::AbortVerb;
 
 use crate::inbox::{Boundary, Descendants, Message, TurnFeed};
 use crate::kill::kill_process_tree;
@@ -83,6 +87,9 @@ pub struct AppServerSpec<'a> {
     /// **A frame that ends the session now**, with why — the row's refused-credential reading
     /// (`HarnessAdapter::auth_refusal`), which no retry heals, as on the duplex path.
     pub stop_on: Option<crate::duplex::StopOn<'a>>,
+    /// The row's headless abort: [`AbortVerb::Channel`] has a cancel end the running turn by the
+    /// channel's interrupt; any other verb leaves a cancel to the canceller's kill.
+    pub abort: AbortVerb,
 }
 
 /// Why marion has no transcript: each names what marion asked for and did not get, in the server's
@@ -273,6 +280,9 @@ pub fn run_app_server(spec: AppServerSpec<'_>) -> Result<RpcRun, AppServerError>
         next_id: FIRST_TURN_ID,
         deadline,
         turns: spec.turns.as_ref(),
+        // Half the grace: the shutdown that follows has the other half before the canceller kills.
+        abort_answer: matches!(spec.abort, AbortVerb::Channel { .. })
+            .then(|| Duration::from_millis(u64::from(spec.abort.grace_ms()) / 2)),
     };
     let end = session.run(&mut node, spec.prompt)?;
     let stopped = node.peer.stopped.take();
@@ -372,6 +382,9 @@ struct Session<'s> {
     next_id: u64,
     deadline: Instant,
     turns: Option<&'s TurnFeed>,
+    /// How long a cancelled turn's interrupt is waited on, where the row's abort is the channel's;
+    /// `None` leaves a cancel to the canceller's kill.
+    abort_answer: Option<Duration>,
 }
 
 /// How a session's turn loop ended.
@@ -387,6 +400,9 @@ enum End {
     /// A frame said the session cannot succeed (a refused credential): what the turn started is
     /// killed, and the server is shut down.
     Stopped,
+    /// The node was cancelled: the running turn was interrupted and its processes killed, and the
+    /// server is shut down inside the row's abort grace.
+    Cancelled,
 }
 
 /// A turn request marion is waiting on the answer to, and the message it carries, if any.
@@ -415,7 +431,10 @@ impl Session<'_> {
             self.c.turns.start,
         )?;
         if let Some(feed) = self.turns {
-            feed.source.attach_port(node.wake_port());
+            feed.source.attach_port(match self.abort_answer {
+                Some(_) => node.abort_port(),
+                None => node.wake_port(),
+            });
         }
         let folds = self.turns.is_some_and(TurnFeed::folds);
         // Messages whose steer lost the race with the turn's end: each is the next turn.
@@ -436,7 +455,7 @@ impl Session<'_> {
             let settled = loop {
                 let mut armed = false;
                 let got = node.settle_until(after.bound(self.deadline), |d| {
-                    if d.peer.stopped.is_some() {
+                    if d.peer.stopped.is_some() || d.aborted() {
                         return Some(true);
                     }
                     if let Some(feed) = self
@@ -527,11 +546,18 @@ impl Session<'_> {
                 if exited(node) {
                     return Ok(End::Finished);
                 }
-                self.interrupt(node, current.as_deref());
+                self.interrupt(node, current.as_deref(), INTERRUPTS, INTERRUPT_WAIT);
                 return Ok(match after.expired(Some(self.deadline)).spent() {
                     true => End::AfterReport,
                     false => End::TimedOut,
                 });
+            }
+            if let Some(wait) = self.abort_answer.filter(|_| node.aborted()) {
+                // The cancel's own wake, consumed; a turn already closed has nothing to interrupt.
+                node.take_wake();
+                let running = current.filter(|t| !node.peer.closed.contains(t));
+                self.interrupt(node, running.as_deref(), 1, wait);
+                return Ok(End::Cancelled);
             }
             if node.peer.stopped.is_some() {
                 // The turn is still retrying what cannot succeed: end what it started, then let the
@@ -602,15 +628,21 @@ impl Session<'_> {
         }
     }
 
-    /// The wall clock expired mid-turn: interrupt it — again, unanswered, if it does not close —
-    /// then kill what it started. `turn` is `None` when the server never named one.
-    fn interrupt(&mut self, node: &mut Driver<'_>, turn: Option<&str>) {
+    /// End the running turn: interrupt it — up to `tries` times, each given `wait` to close — then
+    /// kill what it started. `turn` is `None` when the server never named one, or none is running.
+    fn interrupt(
+        &mut self,
+        node: &mut Driver<'_>,
+        turn: Option<&str>,
+        tries: usize,
+        wait: Duration,
+    ) {
         // Enumerated **before** the interrupt: ending the turn ends a command's host, and a command
         // that `setsid`s (codex's `exec_command`) then belongs to pid 1, in a group no walk from the
         // server reaches any more.
         let below = crate::kill::groups_below(node.pid);
         if let Some(turn) = turn {
-            for _ in 0..INTERRUPTS {
+            for _ in 0..tries {
                 let id = self.id();
                 if node
                     .write(&self.c.interrupt_request(id, &self.thread, turn))
@@ -618,7 +650,7 @@ impl Session<'_> {
                 {
                     break;
                 }
-                let closed = node.settle_until(Instant::now() + INTERRUPT_WAIT, |d| {
+                let closed = node.settle_until(Instant::now() + wait, |d| {
                     d.peer.closed.iter().any(|t| t == turn).then_some(())
                 });
                 if closed.is_some() {
@@ -808,6 +840,7 @@ for line in sys.stdin:
                 on_line: None,
                 turns,
                 stop_on: None,
+                abort: marion_harness::codex::SPEC.abort.headless,
             }
         }
 
@@ -1148,6 +1181,79 @@ for line in sys.stdin:
             serde_json::json!({"threadId": "t-1", "turnId": "u-1"})
         );
         assert_eq!(bed.count("turn/interrupt"), 1, "answered, so not repeated");
+    }
+
+    /// **A cancelled turn is ended by one `turn/interrupt`**, its command killed, and the session
+    /// shut down inside the row's abort grace — a cancel, not a timeout. The lane took no abort, so
+    /// every cancel of a codex node was a SIGKILL at once.
+    ///
+    /// Mutation: attach `wake_port` instead of `abort_port` and the inbox's abort answers `false`.
+    #[test]
+    fn a_cancelled_turn_is_interrupted_within_the_abort_grace() {
+        let bed = Bed::new("as-cancel", "sleep");
+        let fx = fed(MidTurn::Queue);
+        let grace = Duration::from_millis(u64::from(
+            marion_harness::codex::SPEC.abort.headless.grace_ms(),
+        ));
+        let (run, took) = std::thread::scope(|s| {
+            let canceller = s.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(20);
+                while !bed.log().iter().any(|e| e["k"] == "pid") {
+                    assert!(Instant::now() < until, "the turn never started its command");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                fx.inboxes.cancel(&fx.agent);
+                let at = Instant::now();
+                (fx.inboxes.abort(&fx.agent), at)
+            });
+            let run = run_app_server(bed.spec(Duration::from_secs(60), Some(fx.feed.clone())))
+                .expect("the session ends");
+            let (took_abort, at) = canceller.join().unwrap();
+            assert!(took_abort, "the lane takes the abort");
+            (run, at.elapsed())
+        });
+        assert!(
+            took < grace,
+            "ended {took:?} after the cancel, past the {grace:?} grace"
+        );
+        assert!(
+            !run.exit.timed_out,
+            "a cancel is not a session marion timed out: {run:?}"
+        );
+        assert_eq!(bed.count("turn/interrupt"), 1, "one interrupt, answered");
+        assert!(run.stdout.contains("interrupted"), "{}", run.stdout);
+        assert!(
+            marion_testsupport::until(|| dead(bed.pid())),
+            "the cancelled turn's command survived: {:?}",
+            marion_testsupport::liveness(bed.pid())
+        );
+    }
+
+    /// **A row whose headless abort is not the channel's leaves a cancel to the kill**: the inbox's
+    /// abort answers `false`, so the canceller says the kill is all there is.
+    #[test]
+    fn a_row_without_a_channel_abort_does_not_take_a_cancel() {
+        let bed = Bed::new("as-no-abort", "sleep");
+        let fx = fed(MidTurn::Queue);
+        let run = std::thread::scope(|s| {
+            let canceller = s.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(20);
+                while !bed.log().iter().any(|e| e["k"] == "pid") {
+                    assert!(Instant::now() < until, "the turn never started its command");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                fx.inboxes.cancel(&fx.agent);
+                fx.inboxes.abort(&fx.agent)
+            });
+            let run = run_app_server(AppServerSpec {
+                abort: AbortVerb::None { note: "t" },
+                ..bed.spec(Duration::from_secs(3), Some(fx.feed.clone()))
+            })
+            .expect("a session");
+            assert!(!canceller.join().unwrap(), "no abort for this row");
+            run
+        });
+        assert!(run.exit.timed_out, "ended by its clock: {run:?}");
     }
 
     /// **A command that left the tree before the kill dies all the same**: its host ended with the
