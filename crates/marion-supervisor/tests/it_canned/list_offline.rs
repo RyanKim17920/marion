@@ -165,6 +165,8 @@ fn ls_of_a_finished_node_prints_its_contract_from_the_journal_without_a_supervis
     for (key, want) in [
         ("task", "--top N".to_string()),
         ("tokens", "1200 in · 340 out · 5000 cached".to_string()),
+        // The fixture's usage names no model, so its price rests on the fallback rate.
+        ("cost", "(estimate)".to_string()),
         ("branch", fx.branch.clone()),
         ("result", "done".to_string()),
         ("merge", format!("git merge --no-ff -- {}", fx.branch)),
