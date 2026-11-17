@@ -167,6 +167,44 @@ impl Basis {
     }
 }
 
+/// **What a budget's figure was priced as**, for the sentence that stops or warns on it: the models
+/// its spend was priced at, and whether any of it ran on a subscription login — where the figure
+/// is what the same tokens would cost on the API, not what the operator is billed. Empty on a
+/// record written before it existed, which then says what it always said.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Priced {
+    /// Each model named, once, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subscription: bool,
+}
+
+impl Priced {
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty() && !self.subscription
+    }
+
+    /// `: gpt-5-codex, o4-mini` after the words that say each token is at its model's rate;
+    /// nothing where no model was named.
+    pub fn models_note(&self) -> String {
+        if self.models.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", self.models.join(", "))
+        }
+    }
+
+    /// What a figure that ran on a subscription login adds: that it is an estimate of API cost.
+    pub fn subscription_note(&self) -> &'static str {
+        if self.subscription {
+            "; on a subscription login this is an API-equivalent estimate, not what you are billed"
+        } else {
+            ""
+        }
+    }
+}
+
 /// What some tokens cost, and how they were priced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cost {

@@ -807,6 +807,9 @@ pub enum CancelBy {
         spent: crate::price::Usd,
         limit: crate::price::Usd,
         basis: crate::price::Basis,
+        /// The models it was priced at, and whether a subscription login ran any of it.
+        #[serde(default, skip_serializing_if = "crate::price::Priced::is_empty")]
+        priced: crate::price::Priced,
     },
 }
 
@@ -825,11 +828,17 @@ impl CancelBy {
                 spent,
                 limit,
                 basis,
+                priced,
             } => format!(
-                "the {} budget of {}: {spent} spent against a limit of {limit}{}",
+                "the {} budget of {}: {spent} spent against a limit of {limit}{}{}{}",
                 scope.word(),
                 owner.0,
-                basis.note()
+                match priced.models.as_slice() {
+                    [] => String::new(),
+                    models => format!(" (priced at {})", models.join(", ")),
+                },
+                basis.note(),
+                priced.subscription_note()
             ),
         }
     }
@@ -1409,6 +1418,10 @@ mod tests {
                     spent: crate::price::Usd::from_micros(2_000_512),
                     limit: crate::price::Usd::from_micros(2_000_000),
                     basis: crate::price::Basis::Fallback,
+                    priced: crate::price::Priced {
+                        models: vec!["gpt-5-codex".into()],
+                        subscription: true,
+                    },
                 },
                 verb: "none".into(),
                 grace: crate::encoding::Millis(std::time::Duration::ZERO),

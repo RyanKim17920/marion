@@ -4371,6 +4371,7 @@ fn a_budget_stop_after_the_report_keeps_the_result_and_says_the_overrun() {
         &mut contract,
         &marion_core::journal::CancelBy::Budget {
             basis: marion_core::price::Basis::Listed,
+            priced: Default::default(),
             owner: AgentId("child".into()),
             scope: marion_core::budget::BudgetScope::Node,
             spent: marion_core::price::Usd::from_micros(106_701),

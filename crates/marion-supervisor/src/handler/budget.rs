@@ -194,6 +194,7 @@ impl RegistryHandle {
                     spent: c.spent,
                     limit: c.limit,
                     basis: c.basis,
+                    priced: self.priced_of(&c.owner, c.scope),
                 };
                 if let Err(e) = self.cancel_tree(&c.owner, by) {
                     eprintln!(
@@ -207,6 +208,44 @@ impl RegistryHandle {
                 }
             }
         }
+    }
+
+    /// **What a budget's spend was priced as**, for its stop to say: each model the spending nodes
+    /// (the owner, and for a tree budget every node below it) were priced at — the run's own,
+    /// else the one its launch asked for — and whether any ran on the operator's own login, where
+    /// the figure is an API-equivalent estimate rather than a bill. An endpoint node pays per
+    /// token, so it is not one.
+    fn priced_of(
+        &self,
+        owner: &AgentId,
+        scope: marion_core::budget::BudgetScope,
+    ) -> marion_core::price::Priced {
+        let login = self
+            .spawn_env
+            .as_ref()
+            .is_some_and(|e| e.auth == marion_harness::Auth::Inherited);
+        let nodes: Vec<(AgentId, Option<String>, bool)> = self.live.read(|r| {
+            let tree = r.tree();
+            let mut out = Vec::new();
+            let mut todo = vec![owner.clone()];
+            while let Some(id) = todo.pop() {
+                let Some(n) = tree.get(&id) else { continue };
+                if scope == marion_core::budget::BudgetScope::Tree {
+                    todo.extend(tree.children(&id).iter().map(|c| c.agent_id.clone()));
+                }
+                out.push((id, n.model.clone(), n.provider.is_some()));
+            }
+            out
+        });
+        let mut priced = marion_core::price::Priced::default();
+        for (id, launched, endpoint) in nodes {
+            let run = self.spending.get(&id).and_then(|s| s.model);
+            priced.models.extend(run.or(launched));
+            priced.subscription |= login && !endpoint;
+        }
+        priced.models.sort();
+        priced.models.dedup();
+        priced
     }
 
     /// The warn line: marion's words for the owner's next turn, where its row takes one from the

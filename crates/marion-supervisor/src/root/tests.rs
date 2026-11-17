@@ -2885,6 +2885,7 @@ fn a_cancelled_roots_ending_names_the_cancel_it_was_ended_for() {
     };
     let budget = ending(&CancelBy::Budget {
         basis: marion_core::price::Basis::Listed,
+        priced: Default::default(),
         owner: marion_core::contract::AgentId("root".into()),
         scope: marion_core::budget::BudgetScope::Tree,
         spent: marion_core::price::Usd::from_micros(7_084_300),
