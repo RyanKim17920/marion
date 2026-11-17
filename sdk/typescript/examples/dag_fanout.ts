@@ -64,9 +64,10 @@ function byId(tasks: Task[]): Map<string, Task> {
 }
 
 async function main(goal: string): Promise<void> {
+  await using m = await connect();
+  // Cut only once connected, so a failed connect leaves no branch behind.
   const head = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   execFileSync("git", ["branch", INTEGRATION, head]);
-  await using m = await connect();
   const landed = new Map<string, string>();
   let spent: number;
   {
@@ -116,7 +117,7 @@ async function main(goal: string): Promise<void> {
     }
     spent = (await run.status()).spentUsd;
   }
-  console.log(`${INTEGRATION} holds every task (${spent} tokens); merge it when ready.`);
+  console.log(`${INTEGRATION} holds every task (\$${spent.toFixed(2)} spent); merge it when ready.`);
   for (const [id, branch] of landed) console.log(`  ${id}: ${branch}`);
 }
 

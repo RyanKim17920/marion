@@ -51,9 +51,10 @@ def by_id(plan: Plan) -> dict[str, Task]:
 
 
 async def main(goal: str) -> None:
-    head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
-    subprocess.run(["git", "branch", INTEGRATION, head.stdout.strip()], check=True)
     async with marion.connect() as m:
+        # Cut only once connected, so a failed connect leaves no branch behind.
+        head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "branch", INTEGRATION, head.stdout.strip()], check=True)
         async with m.run(budget_usd=20, timeout_secs=3600, label="dag fan-out") as run:
             plan = await run.agent("claude-orchestrator", PLAN.format(goal=goal), output=Plan)
             assert isinstance(plan, marion.Contract) and plan.passed and plan.data, plan
@@ -89,7 +90,7 @@ async def main(goal: str) -> None:
                     print(f"re-cutting {tid}: {refused.message}")
                     await start(tid)
             spent = await run.status()
-    print(f"{INTEGRATION} holds every task ({spent.spent_usd} tokens); merge it when ready.")
+    print(f"{INTEGRATION} holds every task (${spent.spent_usd:.2f} spent); merge it when ready.")
     for tid, branch in landed.items():
         print(f"  {tid}: {branch}")
 
