@@ -2600,6 +2600,19 @@ fn a_child_that_stops_unreported_is_asked_once_and_its_report_is_the_contract() 
         comp.get("narrative_synthesized").is_none(),
         "false says nothing, so the parent's view leaves it out: {contract}"
     );
+    // The moments the lane saw, in the order they happened (RFC 3339 at one precision sorts as
+    // text): the first output, then the report's arrival, then the exit.
+    let at = |k: &str| {
+        contract["timestamps"][k]
+            .as_str()
+            .unwrap_or_else(|| panic!("timestamps.{k}: {contract}"))
+            .to_string()
+    };
+    let (first, reported, exited) = (at("first_output"), at("reported"), at("exited"));
+    assert!(
+        at("spawned") <= first && first <= reported && reported <= exited,
+        "{contract}"
+    );
     let asked = journal_records(&journal, "MessageQueued", |q| {
         q["source"] == "ReportRequested"
     });
@@ -2627,6 +2640,11 @@ fn a_child_that_never_reports_is_asked_once_and_its_last_words_are_marions_synth
     assert_eq!(comp["status"], "Unreported", "{contract}");
     assert_eq!(comp["narrative"]["value"], SECOND_WORDS, "{contract}");
     assert_eq!(comp["narrative_synthesized"], true);
+    assert!(contract["timestamps"]["reported"].is_null(), "{contract}");
+    assert!(
+        contract["timestamps"]["first_output"].is_string(),
+        "{contract}"
+    );
     let asked = journal_records(&journal, "MessageQueued", |q| {
         q["source"] == "ReportRequested"
     });

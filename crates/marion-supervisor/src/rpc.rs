@@ -182,6 +182,9 @@ pub struct RpcRun {
     /// ([`crate::inbox::AfterReport::Spent`]: past the grace after the report). Set by the lane;
     /// [`Driver::finish`] knows nothing of reports.
     pub after_report: crate::inbox::AfterReport,
+    /// When the last report any turn made arrived ([`crate::inbox::AfterReport::reported_at`]),
+    /// as the lane noted it on [`Driver::reported_at`]. `None` where no turn reported.
+    pub reported_at: Option<marion_core::encoding::SystemTime>,
 }
 
 /// A spawned server with its stdout read line by line and its stderr drained, so a server request
@@ -207,6 +210,9 @@ pub(crate) struct Driver<'a, P> {
     /// interleaved with, and before, the response they belong to (S21), so an answer that lands
     /// while marion waits on an earlier id must still be there when marion asks for it.
     pub responses: Vec<(u64, String)>,
+    /// When the last report a turn made arrived: the lane notes it each time its turn's
+    /// [`crate::inbox::AfterReport`] arms, and [`Self::finish`] carries it to the run.
+    pub reported_at: Option<marion_core::encoding::SystemTime>,
     /// Called with every line, verbatim, in arrival order, exactly once.
     on_line: Option<&'a dyn Fn(&str)>,
     pub peer: P,
@@ -258,6 +264,7 @@ impl<'a, P: Peer> Driver<'a, P> {
             cursor: 0,
             last_turn_line: 0,
             responses: Vec::new(),
+            reported_at: None,
             on_line,
             peer,
         })
@@ -512,6 +519,7 @@ impl<'a, P: Peer> Driver<'a, P> {
                 capture_truncated: !(stdout_complete && stderr_complete),
                 stopped: None,
                 after_report: Default::default(),
+                reported_at: self.reported_at,
             },
             collected.len(),
         )

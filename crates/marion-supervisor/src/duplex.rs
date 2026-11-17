@@ -598,6 +598,9 @@ pub struct DuplexOutcome {
     /// Where the last turn stood toward the node's report when the driver left it:
     /// [`crate::inbox::AfterReport::Spent`] where it ran past the grace and marion ended it.
     pub after_report: crate::inbox::AfterReport,
+    /// When the last report any turn made arrived ([`crate::inbox::AfterReport::reported_at`]).
+    /// `None` where no turn reported.
+    pub reported_at: Option<marion_core::encoding::SystemTime>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1177,6 +1180,7 @@ fn drive(
                                 let turn = outcome.stdout.get(outcome.last_turn_at..);
                                 turn.unwrap_or_default().to_string()
                             });
+                            outcome.reported_at = after.reported_at().or(outcome.reported_at);
                         }
                         match seen {
                             Seen::TurnEnded if folded => TurnPhase::Settling {
@@ -2608,6 +2612,9 @@ sleep 30"#
         assert!(started.elapsed() < StdDuration::from_secs(10));
         assert_eq!(out.after_report, crate::inbox::AfterReport::Spent);
         assert!(!out.timed_out, "the grace ended it, not the clock");
+        // Dated at the report's arrival, a whole grace before the turn was ended.
+        let reported = out.reported_at.expect("the report's arrival is kept").0;
+        assert!(reported.elapsed().unwrap() >= StdDuration::from_millis(300));
     }
 
     /// A hold is bounded by the node's wall clock: a child's end that never comes costs the node

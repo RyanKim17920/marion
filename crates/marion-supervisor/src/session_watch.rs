@@ -16,6 +16,10 @@
 //! session could not be journaled is a node that cannot be resumed later, and that is a loss to
 //! report — not a reason to kill a run that is otherwise fine.
 //!
+//! It also notes when the node's stream first said anything ([`SessionWatch::first_output`]):
+//! every lane hands it every line, across a failover's attempts and a continuation's generations,
+//! so it is the one place that sees the first.
+//!
 //! [`RecordKind::SessionObserved`]: marion_core::journal::RecordKind::SessionObserved
 
 use std::cell::{Cell, RefCell};
@@ -57,6 +61,8 @@ pub(crate) struct SessionWatch<'a> {
     /// on every launch that runs on no profile.
     profiles: Option<&'a crate::profiles::Launch>,
     attempt: Cell<usize>,
+    /// When the first line of the node's stream arrived: the contract's `timestamps.first_output`.
+    first_output: Cell<Option<marion_core::encoding::SystemTime>>,
 }
 
 impl<'a> SessionWatch<'a> {
@@ -77,6 +83,7 @@ impl<'a> SessionWatch<'a> {
             journals: Journals::for_row(marion_harness::adapter::harness_spec(harness)),
             profiles: None,
             attempt: Cell::new(0),
+            first_output: Cell::new(None),
         }
     }
 
@@ -105,8 +112,22 @@ impl<'a> SessionWatch<'a> {
         self
     }
 
+    /// **When the node's stream first said anything** — the first line or frame any lane handed
+    /// this watch. `None` for a node that wrote nothing.
+    pub(crate) fn first_output(&self) -> Option<marion_core::encoding::SystemTime> {
+        self.first_output.get()
+    }
+
+    fn heard(&self) {
+        if self.first_output.get().is_none() {
+            let now = marion_core::encoding::SystemTime(std::time::SystemTime::now());
+            self.first_output.set(Some(now));
+        }
+    }
+
     /// One stdout line as it landed. A line that is not JSON is not a frame and carries nothing.
     pub(crate) fn observe_line(&self, line: &str) {
+        self.heard();
         if self.session.borrow().is_some() && self.profiles.is_none() {
             return;
         }
@@ -117,6 +138,7 @@ impl<'a> SessionWatch<'a> {
 
     /// One frame of a duplex stream, as the driver hands it to every sink.
     pub(crate) fn observe_event(&self, ev: StreamEvent<'_>) {
+        self.heard();
         if let StreamEvent::Frame(frame) = ev {
             self.observe_frame(frame);
         }
@@ -274,6 +296,32 @@ mod tests {
             watch.session().as_deref(),
             Some("t-first"),
             "the session a continuation resumes is the one journaled"
+        );
+    }
+
+    /// **The first line is the node's first output, and it stays the first**: a later line, a
+    /// failover's fresh attempt or a frame after the session is journaled does not move it.
+    #[test]
+    fn the_first_line_any_lane_hands_it_is_the_nodes_first_output() {
+        let (_dir, project) = scratch_project("first-output");
+        let id = AgentId("n-4".into());
+        let watch = SessionWatch::new(&project, &id, Harness::Codex, false);
+        assert_eq!(watch.first_output(), None, "a node that said nothing");
+        let before = std::time::SystemTime::now();
+        watch.observe_line("Reading additional input from stdin...");
+        let first = watch.first_output().expect("noted on the first line");
+        assert!(first.0 >= before && first.0 <= std::time::SystemTime::now());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        watch.observe_line(r#"{"id":1,"result":{"thread":{"id":"t-1"}}}"#);
+        watch.restart(1);
+        watch.observe_event(StreamEvent::Unparsed("again"));
+        assert_eq!(watch.first_output(), Some(first));
+
+        let duplex = SessionWatch::new(&project, &id, Harness::ClaudeCode, false);
+        duplex.observe_event(StreamEvent::Unparsed("warming up"));
+        assert!(
+            duplex.first_output().is_some(),
+            "a duplex event is output too"
         );
     }
 

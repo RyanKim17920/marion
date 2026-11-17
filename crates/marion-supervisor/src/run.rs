@@ -1441,6 +1441,9 @@ struct ChildRun {
     /// Where the last turn stood toward the node's report when its lane left it
     /// ([`crate::inbox::AfterReport`]).
     after_report: crate::inbox::AfterReport,
+    /// When the last report a turn of this process made arrived: the instant its lane's
+    /// [`crate::inbox::AfterReport`] armed. `None` where no turn reported.
+    reported_at: Option<SystemTime>,
 }
 
 impl ChildRun {
@@ -1626,6 +1629,7 @@ pub(crate) struct ReportWatch {
     grace: StdDuration,
     after: std::cell::Cell<crate::inbox::AfterReport>,
     turn: std::cell::RefCell<String>,
+    reported_at: std::cell::Cell<Option<SystemTime>>,
 }
 
 impl ReportWatch {
@@ -1634,7 +1638,13 @@ impl ReportWatch {
             grace,
             after: Default::default(),
             turn: Default::default(),
+            reported_at: Default::default(),
         }
+    }
+
+    /// When the turn's report arrived: the instant the grace armed. `None` where it has not.
+    pub(crate) fn reported_at(&self) -> Option<SystemTime> {
+        self.reported_at.get()
     }
 
     /// Take `line`: the grace's end, the one time a line arms it (`reported` reads the turn's
@@ -1649,8 +1659,10 @@ impl ReportWatch {
         turn.push('\n');
         let now = was.after_line(line, self.grace, || reported(&turn));
         self.after.set(now);
+        self.reported_at
+            .set(now.reported_at().or(self.reported_at.get()));
         match now {
-            crate::inbox::AfterReport::Grace { until } => {
+            crate::inbox::AfterReport::Grace { until, .. } => {
                 // Read for the last time: what the turn says from here on is not kept twice.
                 *turn = String::new();
                 Some(until)
@@ -1730,6 +1742,7 @@ fn launch_only_child(
             true => crate::inbox::AfterReport::Spent,
             false => crate::inbox::AfterReport::Unreported,
         },
+        reported_at: watch.reported_at(),
     })
 }
 
@@ -1857,6 +1870,7 @@ fn duplex_child(inv: &Invocation, child: ChildDuplex<'_>) -> Result<ChildRun, Sp
         stopped: out.stopped,
         last_turn_at: out.last_turn_at,
         after_report: out.after_report,
+        reported_at: out.reported_at,
     })
 }
 
@@ -3168,6 +3182,7 @@ pub fn run_spawn_watched(
                 stopped: None,
                 last_turn_at: r.last_turn_at,
                 after_report: r.after_report,
+                reported_at: r.reported_at,
             })
             .map_err(SpawnError::from),
             // **codex over app-server**: the same driver as ACP under a thread vocabulary. The
@@ -3203,6 +3218,7 @@ pub fn run_spawn_watched(
                 stopped: r.stopped,
                 last_turn_at: r.last_turn_at,
                 after_report: r.after_report,
+                reported_at: r.reported_at,
             })
             .map_err(SpawnError::from),
             LaunchPath::Duplex => duplex_child(
@@ -3329,6 +3345,7 @@ pub fn run_spawn_watched(
     );
     outcome.unreported_tail = unreported_tail(adapter.as_ref(), run.last_turn());
     outcome.after_report = run.after_report;
+    outcome.reported_at = run.reported_at;
     note_stopped(&mut outcome, &run);
     // **The process has ended; nothing terminal is written yet.** The one instant at which "did
     // marion end this on a kill?" can be asked and answered for good — see
@@ -3462,6 +3479,7 @@ pub fn run_spawn_watched(
             note_stopped(&mut later, &next);
             later.unreported_tail = unreported_tail(adapter.as_ref(), next.last_turn());
             later.after_report = next.after_report;
+            later.reported_at = next.reported_at;
             outcome = crate::continuation::fold(outcome, later);
             run = ChildRun {
                 capture_truncated: run.capture_truncated || next.capture_truncated,
@@ -3532,6 +3550,8 @@ pub fn run_spawn_watched(
     } else {
         verification_evidence(&outcome, &verification, under)
     };
+    // Every lane and generation handed its lines to the one session watch, which kept the first.
+    outcome.first_output = session.first_output();
     let mut contract = build_contract(
         task_id.clone(),
         requester.id(),
