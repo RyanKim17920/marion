@@ -40,6 +40,36 @@ use marion_core::proto::{Call, Frame, Outcome, Request, RequestId};
 use marion_supervisor::socket::{SocketPaths, own_uid, socket_paths};
 use serde_json::Value;
 
+/// The lane a headless `opencode` node runs on, by the release first on `PATH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpencodeLane {
+    /// Below 2.0.0: `opencode run --format json`, one launch per turn.
+    Run,
+    /// From 2.0.0: `opencode acp` (`HeadlessLane::AcpFrom` on the row).
+    Acp,
+}
+
+/// **Whether a headless `opencode` node of the release first on `PATH` runs on `lane`**, the lane
+/// the calling test covers. A test asked on the other lane says so on stderr, naming the release,
+/// and is skipped: there is no node of its lane to drive. Read through the supervisor's own lane
+/// choice, so a test and a launch cannot disagree on which lane a release takes.
+pub fn opencode_on_lane(test: &str, lane: OpencodeLane) -> bool {
+    let ty = marion_core::agent_type::builtin("opencode").expect("the built-in resolves");
+    let found = match marion_supervisor::run::on_headless_lane(ty).harness {
+        marion_core::harness::Harness::OpenCode => OpencodeLane::Run,
+        _ => OpencodeLane::Acp,
+    };
+    if found == lane {
+        return true;
+    }
+    eprintln!(
+        "{test}: skipped: it covers opencode's {lane:?} lane, and the opencode first on PATH \
+         ({:?}) runs a headless node on its {found:?} lane",
+        marion_testsupport::gate("opencode")
+    );
+    false
+}
+
 /// A bound that exists only to fail: nothing here waits on work a test has not already caused.
 const BOUND: Duration = Duration::from_secs(60);
 

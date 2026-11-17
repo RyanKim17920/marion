@@ -6,6 +6,10 @@
 //! headless row moved to `codex app-server` (S36), where a node owed a child's end is held open in
 //! its driver and takes the end as its next turn (`tests/codex_app_server.rs`).
 //!
+//! **Lane: opencode 1.x's `run`** (measured on 1.18.33). From 2.0.0 a headless opencode node runs
+//! on `opencode acp`, held open in its driver like codex's, so on a 2.x first on `PATH` each run
+//! says so and is skipped.
+//!
 //! Design §7.6 states the rule and its two exemptions, and principle 11 of `MILESTONES.md` calls it
 //! non-negotiable:
 //!
@@ -326,6 +330,12 @@ impl Drop for Bed {
 
 #[test]
 fn an_opencode_child_that_reports_with_a_live_grandchild_exits_reported_early_naming_it() {
+    if !common::opencode_on_lane(
+        "an_opencode_child_that_reports_with_a_live_grandchild_exits_reported_early_naming_it",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     let bed = Bed::start("reported-early", true, CHILD_TIMEOUT_SECS);
     let child = bed.child.agent_id.clone();
     let grandchild = bed.grandchild();
@@ -357,6 +367,12 @@ fn an_opencode_child_that_reports_with_a_live_grandchild_exits_reported_early_na
 
 #[test]
 fn an_opencode_child_that_stops_unreported_with_a_live_grandchild_is_held_until_it_is_terminal() {
+    if !common::opencode_on_lane(
+        "an_opencode_child_that_stops_unreported_with_a_live_grandchild_is_held_until_it_is_terminal",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     let bed = Bed::start("held-released", false, CHILD_TIMEOUT_SECS);
     let child = bed.child.agent_id.clone();
     let grandchild = bed.grandchild();
@@ -402,6 +418,12 @@ fn an_opencode_child_that_stops_unreported_with_a_live_grandchild_is_held_until_
 
 #[test]
 fn an_opencode_child_held_to_its_bound_exits_held_to_timeout_and_its_grandchild_outlives_it() {
+    if !common::opencode_on_lane(
+        "an_opencode_child_held_to_its_bound_exits_held_to_timeout_and_its_grandchild_outlives_it",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     let bed = Bed::start("held-to-timeout", false, SHORT_CHILD_TIMEOUT_SECS);
     let child = bed.child.agent_id.clone();
     let grandchild = bed.grandchild();

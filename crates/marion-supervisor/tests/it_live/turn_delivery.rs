@@ -534,9 +534,13 @@ fn a_background_codex_childs_end_reaches_its_held_acp_opencode_parent_once_as_it
                 call_prefix: "tdocpushroot".into(),
                 turns: vec![ScriptedCall::new(
                     "marion_spawn",
+                    // Every key the spawn schema requires: opencode 2.x checks a call against the
+                    // tool's schema before sending it (2.3.0: "acceptance_criteria: Missing key"),
+                    // where 1.18.33 passed it on for marion to refuse.
                     json!({
                         "agent_type": "codex",
                         "prompt": format!("{OC_PUSH_CHILD}: report back through marion."),
+                        "acceptance_criteria": ["the child reported"],
                         "timeout_secs": 120,
                         "background": true,
                     }),
