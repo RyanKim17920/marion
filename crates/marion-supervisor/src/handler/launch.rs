@@ -1048,6 +1048,7 @@ pub(super) fn root_spec_from_spawn(
         // `root::prepare` journals it onto the node's `SpawnIntent`, and `launch_root` enforces
         // the same value: one clock, enforced and reported.
         bound_secs: crate::root::blocked_bound_secs(p.timeout_secs, agent_type.timeout.0.as_secs()),
+        lane_release: crate::run::LaneRelease::Installed,
         // The operator's choice of login for this root, where the client stated one.
         profile: p.profile.clone(),
     }
@@ -2921,6 +2922,7 @@ impl RegistryHandle {
             // intent written before the field existed — falls back to the type, which is the only
             // thing a journal that never recorded a bound can honestly say.
             bound_secs: resumed_bound_secs(node, agent_type.timeout.0.as_secs()),
+            lane_release: crate::run::LaneRelease::Installed,
             // The account the session was recorded under, never a re-resolved one.
             profile: node.profile.clone(),
         };

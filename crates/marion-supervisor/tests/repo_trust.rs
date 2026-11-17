@@ -88,6 +88,7 @@ fn root_spec(repo: &Path, state: &Path) -> RootSpec {
         pane: false,
         resume: None,
         bound_secs: 20,
+        lane_release: marion_supervisor::run::LaneRelease::Installed,
         profile: None,
         budget: None,
     }

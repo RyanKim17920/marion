@@ -1171,15 +1171,38 @@ pub fn launch_release(
 pub fn on_headless_lane(
     ty: marion_core::agent_type::AgentType,
 ) -> marion_core::agent_type::AgentType {
+    on_headless_lane_at(ty, &LaneRelease::Installed)
+}
+
+/// **The release a headless launch's lane is chosen at** ([`on_headless_lane_at`]): the one
+/// installed, which every launch asks, or one stated, which a test pins so the lane it prepares
+/// on does not depend on the release of a harness the machine running it has on `PATH`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LaneRelease {
+    /// The row's program's cached `--version` ([`harness_version`]).
+    #[default]
+    Installed,
+    /// This release, whatever is installed.
+    Stated(marion_harness::spec::Release),
+}
+
+/// [`on_headless_lane`] at the release `at` names.
+pub fn on_headless_lane_at(
+    ty: marion_core::agent_type::AgentType,
+    at: &LaneRelease,
+) -> marion_core::agent_type::AgentType {
     let row = marion_harness::adapter::harness_spec(ty.harness);
     if ty.acp_agent.is_some() || row.headless_lane == marion_harness::spec::HeadlessLane::Own {
         return ty;
     }
-    let release = row
-        .program
-        .map_or(marion_harness::spec::Release::Unread, |p| {
-            release_in(&harness_version(p, ty.harness))
-        });
+    let release = match at {
+        LaneRelease::Stated(release) => release.clone(),
+        LaneRelease::Installed => row
+            .program
+            .map_or(marion_harness::spec::Release::Unread, |p| {
+                release_in(&harness_version(p, ty.harness))
+            }),
+    };
     on_lane_at(ty, &release)
 }
 

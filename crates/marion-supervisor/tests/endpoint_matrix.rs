@@ -1066,6 +1066,7 @@ fn a_rate_limited_root_fails_over_to_the_next_stated_credential_before_its_first
         pane: false,
         resume: None,
         bound_secs: 120,
+        lane_release: marion_supervisor::run::LaneRelease::Installed,
         profile: None,
         budget: None,
     })
