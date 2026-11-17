@@ -212,7 +212,7 @@ const STEP: &str = "01a0e64e-5001-7000-8000-00000000000c";
 fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
     use marion_core::contract::{AgentId, ExitStatus, ProcessExit, TokenUsage};
     use marion_core::journal::{
-        Exited, JournalRecord, RecordKind, SpawnIntent, UsageRecorded, WorkflowClosed,
+        Exited, JournalRecord, RecordKind, SpawnIntent, UsageExtent, UsageRecorded, WorkflowClosed,
         WorkflowOpened, WriterId, encode,
     };
     use marion_core::workflow::{Outcome, WorkflowId, WorkflowSeat};
@@ -267,6 +267,7 @@ fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
                 reasoning: None,
             },
             turns: vec![],
+            extent: UsageExtent::Whole,
         }),
         RecordKind::Exited(Exited {
             agent_id: step.clone(),
