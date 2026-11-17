@@ -21,6 +21,7 @@
 
 mod efficiency;
 mod generality;
+mod prose;
 mod rules;
 mod scan;
 mod security;
@@ -180,6 +181,26 @@ fn security() {
 #[test]
 fn shape() {
     run(Axis::Shape, "shape.allow", shape::FIX);
+}
+
+/// **No production string cites the design notes** ([`prose`]). No allowlist: there is no debt to
+/// track, so every finding fails.
+#[test]
+fn prose() {
+    let found: Vec<&Finding> = workspace_findings()
+        .iter()
+        .filter(|f| f.axis == Axis::Prose)
+        .collect();
+    let report: String = found
+        .iter()
+        .map(|f| format!("  {}:{}  in `{}`: {}\n", f.file, f.line, f.item, f.detail))
+        .collect();
+    assert!(
+        found.is_empty(),
+        "\nthree-axis Prose check failed.\n\nNew findings:\n{report}\nWhat to do instead: {}\n",
+        prose::FIX
+    );
+    eprintln!("three-axis Prose: ok — no design-note citation in user-facing text");
 }
 
 /// The walk must actually reach the shipped code: a resolver bug that silently found nothing

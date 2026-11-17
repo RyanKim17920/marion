@@ -714,3 +714,24 @@ fn parsing_wire_data_and_other_strings_are_not_stringly_status() {
         assert!(shape(src).is_empty(), "{src}");
     }
 }
+
+// ---- prose ------------------------------------------------------------------------------------
+
+#[test]
+fn a_design_citation_in_a_message_is_flagged_and_a_spec_argument_is_not() {
+    for src in [
+        r#"fn f() -> E { E::refused("a", "refused (§11 item 23)", "§11 item 23") }"#,
+        r#"fn f() { eprintln!("after §5.7 the supervisor exits: {}", x); }"#,
+        "#[derive(thiserror::Error)] enum E { #[error(\"no state dir (§4.3)\")] A }",
+    ] {
+        assert!(rules(src).contains(&"design-citation-in-text"), "{src}");
+    }
+    for src in [
+        r#"fn f() -> E { E::refused("a", "the node is running", "§9 M3, §11 item 23") }"#,
+        r#"fn f() -> E { E::refused("race", "no", "race, §6.6") }"#,
+        "/// cites §5.4\nfn f() {}",
+        r#"#[test] fn t() { assert!(m.contains("§5.4"), "§5.4 says so"); }"#,
+    ] {
+        assert!(!rules(src).contains(&"design-citation-in-text"), "{src}");
+    }
+}

@@ -11,7 +11,7 @@ use proc_macro2::{Span, TokenStream};
 use syn::visit::{self, Visit};
 
 use crate::walk::Source;
-use crate::{efficiency, generality, security, shape};
+use crate::{efficiency, generality, prose, security, shape};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Axis {
@@ -19,6 +19,7 @@ pub enum Axis {
     Efficiency,
     Security,
     Shape,
+    Prose,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -303,8 +304,13 @@ fn type_name(ty: &syn::Type) -> String {
 }
 
 impl<'ast> Visit<'ast> for Scanner<'_> {
-    // Doc comments and `#[cfg]`s are attributes; nothing in them is code.
-    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+    // Doc comments and `#[cfg]`s are attributes; nothing in them is code. A `#[error("…")]`
+    // message is printed, so the prose rule reads it.
+    fn visit_attribute(&mut self, a: &'ast syn::Attribute) {
+        if !self.in_test() {
+            prose::check_attribute(self, a);
+        }
+    }
 
     fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
         let body = &i.block;
@@ -518,6 +524,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
             security::check_test_literal(self, i);
         } else {
             generality::check_literal(self, i);
+            prose::check_literal(self, i);
         }
     }
 
