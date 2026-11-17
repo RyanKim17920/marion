@@ -85,15 +85,18 @@ pub fn parse(argv: &[String]) -> Result<WorkflowArgs, Exit> {
             "usage: marion workflow run <name> [--input name=text]… [--budget-usd <n>] \
              [--wall <45m>] [--detach]",
         )?,
+        "status" => want(1, "usage: marion workflow status <run id>")?,
         sub::CANCEL => want(1, "usage: marion workflow cancel <run id> [--force]")?,
         "" => {
             return Err(Exit::Usage(
-                "say list, show <name>, check <file>, run <name> or cancel <run id>".into(),
+                "say list, show <name>, check <file>, run <name>, status <run id> or cancel \
+                 <run id>"
+                    .into(),
             ));
         }
         other => {
             return Err(Exit::Usage(format!(
-                "`{other}` is not a workflow verb; try list, show, check, run or cancel"
+                "`{other}` is not a workflow verb; try list, show, check, run, status or cancel"
             )));
         }
     }
@@ -115,6 +118,9 @@ pub fn main(argv: &[String]) -> Result<ExitCode, Exit> {
     }
     if args.verb == sub::CANCEL {
         return Ok(cancel_workflow(&args, &repo, &state));
+    }
+    if args.verb == "status" {
+        return Ok(status_workflow(&args.rest[0], &repo, &state));
     }
     let user = workflow_file::user_dir();
     let mut out = std::io::stdout().lock();
@@ -218,7 +224,10 @@ fn run_workflow(args: &WorkflowArgs, repo: &Path, state: &Path) -> Result<ExitCo
         opened.steps
     );
     if args.detach {
-        err!("marion: `marion ls` watches its steps");
+        err!(
+            "marion: `marion workflow status {}` shows its steps and spend",
+            opened.wf_id.0
+        );
         return Ok(ExitCode::SUCCESS);
     }
     let bound =
@@ -236,15 +245,36 @@ fn run_workflow(args: &WorkflowArgs, repo: &Path, state: &Path) -> Result<ExitCo
         }
         Ok(courier::WorkflowDelivered::StillRunning) => {
             err!(
-                "marion: workflow {} is still running after {} s; `marion ls` watches it",
+                "marion: workflow {} is still running after {} s; `marion workflow status {}` \
+                 shows it",
                 opened.wf_id.0,
-                bound.as_secs()
+                bound.as_secs(),
+                opened.wf_id.0
             );
             Ok(ExitCode::FAILURE)
         }
         Err(e) => {
             err!("marion: {e}");
             Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// `marion workflow status`: the run's steps with their state, and its spend against its budget —
+/// the home screen's header row and preview, as lines. Starts no supervisor: a closed run is read
+/// from the journal.
+fn status_workflow(target: &str, repo: &Path, state: &Path) -> ExitCode {
+    match super::forest(repo, state, true) {
+        Ok(nodes) => super::workflow_status(target, &nodes).unwrap_or_else(|| {
+            err!(
+                "marion: no workflow run `{target}` in this project; `marion ls` lists each \
+                 run above its steps"
+            );
+            ExitCode::FAILURE
+        }),
+        Err(e) => {
+            err!("marion: {e}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -421,9 +451,10 @@ mod tests {
             &user,
         );
         assert_eq!(code, ExitCode::FAILURE);
-        for bad in [&["list", "x"][..], &["show"], &["run"], &[]] {
+        for bad in [&["list", "x"][..], &["show"], &["run"], &["status"], &[]] {
             assert!(parse(&argv(bad)).is_err(), "{bad:?}");
         }
+        assert_eq!(parse(&argv(&["status", "wf-1"])).unwrap().rest, ["wf-1"]);
     }
 
     /// **`run` takes a budget and a clock of its own**, read as every `--budget-usd` and as a

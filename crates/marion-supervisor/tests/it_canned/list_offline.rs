@@ -203,3 +203,155 @@ fn ls_of_a_finished_node_prints_its_contract_from_the_journal_without_a_supervis
     );
     assert_untouched(&state, &before);
 }
+
+const WF: &str = "01a0e64e-5000-7000-8000-00000000000b";
+const STEP: &str = "01a0e64e-5001-7000-8000-00000000000c";
+
+/// The finished project with a closed one-step workflow run appended to its journal: the run's
+/// open, its step node's spawn to exit with priced usage, and its close.
+fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
+    use marion_core::contract::{AgentId, ExitStatus, ProcessExit, TokenUsage};
+    use marion_core::journal::{
+        Exited, JournalRecord, RecordKind, SpawnIntent, UsageRecorded, WorkflowClosed,
+        WorkflowOpened, WriterId, encode,
+    };
+    use marion_core::workflow::{Outcome, WorkflowId, WorkflowSeat};
+    let (dir, repo, state, _fx) = bed(tag);
+    let project = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    );
+    let (wf, step) = (WorkflowId(WF.into()), AgentId(STEP.into()));
+    let kinds = vec![
+        RecordKind::WorkflowOpened(WorkflowOpened {
+            wf_id: wf.clone(),
+            name: "ship".into(),
+            digest: "ab".into(),
+            requester: AgentId(marion_core::workflow::OPERATOR.into()),
+            base: None,
+            deadline: None,
+            budget_usd: Some(marion_core::price::Usd::from_micros(5_000_000)),
+            step_ids: vec!["plan".into()],
+        }),
+        RecordKind::SpawnIntent(SpawnIntent {
+            agent_id: step.clone(),
+            parent_id: None,
+            agent_type: "fixture-worker".into(),
+            harness: marion_core::harness::Harness::ALL[0],
+            depth: 0,
+            task_id: None,
+            timeout_secs: Some(300),
+            verification: vec![],
+            review_of: None,
+            race: None,
+            budget: None,
+            workflow: Some(WorkflowSeat {
+                wf_id: wf.clone(),
+                step: 0,
+                round: 0,
+                part: 0,
+            }),
+            trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
+        }),
+        RecordKind::UsageRecorded(UsageRecorded {
+            model: None,
+            agent_id: step.clone(),
+            usage: TokenUsage {
+                input: 1000,
+                output: 100,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: None,
+            },
+            turns: vec![],
+        }),
+        RecordKind::Exited(Exited {
+            agent_id: step.clone(),
+            status: ExitStatus::Ok,
+            exit: ProcessExit {
+                code: Some(0),
+                signal: None,
+                description: "child exited with code 0".into(),
+            },
+        }),
+        RecordKind::WorkflowClosed(WorkflowClosed {
+            wf_id: wf,
+            outcome: Outcome::Succeeded,
+        }),
+    ];
+    let mut journal = std::fs::read(project.journal()).unwrap();
+    for (seq, kind) in kinds.into_iter().enumerate() {
+        journal.extend(
+            encode(&JournalRecord {
+                writer: WriterId("fixture-workflow".into()),
+                seq: seq as u64,
+                ts: marion_core::encoding::SystemTime::from_unix_millis(
+                    1_790_000_100_000 + seq as u64,
+                ),
+                mono_ns: seq as u64,
+                provenance: marion_core::ir::Provenance::marion(),
+                src_seq: None,
+                kind,
+            })
+            .unwrap(),
+        );
+    }
+    std::fs::write(project.journal(), journal).unwrap();
+    (dir, repo, state)
+}
+
+/// **A workflow run's status and spend are reachable from the CLI**, with nobody serving:
+/// `ls --plain` heads the run's steps with its own line, and `marion workflow status <id>` and
+/// `marion ls <id>` print the run, its spend against its budget, and its steps.
+#[test]
+fn a_workflow_runs_status_and_spend_print_from_the_journal_without_a_supervisor() {
+    let (_dir, repo, state) = workflow_bed("list-offline-wf");
+    let before = contents(&state);
+
+    let list = marion(&["ls", "--plain"], &repo, &state);
+    let listed = String::from_utf8_lossy(&list.stdout);
+    let lines: Vec<&str> = listed.lines().collect();
+    let head = lines
+        .iter()
+        .position(|l| l.ends_with(WF))
+        .unwrap_or_else(|| panic!("no header line for the run: {listed}"));
+    assert!(
+        lines[head].starts_with("✓ succeeded workflow ship · succeeded · Σ$"),
+        "{listed}"
+    );
+    assert!(lines[head + 1].contains(STEP), "the step follows: {listed}");
+    assert_untouched(&state, &before);
+
+    let status = marion(&["workflow", "status", &WF[..13]], &repo, &state);
+    let shown = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let shown: Vec<&str> = shown.lines().collect();
+    assert_eq!(shown[0], lines[head], "{shown:?}");
+    assert!(
+        shown[1].starts_with("  budget $") && shown[1].ends_with(" (estimate) of $5.00"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[2].starts_with("  step 1/1 plan  ✓ exited:ok ") && shown[2].contains(STEP),
+        "{shown:?}"
+    );
+    let ls = marion(&["ls", WF], &repo, &state);
+    assert!(ls.status.success());
+    assert_eq!(ls.stdout, status.stdout, "ls <wf id> is the same status");
+    assert_untouched(&state, &before);
+
+    let unknown = marion(&["workflow", "status", "nope"], &repo, &state);
+    assert!(!unknown.status.success());
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("no workflow run `nope`"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+}

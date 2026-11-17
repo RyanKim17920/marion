@@ -580,7 +580,7 @@ fn harness_help() -> String {
 fn workflow_help() -> String {
     format!(
         "usage: marion workflow list | show <name> | check <file> | run <name> [options] |\n\
-         \x20                      cancel <run id> [--force]\n\
+         \x20                      status <run id> | cancel <run id> [--force]\n\
          \n\
          A workflow is a sequence of steps, each run on the agents it names: an agent, several at\n\
          once, a race, a review with fixes, and landing the result. It lives in the repository\n\
@@ -593,6 +593,7 @@ fn workflow_help() -> String {
          \x20               input (--task <text> is --input task=<text>), --detach returns once\n\
          \x20               it has started. It exits 1 unless the run succeeds. --budget-usd <n>\n\
          \x20               and --wall <45m> replace the workflow's own budget and clock.\n\
+         \x20 status <id>   a run's steps, their state, and its spend against its budget\n\
          \x20 cancel <id>   stop a run: it starts nothing more, its running agents are\n\
          \x20               cancelled keeping their work, and it closes cancelled; --force\n\
          \x20               kills them now.\n\
