@@ -1741,7 +1741,10 @@ mod tests {
             vec!["mcp", "permission", SHARE_KEY],
             "marion's bridge, the grant for its own tools and sharing off, nothing else"
         );
-        assert_eq!(live_config_json(None, false), json!({ SHARE_KEY: SHARE_OFF }));
+        assert_eq!(
+            live_config_json(None, false),
+            json!({ SHARE_KEY: SHARE_OFF })
+        );
     }
 
     /// **Sharing is off in every document marion declares through**: 2.x reads no
