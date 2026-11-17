@@ -428,6 +428,14 @@ pub trait HarnessAdapter {
         self.spec().boot
     }
 
+    /// **How a read-only launch of this adapter is held to reading** — the row's
+    /// [`spec::ReadOnly`], or on the ACP adapter the bound agent's where its binary has a switch of
+    /// its own ([`crate::acp::Binding::read_only`]). What renders the switch, what a read-only
+    /// launch is refused for lacking, and what a reviewer's contract records all read this.
+    fn read_only_rule(&self) -> spec::ReadOnly {
+        self.spec().read_only
+    }
+
     /// The ACP adapter's: the row id an agent's `initialize` naming no agent is read as
     /// ([`crate::acp::Binding::anonymous_as`]). `None` on every other adapter, which speaks no
     /// handshake.
@@ -1024,7 +1032,7 @@ pub trait HarnessAdapter {
             // refuses every write: the switch is what grants it, and argv carries nothing more.
             if read_only
                 && t == marion_core::agent_type::TOOL_READ
-                && self.spec().read_only.satisfies_read()
+                && self.read_only_rule().satisfies_read()
                 && !self.spec().tool_names.iter().any(|(verb, _)| verb == t)
             {
                 continue;
@@ -1617,6 +1625,13 @@ fn attach_sandbox(
 
 pub fn harness_spec(h: Harness) -> &'static spec::HarnessSpec {
     row(h).spec
+}
+
+/// **The read-only switch a node of an agent type gets** ([`HarnessAdapter::read_only_rule`]),
+/// from its harness and ACP agent alone, for a question asked before any launch exists (is a
+/// reviewer guarded, may a read-only node start). The row's own where no adapter binds.
+pub fn read_only_rule(h: Harness, acp_agent: Option<&str>) -> spec::ReadOnly {
+    adapter_for_type(h, acp_agent).map_or(harness_spec(h).read_only, |a| a.read_only_rule())
 }
 
 /// Object safety and the thread bounds, checked by the compiler. §5.2 requires both and says so of
@@ -3151,8 +3166,8 @@ mod tests {
                             mapped
                                 || (read_only
                                     && verb == agent_type::TOOL_READ
-                                    && row.read_only.satisfies_read()
-                                    && row.read_only.blocks_writes()),
+                                    && a.read_only_rule().satisfies_read()
+                                    && a.read_only_rule().blocks_writes()),
                             "{h}: `{verb}` (read-only {read_only}) answered with no mapping"
                         ),
                         Err(HarnessError::UnsupportedTool { harness, tool }) => {
@@ -10982,12 +10997,14 @@ mod tests {
         let document_dir = PathBuf::from("/state/agents/019f-reviewer");
         for h in Harness::ALL {
             let row = harness_spec(h);
-            let ro = row.read_only;
+            let a = launch_adapter(h).unwrap();
+            // The launch adapter's: on ACP the bound agent's (`opencode acp`'s documents carry
+            // its row's switch), the row's everywhere else.
+            let ro = a.read_only_rule();
             assert!(
                 !ro.note().trim().is_empty(),
                 "{h}: a read-only switch without the measurement behind it"
             );
-            let a = launch_adapter(h).unwrap();
             let writes = row
                 .tool_names
                 .iter()

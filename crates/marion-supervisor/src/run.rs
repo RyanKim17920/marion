@@ -3469,7 +3469,7 @@ pub fn run_spawn_watched(
     let tally = req
         .review
         .as_ref()
-        .and_then(|t| record_review(&mut contract, t, adapter.spec().read_only));
+        .and_then(|t| record_review(&mut contract, t, adapter.read_only_rule()));
     // §7.6's flags, from the gate that ran above — `reported_early`, `held_to_timeout`,
     // `died_before_gate` and the live set — written onto the completion before it reaches disk.
     gated.apply(&mut contract);
@@ -3685,13 +3685,16 @@ fn refuse_unguarded_read_only(
     req: &SpawnRequest,
     agent_type: &AgentType,
 ) -> Result<(), SpawnError> {
-    let row = marion_harness::adapter::harness_spec(agent_type.harness);
-    if req.read_only && req.review.is_none() && !row.read_only.blocks_writes() {
+    let rule = marion_harness::adapter::read_only_rule(
+        agent_type.harness,
+        agent_type.acp_agent.as_deref(),
+    );
+    if req.read_only && req.review.is_none() && !rule.blocks_writes() {
         return Err(SpawnError::Harness(
             marion_harness::HarnessError::CannotBeReadOnly {
                 harness: agent_type.harness,
                 agent_type: agent_type.name.clone(),
-                note: row.read_only.note(),
+                note: rule.note(),
             },
         ));
     }

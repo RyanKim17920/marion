@@ -42,13 +42,12 @@ const REVIEWERS: &[&str] = &["codex", "claude"];
 /// What a reviewer on a row that cannot refuse a write is told, and its contract records.
 pub const UNGUARDED: &str = "this harness cannot be made read-only; any write is recorded as a scope violation, not blocked";
 
-/// [`UNGUARDED`] for a harness whose row's read-only strategy records a write rather than
-/// refusing it — read off the row, never off the harness's name.
-pub fn unguarded(harness: Harness) -> Option<&'static str> {
-    (!marion_harness::adapter::harness_spec(harness)
-        .read_only
-        .blocks_writes())
-    .then_some(UNGUARDED)
+/// [`UNGUARDED`] for an agent type whose read-only strategy records a write rather than refusing
+/// it — read off its row and ACP agent ([`marion_harness::adapter::read_only_rule`]), never off
+/// the harness's name.
+pub fn unguarded(harness: Harness, acp_agent: Option<&str>) -> Option<&'static str> {
+    (!marion_harness::adapter::read_only_rule(harness, acp_agent).blocks_writes())
+        .then_some(UNGUARDED)
 }
 
 /// **Who reviews when nobody said**: of the `REVIEWERS` whose row refuses a write, the first
@@ -61,7 +60,7 @@ pub fn default_reviewer(harness: Harness, model: Option<&str>) -> &'static str {
     let guarded = || {
         REVIEWERS.iter().copied().filter_map(|name| {
             marion_core::agent_type::builtin(name)
-                .filter(|t| unguarded(t.harness).is_none())
+                .filter(|t| unguarded(t.harness, t.acp_agent.as_deref()).is_none())
                 .map(|t| (name, t))
         })
     };
@@ -255,9 +254,13 @@ pub fn summary_lines(reviewer: &AgentId, contract: &TaskContract) -> Vec<String>
             "review {short}: the reviewer's contract has no completion"
         )];
     };
-    let warning = (contract.child.harness.known())
-        .and_then(unguarded)
-        .map(|w| format!("review {short}: {w}"));
+    // What `run::record_review` wrote into the exit from the reviewer's own read-only switch: the
+    // contract names the harness but not an ACP agent, and the switch can be the agent's.
+    let warning = c
+        .exit
+        .description
+        .contains(UNGUARDED)
+        .then(|| format!("review {short}: {UNGUARDED}"));
     let Some(f) = c.findings.as_ref() else {
         return warning
             .into_iter()
@@ -325,12 +328,16 @@ mod tests {
             ] {
                 let name = default_reviewer(h, model);
                 let t = marion_core::agent_type::builtin(name).expect("a built-in reviewer");
-                assert_eq!(unguarded(t.harness), None, "{h} {model:?} picked {name}");
+                assert_eq!(
+                    unguarded(t.harness, t.acp_agent.as_deref()),
+                    None,
+                    "{h} {model:?} picked {name}"
+                );
             }
         }
         for h in Harness::ALL {
             assert_eq!(
-                unguarded(h).is_some(),
+                unguarded(h, None).is_some(),
                 !marion_harness::adapter::harness_spec(h)
                     .read_only
                     .blocks_writes(),
