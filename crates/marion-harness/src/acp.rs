@@ -240,6 +240,9 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     //   saw in a `session/new` result), and marion has driven none of them against a live
     //   agent. §3.3's *degrade visibly*: a `false` here is "marion has not measured it", and
     //   the honest cost is an understated tool rather than a greyed-in action that then fails.
+    //   `steer` and `interrupt` are published anyway where this row's own `delivery` and `abort`
+    //   say marion uses them ([`crate::caps::measured`]), so the capability line cannot deny
+    //   the `session/prompt` and `session/cancel` every ACP node is driven with.
     headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities {
