@@ -81,6 +81,7 @@ file /state/x/config/config/opencode/opencode.json:
       }
     }
   },
+  "share": "disabled",
   "small_model": "canned/canned-1"
 }
 
@@ -108,7 +109,7 @@ env:
   OPENCODE_DISABLE_SHARE=1
   OPENCODE_DB=/state/x/config/opencode.db
   PWD=/wt
-  OPENCODE_CONFIG_CONTENT={"mcp":{"marion":{"command":["/bin/marion-supervisor","mcp"],"enabled":true,"environment":{"MARION_AGENT_ID":"019f-root","MARION_AGENT_TYPE":"claude","MARION_AUTH":"inherited","MARION_DEPTH":"0","MARION_READY_FILE":"/state/x/mcp-ready","MARION_REPO":"/repo","MARION_STATE_DIR":"/state"},"timeout":86400000,"type":"local"}},"permission":{"execute":"deny","marion_*":"allow"}}
+  OPENCODE_CONFIG_CONTENT={"mcp":{"marion":{"command":["/bin/marion-supervisor","mcp"],"enabled":true,"environment":{"MARION_AGENT_ID":"019f-root","MARION_AGENT_TYPE":"claude","MARION_AUTH":"inherited","MARION_DEPTH":"0","MARION_READY_FILE":"/state/x/mcp-ready","MARION_REPO":"/repo","MARION_STATE_DIR":"/state"},"timeout":86400000,"type":"local"}},"permission":{"execute":"deny","marion_*":"allow"},"share":"disabled"}
   OPENCODE_DISABLE_AUTOUPDATE=1
 
 ## endpoint headless
@@ -189,6 +190,7 @@ file /state/x/config/config/opencode/opencode.json:
       }
     }
   },
+  "share": "disabled",
   "small_model": "marion/vendor/model-1"
 }
 
@@ -271,6 +273,7 @@ file /state/x/config/config/opencode/opencode.json:
       }
     }
   },
+  "share": "disabled",
   "small_model": "canned/canned-1"
 }
 
@@ -353,6 +356,7 @@ file /state/x/config/config/opencode/opencode.json:
       }
     }
   },
+  "share": "disabled",
   "small_model": "canned/canned-1"
 }
 
@@ -435,6 +439,7 @@ file /state/x/config/config/opencode/opencode.json:
       }
     }
   },
+  "share": "disabled",
   "small_model": "canned/canned-1"
 }
 
@@ -517,6 +522,7 @@ file /state/x/config/config/opencode/opencode.json:
       }
     }
   },
+  "share": "disabled",
   "small_model": "canned/canned-1"
 }
 
@@ -599,6 +605,7 @@ file /state/x/config/config/opencode/opencode.json:
       }
     }
   },
+  "share": "disabled",
   "small_model": "canned/canned-1"
 }
 
@@ -628,5 +635,5 @@ env:
   OPENCODE_DISABLE_SHARE=1
   OPENCODE_DB=/state/x/config/opencode.db
   PWD=/wt
-  OPENCODE_CONFIG_CONTENT={"mcp":{"marion":{"command":["/bin/marion-supervisor","mcp"],"enabled":true,"environment":{"MARION_AGENT_ID":"019f-root","MARION_AGENT_TYPE":"claude","MARION_AUTH":"inherited","MARION_DEPTH":"0","MARION_READY_FILE":"/state/x/mcp-ready","MARION_REPO":"/repo","MARION_STATE_DIR":"/state"},"timeout":86400000,"type":"local"}},"permission":{"execute":"deny","marion_*":"allow"}}
+  OPENCODE_CONFIG_CONTENT={"mcp":{"marion":{"command":["/bin/marion-supervisor","mcp"],"enabled":true,"environment":{"MARION_AGENT_ID":"019f-root","MARION_AGENT_TYPE":"claude","MARION_AUTH":"inherited","MARION_DEPTH":"0","MARION_READY_FILE":"/state/x/mcp-ready","MARION_REPO":"/repo","MARION_STATE_DIR":"/state"},"timeout":86400000,"type":"local"}},"permission":{"execute":"deny","marion_*":"allow"},"share":"disabled"}
   OPENCODE_DISABLE_AUTOUPDATE=1

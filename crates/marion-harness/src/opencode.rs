@@ -229,7 +229,8 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         // 1.x only: **2.x reads neither variable** (absent from 2.2.6's strings). 2.x has nothing
         // for the first to stop: it bundles no language-server installer (no `gopls`, `elixir-ls`
         // recipe in 2.2.6), its servers being ones a config or plugin names. Sharing in 2.x is
-        // the config's `autoshare`, off unless an operator turns it on.
+        // the config's `share`, which every document marion declares through sets to `disabled`
+        // ([`SHARE_KEY`]).
         Env {
             key: "OPENCODE_DISABLE_LSP_DOWNLOAD",
             val: Val::Lit("1"),
@@ -782,6 +783,7 @@ pub fn config_json(spec: &ConfigSpec, mcp: Option<&BridgeEnv>) -> Value {
         // reach a second provider marion did not configure.
         "small_model": qualified,
         "provider": Value::Object(providers),
+        SHARE_KEY: SHARE_OFF,
     });
 
     if let Some(b) = mcp {
@@ -904,7 +906,7 @@ pub const CODE_MODE_TOOL: &str = "execute";
 /// A read-only node carries its denials here too ([`READ_ONLY_PERMISSION`]), merged over the
 /// operator's own `permission` block, with or without marion's server.
 pub fn live_config_json(mcp: Option<&BridgeEnv>, read_only: bool) -> Value {
-    let mut config = json!({});
+    let mut config = json!({ SHARE_KEY: SHARE_OFF });
     if let Some(b) = mcp {
         config["mcp"] = json!({ MCP_ALIAS: mcp_block(b) });
     }
@@ -940,6 +942,7 @@ pub fn acp_session_document(read_only: bool) -> String {
         "experimental": { "mcp_timeout": MCP_TIMEOUT_MS },
         APPROVAL_KEY: permission,
         "agent": serde_json::from_str::<Value>(TITLE_AGENT_OFF).expect("a JSON object"),
+        SHARE_KEY: SHARE_OFF,
     })
     .to_string()
 }
@@ -953,6 +956,18 @@ pub fn acp_session_document(read_only: bool) -> String {
 /// the title when there is none (2.2.6 `selectTitle`: `let P = yield* e.get("title"); if (!P)
 /// return`), and a `disable`d agent is none.
 pub const TITLE_AGENT_OFF: &str = r#"{"title":{"disable":true}}"#;
+
+/// **Session sharing, off on every route marion declares through** — the canned document, the
+/// live inline one and the ACP one. 2.x reads no `OPENCODE_DISABLE_SHARE` ([`SPEC`]'s env, for
+/// 1.x); its config's `share` is the switch, 2.2.6's schema verbatim: `share:
+/// ["manual","auto","disabled"]`, "Control whether sessions may be shared manually,
+/// automatically, or not at all" (the legacy `autoshare: true` reads as `"auto"`). `disabled`
+/// merged over an operator's `auto` keeps a node's session to itself, as the variable does on 1.x.
+/// Both majors launch with it (conformance P-launch on 1.18.33, 2.2.6 and 2.3.0).
+pub const SHARE_KEY: &str = "share";
+
+/// [`SHARE_KEY`]'s value that refuses every share.
+pub const SHARE_OFF: &str = "disabled";
 
 /// The provider-block id an opencode endpoint node's generated config uses.
 const ENDPOINT_PROVIDER_BLOCK: &str = "marion";
@@ -1723,15 +1738,26 @@ mod tests {
         }
         assert_eq!(
             v.as_object().unwrap().keys().collect::<Vec<_>>(),
-            vec!["mcp", "permission"],
-            "marion's bridge and the grant for its own tools, nothing else"
+            vec!["mcp", "permission", SHARE_KEY],
+            "marion's bridge, the grant for its own tools and sharing off, nothing else"
         );
-        assert!(
-            live_config_json(None, false)
-                .as_object()
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(live_config_json(None, false), json!({ SHARE_KEY: SHARE_OFF }));
+    }
+
+    /// **Sharing is off in every document marion declares through**: 2.x reads no
+    /// `OPENCODE_DISABLE_SHARE`, so the config's `share` is the switch on both majors.
+    #[test]
+    fn every_document_turns_session_sharing_off() {
+        let acp: Value = serde_json::from_str(&acp_session_document(false)).unwrap();
+        for (route, v) in [
+            ("canned", config_json(&cfg(), Some(&bridge()))),
+            ("canned without a bridge", config_json(&cfg(), None)),
+            ("live", live_config_json(Some(&bridge()), false)),
+            ("live without a bridge", live_config_json(None, false)),
+            ("acp", acp),
+        ] {
+            assert_eq!(v[SHARE_KEY], json!(SHARE_OFF), "{route}: {v}");
+        }
     }
 
     /// **Every route that declares marion's server denies 2.x's Code Mode tool**, so marion's tools
