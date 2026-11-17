@@ -804,13 +804,11 @@ pub fn prepare(spec: &RootSpec) -> Result<RootNode, RootError> {
 ///
 /// **It differs from a child's in one respect, and the difference is stated rather than smoothed
 /// over.** For a child the `SpawnIntent` is already durable when `identified` fires; a root's is
-/// journaled at the *end* of this function, where it has always been, because that is the last
-/// instant at which everything immutable about the node is known and no process exists yet. So a
-/// `prepare` that fails between the two leaves the supervisor holding a claimed node with no record
-/// in the journal — which is why the supervisor's root thread files an outcome on **every** exit
-/// path (`handler::spawn_root`), rather than only on the ones that got as far as a process. Moving
-/// the intent earlier would trade that for an *unresolved* intent on the same failure, which is
-/// strictly worse: §7.2 reads one of those as a node marion may have lost.
+/// journaled once its agent type resolves, since the intent records the type and its harness. A
+/// `prepare` refused before that (a type no table names) leaves no record, and the supervisor's
+/// root thread says so; one refused after it journals a `SpawnAborted` with the refusal's words
+/// beside the intent, so the root is in the tree as `LaunchFailed` — never an *unresolved* intent,
+/// which §7.2 reads as a node marion may have lost.
 pub fn prepare_watched(
     spec: &RootSpec,
     observer: &dyn crate::run::SpawnObserver,
@@ -880,6 +878,108 @@ pub fn prepare_watched(
         true => agent_type,
         false => crate::run::on_headless_lane(agent_type),
     };
+    // §6.1 step 7, first half, for a **root**: *"journal the spawn intent, start the process,
+    // journal confirmation."* Written **the moment the node's type is known**, the first instant
+    // everything the intent records is: its canonical type, its harness, its bound and the
+    // operator's checkout. Every refusal after this line is journaled beside it as the node's
+    // `SpawnAborted` (below), so a root that cannot launch is in the tree as `LaunchFailed` with
+    // its reason, as a child is; a refusal before it (a type no table names) journals nothing and
+    // says so. A crash in the window leaves an intent with no confirmation — recoverable — rather
+    // than a live root marion has no record of, which is the untracked live process M2's criteria
+    // forbid.
+    //
+    // §9's two absences are written as absences, not placeholders: a root has **no parent** and
+    // **no `TaskContract`**. Its depth is `ROOT_DEPTH`, from the same constant the declaration its
+    // own bridge reads is stamped from.
+    //
+    // A barrier: `append`, and the root is refused when it fails, because a root launched without
+    // its intent is exactly the untracked live process this ordering exists to prevent.
+    crate::journal::append(
+        &project,
+        RecordKind::SpawnIntent(SpawnIntent {
+            budget: spec.budget,
+            review_of: None,
+            agent_id: agent_id.clone(),
+            parent_id: None,
+            // The **canonical** name, not `spec.agent_type`: `marion run codex` and `marion run
+            // codex-impl` are one definition, and the journal must not record two.
+            agent_type: agent_type.name.clone(),
+            harness: agent_type.harness,
+            depth: ROOT_DEPTH,
+            task_id: None,
+            // §3.1's bound as this run resolved it (`blocked_bound_secs`, on the spec), so the
+            // tree reports the clock the operator asked for instead of the agent type's default.
+            timeout_secs: Some(spec.bound_secs),
+            verification: vec![],
+            race: None,
+            workflow: None,
+            trust: trust_record.clone(),
+            run: None,
+            base: None,
+            report_schema: None,
+        }),
+    )
+    .map_err(|source| SpawnError::SpawnIntentBarrier {
+        agent_id: agent_id.clone(),
+        source,
+    })?;
+    let journaled = (project.clone(), agent_id.clone());
+    let prepared = prepare_journaled(
+        spec,
+        observer,
+        Journaled {
+            agent_id,
+            node_token,
+            trust_record,
+            project_root,
+            project,
+            agent_dir,
+            snapshot,
+            agent_type,
+        },
+    );
+    // The intent is on the record, so a refusal from here on is the node's end, in its words.
+    if let Err(e) = &prepared {
+        crate::journal::record(
+            &journaled.0,
+            RecordKind::SpawnAborted(SpawnAborted {
+                agent_id: journaled.1,
+                reason: e.to_string(),
+            }),
+        );
+    }
+    prepared
+}
+
+/// What [`prepare_watched`] has decided about a root by the time its `SpawnIntent` is journaled.
+struct Journaled {
+    agent_id: AgentId,
+    node_token: Option<Secret>,
+    trust_record: TrustRecord,
+    project_root: PathBuf,
+    project: ProjectDir,
+    agent_dir: marion_core::paths::AgentDir,
+    snapshot: crate::types_snapshot::TypesSnapshot,
+    agent_type: marion_core::agent_type::AgentType,
+}
+
+/// The rest of [`prepare_watched`], once the root's `SpawnIntent` is journaled: whatever fails
+/// here, the caller journals as the node's `SpawnAborted`.
+fn prepare_journaled(
+    spec: &RootSpec,
+    observer: &dyn crate::run::SpawnObserver,
+    journaled: Journaled,
+) -> Result<RootNode, RootError> {
+    let Journaled {
+        agent_id,
+        node_token,
+        trust_record,
+        project_root,
+        project,
+        agent_dir,
+        snapshot,
+        agent_type,
+    } = journaled;
     // A type that may only read runs read-only, decided as its child's launch decides it, and
     // refused before anything is written where its row cannot refuse a write.
     let read_only =
@@ -1062,48 +1162,6 @@ pub fn prepare_watched(
         .mcp_route(&launch)
         .verify(&written, &invocation, session.as_ref())
         .map_err(|route| RootError::NoMcpDeclaration { harness, route })?;
-    // §6.1 step 7, first half, for a **root**: *"journal the spawn intent, start the process,
-    // journal confirmation."* Written here, at the end of `prepare`, because this is the last
-    // instant at which everything immutable about the node is known and **no process exists yet**:
-    // `launch` is the act. A crash in the window between the two therefore leaves an intent with no
-    // confirmation — recoverable — rather than a live root marion has no record of, which is
-    // precisely the untracked-live-process M2's criteria forbid.
-    //
-    // §9's two absences are written as absences, not placeholders: a root has **no parent** and
-    // **no `TaskContract`**. Its depth is `ROOT_DEPTH`, from the same constant the declaration its
-    // own bridge reads is stamped from.
-    //
-    // A barrier: `append`, and the root is refused when it fails, because a root launched without
-    // its intent is exactly the untracked live process this ordering exists to prevent.
-    crate::journal::append(
-        &project,
-        RecordKind::SpawnIntent(SpawnIntent {
-            budget: spec.budget,
-            review_of: None,
-            agent_id: agent_id.clone(),
-            parent_id: None,
-            // The **canonical** name, not `spec.agent_type`: `marion run codex` and `marion run
-            // codex-impl` are one definition, and the journal must not record two.
-            agent_type: agent_type.name.clone(),
-            harness,
-            depth: ROOT_DEPTH,
-            task_id: None,
-            // §3.1's bound as this run resolved it (`blocked_bound_secs`, on the spec), so the
-            // tree reports the clock the operator asked for instead of the agent type's default.
-            timeout_secs: Some(spec.bound_secs),
-            verification: vec![],
-            race: None,
-            workflow: None,
-            trust: trust_record,
-            run: None,
-            base: None,
-            report_schema: None,
-        }),
-    )
-    .map_err(|source| SpawnError::SpawnIntentBarrier {
-        agent_id: agent_id.clone(),
-        source,
-    })?;
     // **§6.1 step 7's shape, applied to the other thing this function decides.**
     //
     // `journal_the_roots_outcome` writes the change record when `launch_watched` *returns*, so

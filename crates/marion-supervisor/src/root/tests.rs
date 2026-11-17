@@ -2987,3 +2987,46 @@ fn a_read_only_type_launches_as_a_root_as_it_launches_as_a_child() {
     }
     assert!(prepared > 0, "some row prepares a reader as a root");
 }
+
+/// **A root refused after its type resolves is in the tree as a failed launch, with its reason**,
+/// as a child is: its intent and a `SpawnAborted` carrying the refusal's own words, replayed as
+/// `LaunchFailed`, terminal, so it is never offered a resume. One refused before (a type no table
+/// names) journals nothing at all.
+///
+/// Mutation: drop the `SpawnAborted` after `prepare_journaled` and the node replays unresolved.
+#[test]
+fn a_root_refused_after_its_type_resolves_replays_as_a_failed_launch() {
+    let dir = temp("refused-launch-failed");
+    let spec = RootSpec {
+        profile: Some("no-such-profile".into()),
+        auth: Auth::Inherited,
+        base_url: None,
+        ..root_spec(&dir, "codex")
+    };
+    let why = prepare(&spec).err().expect("no such profile").to_string();
+    let project = ProjectDir::new(&spec.state, &crate::socket::project_root(&spec.repo));
+    let tree = marion_core::registry::replay(&std::fs::read(project.journal()).unwrap());
+    let [node] = tree.nodes() else {
+        panic!("one node: {:?}", tree.nodes());
+    };
+    assert_eq!(node.state, marion_core::node::NodeState::LaunchFailed);
+    assert_eq!(node.state_reason.as_deref(), Some(why.as_str()));
+    assert!(node.is_root());
+    assert!(crate::restart::resumable(&tree).is_empty());
+
+    let ghost_dir = temp("refused-unknown-type");
+    let ghost = RootSpec {
+        agent_type: "no-such-type".into(),
+        ..root_spec(&ghost_dir, "codex")
+    };
+    assert!(matches!(
+        prepare(&ghost),
+        Err(RootError::UnknownAgentType(_))
+    ));
+    let project = ProjectDir::new(&ghost.state, &crate::socket::project_root(&ghost.repo));
+    let journal = std::fs::read(project.journal()).unwrap_or_default();
+    assert!(
+        marion_core::registry::replay(&journal).nodes().is_empty(),
+        "nothing journaled for a type no table names"
+    );
+}
