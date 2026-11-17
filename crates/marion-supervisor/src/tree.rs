@@ -400,14 +400,8 @@ pub fn workflow_record_lines(
         many => *many.iter().find(|w| w.wf_id.0 == target)?,
     };
     let opened = run.opened.as_ref();
-    let name = opened.map_or("?", |o| o.name.as_str());
-    let state = match (&run.closed, run.cancel_requested) {
-        (Some(outcome), _) => outcome.word(),
-        (None, true) => "cancelling",
-        (None, false) => "running",
-    };
     let steps = opened.map_or(0, |o| o.step_ids.len());
-    let mut lines = vec![format!("workflow {name} {} — {state}", run.wf_id.0)];
+    let mut lines = vec![workflow_record_head(run)];
     for d in &run.decided {
         let id = opened
             .and_then(|o| o.step_ids.get(usize::from(d.step)))
@@ -422,6 +416,36 @@ pub fn workflow_record_lines(
         }
     }
     Some(lines)
+}
+
+/// A recorded workflow run's head line: `workflow <name> <wf id> — <state>`.
+fn workflow_record_head(run: &marion_core::registry::ReplayedWorkflow) -> String {
+    let name = run.opened.as_ref().map_or("?", |o| o.name.as_str());
+    let state = match (&run.closed, run.cancel_requested) {
+        (Some(outcome), _) => outcome.word(),
+        (None, true) => "cancelling",
+        (None, false) => "running",
+    };
+    format!("workflow {name} {} — {state}", run.wf_id.0)
+}
+
+/// **The workflow runs no step node names**, each as its recorded head line
+/// ([`workflow_record_lines`]' first): a run whose first step failed before it launched a node,
+/// which a list built from the nodes would otherwise leave out. In the journal's order.
+pub fn nodeless_workflow_lines(
+    replay: &marion_core::registry::Replay,
+    nodes: &[NodeSummary],
+) -> Vec<String> {
+    replay
+        .workflows()
+        .iter()
+        .filter(|w| {
+            !nodes
+                .iter()
+                .any(|n| n.workflow.as_ref().is_some_and(|b| b.wf_id == w.wf_id))
+        })
+        .map(workflow_record_head)
+        .collect()
 }
 
 /// The tree id of a race's header row. Not an agent id: nothing is launched or attached by it, and
