@@ -121,8 +121,13 @@ fn acp_type(id: &str) -> Option<AgentType> {
         .or_else(|| builtin(&format!("acp:{id}")))
 }
 
+/// A row's target is the lane marion drives a headless node of it on for the installed release
+/// (`run::on_headless_lane`): opencode 2.x is judged on `opencode acp`, under the row's own name, so
+/// its record is the one a launch of `opencode` is held to.
 fn build(selector: String, h: Harness, ty: Option<AgentType>) -> Result<Target, String> {
     let agent_type = ty.ok_or_else(|| format!("no built-in agent type runs on {h}"))?;
+    let agent_type = marion_supervisor::run::on_headless_lane(agent_type);
+    let h = agent_type.harness;
     let adapter = adapter_for_type(h, agent_type.acp_agent.as_deref())
         .map_err(|e| format!("adapter: {e}"))?;
     let path = launch_path(&adapter.surfaces())

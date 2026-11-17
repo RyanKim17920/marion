@@ -2004,6 +2004,9 @@ impl RowDto {
                     marker: leak(marker),
                 },
             },
+            // A row file drives its harness its own way on every release: no ACP agent is the
+            // file's to name.
+            headless_lane: crate::spec::HeadlessLane::Own,
             advertised: match self.advertised {
                 AdvertisedDto::None => Advertised::NONE,
             },

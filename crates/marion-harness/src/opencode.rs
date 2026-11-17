@@ -34,9 +34,9 @@ use crate::profile::{ProfileCarrier, Status as ProfileStatus};
 use crate::spec;
 use crate::spec::{
     AbortVerb, Aborts, Advertised, Approval, Arg, AxesRule, Body, Boot, BootDialogs, BootSignal,
-    Constraint, Deliveries, Env, Field, HarnessSpec, LiveDeclaration, McpRoute, McpRoutes,
-    ModelForm, Push, ReadOnly, Readiness, Remembers, Resume, Spelling, Surfaces, TokenCarrier,
-    TokenCarriers, ToolSpelling, TurnDelivery, UpdatePolicy, Val, When, WireRecipe,
+    Constraint, Deliveries, Env, Field, HarnessSpec, HeadlessLane, LiveDeclaration, McpRoute,
+    McpRoutes, ModelForm, Push, ReadOnly, Readiness, Remembers, Resume, Spelling, Surfaces,
+    TokenCarrier, TokenCarriers, ToolSpelling, TurnDelivery, UpdatePolicy, Val, When, WireRecipe,
 };
 
 /// [`live_config_json`] as the one-line value `OPENCODE_CONFIG_CONTENT` carries: the live
@@ -435,6 +435,16 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // waited. The `acp` subcommand does not share it: `session/new` attaches its servers before it
     // answers (P-tools PASS on both releases).
     readiness: Readiness::Ungated,
+    // **So a headless 2.x node is driven through `opencode acp`**, the refinement row running this
+    // same binary (its release, update switch, boot and env are this row's): there the bridge is
+    // attached before the first prompt can go out, which `run`'s two-second wait cannot promise
+    // (above). `marion run opencode` keeps its name; 1.x keeps `run`, which waits.
+    headless_lane: HeadlessLane::AcpFrom {
+        agent: "opencode",
+        floor: (2, 0, 0),
+        note: "conformance 2026-11-16 on 2.2.6 and 2.3.0: `opencode run` fails P-tools (a 4 s \
+               bridge missed the first request) while `opencode acp` passes every must-pass probe",
+    },
     // S31 `p0b/opencode`: `opencode run --session <id>` continues the first run's session on
     // 1.18.32, once `OPENCODE_DB` is a file (`:memory:` failed with `Session not found`) —
     // the same claim codex's row makes of `codex exec resume`, and clipped the same way by

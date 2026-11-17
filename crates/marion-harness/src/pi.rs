@@ -318,6 +318,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // S34 item 12 measured `--mode rpc`'s steer (folded into the running turn) and abort (the
     // turn ends `aborted`, the process stays up). `--session <id>` is the row's `resume`
     // grammar, not this table's capability.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities {
             steer: true,

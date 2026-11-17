@@ -707,6 +707,41 @@ fn a_harness_version_is_its_first_non_blank_line() {
     assert_eq!(version_line("\n\n"), None);
 }
 
+/// **A headless opencode node of a 2.x release runs on `opencode acp`, under its own name**: the
+/// row's lane moves it to the ACP agent on the same binary, every other field the type's own, so
+/// the journal and the contract name the lane it ran on. A 1.x release, an unread one, an explicit
+/// ACP type and another harness's type are left alone.
+#[test]
+fn a_headless_opencode_type_runs_on_acp_from_release_two() {
+    use marion_harness::spec::Release;
+    let at = |r: &str| Release::Known(r.into());
+    let opencode = builtin("opencode").unwrap();
+    let moved = on_lane_at(opencode.clone(), &at("2.2.6"));
+    assert_eq!(moved.harness, Harness::Acp);
+    assert_eq!(moved.acp_agent.as_deref(), Some("opencode"));
+    assert_eq!(
+        marion_core::agent_type::AgentType {
+            harness: opencode.harness,
+            acp_agent: None,
+            ..moved.clone()
+        },
+        opencode,
+        "only the lane moves: the name, model and grants are the type's"
+    );
+    assert_eq!(on_lane_at(opencode.clone(), &at("2.0.0")), moved);
+    for release in [at("1.18.33"), at("1.19.5"), Release::Unread] {
+        assert_eq!(
+            on_lane_at(opencode.clone(), &release),
+            opencode,
+            "{release:?}"
+        );
+    }
+    for other in ["acp-opencode", "claude", "codex", "pi"] {
+        let t = builtin(other).unwrap();
+        assert_eq!(on_lane_at(t.clone(), &at("2.2.6")), t, "{other}");
+    }
+}
+
 /// **A launch is compiled against the release token, not the `--version` line.** opencode 2.x
 /// answers `opencode v2.2.6`; carried whole, no `FromRelease` floor parsed it and every 2.x launch
 /// rendered without `--standalone` (conformance on 2.2.6, 2026-11-16: `run --format json …`).

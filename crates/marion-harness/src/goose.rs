@@ -331,6 +331,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // watched `isError`, a provider 500 and the three approval modes, none of which is one of
     // the ten; `--resume` exists on 1.49.0's `--help` and no frame carries the id it takes, so
     // nothing is claimed. §3.3: a `false` here is "not measured", and it degrades visibly.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // Measured on 1.49.0 (`tests/fixtures/s26/`): under `--no-profile` the model is offered
     // marion's tools and nothing else; `write` arrives with `--with-builtin developer`.

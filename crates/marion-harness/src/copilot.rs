@@ -417,6 +417,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // watched `session.error` and a denied call, none of which is one of the ten; `--resume`,
     // `--session-id` and `--acp` exist on 1.0.83's `--help` and none has been driven, so none
     // is claimed. §3.3: a `false` here is "not measured", and it degrades visibly.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // Measured on 1.0.83 (`tests/fixtures/s24/`): `--available-tools` withholds every built-in it
     // does not name, and an ungranted `create` is denied at exit 0.

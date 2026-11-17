@@ -561,6 +561,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // S9 measured a real `can_use_tool` round-trip: a permission request from a headless
     // `claude -p` reaches marion and is answered (§9's M1 criterion-7 ledger, item 14).
     // S1 and S11 measured the interrupt protocol, S11 byte-for-byte over a real pty.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities {
             interrupt: true,

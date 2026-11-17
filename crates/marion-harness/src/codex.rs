@@ -432,6 +432,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // the thread's running total after every response (P4) — marion has driven all three
     // (`tests/it_live/codex_app_server.rs`). Nothing earlier than that version is claimed. [`EXEC`]
     // inherits the claim and its `LaunchOnly` ceiling clips it.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities::NONE,
         from_version: &[
