@@ -235,9 +235,12 @@ const STEP: &str = "01a0e64e-5001-7000-8000-00000000000c";
 fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
     use marion_core::contract::{AgentId, ExitStatus, ProcessExit, TokenUsage};
     use marion_core::journal::{
-        Exited, RecordKind, SpawnIntent, UsageExtent, UsageRecorded, WorkflowClosed, WorkflowOpened,
+        Exited, RecordKind, SpawnIntent, UsageExtent, UsageRecorded, WorkflowClosed,
+        WorkflowOpened, WorkflowStepDecided,
     };
-    use marion_core::workflow::{Outcome, WorkflowId, WorkflowSeat};
+    use marion_core::workflow::{
+        Outcome, StepRow, StepVerdict, WorkflowId, WorkflowResult, WorkflowSeat,
+    };
     let (dir, repo, state, _fx) = bed(tag);
     let project = marion_core::paths::ProjectDir::new(
         &state,
@@ -253,7 +256,7 @@ fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
             base: None,
             deadline: None,
             budget_usd: Some(marion_core::price::Usd::from_micros(5_000_000)),
-            step_ids: vec!["plan".into()],
+            step_ids: vec!["plan".into(), "ship".into()],
         }),
         RecordKind::SpawnIntent(SpawnIntent {
             agent_id: step.clone(),
@@ -300,12 +303,50 @@ fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
                 description: "child exited with code 0".into(),
             },
         }),
+        RecordKind::WorkflowStepDecided(WorkflowStepDecided {
+            wf_id: wf.clone(),
+            step: 0,
+            round: 0,
+            verdict: StepVerdict::Succeeded,
+            nodes: vec![step.clone()],
+            note: None,
+        }),
+        RecordKind::WorkflowStepDecided(WorkflowStepDecided {
+            wf_id: wf.clone(),
+            step: 1,
+            round: 0,
+            verdict: StepVerdict::Skipped,
+            nodes: vec![],
+            note: None,
+        }),
         RecordKind::WorkflowClosed(WorkflowClosed {
-            wf_id: wf,
+            wf_id: wf.clone(),
             outcome: Outcome::Succeeded,
         }),
     ];
     append(&project, kinds);
+    // The scoreboard the run wrote as it closed, which `workflow status` reads its steps from.
+    let row = |id: &str, kind: &str, verdict, nodes: Vec<AgentId>| StepRow {
+        id: id.into(),
+        kind: kind.into(),
+        verdict: Some(verdict),
+        nodes,
+        branch: None,
+        note: None,
+        work: None,
+    };
+    let result = WorkflowResult {
+        wf_id: wf.clone(),
+        name: "ship".into(),
+        outcome: Outcome::Succeeded,
+        steps: vec![
+            row("plan", "agent", StepVerdict::Succeeded, vec![step]),
+            row("ship", "land", StepVerdict::Skipped, vec![]),
+        ],
+    };
+    let written = project.workflow(&wf);
+    std::fs::create_dir_all(written.path()).unwrap();
+    std::fs::write(written.result(), serde_json::to_vec(&result).unwrap()).unwrap();
     (dir, repo, state)
 }
 
@@ -386,12 +427,14 @@ fn a_workflow_run_that_made_no_node_prints_its_state_and_why_it_failed() {
             let said = String::from_utf8_lossy(&status.stderr);
             assert!(status.status.success(), "{argv:?}: {said}");
             let shown: Vec<&str> = shown.lines().collect();
+            // The scoreboard's own row; its kind is `?` because this journal-only fixture wrote
+            // no spec beside the run.
             assert_eq!(
                 shown,
                 [
                     head.as_str(),
-                    "  step 1/1 only  failed",
-                    &format!("    {why}"),
+                    " 1 only         ?        failed",
+                    &format!("   {why}"),
                 ],
                 "{argv:?}"
             );
@@ -443,10 +486,15 @@ fn a_workflow_runs_status_and_spend_print_from_the_journal_without_a_supervisor(
         shown[1].starts_with("  budget $") && shown[1].ends_with(" (estimate) of $5.00"),
         "{shown:?}"
     );
+    // Every step of the recipe, in `workflow run`'s words — the skipped one too — each step
+    // that ran followed by its node.
+    assert_eq!(shown[2], " 1 plan         agent    succeeded", "{shown:?}");
     assert!(
-        shown[2].starts_with("  step 1/1 plan  ✓ exited:ok ") && shown[2].contains(STEP),
+        shown[3].starts_with("   ✓ exited:ok ") && shown[3].contains(STEP),
         "{shown:?}"
     );
+    assert_eq!(shown[4], " 2 ship         land     skipped", "{shown:?}");
+    assert_eq!(shown.len(), 5, "{shown:?}");
     let ls = marion(&["ls", WF], &repo, &state);
     assert!(ls.status.success());
     assert_eq!(ls.stdout, status.stdout, "ls <wf id> is the same status");

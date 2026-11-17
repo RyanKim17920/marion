@@ -1997,7 +1997,7 @@ fn the_workflow_status_lines_are_the_header_row_and_preview_as_text() {
         ),
     ];
     let wf = WorkflowId(WF.into());
-    let lines = workflow_status_lines(&wf, &nodes, std::time::SystemTime::now());
+    let lines = workflow_status_lines(&wf, &nodes, std::time::SystemTime::now(), &[]);
     assert_eq!(
         lines[0],
         format!("● running workflow ship · 3/4 gate r2 · Σ$1.40/$2.00 {WF}")
@@ -2034,6 +2034,81 @@ fn the_workflow_status_lines_are_the_header_row_and_preview_as_text() {
         std::time::SystemTime::now(),
     );
     assert_eq!(unbudgeted.spend_words(), "spent $0.00 (no budget)");
+}
+
+/// **Every step of the recipe is in the status, with its state, in `workflow run`'s words**: a
+/// step that ran is followed by its nodes, a skipped step and a land step (which runs no node)
+/// say so, a step that has started a node and not been decided is running, and one not started
+/// is pending. Was: only the steps that ran a node.
+#[test]
+fn the_workflow_status_shows_every_step_of_the_recipe() {
+    use crate::tree::workflow_status_lines;
+    use marion_core::workflow::{StepRow, StepVerdict, WorkflowId};
+    let row = |id: &str, kind: &str, verdict, nodes: Vec<&str>, note: Option<&str>| StepRow {
+        id: id.into(),
+        kind: kind.into(),
+        verdict,
+        nodes: nodes.into_iter().map(|n| AgentId(n.into())).collect(),
+        branch: None,
+        note: note.map(str::to_string),
+        work: None,
+    };
+    let nodes = vec![
+        step("gate2", 2, 1, "gate", NodeState::Running, 1_000_000),
+        step(
+            "plan",
+            0,
+            0,
+            "plan",
+            NodeState::Exited(ExitStatus::Ok),
+            400_000,
+        ),
+    ];
+    let steps = vec![
+        row(
+            "plan",
+            "agent",
+            Some(StepVerdict::Succeeded),
+            vec!["plan"],
+            None,
+        ),
+        row("build", "agent", Some(StepVerdict::Skipped), vec![], None),
+        row("gate", "review", None, vec!["gate2"], None),
+        row("ship", "land", None, vec![], None),
+    ];
+    let wf = WorkflowId(WF.into());
+    let lines = workflow_status_lines(&wf, &nodes, std::time::SystemTime::now(), &steps);
+    let mut want = vec![
+        format!("● running workflow ship · 3/4 gate r2 · Σ$1.40/$2.00 {WF}"),
+        "  budget $1.40 of $2.00".to_string(),
+    ];
+    want.extend(steps[0].lines(1, "?"));
+    want.push(format!("   {}", crate::tree::list_line(&nodes[1])));
+    want.extend(steps[1].lines(2, "?"));
+    want.extend(steps[2].lines(3, "running"));
+    want.push(format!("   r2 {}", crate::tree::list_line(&nodes[0])));
+    want.extend(steps[3].lines(4, "pending"));
+    assert_eq!(lines, want);
+    assert_eq!(lines[2], " 1 plan         agent    succeeded");
+    assert_eq!(lines[4], " 2 build        agent    skipped");
+    assert_eq!(lines[7], " 4 ship         land     pending");
+
+    // Once the run closed, a step it never reached says so as `workflow run` does.
+    let closed: Vec<NodeSummary> = nodes
+        .iter()
+        .cloned()
+        .map(|mut n| {
+            if let Some(b) = n.workflow.as_mut() {
+                b.closed = Some(marion_core::workflow::Outcome::Cancelled);
+            }
+            n
+        })
+        .collect();
+    let lines = workflow_status_lines(&wf, &closed, std::time::SystemTime::now(), &steps);
+    assert_eq!(
+        lines.last().unwrap(),
+        " 4 ship         land     not reached"
+    );
 }
 
 // ------------------------------------------------------------------ effects and their words

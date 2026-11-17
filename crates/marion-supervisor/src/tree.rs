@@ -325,32 +325,71 @@ pub fn workflow_list_line(
 }
 
 /// **A workflow run's status, as `marion workflow status` and `marion ls <wf id>` print it**: its
-/// [`workflow_list_line`], what it spent against its budget, then each step's nodes in step order,
-/// each as its `marion ls` line. Read off the step nodes, as the home screen's header row and
-/// preview are, so the screen and the command cannot disagree.
+/// [`workflow_list_line`], what it spent against its budget, then every step of the run as
+/// `marion workflow run`'s scoreboard prints it ([`StepRow::lines`]) — run, skipped, landed or
+/// not yet reached — each followed by its nodes' `marion ls` lines. The head and spend are read off
+/// the step nodes, as the home screen's header row and preview are; the steps off the journal's
+/// workflow records ([`crate::workflow::recorded_steps`]). Where those are not to be had (`steps`
+/// empty), each step's nodes in step order.
+///
+/// [`StepRow::lines`]: marion_core::workflow::StepRow::lines
 pub fn workflow_status_lines(
     wf_id: &marion_core::workflow::WorkflowId,
     nodes: &[NodeSummary],
     now: std::time::SystemTime,
+    steps: &[marion_core::workflow::StepRow],
 ) -> Vec<String> {
     let s = WorkflowSummary::of(wf_id, nodes, now);
-    let mut steps: Vec<(&NodeSummary, &marion_core::proto::model::WorkflowBadge)> = nodes
+    let mut ran: Vec<(&NodeSummary, &marion_core::proto::model::WorkflowBadge)> = nodes
         .iter()
         .filter_map(|n| Some((n, n.workflow.as_ref().filter(|b| &b.wf_id == wf_id)?)))
         .collect();
-    steps.sort_by_key(|(_, b)| (b.step, b.round));
+    ran.sort_by_key(|(_, b)| (b.step, b.round));
     let mut lines = vec![
         workflow_list_line(wf_id, nodes, now),
         format!("  {}", s.spend_words()),
     ];
-    for (n, b) in steps {
-        let mut step = format!("step {}/{} {}", u16::from(b.step) + 1, s.steps, b.step_id);
-        if b.round > 0 {
-            step.push_str(&format!(" r{}", u16::from(b.round) + 1));
+    if steps.is_empty() {
+        for (n, b) in ran {
+            let mut step = format!("step {}/{} {}", u16::from(b.step) + 1, s.steps, b.step_id);
+            if b.round > 0 {
+                step.push_str(&format!(" r{}", u16::from(b.round) + 1));
+            }
+            lines.push(format!("  {step}  {}", list_line(n)));
         }
-        lines.push(format!("  {step}  {}", list_line(n)));
+        return lines;
+    }
+    let closed = ran.iter().any(|(_, b)| b.closed.is_some());
+    for (i, row) in steps.iter().enumerate() {
+        let mine: Vec<_> = ran
+            .iter()
+            .filter(|(_, b)| usize::from(b.step) == i)
+            .collect();
+        lines.extend(row.lines(
+            i + 1,
+            undecided(closed, !mine.is_empty() || !row.nodes.is_empty()),
+        ));
+        for (n, b) in mine {
+            let round = match b.round {
+                0 => String::new(),
+                r => format!("r{} ", u16::from(r) + 1),
+            };
+            lines.push(format!("   {round}{}", list_line(n)));
+        }
     }
     lines
+}
+
+/// **What a step with no verdict yet is**: running where it has started a node and pending where
+/// it has not, while the run is open; once it closed, not reached, or not decided where a node of
+/// it had started.
+fn undecided(closed: bool, started: bool) -> &'static str {
+    match (closed, started) {
+        (true, false) => "not reached",
+        (true, true) => "not decided",
+        (false, true) => "running",
+        (false, false) => "pending",
+    }
 }
 
 /// **The node a task id names**, from the project's journal: a backgrounded spawn hands its parent
@@ -381,41 +420,37 @@ pub fn agent_of_task_in(replay: &marion_core::registry::Replay, task: &str) -> O
     }
 }
 
-/// **A workflow run that made no node, from its own journal records**: its opening, each step
-/// decided with its note (a step that failed before its node existed says why there), and how it
-/// closed. What `marion workflow status` prints where no step node names the run, which is a run
-/// whose first step failed before it launched anything. `None` where the journal has no run
-/// `target` starts, or more than one and none whole.
+/// **A recorded workflow run's status**, for a run no step node names: its head line, then every
+/// step as [`workflow_status_lines`] prints one ([`crate::workflow::recorded_steps`]'s rows).
 pub fn workflow_record_lines(
-    replay: &marion_core::registry::Replay,
+    run: &marion_core::registry::ReplayedWorkflow,
+    steps: &[marion_core::workflow::StepRow],
+) -> Vec<String> {
+    let mut lines = vec![workflow_record_head(run)];
+    for (i, row) in steps.iter().enumerate() {
+        lines.extend(row.lines(
+            i + 1,
+            undecided(run.closed.is_some(), !row.nodes.is_empty()),
+        ));
+    }
+    lines
+}
+
+/// **The recorded workflow run `target` names**: by its whole id, or a start of it only one run
+/// in the journal has.
+pub fn recorded_workflow<'a>(
+    replay: &'a marion_core::registry::Replay,
     target: &str,
-) -> Option<Vec<String>> {
+) -> Option<&'a marion_core::registry::ReplayedWorkflow> {
     let runs: Vec<&marion_core::registry::ReplayedWorkflow> = replay
         .workflows()
         .iter()
         .filter(|w| w.wf_id.0.starts_with(target))
         .collect();
-    let run = match runs.as_slice() {
-        [one] => *one,
-        many => *many.iter().find(|w| w.wf_id.0 == target)?,
-    };
-    let opened = run.opened.as_ref();
-    let steps = opened.map_or(0, |o| o.step_ids.len());
-    let mut lines = vec![workflow_record_head(run)];
-    for d in &run.decided {
-        let id = opened
-            .and_then(|o| o.step_ids.get(usize::from(d.step)))
-            .map_or("?", String::as_str);
-        let mut step = format!("step {}/{steps} {id}", u16::from(d.step) + 1);
-        if d.round > 0 {
-            step.push_str(&format!(" r{}", u16::from(d.round) + 1));
-        }
-        lines.push(format!("  {step}  {}", d.verdict.word()));
-        if let Some(note) = &d.note {
-            lines.push(format!("    {note}"));
-        }
+    match runs.as_slice() {
+        [one] => Some(*one),
+        many => many.iter().find(|w| w.wf_id.0 == target).copied(),
     }
-    Some(lines)
 }
 
 /// A recorded workflow run's head line: `workflow <name> <wf id> — <state>`.

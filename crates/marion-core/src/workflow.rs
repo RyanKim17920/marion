@@ -1134,6 +1134,25 @@ pub struct StepRow {
     pub work: Option<StepWork>,
 }
 
+impl StepRow {
+    /// **Step `number` as the scoreboard shows it**: its id, kind and verdict (`undecided` where
+    /// it has none yet), the branch its work landed on, then what it said beyond its verdict on a
+    /// line of its own. `marion workflow run` and `marion workflow status` both print a step
+    /// through this, so the two cannot describe one step two ways.
+    pub fn lines(&self, number: usize, undecided: &str) -> Vec<String> {
+        let verdict = self.verdict.map(StepVerdict::word).unwrap_or(undecided);
+        let mut head = format!("{number:>2} {:<12} {:<8} {verdict}", self.id, self.kind);
+        if let Some(b) = &self.branch {
+            head.push_str(&format!("  {b}"));
+        }
+        let mut lines = vec![head];
+        if let Some(note) = &self.note {
+            lines.push(format!("   {note}"));
+        }
+        lines
+    }
+}
+
 /// A step's work, as the contract that records it: whose, which run, and on what agent type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepWork {
@@ -1157,19 +1176,9 @@ impl WorkflowResult {
     pub fn scoreboard(&self) -> String {
         let mut out = String::new();
         for (i, row) in self.steps.iter().enumerate() {
-            let verdict = row.verdict.map_or("not reached", StepVerdict::word);
-            out.push_str(&format!(
-                "{:>2} {:<12} {:<8} {verdict}",
-                i + 1,
-                row.id,
-                row.kind
-            ));
-            if let Some(b) = &row.branch {
-                out.push_str(&format!("  {b}"));
-            }
-            out.push('\n');
-            if let Some(note) = &row.note {
-                out.push_str(&format!("   {note}\n"));
+            for line in row.lines(i + 1, "not reached") {
+                out.push_str(&line);
+                out.push('\n');
             }
         }
         out.push_str(&format!("workflow {}: {}", self.name, self.outcome.word()));
