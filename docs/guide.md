@@ -917,9 +917,13 @@ response streams, so a node whose supervisor dies during its first request has n
 A headless `opencode` node picks its lane from the installed release: below 2.0.0 it runs
 `opencode run`, from 2.0.0 `opencode acp`, with the same type, name, approval, read-only denials
 and isolation (conformance 2026-11-16 on 2.2.6 and 2.3.0, where `run` fails P-tools and `acp`
-passes every probe). On the 2.x lane, an opencode type that names `tools` and a named opencode
-profile are refused, as the ACP lane has no tool-name map or profile carrier yet; a pane is
-unchanged.
+passes every probe). On the 2.x lane a type's `tools` are enforced by opencode itself: each tool
+the list leaves out is denied in the node's own opencode config (`permission`), so it is not
+offered and a call to it is refused (`write` and `edit` share one switch there, so naming either
+keeps both). On 1.x `opencode run` accepts the same lists without narrowing anything. A named
+opencode profile works on both lanes, and a canned node runs inside marion's sandbox on both. A
+provider endpoint (`provider:model`, from `marion key add`) is refused by name on the 2.x lane,
+which has no endpoint recipe yet; a pane is unchanged.
 
 ### opencode against claude and codex
 
