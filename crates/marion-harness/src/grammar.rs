@@ -496,21 +496,11 @@ impl ErrorReport {
     }
 }
 
-/// **Every error rule that reads `harness`'s stream**: its row's grammar's, and on the ACP row
-/// every agent row's ([`crate::acp::Agent::errors`]). A reader of an ACP node's frames knows the
-/// protocol, not which agent wrote them, and each agent's rules are keyed on frames only that
-/// agent writes (`_meta["opencode/retry"]`), so reading them all reads exactly the agent's own.
-/// What the console, a node's status peek and its activity page all read retries by.
+/// **Every error rule that reads `harness`'s stream**, as its row answers
+/// ([`crate::adapter::HarnessAdapter::error_rules`]) to a reader that has only the harness's name:
+/// what the console, a node's status peek and its activity page all read retries by.
 pub fn stream_error_rules(harness: marion_core::harness::Harness) -> Vec<&'static ErrorRule> {
-    match harness {
-        marion_core::harness::Harness::Acp => crate::acp::AGENTS
-            .iter()
-            .flat_map(|a| a.errors.iter())
-            .collect(),
-        h => crate::adapter::harness_spec(h)
-            .stream
-            .map_or_else(Vec::new, |g| g.errors.iter().collect()),
-    }
+    crate::adapter::adapter_for(harness).map_or_else(|_| Vec::new(), |a| a.error_rules())
 }
 
 /// Where a harness lists the paths it changed: the array at `list` in each unit of `at`, each

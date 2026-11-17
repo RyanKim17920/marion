@@ -896,6 +896,15 @@ pub trait HarnessAdapter {
         self.spec().stream?.activity.as_ref()
     }
 
+    /// **The provider-error rules a running node's frames are read by** — the row's
+    /// [`grammar::StreamGrammar::errors`] — what a live view, a status peek and an activity page
+    /// read faults and retries by. Empty where the row reads none.
+    fn error_rules(&self) -> Vec<&'static grammar::ErrorRule> {
+        self.spec()
+            .stream
+            .map_or_else(Vec::new, |g| g.errors.iter().collect())
+    }
+
     /// Whether `stdout` — the whole stream, or one turn's stretch of it — holds the node's
     /// `report` call, as [`Self::parse_stream`] reads one.
     fn reported(&self, stdout: &str) -> bool {
