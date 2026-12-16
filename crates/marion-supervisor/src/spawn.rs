@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use marion_core::contract::*;
 use marion_core::encoding::{Duration, SystemTime};
+use marion_core::report_schema::ReportSchema;
 use marion_core::scope::Scope;
 use marion_harness::{ChildExit, StreamOutcome};
 
@@ -44,12 +45,11 @@ pub enum SpawnError {
     Json(#[from] serde_json::Error),
     #[error("unknown agent type {0}")]
     UnknownAgentType(String),
-    /// A token budget on a node whose harness's stream reports no spend: marion could not count
-    /// it, so it refuses rather than run a budget that would never trip. Refused before the node
-    /// exists.
+    /// A budget on a node whose harness's stream reports no spend: marion could not price it, so
+    /// it refuses rather than run a budget that would never trip. Refused before the node exists.
     #[error(
-        "spawn refused: this node would run under a token budget, and {harness}'s stream reports \
-         no token counts marion can read, so the budget could never be enforced. Spawn it outside \
+        "spawn refused: this node would run under a budget, and {harness}'s stream reports no \
+         token counts marion can price, so the budget could never be enforced. Spawn it outside \
          any budgeted tree, or on a harness that reports token usage."
     )]
     BudgetUnenforceable {
@@ -83,7 +83,7 @@ pub enum SpawnError {
     /// Carried as its own variant rather than flattened into a string so the caller that reads the
     /// tool result gets a sentence naming what it may not do, and so a test can match the shape
     /// rather than a message.
-    #[error("spawn refused (§6.1 step 2): {0}")]
+    #[error("spawn refused by the delegation limits: {0}")]
     Gate(#[from] marion_core::agent_type::SpawnGateError),
     /// **A node asked for a child with more authority than its own**, on the axes the refusal
     /// names — write, shell, read-only, containment, approval mode or writable scope — and it says
@@ -136,7 +136,7 @@ pub enum SpawnError {
     /// `false` and absence are not refused in either mode: `false` is exactly what marion does.
     #[error(
         "spawn refused: `allow_concurrent_writes: true` has nothing to permit under `isolation: \
-         {isolation:?}`. It is §6.6's escape hatch from the shared-cwd write-conflict rule — it \
+         {isolation:?}`. It is the escape hatch from the shared-cwd write-conflict rule — it \
          lets a child share a directory with a live write-capable sibling — and marion gives a \
          `worktree` child its own tree, so it has no sibling to share with and no guard to lift. \
          Pass `isolation: \"shared-cwd\"` if you meant the child to run in the caller's own \
@@ -272,6 +272,21 @@ pub enum SpawnError {
          command that runs it."
     )]
     VerificationTooLarge { bytes: usize, cap: usize },
+    /// `verification` and `report_schema` both ride the child's spawn intent (a resumed child is
+    /// held to both), so they share [`crate::run::MAX_VERIFICATION_BYTES`]: each may be large, not
+    /// both at once.
+    #[error(
+        "spawn refused: `verification` ({verification} bytes) and `report_schema` ({schema} \
+         bytes) together are over marion's {cap}-byte cap (MAX_VERIFICATION_BYTES). Both are \
+         recorded on the child's spawn intent so a resumed child keeps them, and a record that \
+         large could not be journaled. Nothing was started. Move long checks into a script in the \
+         repository, or ask for a smaller report."
+    )]
+    IntentPayloadTooLarge {
+        verification: usize,
+        schema: usize,
+        cap: usize,
+    },
     #[error("compiling the child's launch: {0}")]
     Harness(#[from] marion_harness::HarnessError),
     /// §6.1 step 8's gate, failed on a **child**. Carried through rather than flattened so the
@@ -297,7 +312,7 @@ pub enum SpawnError {
     /// §3.4's third control transport, which is not a launch path on either axis.
     #[error(
         "{0} drives its node through a terminal, and marion MUST NOT give a headless node a pty \
-         on stdin (§5.2). There is no child launch path for that surface, so the spawn is refused \
+         on stdin. There is no child launch path for that surface, so the spawn is refused \
          rather than pushed down one that does not fit it."
     )]
     UnsupportedChildSurface(marion_core::harness::Harness),
@@ -314,10 +329,9 @@ pub enum SpawnError {
     /// It names the socket because that is the whole diagnosis — the path is derived, so an
     /// operator reading it can tell "no supervisor" from "the wrong project's supervisor".
     #[error(
-        "marion could not use this project's supervisor, which is what runs a child since §11 item \
-         28 step 5: {why} ({}). Nothing was started and nothing was journaled. There is \
-         deliberately no in-process fallback — a bridge that quietly ran the child itself would \
-         leave a live node no supervisor owned, could kill, or could hand to a re-attaching client.",
+        "marion could not reach this project's supervisor, which is what runs a child: {why} \
+         ({}). Nothing was started and nothing was journaled. The supervisor that ran this node \
+         has probably exited, and a node cannot outlive its supervisor; start the work again.",
         socket.display()
     )]
     SupervisorUnreachable { socket: PathBuf, why: String },
@@ -445,6 +459,24 @@ fn plain_patch_args<'a>(revs: &[&'a str]) -> Vec<&'a str> {
         .copied()
         .chain(revs.iter().copied())
         .collect()
+}
+
+/// **The patch and the paths between two commits** of the operator's `repo`, in the plain dialect
+/// a contract's patch is written in — what a review of work built over several nodes is shown
+/// (`crate::review::Target::spanning`).
+pub fn commits_change(repo: &Path, a: &Oid, b: &Oid) -> Result<(String, Vec<PathBuf>), SpawnError> {
+    let tree = Tree::Operator(repo);
+    let patch = git(tree, &plain_patch_args(&[&a.0, &b.0]))?;
+    let paths = git(
+        Tree::Operator(repo),
+        &["diff", "--name-only", "--no-renames", &a.0, &b.0],
+    )?
+    .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(PathBuf::from)
+    .collect();
+    Ok((patch, paths))
 }
 
 /// `git args` on `tree`, through [`crate::gitcmd::command`]'s hardening.
@@ -1802,22 +1834,77 @@ pub struct ChildOutcome {
     /// contract states it as marion's synthesis, never as the child's report
     /// (`narrative_synthesized`, §7.6 step 5).
     pub unreported_tail: Option<String>,
+    /// **The typed report**: the `data` of the report [`Self::narrative`] was taken from, where the
+    /// spawn declared a `report_schema` and that report's `data` matched it. Always `None` where no
+    /// schema was declared.
+    pub data: Option<serde_json::Value>,
+    /// **Where the last turn stood toward the report when the run ended**:
+    /// [`crate::inbox::AfterReport::Spent`] where the turn ran on past the grace after its report
+    /// and its lane ended it. Set by `run_spawn` from what the lane recorded.
+    pub after_report: crate::inbox::AfterReport,
+    /// **When the report [`Self::narrative`] was taken from arrived** — the instant its turn's
+    /// [`crate::inbox::AfterReport`] armed, as the lane noted it. Set by `run_spawn`; `None` where
+    /// no turn reported, or the lane read no reports (a node with no inbox).
+    pub reported_at: Option<SystemTime>,
+    /// **When the node's stream first said anything**, from its session watch. Set by `run_spawn`.
+    pub first_output: Option<SystemTime>,
+}
+
+/// **How marion stopped a child that had already reported** ([`ChildOutcome::stop_after_report`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAfterReport {
+    /// marion did not stop it after a report: it never reported, or it ended on its own.
+    No,
+    /// Its wall clock ran out after its report.
+    Clock,
+    /// Its turn ran on past [`crate::inbox::REPORT_GRACE`] after its report.
+    Grace,
 }
 
 impl ChildOutcome {
+    /// **Whether marion stopped this child after it had reported, and on what** — the one rule for
+    /// a stop that lands on reported work, on every lane: the report stands, verification runs
+    /// over what the child left, and the contract's exit description names the stop.
+    pub fn stop_after_report(&self) -> StopAfterReport {
+        match (
+            self.narrative.is_some(),
+            self.after_report.spent(),
+            self.timed_out,
+        ) {
+            (false, _, _) | (true, false, false) => StopAfterReport::No,
+            (true, true, _) => StopAfterReport::Grace,
+            (true, false, true) => StopAfterReport::Clock,
+        }
+    }
+
     /// Join what the harness's stream said with what marion observed of the process.
     ///
     /// `stderr` is kept printable ([`crate::printable::printable`]): it reaches the contract, the
     /// parent's `spawn` answer and the console, and an operator's pi extensions end their stderr
     /// with a screen's worth of terminal escapes (live s5, 2026-09-30), which a parent's model
     /// then read verbatim.
-    pub fn from_stream(stream: StreamOutcome, exit: ChildExit, stderr: String) -> Self {
+    ///
+    /// **Where the spawn declared a `report_schema`, a report counts only with `data` that matches
+    /// it** ([`typed_report`]): the narrative and data are the last such report's, and a child
+    /// that made none has no narrative, so it ends `Unreported` by the same rule as a child that
+    /// never reported.
+    pub fn from_stream(
+        stream: StreamOutcome,
+        exit: ChildExit,
+        stderr: String,
+        schema: Option<&ReportSchema>,
+    ) -> Self {
         let stderr = match crate::printable::printable(&stderr) {
             std::borrow::Cow::Borrowed(_) => stderr,
             std::borrow::Cow::Owned(clean) => clean,
         };
+        let (narrative, data) = match schema {
+            None => (stream.narrative, None),
+            Some(schema) => typed_report(&stream.reports, schema),
+        };
         Self {
-            narrative: stream.narrative,
+            narrative,
+            data,
             file_change_paths: stream.file_change_paths,
             result_commits: stream.result_commits.into_iter().map(Oid).collect(),
             failure: stream.failure,
@@ -1826,8 +1913,33 @@ impl ChildOutcome {
             timed_out: exit.timed_out,
             stderr,
             unreported_tail: None,
+            after_report: Default::default(),
+            reported_at: None,
+            first_output: None,
         }
     }
+}
+
+/// **The typed report among a stream's `report` calls**: the last whose `data` matches `schema`,
+/// as its narrative and its data, or neither. Earlier calls were refused by the bridge
+/// (`mcp::tool_report`) and corrected; a later one that does not match was refused too, so it does
+/// not withdraw an earlier match. A call with no `data` does not match: the schema asked for it.
+pub fn typed_report(
+    reports: &[serde_json::Value],
+    schema: &ReportSchema,
+) -> (Option<String>, Option<serde_json::Value>) {
+    reports
+        .iter()
+        .rev()
+        .find_map(|args| {
+            let narrative = args.get("narrative")?.as_str()?;
+            let data = args.get("data")?;
+            schema
+                .validate(data)
+                .is_ok()
+                .then(|| (Some(narrative.to_string()), Some(data.clone())))
+        })
+        .unwrap_or((None, None))
 }
 
 /// How a synthesized narrative introduces a child's final words after its own earlier report.
@@ -1870,6 +1982,7 @@ pub fn build_contract(
     // and a check needs two things: a workspace that can answer "what changed" (`changed`), and a
     // pair of scope lists to judge the answer against (`scope`). Either missing means no check
     // happened, and `false` is what says so.
+    let exited = now();
     let scope = Scope::new(ceiling, requested).ok();
     let scope_enforced = scope.is_some() && changed.is_some();
     let changed = changed.unwrap_or_default();
@@ -1886,8 +1999,13 @@ pub fn build_contract(
         }
     }
     // A child that never reported is Unreported even if everything else looks clean — the status
-    // is never silently promoted from a final message.
-    let status = if outcome.timed_out {
+    // is never silently promoted from a final message. **A child that reported keeps its report
+    // when marion then stops it** (its wall clock, or the grace after its report): the work it
+    // reported is finished, and only the turn that ran on was cut.
+    let after_report = outcome.stop_after_report();
+    let status = if after_report != StopAfterReport::No {
+        ExitStatus::Ok
+    } else if outcome.timed_out {
         ExitStatus::TimedOut
     } else if outcome.failure.is_some() {
         // Ahead of the `Unreported` arm on purpose: a child whose stream said *why* it failed has
@@ -1901,7 +2019,17 @@ pub fn build_contract(
     } else {
         ExitStatus::Ok
     };
-    let description = if outcome.timed_out {
+    let description = if after_report == StopAfterReport::Grace {
+        format!(
+            "child reported, then its turn ran on past the {} s marion allows after a report, so \
+             marion ended its process group; its report stands",
+            crate::inbox::REPORT_GRACE.as_secs()
+        )
+    } else if after_report == StopAfterReport::Clock {
+        "child reported, then its turn ran on to its timeout, so marion killed its process group; \
+         its report stands"
+            .into()
+    } else if outcome.timed_out {
         "child exceeded its timeout and its process group was killed".into()
     } else if let Some(signal) = outcome.signal {
         format!("child terminated by signal {signal}")
@@ -1919,8 +2047,11 @@ pub fn build_contract(
         None => description,
     };
     // **Only a child that did not finish `Ok` shows its stderr here**: this is the first line its
-    // parent reads, and a clean run's stderr is the harness's chatter, never the result.
-    let stderr = outcome.stderr.trim();
+    // parent reads, and a clean run's stderr is the harness's chatter, never the result. Without
+    // its escape sequences and control characters, taken before the preview is: a harness's
+    // colours would otherwise reach `marion ls` as raw bytes, and a cut could split a sequence.
+    let stderr = crate::export::scrub::without_escapes(&outcome.stderr);
+    let stderr = stderr.trim();
     let description = if stderr.is_empty() || status == ExitStatus::Ok {
         description
     } else {
@@ -1966,6 +2097,7 @@ pub fn build_contract(
         (n, None) => (n.map(str::to_string), false),
     };
     let completion = Completion {
+        data: outcome.data.clone(),
         status,
         died_before_gate: false,
         reported_early: false,
@@ -2024,6 +2156,7 @@ pub fn build_contract(
         },
         repo,
         base_commit: base,
+        base_ref: None,
         workspace,
         instructions: Capped::whole(instructions),
         acceptance_criteria: criteria.iter().map(Capped::whole).collect(),
@@ -2042,11 +2175,17 @@ pub fn build_contract(
         scope_requested: requested.to_vec(),
         timeout,
         verification,
+        // The moments the lanes observed, not this assembly's: a node that reported and then
+        // hung reads as such. A report no lane timed (a node with no inbox reads none) is dated no
+        // later than the process's end, which is when the contract learns of it.
         timestamps: TaskTimestamps {
             spawned,
-            first_output: None,
-            reported: outcome.narrative.as_ref().map(|_| now()),
-            exited: Some(now()),
+            first_output: outcome.first_output,
+            reported: outcome
+                .narrative
+                .as_ref()
+                .map(|_| outcome.reported_at.unwrap_or(exited)),
+            exited: Some(exited),
         },
         completion: Some(completion),
         repo_config_held: Vec::new(),
@@ -2361,6 +2500,108 @@ mod tests {
     /// carries `Oid`s, and **the conversion is a wrap and nothing else**. A future filter here —
     /// dropping a malformed or unreachable oid — would make the contract imply a check marion never
     /// performed, so the non-oid below is carried through deliberately.
+    fn plan_schema() -> ReportSchema {
+        ReportSchema::new(serde_json::json!({
+            "type": "object",
+            "properties": {"tasks": {"type": "array", "items": {"type": "string"}}},
+            "required": ["tasks"]
+        }))
+        .unwrap()
+    }
+
+    fn reported(calls: &[serde_json::Value]) -> marion_harness::StreamOutcome {
+        let mut s = marion_harness::StreamOutcome {
+            narrative: calls
+                .last()
+                .and_then(|c| c["narrative"].as_str())
+                .map(str::to_string),
+            ..Default::default()
+        };
+        for c in calls {
+            s.note_report(c);
+        }
+        s
+    }
+
+    /// **A typed report is the last report whose data matched**: a refused report followed by a
+    /// corrected one is the corrected one, and a refused one after a match does not withdraw it.
+    #[test]
+    fn a_typed_report_is_the_last_one_whose_data_matched() {
+        let bad = serde_json::json!({"narrative": "first try", "data": {"tasks": "a"}});
+        let good = serde_json::json!({"narrative": "planned", "data": {"tasks": ["a", "b"]}});
+        let bare = serde_json::json!({"narrative": "no data at all"});
+        for calls in [
+            vec![bad.clone(), good.clone()],
+            vec![good.clone(), bad.clone()],
+            vec![bad.clone(), good.clone(), bare.clone()],
+        ] {
+            let out = ChildOutcome::from_stream(
+                reported(&calls),
+                ChildExit::default(),
+                String::new(),
+                Some(&plan_schema()),
+            );
+            assert_eq!(out.narrative.as_deref(), Some("planned"), "{calls:?}");
+            assert_eq!(
+                out.data,
+                Some(serde_json::json!({"tasks": ["a", "b"]})),
+                "{calls:?}"
+            );
+        }
+    }
+
+    /// **A typed child that never reported matching data has no narrative**, which is the rule
+    /// that makes a child `Unreported`; untyped, the same stream is an ordinary report.
+    #[test]
+    fn a_typed_child_with_no_matching_report_ends_unreported() {
+        let calls = [
+            serde_json::json!({"narrative": "first try", "data": {"tasks": "a"}}),
+            serde_json::json!({"narrative": "no data at all"}),
+        ];
+        let typed = ChildOutcome::from_stream(
+            reported(&calls),
+            ChildExit::default(),
+            String::new(),
+            Some(&plan_schema()),
+        );
+        assert_eq!((typed.narrative.as_deref(), &typed.data), (None, &None));
+        let c = build_contract(
+            TaskId("t".into()),
+            AgentId("p".into()),
+            Harness::Codex,
+            RepoIdentity {
+                git_common_dir: None,
+                head_branch: None,
+            },
+            None,
+            Workspace::SharedCwd {
+                path: "/tmp".into(),
+            },
+            "task",
+            &[],
+            &[],
+            &[],
+            Duration::from_secs(60),
+            now(),
+            &typed,
+            None,
+            None,
+            vec![],
+            vec![],
+        );
+        let done = c.completion.unwrap();
+        assert_eq!(done.status, ExitStatus::Unreported);
+        assert_eq!(done.data, None);
+
+        let untyped =
+            ChildOutcome::from_stream(reported(&calls), ChildExit::default(), String::new(), None);
+        assert_eq!(untyped.narrative.as_deref(), Some("no data at all"));
+        assert_eq!(
+            untyped.data, None,
+            "data is read only where a schema asked for it"
+        );
+    }
+
     #[test]
     fn from_stream_wraps_the_childs_commits_without_validating_them() {
         let stream = marion_harness::StreamOutcome {
@@ -2368,7 +2609,7 @@ mod tests {
             result_commits: vec!["not-an-oid".into(), "d".repeat(40)],
             ..Default::default()
         };
-        let out = ChildOutcome::from_stream(stream, ChildExit::default(), String::new());
+        let out = ChildOutcome::from_stream(stream, ChildExit::default(), String::new(), None);
         assert_eq!(
             out.result_commits,
             vec![Oid("not-an-oid".into()), Oid("d".repeat(40))],
@@ -2386,6 +2627,7 @@ mod tests {
             marion_harness::StreamOutcome::default(),
             ChildExit::default(),
             "[pi-reflex] loaded\n\x1b]777;notify;oh-pi;Done\x07\x1b[?2026h\x1b[r".into(),
+            None,
         );
         assert!(
             !out.stderr.contains('\x1b') && !out.stderr.contains('\x07'),
@@ -2473,6 +2715,141 @@ mod tests {
             vec![],
         );
         assert_eq!(c.completion.unwrap().status, ExitStatus::TimedOut);
+    }
+
+    /// **A child that reported keeps its report however marion then stopped it**: at its wall
+    /// clock, or at the grace after its report, the status is the report's and the description
+    /// names the stop — and a failure claim the turn made after the report (a 503 it retried)
+    /// does not demote it. A child that never reported still times out.
+    #[test]
+    fn a_reported_child_stopped_by_marion_keeps_its_report_and_names_the_stop() {
+        let contract = |outcome: &ChildOutcome| {
+            build_contract(
+                TaskId("t".into()),
+                AgentId("r".into()),
+                marion_core::Harness::Acp,
+                RepoIdentity {
+                    git_common_dir: Some("/r/.git".into()),
+                    head_branch: None,
+                },
+                Some(Oid("a".repeat(40))),
+                Workspace::Worktree {
+                    path: "/wt".into(),
+                    branch: "b".into(),
+                },
+                "do it",
+                &[],
+                &[Glob("**".into())],
+                &[Glob("**".into())],
+                Duration::from_secs(900),
+                now(),
+                outcome,
+                Some(vec![]),
+                None,
+                vec![],
+                vec![],
+            )
+            .completion
+            .unwrap()
+        };
+        let reported = |timed_out, after_report| ChildOutcome {
+            narrative: Some("did it".into()),
+            failure: Some("503 high demand".into()),
+            timed_out,
+            after_report,
+            signal: Some(9),
+            ..ChildOutcome::default()
+        };
+        let clock = contract(&reported(true, crate::inbox::AfterReport::Unreported));
+        assert_eq!(clock.status, ExitStatus::Ok);
+        assert!(
+            clock.exit.description.contains("ran on to its timeout")
+                && clock.exit.description.contains("its report stands"),
+            "{}",
+            clock.exit.description
+        );
+        let grace = contract(&reported(true, crate::inbox::AfterReport::Spent));
+        assert_eq!(grace.status, ExitStatus::Ok);
+        assert!(
+            grace
+                .exit
+                .description
+                .contains("past the 60 s marion allows after a report"),
+            "{}",
+            grace.exit.description
+        );
+        let unreported = ChildOutcome {
+            narrative: None,
+            ..reported(true, crate::inbox::AfterReport::Unreported)
+        };
+        assert_eq!(contract(&unreported).status, ExitStatus::TimedOut);
+    }
+
+    /// **The contract dates a report by its arrival, not by its own assembly**: a node that
+    /// reported and then ran on until marion ended it reads as such, its first output is the one
+    /// its stream gave, and a report no lane timed is dated no later than the exit.
+    #[test]
+    fn a_contract_dates_the_report_and_first_output_when_they_happened() {
+        let timestamps = |outcome: &ChildOutcome| {
+            build_contract(
+                TaskId("t".into()),
+                AgentId("r".into()),
+                marion_core::Harness::Acp,
+                RepoIdentity {
+                    git_common_dir: Some("/r/.git".into()),
+                    head_branch: None,
+                },
+                None,
+                Workspace::Worktree {
+                    path: "/wt".into(),
+                    branch: "b".into(),
+                },
+                "do it",
+                &[],
+                &[Glob("**".into())],
+                &[Glob("**".into())],
+                Duration::from_secs(900),
+                now(),
+                outcome,
+                None,
+                None,
+                vec![],
+                vec![],
+            )
+            .timestamps
+        };
+        let ago = |s| SystemTime(std::time::SystemTime::now() - std::time::Duration::from_secs(s));
+        let hung = ChildOutcome {
+            narrative: Some("did it".into()),
+            after_report: crate::inbox::AfterReport::Spent,
+            reported_at: Some(ago(120)),
+            first_output: Some(ago(300)),
+            ..ChildOutcome::default()
+        };
+        let t = timestamps(&hung);
+        assert_eq!(t.reported, hung.reported_at);
+        assert_eq!(t.first_output, hung.first_output);
+        assert!(
+            t.reported.unwrap().0 < t.exited.unwrap().0,
+            "a report then a hang is told apart from the contract: {t:?}"
+        );
+        // No narrative: no report time, whatever a lane noted.
+        let unreported = ChildOutcome {
+            narrative: None,
+            ..hung
+        };
+        assert_eq!(timestamps(&unreported).reported, None);
+        // A report no lane timed is dated at the latest moment it can have arrived.
+        let untimed = ChildOutcome {
+            narrative: Some("did it".into()),
+            ..ChildOutcome::default()
+        };
+        let t = timestamps(&untimed);
+        assert_eq!(t.reported, t.exited);
+        assert_eq!(
+            t.first_output, None,
+            "a node that said nothing has no first output"
+        );
     }
 
     #[test]
@@ -2761,6 +3138,41 @@ mod tests {
                 .exit
                 .description
                 .ends_with("; stderr: why it stopped")
+        );
+    }
+
+    /// **A failed child's stderr reaches its description without a terminal's escapes**: colours,
+    /// a title-setting OSC and stray controls are taken out before the preview is cut, so
+    /// `marion ls`'s reason reads as text and a cut never leaves half a sequence. A stderr that
+    /// was nothing but escapes adds nothing.
+    #[test]
+    fn a_failed_childs_stderr_preview_carries_no_escape_sequence() {
+        let failed = |stderr: String| {
+            verified_contract(
+                ChildOutcome {
+                    exit_code: Some(1),
+                    stderr,
+                    ..ChildOutcome::default()
+                },
+                vec![],
+                vec![],
+            )
+            .completion
+            .unwrap()
+            .exit
+            .description
+        };
+        let d = failed(
+            "\u{1b}[1;31mError:\u{1b}[0m model \u{1b}]0;title\u{7}not found\r\u{8}\n".into(),
+        );
+        assert!(d.ends_with("; stderr: Error: model not found"), "{d:?}");
+        assert!(!d.chars().any(|c| c.is_control()), "{d:?}");
+        let long = format!("{}\u{1b}[31mtail", "x".repeat(510));
+        let d = failed(long);
+        assert!(!d.contains('\u{1b}') && !d.contains("[31"), "{d:?}");
+        assert_eq!(
+            failed("\u{1b}[2J\u{1b}[H".into()),
+            "child exited with code 1"
         );
     }
 

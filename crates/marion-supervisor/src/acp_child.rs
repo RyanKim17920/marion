@@ -59,6 +59,7 @@ use serde_json::{Value, json};
 
 use marion_harness::{AgentHandshake, Invocation, acp};
 
+use crate::inbox::{Boundary, Descendants};
 use crate::rpc::{Peer, clip};
 
 pub use crate::rpc::turn_exit;
@@ -106,6 +107,12 @@ const SESSION_BUDGET: Duration = Duration::from_secs(60);
 /// — but it is not worth waiting for indefinitely, because an agent that ignores the cancel is
 /// exactly the agent the kill below exists for.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a cancelled node's turn is given to answer `session/cancel`: half the ACP row's
+/// headless abort grace, so the shutdown that follows has the other half before the canceller
+/// kills what is left. opencode answers `cancelled` at once.
+const ABORT_ANSWER: Duration =
+    Duration::from_millis(acp::SPEC.abort.headless.grace_ms() as u64 / 2);
 
 /// How much of the agent's stderr a refusal carries. Enough to hold a stack trace's last words;
 /// bounded because an error message is read by a person and an agent that fails at startup can
@@ -532,15 +539,31 @@ pub fn run_acp_child(spec: AcpChildSpec<'_>) -> Result<AcpRun, AcpChildError> {
             )?;
         }
     }
-    let answered = prompt_session(
+    let settled = prompt_session(
         &mut agent,
         &session,
         spec.prompt,
         deadline,
         spec.turns.as_ref(),
     )?;
+    let (mut run, _) = agent.finish(matches!(settled, Settled::CutShort(_)));
+    if let Settled::CutShort(after) = settled {
+        run.after_report = after;
+    }
+    Ok(run)
+}
 
-    Ok(agent.finish(!answered).0)
+/// **How [`prompt_session`] left the session.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// Every prompt was answered and the inbox sealed, or the agent ended on its own.
+    Answered,
+    /// marion cut the session short: at the wall clock, or ([`crate::inbox::AfterReport::Spent`])
+    /// at the grace a turn has after the node's report.
+    CutShort(crate::inbox::AfterReport),
+    /// The node was cancelled ([`abort_prompt`]): its record is the cancel's, and the session ends
+    /// by marion's ordinary shutdown, not as a session marion timed out.
+    Cancelled,
 }
 
 /// §3.3's stage two: `initialize`, and the narrowed capabilities it answers with.
@@ -693,8 +716,11 @@ fn select_in_session(
 }
 
 /// `session/prompt` — the first, and every one the node's inbox then holds — and the turn's expiry.
-/// `false` when marion cut the session short: a prompt the agent never answered, or a hold that
-/// outlived the wall clock.
+/// [`Settled::CutShort`] when marion cut the session short: a prompt the agent never answered, a
+/// hold that outlived the wall clock, or a turn that ran on past [`crate::inbox::REPORT_GRACE`]
+/// after the node's report ([`crate::inbox::AfterReport`], the rule every turn lane shares: the
+/// prompt's wait runs to the grace once a frame of the turn holds the report, and the prompt is
+/// then cancelled as it is at the clock).
 ///
 /// Every prompt in flight settles before a boundary: the next queued message is then sent as a
 /// prompt of its own, an empty inbox still owed a background child's end is waited on, and one
@@ -713,73 +739,143 @@ fn prompt_session(
     prompt: &str,
     deadline: Instant,
     turns: Option<&crate::inbox::TurnFeed>,
-) -> Result<bool, AcpChildError> {
+) -> Result<Settled, AcpChildError> {
+    use crate::inbox::AfterReport;
     let mut last_id = FIRST_PROMPT_ID;
+    // The running turn's standing toward the report, and how many frames preceded what it has been
+    // read over: counted before the prompt goes, so a frame the agent writes at once is still read.
+    let mut after = AfterReport::Unreported;
+    let mut read = agent.frame_count();
     send(
         agent,
         &acp::prompt_request(last_id, session, prompt),
         "session/prompt",
     )?;
     if let Some(feed) = turns {
-        feed.source.attach_port(agent.wake_port());
+        feed.source.attach_port(agent.abort_port());
     }
     let folding = turns.filter(|f| f.folds());
     let mut pending = vec![last_id];
     loop {
         while let Some(&id) = pending.first() {
             let mut sent = Vec::new();
-            let answered = agent.settle_while(id, deadline, |agent| {
-                let Some(feed) = folding.filter(|_| agent.take_wake()) else {
-                    return;
-                };
-                while let Some(msg) = feed.source.take_next() {
-                    last_id += 1;
-                    if send_turn(agent, feed, session, last_id, &msg, VIA_MID_TURN) {
-                        sent.push(last_id);
+            // Re-entered once, with the grace as its bound, when a frame arms it.
+            let answered = loop {
+                let mut armed = false;
+                let got = agent.settle_until(after.bound(deadline), |agent| {
+                    if agent.aborted() {
+                        return Some(Prompted::Aborted);
                     }
+                    if let Some(feed) = folding.filter(|_| agent.take_wake()) {
+                        while let Some(msg) = feed.source.take_next() {
+                            last_id += 1;
+                            if send_turn(agent, feed, session, last_id, &msg, VIA_MID_TURN) {
+                                sent.push(last_id);
+                            }
+                        }
+                    }
+                    if let Some(feed) = turns.filter(|_| after == AfterReport::Unreported)
+                        && agent.frame_count() > read
+                    {
+                        // Counted first: a frame landing between the two reads is read again
+                        // next time, never skipped.
+                        let upto = agent.frame_count();
+                        let new = agent.frames_since(read);
+                        read = upto;
+                        after = feed
+                            .after_line(after, &new, || agent.frames_since(agent.last_turn_line));
+                        agent.reported_at = after.reported_at().or(agent.reported_at);
+                        armed = after != AfterReport::Unreported;
+                    }
+                    let answer = agent.responses.iter().find(|(k, _)| *k == id);
+                    match answer {
+                        Some((_, f)) => Some(Prompted::Answered(f.clone())),
+                        None => armed.then_some(Prompted::Armed),
+                    }
+                });
+                match got {
+                    Some(Prompted::Answered(frame)) => break Some(frame),
+                    Some(Prompted::Armed) => continue,
+                    Some(Prompted::Aborted) => return Ok(abort_prompt(agent, session, last_id)),
+                    None => break None,
                 }
-            });
+            };
             pending.remove(0);
             pending.extend(sent);
             if answered.is_none() {
                 let _ = agent.write(&acp::cancel_notification(session));
                 agent.settle(last_id, Instant::now() + CANCEL_GRACE);
-                return Ok(false);
+                return Ok(Settled::CutShort(after.expired(Some(deadline))));
             }
         }
         let Some(feed) = turns else {
-            return Ok(true);
+            return Ok(Settled::Answered);
         };
-        // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
+        // The shared rule, §7.6's grace turn included (`TurnFeed::boundary`).
         let since = agent.frames_since(agent.last_turn_line);
-        feed.ask_for_report(&since, Instant::now() < deadline);
-        match feed.source.take_or_seal() {
-            Some(msg) => {
+        let decided = feed.boundary(
+            None,
+            feed.report_of(&since),
+            Instant::now() < deadline,
+            Descendants::AfterSession,
+            || feed.reported(&agent.frames_since(0)),
+        );
+        match decided {
+            Boundary::Deliver(msg) | Boundary::AskForReport(msg) => {
                 last_id += 1;
                 if !send_turn(agent, feed, session, last_id, &msg, VIA_NEXT_TURN) {
-                    return Ok(true);
+                    return Ok(Settled::Answered);
                 }
                 pending.push(last_id);
+                after = AfterReport::Unreported;
+                // The count before the prompt went ([`send_turn`]), so its first frames are read.
+                read = agent.last_turn_line;
             }
-            // Owed a background child's end: wait for the inbox, bounded by the wall clock — unless
-            // the node reported, which concludes it (§7.6's reported-early exemption).
-            None if feed.source.held() && !feed.reported(&agent.frames_since(0)) => loop {
+            // Owed a background child's end: wait for the inbox, bounded by the wall clock.
+            Boundary::Hold => loop {
+                // Cancelled while idle: no prompt to cancel, and the shutdown ends the session.
+                if agent.aborted() {
+                    return Ok(Settled::Cancelled);
+                }
                 if agent.take_wake() {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    return Ok(false);
+                    return Ok(Settled::CutShort(AfterReport::Unreported));
                 }
                 if agent.exited() {
-                    return Ok(true);
+                    return Ok(Settled::Answered);
                 }
                 // Answered while waiting: an agent may still ask marion something between turns.
                 agent.classify();
                 agent.wait_event(deadline);
             },
-            None => return Ok(true),
+            // Idle at the clock with a turn waiting: no prompt to cancel.
+            Boundary::Expired => return Ok(Settled::CutShort(AfterReport::Unreported)),
+            Boundary::End => return Ok(Settled::Answered),
         }
     }
+}
+
+/// What one wait on a pending prompt ended on.
+enum Prompted {
+    Answered(String),
+    /// A frame armed the grace after the report: wait again, to the grace.
+    Armed,
+    /// The node is being cancelled.
+    Aborted,
+}
+
+/// **A cancelled node's running turn, ended by the protocol's own verb**: `session/cancel`, then
+/// the prompt's `cancelled` answer waited for at most [`ABORT_ANSWER`], so the shutdown that
+/// follows ([`Driver::finish`]) lands inside the grace the canceller gives the ACP row's abort.
+fn abort_prompt(agent: &mut Driver<'_>, session: &str, last_id: u64) -> Settled {
+    // The cancel's own wake, consumed: the wait below is for the answer.
+    agent.take_wake();
+    if agent.write(&acp::cancel_notification(session)).is_ok() {
+        agent.settle(last_id, Instant::now() + ABORT_ANSWER);
+    }
+    Settled::Cancelled
 }
 
 /// Send a taken message as `session/prompt` `id` and journal how it went. `false` when the agent's
@@ -2646,5 +2742,85 @@ exit 0"#;
             "a reported agent is not held to its bound"
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// **A prompt that runs on after its report is cancelled at the grace, not at the clock**
+    /// (opencode 2.x retried a 503 for minutes after `report`): the update that carries the report
+    /// arms it, the prompt is never answered, and the session is cut one grace later, recording
+    /// [`crate::inbox::AfterReport::Spent`].
+    ///
+    /// Mutation: drop the arm in `prompt_session` and the session waits out its 20 s bound.
+    #[test]
+    fn a_prompt_that_runs_on_after_its_report_is_cancelled_at_the_grace() {
+        let dir = scratch("acp-after-report");
+        let fx = fed(MidTurn::Queue);
+        let script = r#"read -r prompt
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"rawInput":{"narrative":"REPORTED"}}}}'
+sleep 30"#;
+        let inv = fed_agent(&dir, script);
+        let reporting = Fed {
+            feed: fx
+                .feed
+                .clone()
+                .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")))
+                .with_report_grace(Duration::from_millis(300)),
+            ..fx
+        };
+        let started = Instant::now();
+        let run = run_acp_child(reporting.spec(&inv)).expect("the session ends");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(run.after_report, crate::inbox::AfterReport::Spent);
+        // Dated at the report's arrival, a whole grace before the turn was ended.
+        let reported = run.reported_at.expect("the report's arrival is kept").0;
+        assert!(reported.elapsed().unwrap() >= Duration::from_millis(300));
+    }
+
+    /// **A cancelled node's turn is ended by `session/cancel`**, and the session then ends by
+    /// marion's shutdown inside the row's abort grace. The ACP lane took no abort, so every
+    /// operator cancel of an opencode 2.x node was a SIGKILL at once, reported as "ignored the
+    /// abort".
+    ///
+    /// Mutation: attach `wake_port` instead of `abort_port` and the inbox's abort answers `false`.
+    #[test]
+    fn a_cancelled_prompt_is_ended_by_session_cancel_within_the_abort_grace() {
+        let dir = scratch("acp-abort");
+        let (held, cancel) = (dir.join("held"), dir.join("cancel"));
+        let fx = fed(MidTurn::Queue);
+        let script = format!(
+            r#"read -r prompt
+: > '{held}'
+read -r line
+printf '%s\n' "$line" > '{cancel}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"cancelled"}}}}'
+read -r more
+exit 0"#,
+            held = held.display(),
+            cancel = cancel.display(),
+        );
+        let inv = fed_agent(&dir, &script);
+        let started = Instant::now();
+        let (run, took) = std::thread::scope(|s| {
+            let canceller = s.spawn(|| {
+                wait_for_file(&held);
+                fx.inboxes.cancel(&fx.agent);
+                fx.inboxes.abort(&fx.agent)
+            });
+            let run = run_acp_child(fx.spec(&inv)).expect("the session ends");
+            assert!(canceller.join().unwrap(), "the lane takes the abort");
+            (run, started.elapsed())
+        });
+        let grace = Duration::from_millis(u64::from(acp::SPEC.abort.headless.grace_ms()));
+        assert!(
+            took < grace,
+            "ended in {took:?}, past the {grace:?} abort grace"
+        );
+        let sent: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&cancel).unwrap().trim()).unwrap();
+        assert_eq!(sent["method"], "session/cancel", "{sent}");
+        assert!(
+            !run.exit.timed_out,
+            "a cancel is not a session marion timed out"
+        );
+        assert!(run.stdout.contains("\"cancelled\""), "{}", run.stdout);
     }
 }

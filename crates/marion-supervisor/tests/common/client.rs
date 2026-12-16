@@ -187,9 +187,12 @@ impl Client {
     pub fn spawn_root(&mut self, repo: &Path, prompt: &str, timeout_secs: u64) -> AgentId {
         let id = self.send(Call::AgentSpawn(
             marion_core::proto::params::AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
-                budget_tokens: None,
+                budget_usd: None,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: "claude-orchestrator".into(),
                 prompt: prompt.into(),

@@ -7,20 +7,27 @@
 //! module is the part that decides, at each stop of the process, whether there is a next turn;
 //! `run.rs` launches it.
 //!
-//! # The boundary, in order
+//! # The boundary
 //!
-//! 1. **A death is the end.** A process that did not stop on its own — killed, crashed, out of
-//!    clock — takes no further turn; what waits is dropped when the node closes.
-//! 2. **A message already waiting is the next turn** — one queued while the process ran.
-//! 3. **Otherwise the §7.6 gate runs**, and a hold is a wait for a message: one that arrives while
+//! **A death is the end.** A process that did not stop on its own — killed, crashed, out of clock,
+//! or stopped on the harness's own failure claim — takes no further turn; what waits is dropped
+//! when the node closes. Every other stop takes the rule every lane takes
+//! ([`TurnFeed::boundary`]), with this lane's hold for live descendants in it
+//! ([`Descendants::Gate`]):
+//!
+//! 1. **A message already waiting is the next turn** — one queued while the process ran.
+//! 2. **Otherwise the §7.6 gate runs**, and a hold is a wait for a message: one that arrives while
 //!    the node is held for its descendants (a child's end, a parent's steer) ends the hold and is
-//!    the next turn — §7.6 step 2's re-prompt (`descendant_gate::gate_or_woken`). A generation that
-//!    stopped without reporting is then asked once for its report, as the next turn.
-//! 4. **Once the gate settles, the inbox is taken or sealed in one step**, and while it is held
-//!    open for a message still owed ([`TurnSource::held`]) the driver waits for it on the node's
-//!    clock rather than seal — **unless the node reported early**: §7.6 accepts a staged report
-//!    with live descendants as a deliberate conclusion at once, so nothing owed keeps it waiting,
-//!    and the child's end finds the node ended (its close settles the debt).
+//!    the next turn — §7.6 step 2's re-prompt (`descendant_gate::gate_or_woken`).
+//! 3. **Otherwise a generation that stopped without reporting is asked once for its report**, as
+//!    the next generation — only where a next generation can carry it: a session to relaunch
+//!    under (without one the lane's policy narrows to [`OwedReport::EndMissing`]) and time on
+//!    the clock.
+//! 4. **Otherwise the inbox is taken or sealed in one step**, and while it is held open for a
+//!    message still owed ([`TurnSource::held`]) the driver waits on the inbox's ring, on the
+//!    node's clock, and decides again — **unless the node reported**: §7.6 accepts a report with
+//!    live descendants as a deliberate conclusion at once, so nothing owed keeps it waiting, and
+//!    the child's end finds the node ended (its close settles the debt).
 //!
 //! A message that cannot be a turn — the node's stream never named a session, or its clock is
 //! spent — is dropped with that reason and the boundary is taken again.
@@ -31,40 +38,38 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::Instant;
 
+use marion_harness::spec::OwedReport;
+
 use crate::descendant_gate::{Gated, Pause, Stop, Waited};
-use crate::inbox::{Latch, Message, TurnSource};
+use crate::inbox::{Boundary, Descendants, Latch, Message, Report, TurnFeed};
 use crate::spawn::ChildOutcome;
 
-/// A node's inbox with the port its driver blocks on attached.
+/// A node's feed with the port its driver blocks on attached.
 ///
 /// The port is a [`Latch::ringing`] one, so a wait can sit in `poll(2)` on its pipe beside the
 /// registry's change signal (the descendant gate's hold) with no timer: every message, every
 /// settled debt and the inbox's close ring it.
 pub(crate) struct Turns {
-    source: Arc<dyn TurnSource>,
+    feed: TurnFeed,
     latch: Arc<Latch>,
     ring: Option<Arc<crate::wake::Pipe>>,
 }
 
 impl Turns {
-    pub(crate) fn attach(source: Arc<dyn TurnSource>) -> Self {
+    pub(crate) fn attach(feed: TurnFeed) -> Self {
         let ring = crate::wake::Pipe::new().ok().map(Arc::new);
         let latch = Arc::new(match &ring {
             Some(ring) => Latch::ringing(Arc::clone(ring)),
             None => Latch::default(),
         });
-        source.attach_port(latch.clone());
-        Turns {
-            source,
-            latch,
-            ring,
-        }
+        feed.source.attach_port(latch.clone());
+        Turns { feed, latch, ring }
     }
 
-    /// Wait until `until` for a message and take it, returning early — with nothing — when one of
-    /// `also` is readable. A source that has no descriptor (`None` in `also`, or no ring) makes the
-    /// wait re-check at [`crate::wake::DEGRADED_RECHECK`].
-    fn wait_take(&self, until: Instant, also: &[Option<BorrowedFd<'_>>]) -> Option<Message> {
+    /// Wait until `until` for the inbox's ring, returning early when one of `also` is readable;
+    /// `true` iff the inbox rang. A source that has no descriptor (`None` in `also`, or no ring)
+    /// makes the wait re-check at [`crate::wake::DEGRADED_RECHECK`].
+    fn wait(&self, until: Instant, also: &[Option<BorrowedFd<'_>>]) -> bool {
         let mut fds = vec![self.ring.as_ref().map(|r| r.fd())];
         fds.extend_from_slice(also);
         crate::wake::wait_until(&fds, Some(until));
@@ -72,19 +77,24 @@ impl Turns {
         if let Some(ring) = &self.ring {
             ring.drain();
         }
-        if self.latch.take() {
-            self.source.take_next()
+        self.latch.take()
+    }
+
+    /// [`Self::wait`], then take the message that rang, if one did.
+    fn wait_take(&self, until: Instant, also: &[Option<BorrowedFd<'_>>]) -> Option<Message> {
+        if self.wait(until, also) {
+            self.feed.source.take_next()
         } else {
             None
         }
     }
 
     pub(crate) fn delivered(&self, id: &str, via: &str) {
-        self.source.delivered(id, via);
+        self.feed.source.delivered(id, via);
     }
 
     pub(crate) fn dropped(&self, id: &str, reason: &str) {
-        self.source.dropped(id, reason);
+        self.feed.source.dropped(id, reason);
     }
 }
 
@@ -106,14 +116,8 @@ pub(crate) type Gate<'a> =
 ///
 /// `unreported` says the generation that just stopped did not call `report`; `session` is what the
 /// node's stream named, `deadline` is the end of the node's own wall clock, and `gate` is §7.6's
-/// gate over the outcome so far. `turns` is `None` for a node with no inbox, which takes exactly
-/// the turn it was launched with.
-///
-/// **An unreported stop is asked once for its report** (§7.6's grace turn): once the gate settles
-/// with nothing waiting, and only where a next generation can carry the request — a session to
-/// relaunch under and time on the clock — marion's request is queued ([`TurnSource::
-/// request_report`]) and taken as the next turn like any message. The inbox asks a node at most
-/// once, so the next unreported stop is the last.
+/// gate over the outcome so far, run at most once per stop. `turns` is `None` for a node with no
+/// inbox, which takes exactly the turn it was launched with.
 pub(crate) fn boundary(
     turns: Option<&Turns>,
     outcome: &ChildOutcome,
@@ -122,38 +126,57 @@ pub(crate) fn boundary(
     deadline: Instant,
     gate: &mut Gate<'_>,
 ) -> Turn {
+    let mut unwoken = |until: Instant, changes: Option<BorrowedFd<'_>>| {
+        crate::wake::wait_until(&[changes], Some(until));
+        None
+    };
     let Some(turns) = turns.filter(|_| Stop::of(outcome) != Stop::Involuntary) else {
-        let mut unwoken = |until: Instant, changes: Option<BorrowedFd<'_>>| {
-            crate::wake::wait_until(&[changes], Some(until));
-            None
-        };
         return Turn::Last(settled(gate(outcome, &mut unwoken)));
     };
+    // A relaunch needs a session to resume: a node whose stream named none cannot be asked.
+    let feed = TurnFeed {
+        owed_report: match session {
+            Some(_) => turns.feed.owed_report,
+            None => OwedReport::EndMissing,
+        },
+        ..turns.feed.clone()
+    };
+    let report = if unreported {
+        Report::Owed
+    } else {
+        Report::Made
+    };
+    let mut gated: Option<Gated> = None;
     loop {
-        let message = match turns.source.take_next() {
-            Some(m) => m,
+        let mut hold = || match gated {
+            Some(_) => None,
             None => match gate(outcome, &mut |until, changes| {
                 turns.wait_take(until, &[changes])
             }) {
-                Waited::Woken(m) => m,
-                Waited::Settled(gated) => {
-                    if unreported
-                        && session.is_some()
-                        && !deadline.saturating_duration_since(Instant::now()).is_zero()
-                    {
-                        turns.source.request_report();
-                    }
-                    let next = if gated.reported_early {
-                        turns.source.take_next()
-                    } else {
-                        take_or_seal(turns, deadline)
-                    };
-                    match next {
-                        Some(m) => m,
-                        None => return Turn::Last(gated),
-                    }
+                Waited::Woken(m) => Some(m),
+                Waited::Settled(g) => {
+                    gated = Some(g);
+                    None
                 }
             },
+        };
+        let decided = feed.boundary(
+            None,
+            report,
+            Instant::now() < deadline,
+            Descendants::Gate(&mut hold),
+            // Any generation's report concludes the node (§7.6's reported-early exemption).
+            || outcome.narrative.is_some(),
+        );
+        let message = match decided {
+            Boundary::Deliver(m) | Boundary::AskForReport(m) => m,
+            // Owed a background child's end: wait for the inbox on the node's clock, then decide
+            // again. The wait ends on the inbox's ring or the deadline, never on a timer.
+            Boundary::Hold if Instant::now() < deadline => {
+                turns.wait(deadline, &[]);
+                continue;
+            }
+            Boundary::Hold | Boundary::Expired | Boundary::End => break,
         };
         match (session, deadline.saturating_duration_since(Instant::now())) {
             (None, _) => turns.dropped(
@@ -161,10 +184,9 @@ pub(crate) fn boundary(
                 "the node's stream never named a harness session, so there is none to relaunch it \
                  under and no next turn can carry this message",
             ),
-            (Some(_), left) if left.is_zero() => turns.dropped(
-                &message.id,
-                "the node's wall clock is spent, so no next turn can carry this message",
-            ),
+            (Some(_), left) if left.is_zero() => {
+                turns.dropped(&message.id, crate::inbox::CLOCK_SPENT);
+            }
             (Some(s), _) => {
                 return Turn::Next {
                     message,
@@ -173,6 +195,7 @@ pub(crate) fn boundary(
             }
         }
     }
+    Turn::Last(gated.unwrap_or_else(|| settled(gate(outcome, &mut unwoken))))
 }
 
 /// A gate that cannot be woken has settled.
@@ -181,26 +204,6 @@ fn settled(w: Waited<Message>) -> Gated {
         Waited::Settled(g) => g,
         // Unreachable: the wait handed to it never returns a message.
         Waited::Woken(_) => Gated::default(),
-    }
-}
-
-/// Take the next message or seal the inbox; while a message is still owed, wait for it on the
-/// node's clock instead of sealing. The wait ends on the inbox's ring — a message, a settled debt,
-/// the close — or the deadline, never on a timer.
-fn take_or_seal(turns: &Turns, deadline: Instant) -> Option<Message> {
-    loop {
-        if let Some(m) = turns.source.take_or_seal() {
-            return Some(m);
-        }
-        if !turns.source.held() {
-            return None;
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        if let Some(m) = turns.wait_take(deadline, &[]) {
-            return Some(m);
-        }
     }
 }
 
@@ -214,6 +217,8 @@ fn take_or_seal(turns: &Turns, deadline: Instant) -> Option<Message> {
 pub(crate) fn fold(earlier: ChildOutcome, later: ChildOutcome) -> ChildOutcome {
     let reported = later.narrative.is_some();
     ChildOutcome {
+        // A typed report's data is the report's, so it is kept or replaced with its narrative.
+        data: if reported { later.data } else { earlier.data },
         narrative: if reported {
             later.narrative
         } else {
@@ -226,6 +231,14 @@ pub(crate) fn fold(earlier: ChildOutcome, later: ChildOutcome) -> ChildOutcome {
         exit_code: later.exit_code,
         signal: later.signal,
         timed_out: later.timed_out,
+        after_report: later.after_report,
+        // The report's arrival goes with its narrative; the first output is the first generation's.
+        reported_at: if reported {
+            later.reported_at
+        } else {
+            earlier.reported_at
+        },
+        first_output: earlier.first_output.or(later.first_output),
         stderr: match (earlier.stderr.is_empty(), later.stderr.is_empty()) {
             (_, true) => earlier.stderr,
             (true, false) => later.stderr,
@@ -285,10 +298,13 @@ mod tests {
                 .unwrap()
         }
         fn turns(&self) -> Turns {
-            Turns::attach(Arc::new(BoundInbox::new(
-                Arc::clone(&self.inboxes),
-                self.agent.clone(),
-            )))
+            Turns::attach(TurnFeed::new(
+                Arc::new(BoundInbox::new(
+                    Arc::clone(&self.inboxes),
+                    self.agent.clone(),
+                )),
+                CONT,
+            ))
         }
         fn dropped(&self) -> Vec<(String, String)> {
             self.log
@@ -485,6 +501,37 @@ mod tests {
         );
     }
 
+    /// **The wait a death's gate is handed never wakes**, so a gate that answers `Woken` there is
+    /// out of contract: today the message it names is discarded and the verdict is the default
+    /// (nothing gated), silently. Pinned so a change to that arm is a visible decision.
+    #[test]
+    fn a_gate_that_claims_a_wake_after_a_death_settles_as_nothing_gated() {
+        let fx = fx();
+        let turns = fx.turns();
+        let died = ChildOutcome {
+            signal: Some(9),
+            ..ChildOutcome::default()
+        };
+        let mut woke = |_: &ChildOutcome, pause: &mut Pause<'_, Message>| {
+            assert!(
+                pause(Instant::now(), None).is_none(),
+                "the wait never wakes"
+            );
+            Waited::Woken(Message {
+                id: "m-x".into(),
+                source: Source::Operator,
+                text: "x".into(),
+                queued_at: std::time::SystemTime::now(),
+            })
+        };
+        let t = boundary(Some(&turns), &died, false, Some("s"), later(), &mut woke);
+        let Turn::Last(gated) = t else {
+            panic!("a death is the last turn: {t:?}")
+        };
+        assert!(!gated.died_before_gate && !gated.reported_early && !gated.held_to_timeout);
+        assert!(gated.live_descendants_at_report.is_empty() && gated.note.is_none());
+    }
+
     /// **The gate's hold waits on the inbox**: a steer queued while the node is held wakes the
     /// wait the gate was handed, and is the next turn.
     #[test]
@@ -581,7 +628,8 @@ mod tests {
     }
 
     /// **A node that reported early is not held for what it is owed**: §7.6 accepts the report at
-    /// once, so the boundary ends the node without waiting on the clock.
+    /// once, so the boundary ends the node without waiting on the clock. The report is the
+    /// outcome's (any generation's), the same fact the gate reads as `reported_early`.
     #[test]
     fn a_node_that_reported_early_is_not_held_for_an_owed_message() {
         let fx = fx();
@@ -593,10 +641,14 @@ mod tests {
                 ..Gated::default()
             })
         };
+        let reported = ChildOutcome {
+            narrative: Some("done, a child still runs".into()),
+            ..stopped()
+        };
         let started = Instant::now();
         let t = boundary(
             Some(&turns),
-            &stopped(),
+            &reported,
             false,
             Some("s"),
             later(),
@@ -607,6 +659,43 @@ mod tests {
         };
         assert!(gated.reported_early);
         assert!(started.elapsed() < Duration::from_secs(5), "not held");
+    }
+
+    /// **An owed end that is settled with no message leaves the report still owed, and it is
+    /// asked for**: the hold waited for the child's end, the debt went another way, and the
+    /// boundary decides again, now asking the unreported node once, as every lane does. The gate
+    /// runs once per stop, not again after the hold.
+    #[test]
+    fn a_debt_settled_without_a_message_is_followed_by_the_report_request() {
+        let fx = fx();
+        assert!(fx.inboxes.owe(&fx.agent));
+        let turns = fx.turns();
+        let (inboxes, agent) = (Arc::clone(&fx.inboxes), fx.agent.clone());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            inboxes.release(&agent);
+        });
+        let mut runs = 0;
+        let started = Instant::now();
+        let t = boundary(
+            Some(&turns),
+            &stopped(),
+            true,
+            Some("thread-1"),
+            later(),
+            &mut admitting(&mut runs),
+        );
+        releaser.join().unwrap();
+        let Turn::Next { message, session } = t else {
+            panic!("the owed report is asked for: {t:?}")
+        };
+        assert_eq!(message.source, Source::ReportRequested);
+        assert_eq!(session, "thread-1");
+        assert_eq!(runs, 1, "the gate ran once");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "woken, not timed out"
+        );
     }
 
     /// Nothing waiting and nothing owed: the last turn, sealed.
@@ -660,6 +749,38 @@ mod tests {
             ..ChildOutcome::default()
         };
         assert_eq!(fold(first, again).narrative.as_deref(), Some("second"));
+    }
+
+    /// **The report's arrival travels with its narrative, and the first output is the first
+    /// generation's**: a steered generation that says nothing more keeps the earlier report's
+    /// time, one that reports again replaces it.
+    #[test]
+    fn the_folded_outcome_dates_the_report_it_keeps() {
+        let at = |s| {
+            Some(marion_core::encoding::SystemTime(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(s),
+            ))
+        };
+        let reported = ChildOutcome {
+            narrative: Some("first".into()),
+            reported_at: at(10),
+            first_output: at(1),
+            ..ChildOutcome::default()
+        };
+        let quiet = ChildOutcome {
+            first_output: at(20),
+            ..ChildOutcome::default()
+        };
+        let f = fold(reported, quiet);
+        assert_eq!((f.reported_at, f.first_output), (at(10), at(1)));
+        let again = ChildOutcome {
+            narrative: Some("second".into()),
+            reported_at: at(30),
+            first_output: at(25),
+            ..ChildOutcome::default()
+        };
+        let f = fold(f, again);
+        assert_eq!((f.reported_at, f.first_output), (at(30), at(1)));
     }
 
     /// **Every generation's commits, and the last generation's silence.** A live codex child

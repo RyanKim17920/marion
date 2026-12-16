@@ -1,0 +1,387 @@
+# What a token costs, per model: US dollars per million tokens, for each class a stream reports.
+# Read by `marion_core::price`; a budget (`--budget-usd`) counts a run's tokens at these rates.
+#
+# Data, not code: a row names the model-name patterns it prices, matched case-insensitively against
+# the model a node's stream states (else the model its launch asked for), `*` standing for any run
+# of characters. The FIRST row that matches wins, so a narrower pattern sits above a wider one
+# (`*sonnet-5-5*` above `*sonnet-5*`). A model no row matches is priced at `fallback`, and the
+# figure says so: it is never counted as free.
+#
+# The operator adds rows of this shape in `prices.toml` in their marion config directory
+# (`$XDG_CONFIG_HOME/marion/`, else `~/.config/marion/`); theirs are matched before these.
+#
+# A version is spelled with a dash by the vendor's own CLI (`claude-haiku-4-5`) and with a dot by a
+# router or another vendor's CLI (cline's `anthropic/claude-fable-5.1`, copilot's `claude-haiku-4.5`),
+# so a row that singles out a version names both spellings. A family's row ends in `*`, so a new
+# minor version of a known family matches its family's row until it has one of its own.
+#
+# Every rate was read from the vendor's own pricing page on 2026-11-16 (URL above each block):
+# input, output, cache read, and cache write (Anthropic's 5-minute write, OpenAI's 30-minute write;
+# where a vendor bills no write, the input rate). Standard tier only: no batch, fast or regional rate.
+# Where a price is tiered by prompt length or time of day, the row holds the base (short-prompt) tier,
+# except DeepSeek's, which holds the peak (dearer) rate. On a subscription login there is no
+# per-token bill, and the figure is an API-equivalent estimate.
+
+# No row matched: the dearest listed rate in each class (the gpt-5.5-pro row), so an unpriced model
+# is over-counted, never under-counted.
+fallback = { input = 30.0, output = 180.0, cache_read = 30.0, cache_write = 30.0 }
+
+# --- Anthropic: https://platform.claude.com/docs/en/about-claude/pricing --------------------------
+# Claude 3.x models are no longer listed there, so they have no row.
+
+[[model]]
+patterns = ["*fable-5-2*", "*fable-5.2*", "*mythos-5-2*", "*mythos-5.2*", "fable"]
+input = 8.0
+output = 40.0
+cache_read = 0.2
+cache_write = 10.0
+
+[[model]]
+patterns = ["*fable-5-1*", "*fable-5.1*", "*mythos-5-1*", "*mythos-5.1*"]
+input = 10.0
+output = 50.0
+cache_read = 0.25
+cache_write = 12.5
+
+[[model]]
+patterns = ["*fable-5*", "*mythos-5*"]
+input = 10.0
+output = 50.0
+cache_read = 1.0
+cache_write = 12.5
+
+[[model]]
+patterns = ["*opus-5-5*", "*opus-5.5*", "opus", "opus[1m]"]
+input = 4.0
+output = 20.0
+cache_read = 0.2
+cache_write = 5.0
+
+[[model]]
+patterns = ["*opus-4-1*", "*opus-4.1*", "*opus-4-2025*", "*opus-4@*"]
+input = 15.0
+output = 75.0
+cache_read = 1.5
+cache_write = 18.75
+
+[[model]]
+patterns = ["*opus-5*", "*opus-4*"]
+input = 5.0
+output = 25.0
+cache_read = 0.5
+cache_write = 6.25
+
+[[model]]
+patterns = ["*sonnet-5-5*", "*sonnet-5.5*", "sonnet", "sonnet[1m]"]
+input = 2.0
+output = 10.0
+cache_read = 0.1
+cache_write = 2.5
+
+[[model]]
+patterns = ["*sonnet-5*"]
+input = 2.0
+output = 10.0
+cache_read = 0.2
+cache_write = 2.5
+
+[[model]]
+patterns = ["*sonnet-4*"]
+input = 3.0
+output = 15.0
+cache_read = 0.3
+cache_write = 3.75
+
+# Haiku 5.5 at its rate for prompts up to 100k tokens (5x beyond).
+[[model]]
+patterns = ["*haiku-5-5*", "*haiku-5.5*", "haiku"]
+input = 0.1
+output = 0.5
+cache_read = 0.01
+cache_write = 0.125
+
+[[model]]
+patterns = ["*haiku-4-5*", "*haiku-4.5*"]
+input = 1.0
+output = 5.0
+cache_read = 0.1
+cache_write = 1.25
+
+# --- OpenAI: https://developers.openai.com/api/docs/pricing ---------------------------------------
+# Short-context (<=272k) rates. Only the gpt-6 and gpt-5.6 rows bill a cache write. A `-pro` model
+# has no cached-input rate, so a cached token is billed as input.
+
+[[model]]
+patterns = ["*gpt-6-cyber*"]
+input = 20.0
+output = 100.0
+cache_read = 2.0
+cache_write = 25.0
+
+[[model]]
+patterns = ["*gpt-6-rosalind*"]
+input = 15.0
+output = 75.0
+cache_read = 1.5
+cache_write = 18.75
+
+[[model]]
+patterns = ["*gpt-6*-astra*"]
+input = 10.0
+output = 50.0
+cache_read = 1.0
+cache_write = 12.5
+
+[[model]]
+patterns = ["*gpt-6.1-sol*"]
+input = 2.0
+output = 10.0
+cache_read = 0.1
+cache_write = 2.5
+
+[[model]]
+patterns = ["*gpt-6*-sol*"]
+input = 2.0
+output = 10.0
+cache_read = 0.2
+cache_write = 2.5
+
+[[model]]
+patterns = ["*gpt-6*-terra*"]
+input = 1.0
+output = 5.0
+cache_read = 0.05
+cache_write = 1.25
+
+[[model]]
+patterns = ["*gpt-6*-luna*"]
+input = 0.1
+output = 0.5
+cache_read = 0.01
+cache_write = 0.125
+
+# gpt-5.6-sol's listed rate is promotional until 2026-11-30.
+[[model]]
+patterns = ["*gpt-5*-sol*"]
+input = 4.0
+output = 20.0
+cache_read = 0.4
+cache_write = 5.0
+
+[[model]]
+patterns = ["*gpt-5*-terra*"]
+input = 2.0
+output = 12.0
+cache_read = 0.2
+cache_write = 2.5
+
+[[model]]
+patterns = ["*gpt-5*-luna*"]
+input = 0.2
+output = 1.2
+cache_read = 0.02
+cache_write = 0.25
+
+[[model]]
+patterns = ["*gpt-5.2-pro*"]
+input = 21.0
+output = 168.0
+cache_read = 21.0
+cache_write = 21.0
+
+[[model]]
+patterns = ["*gpt-5-pro*"]
+input = 15.0
+output = 120.0
+cache_read = 15.0
+cache_write = 15.0
+
+[[model]]
+patterns = ["*gpt-5*-pro*"]
+input = 30.0
+output = 180.0
+cache_read = 30.0
+cache_write = 30.0
+
+[[model]]
+patterns = ["*gpt-5-nano*"]
+input = 0.05
+output = 0.4
+cache_read = 0.005
+cache_write = 0.05
+
+[[model]]
+patterns = ["*gpt-5*-nano*"]
+input = 0.2
+output = 1.25
+cache_read = 0.02
+cache_write = 0.2
+
+[[model]]
+patterns = ["*gpt-5-mini*"]
+input = 0.25
+output = 2.0
+cache_read = 0.025
+cache_write = 0.25
+
+[[model]]
+patterns = ["*gpt-5*-mini*"]
+input = 0.75
+output = 4.5
+cache_read = 0.075
+cache_write = 0.75
+
+[[model]]
+patterns = ["*gpt-5.5*"]
+input = 5.0
+output = 30.0
+cache_read = 0.5
+cache_write = 5.0
+
+[[model]]
+patterns = ["*gpt-5.4*"]
+input = 2.5
+output = 15.0
+cache_read = 0.25
+cache_write = 2.5
+
+# gpt-5.2 and gpt-5.3-codex share one price.
+[[model]]
+patterns = ["*gpt-5.2*", "*gpt-5.3*"]
+input = 1.75
+output = 14.0
+cache_read = 0.175
+cache_write = 1.75
+
+# gpt-5 and gpt-5.1, and any other gpt-5 with no row of its own.
+[[model]]
+patterns = ["*gpt-5*"]
+input = 1.25
+output = 10.0
+cache_read = 0.125
+cache_write = 1.25
+
+[[model]]
+patterns = ["*gpt-4.1-mini*"]
+input = 0.4
+output = 1.6
+cache_read = 0.1
+cache_write = 0.4
+
+[[model]]
+patterns = ["o3-pro*", "*/o3-pro*"]
+input = 20.0
+output = 80.0
+cache_read = 20.0
+cache_write = 20.0
+
+[[model]]
+patterns = ["*gpt-4.1*", "o3", "o3-*", "*/o3", "*/o3-*"]
+input = 2.0
+output = 8.0
+cache_read = 0.5
+cache_write = 2.0
+
+# --- Google: https://aistudio.google.com/docs/pricing (paid tier, text input) -------------------
+# Rates for prompts up to 200k tokens. Gemini bills cache storage per hour, not a write: the input
+# rate. gemini-3.5-flash is deprecated and routed to gemini-3.6-flash (its model page), so it takes
+# the 3.6 rate; the 3.6 and 3.8 Flash rates hold through 2026-12-31 and double on 2027-01-01.
+
+[[model]]
+patterns = ["*gemini-3.1-flash-lite*"]
+input = 0.25
+output = 1.5
+cache_read = 0.025
+cache_write = 0.25
+
+[[model]]
+patterns = ["*gemini-3*-flash-lite*"]
+input = 0.3
+output = 2.5
+cache_read = 0.03
+cache_write = 0.3
+
+[[model]]
+patterns = ["*gemini-3-flash*"]
+input = 0.5
+output = 3.0
+cache_read = 0.05
+cache_write = 0.5
+
+[[model]]
+patterns = ["*gemini-3*-flash*"]
+input = 0.75
+output = 3.75
+cache_read = 0.075
+cache_write = 0.75
+
+[[model]]
+patterns = ["*gemini-3*-pro*"]
+input = 2.0
+output = 12.0
+cache_read = 0.2
+cache_write = 2.0
+
+[[model]]
+patterns = ["*gemini-2.5-flash-lite*"]
+input = 0.1
+output = 0.4
+cache_read = 0.01
+cache_write = 0.1
+
+[[model]]
+patterns = ["*gemini-2.5-flash*"]
+input = 0.3
+output = 2.5
+cache_read = 0.03
+cache_write = 0.3
+
+[[model]]
+patterns = ["*gemini-2.5-pro*"]
+input = 1.25
+output = 10.0
+cache_read = 0.125
+cache_write = 1.25
+
+# --- DeepSeek: https://api-docs.deepseek.com/quick_start/pricing ---------------------------------
+# Peak rates (off-peak is half). No cache-write charge: the input rate. `deepseek-v4-flash` is a
+# legacy name for `deepseek-flash`, billed at its price.
+
+[[model]]
+patterns = ["*deepseek*-flash*"]
+input = 0.3
+output = 1.2
+cache_read = 0.006
+cache_write = 0.3
+
+[[model]]
+patterns = ["*deepseek*-pro*"]
+input = 1.32
+output = 3.96
+cache_read = 0.044
+cache_write = 1.32
+
+# --- Xiaomi MiMo: https://mimo.mi.com/docs/en-US/price/pay-as-you-go (overseas) -----------------
+# Cache writes are free for a limited time: the input rate. mimo-v2.5 was retired on 2026-10-21
+# and has no listed price, so it has no row.
+
+[[model]]
+patterns = ["*mimo-v2*-ultraspeed*"]
+input = 4.35
+output = 8.7
+cache_read = 0.036
+cache_write = 4.35
+
+[[model]]
+patterns = ["*mimo-v2*-pro*"]
+input = 0.435
+output = 0.87
+cache_read = 0.0036
+cache_write = 0.435
+
+[[model]]
+patterns = ["*mimo-v2*-flash*"]
+input = 0.14
+output = 0.28
+cache_read = 0.0028
+cache_write = 0.14

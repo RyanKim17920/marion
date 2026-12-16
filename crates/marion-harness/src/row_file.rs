@@ -213,6 +213,7 @@ fn security_faults(spec: &HarnessSpec) -> Vec<String> {
             | Arg::Untrusted(l)
             | Arg::Disowned(l)
             | Arg::UnlessRepoMcpApproved(l)
+            | Arg::FromRelease(l, _)
             | Arg::Trusted(l) => vec![l],
             Arg::Flag(l, _) | Arg::FlagEq(l, _) | Arg::Each(l, _) | Arg::EachEq(l, _) => vec![l],
             Arg::Pair(a, b, _) | Arg::Isolation(a, b) => vec![a, b],
@@ -378,6 +379,34 @@ pub fn declared_none(spec: &HarnessSpec) -> Vec<(&'static str, &'static str)> {
 /// probe must pass or be unsupported by the row's own declaration. Admission is advice: a launch
 /// never waits on it.
 pub const ADMISSION: &[&str] = &["P-version", "P-launch", "P-tools", "P-approval"];
+
+/// **The probes a row with no canned launch must pass**: the ones that need no model, since
+/// nothing else of it can run on marion's canned provider. P-version and P-handshake (an ACP
+/// agent's protocol, held to its verified release's capabilities) must pass.
+pub const USAGE_FREE_ADMISSION: &[&str] = &["P-version", "P-handshake"];
+
+/// **Whether `probes` admit a row with no canned launch**, on [`USAGE_FREE_ADMISSION`]: each of
+/// those `PASS`, and no other probe `FAIL`. The reasons it does not, else.
+pub fn admits_usage_free(probes: &[(String, String)]) -> Result<(), Vec<String>> {
+    let word = |p: &str| {
+        probes
+            .iter()
+            .find(|(n, _)| n == p)
+            .map_or("NOT RUN", |(_, w)| w.as_str())
+    };
+    let mut why: Vec<String> = USAGE_FREE_ADMISSION
+        .iter()
+        .filter(|p| word(p) != "PASS")
+        .map(|p| format!("{p} {} (must PASS)", word(p)))
+        .collect();
+    why.extend(
+        probes
+            .iter()
+            .filter(|(n, w)| !USAGE_FREE_ADMISSION.contains(&n.as_str()) && w == "FAIL")
+            .map(|(n, w)| format!("{n} {w}")),
+    );
+    if why.is_empty() { Ok(()) } else { Err(why) }
+}
 
 /// **The state directory this machine's conformance records live under**: where the battery
 /// writes them and where the test gate and `doctor` read them, so the three cannot disagree.
@@ -729,6 +758,10 @@ pub struct RowDto {
     /// `[verb, native]` pairs, in order.
     #[serde(default)]
     pub tools: Vec<(String, String)>,
+    /// Verbs whose grant already reads, for a row with no `read` of its own
+    /// ([`HarnessSpec::read_granted_by`]).
+    #[serde(default)]
+    pub read_granted_by: Vec<String>,
     pub spelling: ToolSpellingDto,
     pub mcp: McpRoutesDto,
     #[serde(default)]
@@ -860,6 +893,7 @@ pub enum ArgDto {
     RefuseUntrustedAnyAuth,
     Trusted(String),
     UnlessRepoMcpApproved(String),
+    FromRelease(String, (u64, u64, u64)),
 }
 
 impl ArgDto {
@@ -885,6 +919,7 @@ impl ArgDto {
             ArgDto::RefuseUntrustedAnyAuth => Arg::RefuseUntrustedAnyAuth,
             ArgDto::Trusted(l) => Arg::Trusted(leak(l)),
             ArgDto::UnlessRepoMcpApproved(l) => Arg::UnlessRepoMcpApproved(leak(l)),
+            ArgDto::FromRelease(l, floor) => Arg::FromRelease(leak(l), floor),
         }
     }
 }
@@ -1240,6 +1275,7 @@ pub enum ResumeDto {
     Flag(String),
     FlagEq(String),
     Subcommand(String),
+    FlagOnceReplied(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1697,6 +1733,7 @@ impl RowDto {
                     .map(|(v, n)| (leak(v), leak(n)))
                     .collect(),
             ),
+            read_granted_by: leak_strs(self.read_granted_by),
             spelling: Spelling::Fixed(self.spelling.spelling()),
             mcp: McpRoutes {
                 canned: self.mcp.canned.route(),
@@ -1730,6 +1767,7 @@ impl RowDto {
                 ResumeDto::Flag(f) => Resume::Flag(leak(f)),
                 ResumeDto::FlagEq(f) => Resume::FlagEq(leak(f)),
                 ResumeDto::Subcommand(f) => Resume::Subcommand(leak(f)),
+                ResumeDto::FlagOnceReplied(f) => Resume::FlagOnceReplied(leak(f)),
             }),
             updates: match self.updates {
                 UpdatePolicyDto::Env { key, value, note } => UpdatePolicy::Env {
@@ -1966,6 +2004,9 @@ impl RowDto {
                     marker: leak(marker),
                 },
             },
+            // A row file drives its harness its own way on every release: no ACP agent is the
+            // file's to name.
+            headless_lane: crate::spec::HeadlessLane::Own,
             advertised: match self.advertised {
                 AdvertisedDto::None => Advertised::NONE,
             },
@@ -2336,6 +2377,40 @@ mod tests {
         };
         assert_eq!(admits(&approve_all, &run(&unsupported_core)), Ok(()));
         assert!(admits(&approve_all, &run(&failed_other)).is_err());
+    }
+
+    /// A row with no canned launch is admitted on its usage-free probes: P-version and P-handshake
+    /// pass, the model probes unsupported, and nothing fails.
+    #[test]
+    fn a_row_with_no_canned_launch_is_admitted_on_its_usage_free_probes() {
+        let run = |cells: &[(&str, &str)]| -> Vec<(String, String)> {
+            cells
+                .iter()
+                .map(|(p, w)| (p.to_string(), w.to_string()))
+                .collect()
+        };
+        let good = [
+            ("P-version", "PASS"),
+            ("P-launch", "UNSUPPORTED"),
+            ("P-flags", "UNSUPPORTED"),
+            ("P-handshake", "PASS"),
+        ];
+        assert_eq!(admits_usage_free(&run(&good)), Ok(()));
+        let dropped = [("P-version", "PASS"), ("P-handshake", "FAIL")];
+        assert_eq!(
+            admits_usage_free(&run(&dropped)),
+            Err(vec!["P-handshake FAIL (must PASS)".to_string()])
+        );
+        let flags = [
+            ("P-version", "PASS"),
+            ("P-handshake", "PASS"),
+            ("P-flags", "FAIL"),
+        ];
+        assert_eq!(
+            admits_usage_free(&run(&flags)),
+            Err(vec!["P-flags FAIL".to_string()])
+        );
+        assert!(admits_usage_free(&run(&[("P-version", "PASS")])).is_err());
     }
 
     /// **A record admits the binary it was taken on and no other**: never run, admitted, refused

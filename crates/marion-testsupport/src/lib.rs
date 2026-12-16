@@ -287,6 +287,22 @@ pub fn gated_rows() -> impl Iterator<Item = &'static HarnessSpec> {
         .filter(|spec| spec.program.is_some() && !spec.verified.is_empty())
 }
 
+/// **The ACP agent whose release `program` is, when the suite gates it**: one that states its
+/// release only in its `initialize` answer ([`marion_harness::acp::Release::Handshake`]) and lists
+/// the releases its row was captured on. The gate reads such a release off the handshake.
+pub fn gated_agent(program: &str) -> Option<marion_harness::acp::Agent> {
+    gated_agents().find(|a| {
+        matches!(a.release, marion_harness::acp::Release::Handshake { program: p, .. } if p == program)
+    })
+}
+
+/// Every ACP agent the suite gates on its handshake, in `acp::AGENTS`' order.
+pub fn gated_agents() -> impl Iterator<Item = marion_harness::acp::Agent> {
+    marion_harness::acp::AGENTS.into_iter().filter(|a| {
+        matches!(a.release, marion_harness::acp::Release::Handshake { verified, .. } if !verified.is_empty())
+    })
+}
+
 /// **The row that runs `program` natively** (`claude` → `claude-code`): the name its conformance
 /// records are filed under, and the one `scripts/conformance.sh --harness` takes. `program` itself
 /// where no row runs it.
@@ -308,8 +324,7 @@ pub fn pinned_version(program: &str) -> &'static str {
         .verified[0]
 }
 
-/// The first dotted-numeric token in `--version` output, e.g. `2.1.222` out of
-/// `2.1.222 (Claude Code)`.
+/// The release `--version` output names, e.g. `2.1.222` out of `2.1.222 (Claude Code)`.
 ///
 /// **Each of the five formats it differently, so this was measured rather than assumed** (darwin
 /// 25.5.0, 2026-08-04 for the first four and 2026-09-05 for copilot; all five print to *stdout*
@@ -326,27 +341,13 @@ pub fn pinned_version(program: &str) -> &'static str {
 /// | `qwen`     | `0.23.0` — bare (measured 2026-09-05)                                      |
 /// | `agy`      | `1.2.8` — bare (measured 2026-09-22)                                       |
 ///
-/// Three carry a name and two do not, and the name comes first where it is present — so the rule
-/// is "first token that is digits and dots", which skips `codex-cli` and `GitHub` (no leading
-/// digit) and takes `2.1.222` ahead of `(Claude`. Copilot ends its sentence with a full stop, so a
-/// **single trailing dot is stripped before the shape is judged** — `1.0.83.` reads as `1.0.83`,
-/// while a bare `1.` strips to `1`, which has no dot and is still rejected as the truncation it
-/// is. `None` is returned for output with no such token, and [`on_path`] turns that into a
-/// failure rather than into a match: a shape this cannot read is a binary this suite has not
-/// identified, which is the `launch_only_root.rs` stub case exactly.
+/// opencode 2.x prints `opencode v2.2.6`. The reading is [`marion_harness::probe::version_in`],
+/// the doctor's and the conformance battery's too, so a shape one reads the others cannot call
+/// unreadable. `None` is returned for output with no release in it, and [`on_path`] turns that
+/// into a failure rather than into a match: a shape this cannot read is a binary this suite has
+/// not identified, which is the `launch_only_root.rs` stub case exactly.
 fn parse_version(output: &str) -> Option<&str> {
-    // One complete predicate rather than a `find` plus a `filter`: the two-stage form rejects the
-    // *whole output* when its first candidate is a truncated `1.`, instead of reading on.
-    output
-        .split_whitespace()
-        .map(|tok| tok.strip_suffix('.').unwrap_or(tok))
-        .map(marion_harness::probe::release_of)
-        .find(|tok| {
-            tok.starts_with(|c: char| c.is_ascii_digit())
-                && !tok.ends_with('.')
-                && tok.contains('.')
-                && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
-        })
+    marion_harness::probe::version_in(output)
 }
 
 /// What the gate made of the `program` first on `PATH`.
@@ -377,14 +378,12 @@ pub fn gate(program: &str) -> Gate {
     if let Some((_, g)) = decided.iter().find(|(p, _)| p == program) {
         return g.clone();
     }
-    let g = match gated_row(program) {
-        Some(spec) => gate_at(
-            program,
-            spec,
-            &std::env::var_os("PATH").unwrap_or_default(),
-            &marion_harness::row_file::conformance_state().unwrap_or_default(),
-        ),
-        None => Gate::Refused {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let state = marion_harness::row_file::conformance_state().unwrap_or_default();
+    let g = match (gated_row(program), gated_agent(program)) {
+        (Some(spec), _) => gate_at(program, spec, &path, &state),
+        (None, Some(agent)) => gate_agent_at(program, &agent, &path, &state),
+        (None, None) => Gate::Refused {
             found: None,
             diagnosis: format!("{program:?} has no row with verified releases"),
         },
@@ -573,7 +572,7 @@ pub fn gate_at(program: &str, spec: &HarnessSpec, path: &OsStr, state: &Path) ->
     if spec.verified.contains(&found) {
         return admitted(true);
     }
-    match admitted_by_record(program, spec, found, &binary, state) {
+    match admitted_by_record(row_name(program), spec.verified[0], found, &binary, state) {
         Ok(()) => admitted(false),
         Err(why) => Gate::Refused {
             found: Some(found.to_string()),
@@ -593,23 +592,74 @@ pub fn gate_at(program: &str, spec: &HarnessSpec, path: &OsStr, state: &Path) ->
 /// (`row_file::admission_for`: every probe the row's newest verified release passed in the
 /// committed matrix passed again, on this file). `Err` is the clause the diagnosis carries.
 fn admitted_by_record(
-    program: &str,
-    spec: &HarnessSpec,
+    row: &str,
+    pinned: &str,
     found: &str,
     binary: &Path,
     state: &Path,
 ) -> Result<(), String> {
     use marion_harness::row_file::{Admission, admission_for};
-    let pinned = spec.verified[0];
     if marion_harness::cmp_versions(found, pinned).is_lt() {
         return Err(format!(
             "it is older than {pinned}, the release these behaviours were first measured on"
         ));
     }
-    let row = row_name(program);
     match admission_for(state, row, found, binary) {
         Admission::Admitted => Ok(()),
         other => Err(other.describe(row, found)),
+    }
+}
+
+/// [`gate`]'s decision for an ACP adapter that states its release only in its handshake
+/// ([`gated_agent`]): the release is its `initialize` answer's `agentInfo.version`, asked of the
+/// exact file `program` resolves to under scratch homes, with no login and no prompt
+/// (`marion_harness::acp_probe::release`). Listed, or admitted by the conformance record filed
+/// under the battery's name for the agent (`acp-<id>`), as [`gate_at`] admits a row's release.
+pub fn gate_agent_at(
+    program: &str,
+    agent: &marion_harness::acp::Agent,
+    path: &OsStr,
+    state: &Path,
+) -> Gate {
+    let Some(binary) = marion_harness::row_file::binary_on_path(program, path) else {
+        return Gate::Absent;
+    };
+    let verified = agent.release.verified();
+    let home = scratch(&format!("gate-{program}"));
+    let found = match marion_harness::acp_probe::release(agent, &binary, &home, VERSION_BUDGET) {
+        Ok(found) => found,
+        Err(why) => {
+            return Gate::Refused {
+                found: None,
+                diagnosis: format!(
+                    "`{program}`'s handshake names no release ({why}), so the binary on PATH \
+                     ({}) is unidentified. This suite expects {program} {} or later.",
+                    binary.display(),
+                    verified[0]
+                ),
+            };
+        }
+    };
+    if verified.contains(&found.as_str()) {
+        return Gate::Admitted {
+            version: found,
+            listed: true,
+        };
+    }
+    let row = format!("acp-{}", agent.id);
+    match admitted_by_record(&row, verified[0], &found, &binary, state) {
+        Ok(()) => Gate::Admitted {
+            version: found,
+            listed: false,
+        },
+        Err(why) => Gate::Refused {
+            diagnosis: format!(
+                "`{program} initialize` reports {found}, which {program}'s row does not list \
+                 ({verified:?}), and {why}.\nThe conformance battery is the basic test that \
+                 admits it."
+            ),
+            found: Some(found),
+        },
     }
 }
 
@@ -642,7 +692,7 @@ fn admitted_by_record(
 /// that is there. And `cargo test` captures the stdout of a passing test, so a warning on a green
 /// run is invisible: the choice is between failing and passing quietly.
 pub fn on_path(program: &str) -> bool {
-    if gated_row(program).is_none() {
+    if gated_row(program).is_none() && gated_agent(program).is_none() {
         // Not a harness this suite gates — `git`, and anything else a caller probes for. Presence
         // is the whole question for those.
         return Command::new(program)
@@ -676,9 +726,9 @@ pub fn which(program: &str) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
 }
 
-/// **Whether a version a harness reported is one the gate admits for `program`**: a token of
-/// `reported` that starts with a version its row lists, or with the one [`gate`] admitted this
-/// process (`2.1.285 (Claude Code)`, `codex-cli 0.159.2`). A test that checks a recorded
+/// **Whether a version a harness reported is one the gate admits for `program`**: the version
+/// token of `reported` is one its row lists, or the one [`gate`] admitted this process
+/// (`2.1.285 (Claude Code)`, `codex-cli 0.159.2`). A test that checks a recorded
 /// `harness_version` asks this rather than the list directly.
 pub fn reported_version_admitted(program: &str, reported: &str) -> bool {
     let spec = gated_row(program)
@@ -692,11 +742,11 @@ pub fn reported_version_admitted(program: &str, reported: &str) -> bool {
     }
 }
 
-/// The list half of [`reported_version_admitted`], pure.
+/// The list half of [`reported_version_admitted`], pure: the version [`parse_version`] reads out
+/// of `reported`, the same reading [`gate`] makes of `--version`, is one of `accepted` exactly. A
+/// prefix test would let an admitted `0.146.1` admit `0.146.10`.
 fn reported_in(accepted: &[&str], reported: &str) -> bool {
-    reported
-        .split_whitespace()
-        .any(|token| accepted.iter().any(|v| token.starts_with(v)))
+    parse_version(reported).is_some_and(|found| accepted.contains(&found))
 }
 
 /// The one variable that turns an absent harness into a named skip instead of a failure.
@@ -883,6 +933,31 @@ pub fn write_executable(path: &Path, body: impl AsRef<[u8]>) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .unwrap_or_else(|e| panic!("{} is made executable: {e}", path.display()));
 }
+
+/// **A stand-in ACP agent**, for tests of marion's usage-free handshake that need no real adapter:
+/// it answers `initialize` as `$NAME` (default `stand-in`; empty names no agent) at release
+/// `$VERSION` with `$CAPS` as its `agentCapabilities`, answers `session/new` with a session that
+/// offers a mode select (after one notification) or, where `$REFUSE` is set, refuses it as an
+/// account wall would, and exits at stdin EOF — or, where `$HANG` is set, ignores `SIGTERM` and
+/// never exits on its own. It sends no prompt and reads nothing but stdin.
+pub const ACP_STAND_IN: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case $line in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"%s","version":"%s"},"agentCapabilities":%s}}\n' "$id" "${NAME-stand-in}" "$VERSION" "$CAPS" ;;
+    *'"method":"session/new"'*)
+      if [ -n "${REFUSE:-}" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{}}\n'
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"a","availableModes":[{"id":"a","name":"A"}]}}}\n' "$id"
+      fi ;;
+  esac
+done
+if [ -n "${HANG:-}" ]; then trap '' TERM; while :; do sleep 1; done; fi
+exit 0
+"#;
 
 /// Append `bytes` to the file at `path`, creating it if need be, as a journal writer's `O_APPEND`
 /// `write` would land them — including a partial line or a line that is not a record at all,
@@ -1133,6 +1208,9 @@ pub fn finished_project(project: &marion_core::paths::ProjectDir) -> FinishedPro
             budget: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         })
     };
     let spawned = |id: &AgentId| {
@@ -1174,6 +1252,8 @@ pub fn finished_project(project: &marion_core::paths::ProjectDir) -> FinishedPro
         spawned(&child),
         running(&child),
         RecordKind::UsageRecorded(UsageRecorded {
+            extent: Default::default(),
+            model: None,
             agent_id: child.clone(),
             usage: TokenUsage {
                 input: 1200,
@@ -1788,7 +1868,8 @@ mod tests {
             ("2.1.222 (Claude Code)\n", "2.1.222"), // claude
             ("codex-cli 0.146.0\n", "0.146.0"),     // codex
             ("3.0.61\n", "3.0.61"),                 // cline: bare
-            ("1.17.3\n", "1.17.3"),                 // opencode
+            ("1.17.3\n", "1.17.3"),                 // opencode 1.x
+            ("opencode v2.2.6\n", "2.2.6"),         // opencode 2.x: name, then a `v`
             // copilot: two lines, and the version ends the first sentence with a full stop.
             (
                 "GitHub Copilot CLI 1.0.83.\nRun 'copilot update' to check for updates.\n",
@@ -1863,6 +1944,37 @@ mod tests {
         assert!(reported_in(&accepted, "codex-cli 0.159.2"));
         assert!(!reported_in(&accepted, "2.1.286 (Claude Code)"));
         assert!(!reported_in(&accepted, ""));
+    }
+
+    /// An admitted `0.146.1` is not `0.146.10`: a version matches only as a whole token, read the
+    /// way the gate reads `--version`, in every shape a row's binary prints.
+    #[test]
+    fn a_reported_version_matches_only_on_a_whole_version_token() {
+        let accepted = ["0.146.1", "1.18.3", "2.1.308", "1.0.83", "2026.10.16"];
+        for other in [
+            "codex-cli 0.146.10",
+            "1.18.33",
+            "2.1.3080 (Claude Code)",
+            "0.146.1.2",
+            "v1.18.30",
+        ] {
+            assert!(!reported_in(&accepted, other), "{other:?}");
+        }
+        for shape in [
+            "2.1.308 (Claude Code)",
+            "codex-cli 0.146.1",
+            "1.18.3",
+            " 1.18.3",
+            "1.18.3\n",
+            "GitHub Copilot CLI 1.0.83.\nRun 'copilot update' to check for updates.",
+            "2026.10.16-e3cb207",
+            "v1.18.3",
+            "opencode v1.18.3",
+        ] {
+            assert!(reported_in(&accepted, shape), "{shape:?}");
+        }
+        // A pre-release is not its release.
+        assert!(!reported_in(&accepted, "1.18.3-beta.1"));
     }
 
     /// A scratch `bin/<program>` printing `prints`, and the `PATH` that holds only it.
@@ -1987,6 +2099,63 @@ mod tests {
         );
     }
 
+    /// **An adapter's release is read off its handshake**: a stand-in on `PATH` under the release
+    /// program's name answers `initialize` with a listed release (admitted, listed), an unlisted
+    /// one (refused, naming it), or that one with an admitting record filed under the battery's
+    /// name for the agent (admitted). Nothing on `PATH` is absent.
+    #[test]
+    fn an_adapters_release_is_read_off_its_handshake() {
+        let agent = gated_agents().next().expect("some adapter is gated");
+        let marion_harness::acp::Release::Handshake { program, verified } = agent.release else {
+            panic!("a gated agent reads its release off its handshake");
+        };
+        assert_eq!(gated_agent(program), Some(agent));
+        let dir = scratch("gate-acp");
+        let standin = dir.join("stand-in");
+        write_executable(&standin, ACP_STAND_IN);
+        let at = |version: &str| {
+            let bin = dir.join(version).join(program);
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            write_executable(
+                &bin,
+                format!(
+                    "#!/bin/sh\nNAME='{}' VERSION='{version}' CAPS='{{}}' exec '{}' \"$@\"\n",
+                    agent.agent_info,
+                    standin.display()
+                ),
+            );
+            (
+                bin.canonicalize().unwrap(),
+                dir.join(version).into_os_string(),
+            )
+        };
+        let state = dir.join("state");
+        let listed = verified[verified.len() - 1];
+        let (_, path) = at(listed);
+        assert_eq!(
+            gate_agent_at(program, &agent, &path, &state),
+            Gate::Admitted {
+                version: listed.into(),
+                listed: true
+            }
+        );
+        let (bin, path) = at("99.0.0");
+        let e = refused(gate_agent_at(program, &agent, &path, &state));
+        assert!(e.contains("reports 99.0.0") && e.contains("never"), "{e}");
+        record(&state, &format!("acp-{}", agent.id), "99.0.0", &bin, &[]);
+        assert_eq!(
+            gate_agent_at(program, &agent, &path, &state),
+            Gate::Admitted {
+                version: "99.0.0".into(),
+                listed: false
+            }
+        );
+        assert_eq!(
+            gate_agent_at(program, &agent, std::ffi::OsStr::new(""), &state),
+            Gate::Absent
+        );
+    }
+
     /// A newer release whose basics failed, one never probed, one whose record was taken on
     /// another binary, and one older than the pin are each refused, naming the program, the
     /// version and why — with the command that would probe it where probing could help.
@@ -2027,6 +2196,34 @@ mod tests {
         record(&old.join("state"), "claude-code", "0.0.1", &bin, &[]);
         let e = refused(gate_at("claude", claude(), &path, &old.join("state")));
         assert!(e.contains("older than"), "{e}");
+    }
+
+    /// **An unlisted release is refused as that release, an unreadable output as unreadable.**
+    /// opencode 2.x prints `opencode v2.2.6`; the gate once could not read the `v` and blamed the
+    /// binary for printing nothing readable, which sent every reader of the failure the wrong way.
+    #[test]
+    fn a_v_prefixed_unlisted_release_is_refused_as_that_release_not_as_unreadable() {
+        let opencode = gated_row("opencode").expect("opencode is gated");
+        let dir = scratch("gate-v-prefix");
+        let (_, path) = fake(&dir, "opencode", "opencode v99.0.0");
+        match gate_at("opencode", opencode, &path, &dir.join("state")) {
+            Gate::Refused { found, diagnosis } => {
+                assert_eq!(found.as_deref(), Some("99.0.0"), "{diagnosis}");
+                assert!(diagnosis.contains("reports 99.0.0"), "{diagnosis}");
+                assert!(!diagnosis.contains("printed nothing"), "{diagnosis}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        let stub = scratch("gate-unreadable");
+        let (_, path) = fake(&stub, "opencode", "stub");
+        match gate_at("opencode", opencode, &path, &stub.join("state")) {
+            Gate::Refused { found, diagnosis } => {
+                assert_eq!(found, None, "{diagnosis}");
+                assert!(diagnosis.contains("printed nothing"), "{diagnosis}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     /// **A `--version` that never answers is cut off at the budget** and killed, rather than

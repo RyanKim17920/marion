@@ -1,9 +1,9 @@
 //! Client→supervisor notifications: the **inbound** half of a display plane (§5.2, §5.3).
 //!
-//! # Why this is not a sixteenth method
+//! # Why this is not another method
 //!
-//! [`crate::proto::Method::ALL`] is pinned at fifteen and the pin exists to force this conversation, so
-//! composition over the fifteen was tried first and each route is closed for a reason that is
+//! [`crate::proto::Method::ALL`] is pinned by test and the pin exists to force this conversation, so
+//! composition over the existing methods was tried first and each route is closed for a reason that is
 //! written down somewhere other than here:
 //!
 //! * **`node/prompt` and `node/steer`** are `{agent_id, text}` and look like the answer. They are
@@ -17,10 +17,10 @@
 //! * **`node/attach`** is `{agent_id}` with `deny_unknown_fields`. Widening it with `cols`/`rows`
 //!   would carry the geometry at attach time and nothing after it, which is half a solution to
 //!   resize and none at all to keystrokes.
-//! * The remaining twelve are tree, lifecycle, permission and session verbs with no byte channel.
+//! * The rest are tree, lifecycle, permission and session verbs with no byte channel.
 //!
 //! What *is* available is the seam [`crate::proto::notify`]'s own module doc names: **notifications are a
-//! separate enum with a separate table, and `method.rs`'s pin is fifteen _requests_.** The envelope
+//! separate enum with a separate table, and `method.rs`'s pin counts _requests_.** The envelope
 //! is direction-agnostic — [`crate::proto::Frame::from_line`] classifies an id-less frame as a
 //! notification on whichever side reads it — so the inbound direction needs a table of its own and
 //! nothing else. This is that table. `Method::ALL` does not move.
@@ -273,14 +273,15 @@ mod tests {
     /// when a genuine request method lands (`node/resume` took it to sixteen, `node/collected` to
     /// seventeen, `notify/claim` to eighteen, `session/hello` to nineteen, `notify/configure`
     /// to twenty, `workflow/run` to twenty-one,
-    /// `workflow/cancel` to twenty-two), never
-    /// because an `Input` name leaked in — which the loop below is what proves.
+    /// `workflow/cancel` to twenty-two, `run/open`, `run/get`, `run/cancel` and `node/land` to
+    /// twenty-six, and `run/list` to twenty-seven), never because an `Input` name leaked in —
+    /// which the loop below is what proves.
     #[test]
     fn the_inbound_table_is_not_part_of_the_request_surface() {
         assert_eq!(
             Method::ALL.len(),
-            22,
-            "§2's fifteen plus node/resume, node/collected, notify/claim, session/hello, notify/configure, workflow/run and workflow/cancel"
+            27,
+            "§2's fifteen plus node/resume, node/collected, notify/claim, session/hello, notify/configure, workflow/run, workflow/cancel, run/open, run/get, run/list, run/cancel and node/land"
         );
         for n in Input::METHODS {
             assert_eq!(

@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use marion_core::agent_type::builtin_names;
-use marion_core::production_native_facades;
 
 /// One command of `marion`.
 pub struct Verb {
@@ -75,6 +74,12 @@ pub const VERBS: &[Verb] = &[
         aliases: &[],
         help: workflow_help,
         main: super::workflow::main,
+    },
+    Verb {
+        name: "runs",
+        aliases: &[],
+        help: runs_help,
+        main: super::runs::main,
     },
     Verb {
         name: "harness",
@@ -291,6 +296,19 @@ pub fn switch(flag: &str, inline: Option<&str>) -> Result<bool, Exit> {
     }
 }
 
+/// **A dollar amount above zero for `flag`** (`2.50`, `$2.50`), or the refusal naming it — the
+/// one reading of every `--budget-usd`.
+pub fn dollars(flag: &str, n: &str) -> Result<marion_core::price::Usd, Exit> {
+    n.parse::<marion_core::price::Usd>()
+        .ok()
+        .filter(|u| *u > marion_core::price::Usd::ZERO)
+        .ok_or_else(|| {
+            Exit::Usage(format!(
+                "{flag} takes a positive amount of US dollars (like 2.50), not `{n}`"
+            ))
+        })
+}
+
 pub fn unknown(flag: &str) -> Exit {
     Exit::Usage(format!("unknown option {flag}"))
 }
@@ -408,9 +426,8 @@ const ID_HELP: &str =
 
 /// `marion --help`: what marion is, and one line per command.
 pub fn top_help() -> String {
-    let native = production_native_facades()
-        .enabled_native_commands()
-        .join(", ");
+    let native = marion_supervisor::verbs::native_commands().join(", ");
+    let summary = marion_supervisor::verbs::NATIVE_SUMMARY;
     let commands: String = VERBS
         .iter()
         .filter_map(|v| v.summary().map(|s| format!("  {:<9}{s}\n", v.name)))
@@ -419,7 +436,7 @@ pub fn top_help() -> String {
         "marion runs coding agents as subagents of one another, and shows you the tree.\n\
          \n\
          usage: marion                      open the home screen: start, watch and steer agents\n\
-         \x20      marion <harness> [<flags>]  run that harness's own TUI with marion connected\n\
+         \x20      marion <harness> [<flags>]  {summary}\n\
          \x20                                  ({native})\n\
          \x20      marion <command> [<args>]\n\
          \n\
@@ -460,11 +477,18 @@ fn run_help() -> String {
          \x20 --model <name>       the model; `openrouter:<model>` runs on a key from `marion key add`\n\
          \x20 --timeout <secs>     stop the agent after this many seconds (default: its type's)\n\
          \x20 --profile <name>     which of your logins to use (see `marion profile`)\n\
-         \x20 --budget-tokens <n>  stop it and everything it starts once they spend n tokens\n\
+         \x20 --budget-usd <n>     stop it and all it starts once they spend n US dollars between\n\
+         \x20                      them; an API-equivalent estimate on a subscription login\n\
          \x20 --worktree           run it in its own worktree on a marion/ branch, with a record of\n\
          \x20                      what it did, instead of in your checkout\n\
          \x20 --verify <command>   a check run in its worktree when it ends; exit 0 passes, and\n\
          \x20                      the run fails otherwise (implies --worktree; repeatable)\n\
+         \x20 --run <id>           join a run from `marion runs open`: share its dollar budget\n\
+         \x20                      and wall clock, and end with it (implies --worktree)\n\
+         \x20 --base <ref>         cut its worktree from this branch, tag or commit instead of\n\
+         \x20                      HEAD (implies --worktree)\n\
+         \x20 --report-schema <file>  a JSON Schema its report's data must match; the data is\n\
+         \x20                      printed when it ends (implies --worktree)\n\
          \x20 --pane               run it in a terminal you open with `marion attach`, and return\n\
          \x20 --detach             run it in the background, and return; `marion ls` watches it\n\
          \x20 --no-change-record   skip the snapshot of your checkout taken when it starts and\n\
@@ -502,6 +526,8 @@ fn race_help() -> String {
          \x20 --first              take the first seat that passes and stop the others\n\
          \x20 --prune              delete the losers' branches once a winner is decided\n\
          \x20 --timeout <secs>     stop each seat after this many seconds (default: its type's)\n\
+         \x20 --run <id>           every seat joins a run from `marion runs open`: they share its\n\
+         \x20                      dollar budget and wall clock, and end with it\n\
          \x20 --detach             start the race and return; `marion ls` watches it\n\
          {PLACE_HELP}\n\
          \n\
@@ -554,7 +580,7 @@ fn harness_help() -> String {
 fn workflow_help() -> String {
     format!(
         "usage: marion workflow list | show <name> | check <file> | run <name> [options] |\n\
-         \x20                      cancel <run id> [--force]\n\
+         \x20                      status <run id> | cancel <run id> [--force]\n\
          \n\
          A workflow is a sequence of steps, each run on the agents it names: an agent, several at\n\
          once, a race, a review with fixes, and landing the result. It lives in the repository\n\
@@ -563,9 +589,12 @@ fn workflow_help() -> String {
          \x20 list          every workflow, where it is, and whether it may run\n\
          \x20 show <name>   what a workflow runs, step by step\n\
          \x20 check <file>  check a file and say what it would run\n\
-         \x20 run <name>    run it and print how each step ended; --input name=text gives an\n\
-         \x20               input (--task <text> is --input task=<text>), --detach returns once\n\
-         \x20               it has started. It exits 1 unless the run succeeds.\n\
+         \x20 run <name>    run it, then print how each step ended and what it spent; --input\n\
+         \x20               name=text gives an input (--task <text> is --input task=<text>),\n\
+         \x20               --detach returns once it has started. It exits 1 unless the run\n\
+         \x20               succeeds. --budget-usd <n> and --wall <45m> replace the workflow's\n\
+         \x20               own budget and clock.\n\
+         \x20 status <id>   a run's steps, their state, and its spend against its budget\n\
          \x20 cancel <id>   stop a run: it starts nothing more, its running agents are\n\
          \x20               cancelled keeping their work, and it closes cancelled; --force\n\
          \x20               kills them now.\n\
@@ -581,6 +610,35 @@ fn workflow_help() -> String {
     )
 }
 
+fn runs_help() -> String {
+    format!(
+        "usage: marion runs open [--budget-usd <n>] [--timeout <secs>] [--label <text>] |\n\
+         \x20                  list | get <run id> | cancel <run id> [--force]\n\
+         \n\
+         A run is one dollar budget and one wall clock shared by every agent started into it\n\
+         with `marion run --run <id>`, and by everything those agents start. Each gets no more\n\
+         than the run has left. When the budget or the clock is spent, its running agents are\n\
+         cancelled, keeping their work, and the run closes. A budget counts input, output,\n\
+         cache-read and cache-write tokens, each at its model's rate; a model with no price row\n\
+         is counted at the dearest listed rate, and says so; a row in prices.toml in your\n\
+         marion config directory prices it (see the guide). On a subscription login the\n\
+         figure is an API-equivalent estimate, not a bill.\n\
+         \n\
+         \x20 open          open a run and print its id; --budget-usd caps the US dollars its\n\
+         \x20               agents spend together, --timeout is its wall clock in seconds,\n\
+         \x20               --label a name for your own reading\n\
+         \x20 list          every run this project has opened, oldest first: its id, state,\n\
+         \x20               dollars spent against its budget, how many agents are in it, and its\n\
+         \x20               label\n\
+         \x20 get <id>      its state (open, cancelling, closed), label, dollars spent against its\n\
+         \x20               budget, deadline, and every agent in it\n\
+         \x20 cancel <id>   cancel its running agents, keeping their work, and close it; --force\n\
+         \x20               kills them now\n\
+         \n\
+         {PLACE_HELP}"
+    )
+}
+
 fn ls_help() -> String {
     format!(
         "usage: marion ls [<id> [--follow]] [--attention] [--plain] [--repo <path>]\n\
@@ -588,7 +646,7 @@ fn ls_help() -> String {
          Show the agent tree. On a terminal it opens the home screen; piped, or\n\
          with --attention, it prints one agent per line. With an <id> it prints that agent's\n\
          detail: its task, the messages it was sent, its tokens, where it worked and how it\n\
-         ended.\n\
+         ended. A task id (the handle a background spawn gives its parent) names its agent too.\n\
          \n\
          \x20 --attention          only the agents that need you: blocked, failed, timed out,\n\
          \x20                      ended without reporting, or orphaned\n\
@@ -636,11 +694,18 @@ fn diff_help() -> String {
 fn merge_help() -> String {
     format!(
         "usage: marion merge <id> [--at <commit>] [--repo <path>]\n\
+         \x20      marion merge <id> --onto <branch> [--mode ff|branch] [--at <commit>]\n\
          \n\
          Merge an agent's branch into your checkout with `git merge --no-ff`: the one commit it\n\
          is at, never whatever the name points to later. No hook, editor or signing program\n\
          runs, and it refuses when the repository's own config names a filter or merge driver, a\n\
          program a merge would run. Only a branch marion made for a task is merged.\n\
+         \n\
+         With --onto, the supervisor lands it on <branch> instead, as a workflow's land step\n\
+         does, and only for an agent that passed its --verify checks and whose branch is still\n\
+         at the commit its contract records. --mode ff (the default) fast-forwards <branch> to\n\
+         it and is refused where that would need a merge; --mode branch moves nothing and prints\n\
+         the command that merges it. It never makes a merge commit and never forces.\n\
          \n\
          --at <commit>   merge only if the branch is still at <commit>, the one `marion diff`\n\
                          showed; refused, naming both, if the agent moved it since\n\

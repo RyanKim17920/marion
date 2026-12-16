@@ -1,5 +1,6 @@
 ---
 source: crates/marion-tui/tests/home_screens.rs
+assertion_line: 857
 expression: "at_every_size(&setup_screen(&v, setup_keys()))"
 ---
 --- 80x24 ---
@@ -16,7 +17,7 @@ expression: "at_every_size(&setup_screen(&v, setup_keys()))"
       auth     not signed in
       fix      run qwen once and sign in
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -32,7 +33,7 @@ expression: "at_every_size(&setup_screen(&v, setup_keys()))"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
    20  Style::new().fg(Color::Reset).bg(Color::Reset).bold().dim()  "binaryversionauthfix"
   245  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
    14  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "qwenenteraresc"
    36  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐qwen0.9.1sign-inneededh"
     8  Style::new().green().bg(Color::Reset)  "●●●●●●●●"
@@ -53,7 +54,7 @@ expression: "at_every_size(&setup_screen(&v, setup_keys()))"
       auth     not signed in
       fix      run qwen once and sign in
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -75,7 +76,7 @@ expression: "at_every_size(&setup_screen(&v, setup_keys()))"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
    20  Style::new().fg(Color::Reset).bg(Color::Reset).bold().dim()  "binaryversionauthfix"
   329  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
    14  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "qwenenteraresc"
    36  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐qwen0.9.1sign-inneededh"
    10  Style::new().green().bg(Color::Reset)  "●●●●●●●●✓●"
@@ -96,7 +97,7 @@ expression: "at_every_size(&setup_screen(&v, setup_keys()))"
       auth     not signed in
       fix      run qwen once and sign in
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -138,9 +139,82 @@ expression: "at_every_size(&setup_screen(&v, setup_keys()))"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
    20  Style::new().fg(Color::Reset).bg(Color::Reset).bold().dim()  "binaryversionauthfix"
   329  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
    14  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "qwenenteraresc"
    36  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐qwen0.9.1sign-inneededh"
    10  Style::new().green().bg(Color::Reset)  "●●●●●●●●✓●"
    21  Style::new().red().bg(Color::Reset)  "✗tooold,needs≥0.0.350"
    10  Style::new().yellow().bg(Color::Reset)  "◐loggedout"
+
+--- 60x20 ---
+ marion  setup                                 3 of 6 ready
+  harnesses
+  ● claude       2.1.268   ready                       hea…
+    ● work       default · logged in
+    ● personal   logged in
+  ● codex        0.61.0    ready                       hea…
+    ◐ cx         logged out
+  ◐ qwen         0.9.1     sign-in needed              hea…
+    └ binary   /usr/local/bin/qwen
+      version  0.9.1
+      auth     not signed in
+      fix      run qwen once and sign in
+  ● opencode     1.2.3     ready                       hea…
+    ◌ oc         checking…
+  ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    hea…
+  ○ 1 not installed  agy
+
+  api keys
+  ● anthropic    anthropic
+ enter details  a add login  r re-check  esc back
+--- styles ---
+  102  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexc"
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+   20  Style::new().fg(Color::Reset).bg(Color::Reset).bold().dim()  "binaryversionauthfix"
+  165  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
+   14  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "qwenenteraresc"
+   27  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐qwen0.9.1sign-inneededh"
+    6  Style::new().green().bg(Color::Reset)  "●●●●●●"
+   21  Style::new().red().bg(Color::Reset)  "✗tooold,needs≥0.0.350"
+   10  Style::new().yellow().bg(Color::Reset)  "◐loggedout"
+
+--- 40x12 ---
+ marion  setup             3 of 6 ready
+  ● claude       2.1.268   ready      …
+    ● work       default · logged in
+    ● personal   logged in
+  ● codex        0.61.0    ready      …
+    ◐ cx         logged out
+  ◐ qwen         0.9.1     sign-in nee…
+    └ binary   /usr/local/bin/qwen
+      version  0.9.1
+      auth     not signed in
+      fix      run qwen once and sign…
+ enter details  a add login  esc back
+--- styles ---
+   75  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexc"
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+   20  Style::new().fg(Color::Reset).bg(Color::Reset).bold().dim()  "binaryversionauthfix"
+   75  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6ready2.1.268rea"
+    8  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·"
+   13  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "qwenenteraesc"
+   21  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐qwen0.9.1sign-innee…"
+    4  Style::new().green().bg(Color::Reset)  "●●●●"
+   10  Style::new().yellow().bg(Color::Reset)  "◐loggedout"
+
+--- 80x3 ---
+ marion  setup                                                     3 of 6 ready
+  ◐ qwen         0.9.1     sign-in needed              headless · pane
+ enter details  a add login  r re-check  esc back
+--- styles ---
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+   41  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readydetailsadd"
+   10  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "enteraresc"
+   36  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐qwen0.9.1sign-inneededh"
+
+--- 80x1 ---
+ enter details  a add login  r re-check  esc back
+--- styles ---
+   27  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "detailsaddloginre-checkb"
+   10  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "enteraresc"

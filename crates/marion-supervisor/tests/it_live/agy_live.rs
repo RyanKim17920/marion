@@ -11,11 +11,12 @@
 //! # Running it
 //!
 //! ```sh
-//! MARION_LIVE_AGY=1 cargo test -p marion-supervisor --test it_live agy_live::
+//! MARION_LIVE_AGY=1 cargo test -p marion-supervisor --test it_live -- --ignored agy_live::
 //! ```
 //!
 //! **Spends the operator's own agy quota** (one short turn on the row's cheapest model), which is
-//! why it is gated on an explicit variable and skips loudly without it. It never starts a sign-in
+//! why it is `#[ignore]`d, so a default run counts it as ignored rather than as a pass, and why an
+//! `--ignored` run also needs the explicit variable and fails naming it without. It never starts a sign-in
 //! and never relocates `HOME`: agy's login lives in the keychain under the real profile. It needs
 //! the operator's grant, `"permissions": {"allow": ["mcp(marion/*)"]}` in
 //! `~/.gemini/antigravity-cli/settings.json`, which `marion doctor` reports; without it the
@@ -36,20 +37,15 @@ const CHILD_TIMEOUT_SECS: u64 = 240;
 const FILE: &str = "agy-live.txt";
 const CONTENT: &str = "written by a live agy child";
 
-fn gated() -> bool {
-    if std::env::var(GATE).as_deref() == Ok("1") {
-        return true;
-    }
-    eprintln!(
-        "SKIPPED agy_live: set {GATE}=1 to run one real agy child on the operator's own login \
-         (spends agy quota)"
-    );
-    false
-}
-
 #[test]
+#[ignore = "spends the operator's agy quota; run with MARION_LIVE_AGY=1 and --ignored"]
 fn a_live_agy_child_writes_a_file_in_its_worktree_reports_and_passes_verification() {
-    if !gated() || !harness_available("agy") {
+    assert_eq!(
+        std::env::var(GATE).as_deref(),
+        Ok("1"),
+        "set {GATE}=1 to run one real agy child on the operator's own login (spends agy quota)"
+    );
+    if !harness_available("agy") {
         return;
     }
     let root = scratch("agy-live");
@@ -66,6 +62,7 @@ fn a_live_agy_child_writes_a_file_in_its_worktree_reports_and_passes_verificatio
         auth: marion_harness::Auth::Inherited,
     };
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: "agy".into(),
@@ -86,6 +83,9 @@ fn a_live_agy_child_writes_a_file_in_its_worktree_reports_and_passes_verificatio
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let caller = Caller::root(
         "root",

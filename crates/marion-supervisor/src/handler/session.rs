@@ -8,23 +8,123 @@
 //! connection that has named nobody may call `session/hello` and nothing else — not even a read,
 //! because a node's output can carry anything its model saw.
 //!
-//! A node may act about **itself and the nodes below it**: read the tree, attach to or steer or end
-//! a descendant, spawn children and report a collected one as itself. Everything that acts for the
-//! operator — a root, a resume, a quit, a doctor run, a permission answer — is the operator's alone.
-//! Each method's own check still runs after this one (a node's `caller` is re-proved there): this
-//! is the gate in front of it, not a replacement for it.
+//! A node may act about **itself and the nodes below it**: read itself and its subtree, attach to or
+//! steer or end a descendant, spawn children and report a collected one as itself. Everything that
+//! acts for the operator — a root, a resume, a quit, a doctor run, a permission answer — is the
+//! operator's alone.
+//!
+//! **What a principal may read is one rule, [`ReadScope`]**, which [`RegistryHandle::authorize`]
+//! hands every read path: the operator reads everything; a node reads itself and the nodes below
+//! it. A list or an event stream leaves the rest out, and a direct read of a node outside the
+//! subtree takes the very branch an unknown id takes, so the answer cannot say the node exists.
+//! A node's writes — kill, cancel, steer, collected — resolve their target through the same
+//! scope first, so they cannot say it either. Each method's own check still runs after this one
+//! (a node's `caller` is re-proved there): this is the gate in front of it, not a replacement for
+//! it.
 
 use std::sync::atomic::Ordering;
 
 use marion_core::AgentId;
+use marion_core::proto::notify::Event;
 use marion_core::proto::params::SessionHelloParams;
 use marion_core::proto::result::{SessionHelloResult, SessionPrincipal};
-use marion_core::proto::{Call, RpcError};
+use marion_core::proto::{Call, PROTOCOL_VERSION, ReplayPoint, RpcError};
+use marion_core::registry::{Replay, ReplayedNode};
 use marion_core::secret::Secret;
 
 use super::steer::is_strict_ancestor;
 use super::{RegistryHandle, lock, unminted_token};
 use crate::serve::ConnId;
+
+/// **What a connection's principal may read** — the one read rule, used by every read path:
+/// `node/get`, `node/attach`, `tree/subscribe`'s snapshot and stream, `run/get`, a node's
+/// `review_of`, and the target of every write a node may make ([`RegistryHandle::node_acts_on`]).
+/// Those writes are then held to the nodes below the caller by their own checks
+/// ([`RegistryHandle::authorize_descendant`]); both stand on [`is_strict_ancestor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReadScope {
+    /// The operator: the whole tree.
+    Everything,
+    /// A node: itself and its descendants, nothing beside or above it.
+    Subtree(AgentId),
+}
+
+impl ReadScope {
+    /// Whether node `id` is this principal's to read.
+    pub(super) fn sees(&self, tree: &Replay, id: &AgentId) -> bool {
+        match self {
+            ReadScope::Everything => true,
+            ReadScope::Subtree(me) => id == me || is_strict_ancestor(tree, me, id),
+        }
+    }
+
+    /// Node `id`, where this principal may read it; `None` exactly as for an id the journal has
+    /// never recorded, so a refusal built on it cannot tell the two apart.
+    pub(super) fn node<'t>(&self, tree: &'t Replay, id: &AgentId) -> Option<&'t ReplayedNode> {
+        tree.get(id).filter(|_| self.sees(tree, id))
+    }
+
+    /// **The one answer for an id [`Self::node`] found nothing for**, `NotFound` on the id, read
+    /// or write alike; `then` is what the verb therefore did not do (", so there is nothing to
+    /// end"). The operator's sentence says how far the registry has read (`records`); a node's
+    /// says nothing about the journal, whose length counts every node's activity, and is the same
+    /// for an unknown id as for a node outside its subtree.
+    pub(super) fn unknown(&self, id: &AgentId, records: u64, then: &str) -> RpcError {
+        match self {
+            ReadScope::Everything => RpcError::not_found(
+                &id.0,
+                format!(
+                    "this project's journal records no node `{}`{then}. The registry is current \
+                     as of {records} records read; a node another process is starting appears \
+                     here once its spawn is journaled. Check the id with `marion ls`.",
+                    id.0
+                ),
+                "§3.2",
+            ),
+            ReadScope::Subtree(_) => RpcError::not_found(
+                &id.0,
+                format!(
+                    "there is no node `{}` in this node's subtree{then}. A node reads and acts on \
+                     itself and the nodes below it.",
+                    id.0
+                ),
+                "§3.2, §5.4",
+            ),
+        }
+    }
+
+    /// The journal position a `tree/subscribe` snapshot is as of, as this principal is told it:
+    /// the operator, the journal's own; a node, the zero point. The journal's record count and
+    /// last source sequence measure every node's activity, and a node may know only its
+    /// subtree's. Nothing on the wire resumes from this point — the snapshot-to-stream seam is
+    /// kept on the server, under one lock — so the zero point costs a node nothing it could use.
+    pub(super) fn read_point(&self, journal: ReplayPoint) -> ReplayPoint {
+        match self {
+            ReadScope::Everything => journal,
+            ReadScope::Subtree(_) => ReplayPoint {
+                records: 0,
+                src_seq: None,
+            },
+        }
+    }
+
+    /// Whether `event` may be sent to a subscriber with this scope. An event about a node goes
+    /// where that node may be read; the supervisor's own exit goes to everyone; a desktop notice,
+    /// which may name any node, only to the operator.
+    pub(super) fn sees_event(&self, tree: &Replay, event: &Event) -> bool {
+        let about = match event {
+            Event::NodeAdded { node, .. } => &node.agent_id,
+            Event::NodeState { agent_id, .. }
+            | Event::NodeEvent { agent_id, .. }
+            | Event::PermissionRequest { agent_id, .. }
+            | Event::ElicitationRequest { agent_id, .. } => agent_id,
+            Event::NodePaneFrame(frame) => &frame.agent_id,
+            Event::SupervisorExiting { .. } => return true,
+            Event::NotifyNotice { .. } => return *self == ReadScope::Everything,
+        };
+        self.sees(tree, about)
+    }
+}
 
 /// What one foreign peer's hello journals ([`RegistryHandle::foreign_record`]).
 enum ForeignRecord {
@@ -54,6 +154,9 @@ impl RegistryHandle {
                 "§2",
             ));
         }
+        if let Some(theirs) = p.protocol.filter(|v| *v != PROTOCOL_VERSION) {
+            return Err(RpcError::protocol_mismatch(theirs));
+        }
         let principal = match (&p.operator, &p.node) {
             (Some(key), None) => self.prove_operator_from(peer_pid, key)?,
             (None, Some(caller)) => match self.authenticate(caller) {
@@ -75,7 +178,10 @@ impl RegistryHandle {
         lock(&self.shared)
             .principals
             .insert(conn, principal.clone());
-        Ok(SessionHelloResult { principal })
+        Ok(SessionHelloResult {
+            principal,
+            protocol: Some(PROTOCOL_VERSION),
+        })
     }
 
     /// **Whether process `peer_pid`, presenting `key`, speaks for the operator**: the key in this
@@ -101,7 +207,7 @@ impl RegistryHandle {
         let live: Vec<(AgentId, Option<i32>, Option<i32>)> = lock(&self.nodes)
             .iter()
             .filter(|(_, n)| n.running())
-            .map(|(id, n)| (id.clone(), n.pid, n.pgid))
+            .map(|(id, n)| (id.clone(), n.pid(), n.pgid()))
             .collect();
         let above = live.iter().find(|(_, pid_of, pgid_of)| {
             let pids: Vec<i32> = pid_of.iter().copied().collect();
@@ -137,7 +243,7 @@ impl RegistryHandle {
                 let roots: Vec<(crate::peer_tree::Root, AgentId)> = lock(&self.nodes)
                     .iter()
                     .filter(|(_, n)| n.running())
-                    .filter_map(|(id, n)| n.tree_root.map(|root| (root, id.clone())))
+                    .filter_map(|(id, n)| n.tree_root().map(|root| (root, id.clone())))
                     .collect();
                 let supervisor = std::process::id() as i32;
                 match peer.root_of(&roots, supervisor) {
@@ -240,7 +346,7 @@ impl RegistryHandle {
         let waited = self.rooted.wait_timeout_while(nodes, BOUND, |nodes| {
             nodes
                 .get(me)
-                .is_some_and(|n| n.running() && n.tree_root.is_none())
+                .is_some_and(|n| n.running() && n.tree_root().is_none())
         });
         drop(waited.unwrap_or_else(|e| e.into_inner()));
     }
@@ -267,8 +373,8 @@ impl RegistryHandle {
     }
 
     /// **The gate every call but `session/hello` passes first.** `Ok` means `conn`'s principal may
-    /// make `call`; the method's own checks still follow.
-    pub(super) fn authorize(&self, conn: ConnId, call: &Call) -> Result<(), RpcError> {
+    /// make `call`, and carries what that principal may read; the method's own checks still follow.
+    pub(super) fn authorize(&self, conn: ConnId, call: &Call) -> Result<ReadScope, RpcError> {
         let principal = lock(&self.shared).principals.get(&conn).cloned();
         match principal {
             None => Err(RpcError::refused(
@@ -278,8 +384,11 @@ impl RegistryHandle {
                  socket is shared by every process the operator runs and proves nothing.",
                 "§2",
             )),
-            Some(SessionPrincipal::Operator) => Ok(()),
-            Some(SessionPrincipal::Node(me)) => self.node_may(&me, call),
+            Some(SessionPrincipal::Operator) => Ok(ReadScope::Everything),
+            Some(SessionPrincipal::Node(me)) => {
+                self.node_may(&me, call)?;
+                Ok(ReadScope::Subtree(me))
+            }
         }
     }
 
@@ -295,29 +404,57 @@ impl RegistryHandle {
             None => Err(operator_only(call)),
         };
         match call {
-            Call::TreeSubscribe(_) | Call::NodeGet(_) | Call::NodeDetach(_) => Ok(()),
-            Call::NodeAttach(p) if &p.agent_id == me || self.is_below(me, &p.agent_id) => Ok(()),
-            Call::NodeAttach(_) => Err(not_below("attach to")),
-            Call::NodeKill(p) if self.is_below(me, &p.agent_id) => Ok(()),
-            Call::NodeKill(_) => Err(not_below("end")),
+            // Reads: let through, and held to the node's subtree by the [`ReadScope`] this gate
+            // returns, where each answer is built — so a node outside it reads as one that does
+            // not exist, rather than as one refused here by name.
+            Call::TreeSubscribe(_)
+            | Call::NodeGet(_)
+            | Call::NodeAttach(_)
+            | Call::NodeDetach(_)
+            | Call::RunGet(_) => Ok(()),
+            // Writes: the target is resolved through the same scope, here, before the method's
+            // own checks — so a node outside the subtree is answered as an unknown id, whichever
+            // later check (token, ancestry, parenthood) would have refused it.
+            Call::NodeKill(p) => self.node_acts_on(me, &p.agent_id, "end"),
             Call::NodeCancel(p) => {
                 as_itself(p.caller.as_ref().map(|c| &c.agent_id))?;
-                if self.is_below(me, &p.agent_id) {
-                    Ok(())
-                } else {
-                    Err(not_below("cancel"))
-                }
+                self.node_acts_on(me, &p.agent_id, "cancel")
             }
-            Call::NodeSteer(p) => as_itself(p.caller.as_ref().map(|c| &c.agent_id)),
-            Call::NodeCollected(p) => as_itself(Some(&p.caller.agent_id)),
+            Call::NodeSteer(p) => {
+                as_itself(p.caller.as_ref().map(|c| &c.agent_id))?;
+                self.node_acts_on(me, &p.agent_id, "steer")
+            }
+            Call::NodeCollected(p) => {
+                as_itself(Some(&p.caller.agent_id))?;
+                self.node_acts_on(me, &p.agent_id, "collect")
+            }
             Call::AgentSpawn(p) => as_itself(p.caller.as_ref().map(|c| &c.agent_id)),
             _ => Err(operator_only(call)),
         }
     }
 
-    fn is_below(&self, me: &AgentId, target: &AgentId) -> bool {
+    /// **Whether node `me` may `verb` node `target`**: one below it. A target outside `me`'s
+    /// subtree gets [`ReadScope::unknown`], the answer an id the journal never recorded gets; only
+    /// `me` itself, which it can see, is refused by name.
+    fn node_acts_on(&self, me: &AgentId, target: &AgentId, verb: &str) -> Result<(), RpcError> {
+        let scope = ReadScope::Subtree(me.clone());
         self.live.refresh();
-        self.live.read(|r| is_strict_ancestor(r.tree(), me, target))
+        self.live.read(|r| match scope.node(r.tree(), target) {
+            None => Err(scope.unknown(
+                target,
+                r.read_point().records,
+                &format!(", so there is nothing to {verb}"),
+            )),
+            Some(_) if target == me => Err(RpcError::refused(
+                "agent_id",
+                format!(
+                    "a node may {verb} only the nodes below it, and this is the node this \
+                     connection speaks for."
+                ),
+                "§5.4",
+            )),
+            Some(_) => Ok(()),
+        })
     }
 }
 
@@ -336,6 +473,7 @@ impl RegistryHandle {
         SessionHelloParams {
             operator: Some(self.operator_key.clone().expect("a key")),
             node: None,
+            protocol: None,
         }
     }
 }
@@ -344,22 +482,11 @@ fn operator_only(call: &Call) -> RpcError {
     RpcError::refused(
         call.method().as_str(),
         format!(
-            "`{}` acts for the operator, and this connection speaks for a node. A node may read the \
-             tree and act about itself and the nodes below it; starting a root, resuming, quitting \
+            "`{}` acts for the operator, and this connection speaks for a node. A node may read and \
+             act about itself and the nodes below it; starting a root, resuming, quitting \
              and answering for the operator are the operator's alone.",
             call.method().as_str()
         ),
         "§2, §5.4",
-    )
-}
-
-fn not_below(verb: &str) -> RpcError {
-    RpcError::refused(
-        "agent_id",
-        format!(
-            "a node may {verb} only a node below it in the tree, and this one is not below the \
-             node this connection speaks for."
-        ),
-        "§5.4",
     )
 }

@@ -177,6 +177,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "edit"),
         (agent_type::TOOL_BASH, "run_shell_command"),
     ],
+    read_granted_by: &[],
     // `mcp__<server>__<tool>` — Claude Code's spelling, measured in `tools[]`, in `tool_use.name`
     // and in `permission_denials[].tool_name`.
     spelling: Spelling::Fixed(ToolSpelling::McpDoubleUnderscore),
@@ -351,6 +352,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // `--resume <session_id>` to a second turn that replayed the first — which is the row's
     // `resume` grammar, not this table's `resume` capability, whose meaning §3.3 keys on a
     // supervisor-driven surface no LaunchOnly row has. `false` here is "not measured".
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // Measured on 0.23.0 (`tests/fixtures/s25/`): `--core-tools` names what the model is offered,
     // and `write_file` is in `tools[]` only when the launch names it.

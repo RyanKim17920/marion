@@ -1,4 +1,4 @@
-//! The fifteen methods, and the two enums that keep a method's name, its params and its result from
+//! The methods, and the two enums that keep a method's name, its params and its result from
 //! drifting apart.
 //!
 //! [`Call`] is the request side: a method **and** its parameters, in one value. There is no way to
@@ -17,23 +17,25 @@ use serde::{Deserialize, Serialize};
 use crate::proto::error::RpcError;
 use crate::proto::params::{
     AgentSpawnParams, DoctorRunParams, ElicitationReplyParams, NodeAttachParams, NodeCancelParams,
-    NodeCollectedParams, NodeDetachParams, NodeGetParams, NodeKillParams, NodePromptParams,
-    NodeRenameParams, NodeResumeParams, NodeSteerParams, NotifyClaimParams, NotifyConfigureParams,
-    POLICY_SET_UNSPECIFIED, PermissionReplyParams, SessionHelloParams, SessionQuitParams,
+    NodeCollectedParams, NodeDetachParams, NodeGetParams, NodeKillParams, NodeLandParams,
+    NodePromptParams, NodeRenameParams, NodeResumeParams, NodeSteerParams, NotifyClaimParams,
+    NotifyConfigureParams, POLICY_SET_UNSPECIFIED, PermissionReplyParams, RunCancelParams,
+    RunGetParams, RunListParams, RunOpenParams, SessionHelloParams, SessionQuitParams,
     TreeSubscribeParams, UnspecifiedPolicy, WorkflowCancelParams, WorkflowRunParams,
 };
 use crate::proto::result::{
     AgentSpawnResult, DeliveryResult, DoctorRunResult, NodeAttachResult, NodeCancelResult,
-    NodeCollectedResult, NodeDetachResult, NodeGetResult, NodeKillResult, NodeRenameResult,
-    NodeResumeResult, NotifyClaimResult, NotifyConfigureResult, ReplyResult, SessionHelloResult,
+    NodeCollectedResult, NodeDetachResult, NodeGetResult, NodeKillResult, NodeLandResult,
+    NodeRenameResult, NodeResumeResult, NotifyClaimResult, NotifyConfigureResult, ReplyResult,
+    RunCancelResult, RunGetResult, RunListResult, RunOpenResult, SessionHelloResult,
     SessionQuitResult, TreeSubscribeResult, WorkflowCancelResult, WorkflowRunResult,
 };
 
 /// §2's client↔supervisor method list.
 ///
-/// **Fifteen.** §10's prose says fourteen and is stale: §2 lines 87–89 enumerate fifteen, and line
-/// 91 documents `session/quit` immediately below the list as the addition. [`Method::ALL`] is
-/// pinned to fifteen by test so the count cannot drift back.
+/// **Twenty-six**: §2's fifteen (lines 87–89, with `session/quit` documented below the list) and
+/// the eleven added since. [`Method::ALL`] is pinned to the count by test, so a method cannot be
+/// added or dropped without the change saying so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Method {
     TreeSubscribe,
@@ -70,6 +72,16 @@ pub enum Method {
     WorkflowRun,
     /// Stop a workflow run (`marion workflow cancel`).
     WorkflowCancel,
+    /// Open a run: nodes sharing one dollar budget and wall clock.
+    RunOpen,
+    /// A run's state, members and spend.
+    RunGet,
+    /// Every run, its state and spend.
+    RunList,
+    /// End a run, cancelling its live members.
+    RunCancel,
+    /// Land a finished node's branch onto a branch of the operator's.
+    NodeLand,
 }
 
 impl Method {
@@ -99,10 +111,15 @@ impl Method {
             Method::NotifyConfigure => "notify/configure",
             Method::WorkflowRun => "workflow/run",
             Method::WorkflowCancel => "workflow/cancel",
+            Method::RunOpen => "run/open",
+            Method::RunGet => "run/get",
+            Method::RunList => "run/list",
+            Method::RunCancel => "run/cancel",
+            Method::NodeLand => "node/land",
         }
     }
 
-    pub const ALL: [Method; 22] = [
+    pub const ALL: [Method; 27] = [
         Method::TreeSubscribe,
         Method::NodeGet,
         Method::NodeAttach,
@@ -125,6 +142,11 @@ impl Method {
         Method::NotifyConfigure,
         Method::WorkflowRun,
         Method::WorkflowCancel,
+        Method::RunOpen,
+        Method::RunGet,
+        Method::RunList,
+        Method::RunCancel,
+        Method::NodeLand,
     ];
 
     pub fn from_wire(s: &str) -> Option<Method> {
@@ -135,7 +157,7 @@ impl Method {
     ///
     /// The `Err` cases are the two honest ones: a `policy/set` result that cannot exist, and a body
     /// that did not parse — reported as a sentence naming the method, because "invalid type:
-    /// string" with no context is unactionable in a client that has fifteen of these.
+    /// string" with no context is unactionable in a client that has twenty-two of these.
     pub fn decode_result(self, body: &serde_json::Value) -> Result<MethodResult, RpcError> {
         fn take<T: serde::de::DeserializeOwned>(
             m: Method,
@@ -174,6 +196,11 @@ impl Method {
             Method::NotifyConfigure => MethodResult::NotifyConfigure(take(self, body)?),
             Method::WorkflowRun => MethodResult::WorkflowRun(take(self, body)?),
             Method::WorkflowCancel => MethodResult::WorkflowCancel(take(self, body)?),
+            Method::RunOpen => MethodResult::RunOpen(take(self, body)?),
+            Method::RunGet => MethodResult::RunGet(take(self, body)?),
+            Method::RunList => MethodResult::RunList(take(self, body)?),
+            Method::RunCancel => MethodResult::RunCancel(take(self, body)?),
+            Method::NodeLand => MethodResult::NodeLand(take(self, body)?),
         })
     }
 }
@@ -237,6 +264,16 @@ pub enum Call {
     WorkflowRun(WorkflowRunParams),
     #[serde(rename = "workflow/cancel")]
     WorkflowCancel(WorkflowCancelParams),
+    #[serde(rename = "run/open")]
+    RunOpen(RunOpenParams),
+    #[serde(rename = "run/get")]
+    RunGet(RunGetParams),
+    #[serde(rename = "run/list")]
+    RunList(RunListParams),
+    #[serde(rename = "run/cancel")]
+    RunCancel(RunCancelParams),
+    #[serde(rename = "node/land")]
+    NodeLand(NodeLandParams),
 }
 
 impl Call {
@@ -264,6 +301,11 @@ impl Call {
             Call::NotifyConfigure(_) => Method::NotifyConfigure,
             Call::WorkflowRun(_) => Method::WorkflowRun,
             Call::WorkflowCancel(_) => Method::WorkflowCancel,
+            Call::RunOpen(_) => Method::RunOpen,
+            Call::RunGet(_) => Method::RunGet,
+            Call::RunList(_) => Method::RunList,
+            Call::RunCancel(_) => Method::RunCancel,
+            Call::NodeLand(_) => Method::NodeLand,
         }
     }
 }
@@ -298,6 +340,11 @@ pub enum MethodResult {
     NotifyConfigure(NotifyConfigureResult),
     WorkflowRun(WorkflowRunResult),
     WorkflowCancel(WorkflowCancelResult),
+    RunOpen(RunOpenResult),
+    RunGet(RunGetResult),
+    RunList(RunListResult),
+    RunCancel(RunCancelResult),
+    NodeLand(NodeLandResult),
 }
 
 impl MethodResult {
@@ -325,6 +372,11 @@ impl MethodResult {
             MethodResult::NotifyConfigure(_) => Method::NotifyConfigure,
             MethodResult::WorkflowRun(_) => Method::WorkflowRun,
             MethodResult::WorkflowCancel(_) => Method::WorkflowCancel,
+            MethodResult::RunOpen(_) => Method::RunOpen,
+            MethodResult::RunGet(_) => Method::RunGet,
+            MethodResult::RunList(_) => Method::RunList,
+            MethodResult::RunCancel(_) => Method::RunCancel,
+            MethodResult::NodeLand(_) => Method::NodeLand,
         }
     }
 
@@ -355,6 +407,11 @@ impl MethodResult {
             MethodResult::NotifyConfigure(r) => v(r),
             MethodResult::WorkflowRun(r) => v(r),
             MethodResult::WorkflowCancel(r) => v(r),
+            MethodResult::RunOpen(r) => v(r),
+            MethodResult::RunGet(r) => v(r),
+            MethodResult::RunList(r) => v(r),
+            MethodResult::RunCancel(r) => v(r),
+            MethodResult::NodeLand(r) => v(r),
         }
     }
 }
@@ -376,6 +433,9 @@ mod tests {
 
     fn node() -> NodeSummary {
         NodeSummary {
+            spent_usd: None,
+            spent_basis: None,
+            run: None,
             widened: vec![],
             budget: None,
             changed: None,
@@ -422,6 +482,7 @@ mod tests {
                 MethodResult::NodeGet(NodeGetResult {
                     node: node(),
                     detail: Default::default(),
+                    contract: None,
                 }),
             ),
             (
@@ -563,9 +624,12 @@ mod tests {
                 // is the one carrying the most structure — a `SpawnCaller` nested inside an
                 // `Option` inside the params.
                 Call::AgentSpawn(AgentSpawnParams {
+                    report_schema: None,
                     wider_children: None,
-                    budget_tokens: None,
+                    budget_usd: None,
                     review_of: None,
+                    run: None,
+                    base: None,
                     notify_parent: false,
                     no_change_record: None,
                     pane: None,
@@ -644,9 +708,11 @@ mod tests {
                         agent_id: agent("a"),
                         node_token: "tok".into(),
                     }),
+                    protocol: Some(crate::proto::PROTOCOL_VERSION),
                 }),
                 MethodResult::SessionHello(SessionHelloResult {
                     principal: SessionPrincipal::Node(agent("a")),
+                    protocol: Some(crate::proto::PROTOCOL_VERSION),
                 }),
             ),
             (
@@ -662,6 +728,8 @@ mod tests {
                     name: "ship".into(),
                     inputs: [("task".to_string(), "fix it".to_string())].into(),
                     repo: "/repo".into(),
+                    budget_usd: Some(crate::price::Usd::from_micros(5_000_000)),
+                    wall_secs: Some(1800),
                 }),
                 MethodResult::WorkflowRun(crate::proto::result::WorkflowRunResult {
                     wf_id: crate::workflow::WorkflowId("w-1".into()),
@@ -679,16 +747,82 @@ mod tests {
                     nodes: vec![],
                 }),
             ),
+            (
+                Call::RunOpen(RunOpenParams {
+                    budget_usd: Some(crate::price::Usd::from_micros(1_000_000)),
+                    timeout_secs: Some(3_600),
+                    label: Some("fan-out".into()),
+                }),
+                MethodResult::RunOpen(RunOpenResult {
+                    run_id: crate::runs::RunId("r-1".into()),
+                    deadline: None,
+                }),
+            ),
+            (
+                Call::RunGet(RunGetParams {
+                    run_id: crate::runs::RunId("r-1".into()),
+                }),
+                MethodResult::RunGet(RunGetResult {
+                    run_id: crate::runs::RunId("r-1".into()),
+                    state: crate::runs::RunState::Open,
+                    label: None,
+                    budget_usd: Some(crate::price::Usd::from_micros(1_000_000)),
+                    spent_usd: crate::price::Usd::from_micros(1_234),
+                    deadline: None,
+                    nodes: vec![node()],
+                }),
+            ),
+            (
+                Call::RunList(RunListParams {}),
+                MethodResult::RunList(RunListResult {
+                    runs: vec![crate::proto::result::RunSummary {
+                        run_id: crate::runs::RunId("r-1".into()),
+                        state: crate::runs::RunState::Open,
+                        label: Some("fan-out".into()),
+                        budget_usd: Some(crate::price::Usd::from_micros(1_000_000)),
+                        spent_usd: crate::price::Usd::from_micros(1_234),
+                        deadline: None,
+                        nodes: 1,
+                    }],
+                }),
+            ),
+            (
+                Call::RunCancel(RunCancelParams {
+                    run_id: crate::runs::RunId("r-1".into()),
+                    force: false,
+                }),
+                MethodResult::RunCancel(RunCancelResult {
+                    run_id: crate::runs::RunId("r-1".into()),
+                    nodes: vec![],
+                }),
+            ),
+            (
+                Call::NodeLand(NodeLandParams {
+                    agent_id: agent("a"),
+                    onto: "integration".into(),
+                    mode: crate::workflow::LandMode::Ff,
+                }),
+                MethodResult::NodeLand(NodeLandResult {
+                    agent_id: agent("a"),
+                    branch: "marion/a-x".into(),
+                    commit: crate::contract::Oid("1".repeat(40)),
+                    onto: "integration".into(),
+                    mode: crate::workflow::LandMode::Ff,
+                    landed: true,
+                    note: "fast-forwarded integration".into(),
+                }),
+            ),
         ]
     }
 
     #[test]
-    fn the_method_list_is_fifteen() {
+    fn the_method_list_is_pinned() {
         assert_eq!(
             Method::ALL.len(),
-            22,
+            27,
             "§2's fifteen plus node/resume (plan step 6), node/collected, notify/claim, \
-             session/hello, notify/configure, workflow/run and workflow/cancel"
+             session/hello, notify/configure, workflow/run, workflow/cancel, run/open, run/get, \
+             run/list, run/cancel and node/land"
         );
         let mut names: Vec<&str> = Method::ALL.iter().map(|m| m.as_str()).collect();
         assert_eq!(
@@ -716,6 +850,11 @@ mod tests {
                 "notify/configure",
                 "workflow/run",
                 "workflow/cancel",
+                "run/open",
+                "run/get",
+                "run/list",
+                "run/cancel",
+                "node/land",
             ],
             "the list, in §2's order"
         );
@@ -808,17 +947,18 @@ mod tests {
             .decode_result(&serde_json::json!({}))
             .unwrap_err();
         assert_eq!(e.kind(), Some(crate::proto::FailureKind::Unimplemented));
-        assert!(e.message.contains("accept-and-ignore"));
+        assert!(e.message.contains("accepted and ignored"), "{}", e.message);
     }
 
     #[test]
     fn a_result_body_for_the_wrong_method_is_refused_with_the_method_named() {
         // The client's pending-request map is what supplies the method; if it supplies the wrong
-        // one, the error has to say which one failed or a client with fifteen in flight cannot act
+        // one, the error has to say which one failed or a client with many in flight cannot act
         // on it.
         let body = MethodResult::NodeGet(NodeGetResult {
             node: node(),
             detail: Default::default(),
+            contract: None,
         })
         .to_body();
         let e = Method::DoctorRun.decode_result(&body).unwrap_err();

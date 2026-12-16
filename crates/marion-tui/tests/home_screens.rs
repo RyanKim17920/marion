@@ -1,5 +1,13 @@
-//! The home screen at the three sizes that matter — 80x24 (the floor), 100x30 and 160x50 — over
-//! fixture data, as text snapshots with a style census.
+//! The home screen at the three sizes that matter — 80x24 (the floor), 100x30 and 160x50 — and
+//! the small ones it must survive (60x20, 40x12, 80x3, 80x1), over fixture data, as text snapshots
+//! with a style census.
+//!
+//! # What is real and what is spelled out
+//!
+//! The bodies and footers here are fixtures: `marion-tui` sits under `marion-supervisor`, which
+//! projects the real ones, so this file cannot call its frame. Each footer spelled out below is
+//! pinned to the real one by the supervisor's
+//! `the_footers_the_tui_snapshots_spell_out_are_the_real_ones`.
 //!
 //! # Why a census and not just the characters
 //!
@@ -19,14 +27,24 @@ use marion_tui::home::{
     self, AgentRow, AgentsView, Body, Footer, HarnessRow, HelpView, Hint, Ink, KeyRow, LineKind,
     LoginRow, Preview, ProfileRow, Ready, Screen, SetupLine, SetupView, StreamLine, Theme,
 };
-use marion_tui::tree::{self, Tone};
+use marion_tui::tree::Tone;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use std::collections::BTreeMap;
 
-const SIZES: [(u16, u16); 3] = [(80, 24), (100, 30), (160, 50)];
+/// The three that matter, then the small ones a split pane or a squashed window gives: the screen
+/// must degrade there, never panic or draw past its edge.
+const SIZES: [(u16, u16); 7] = [
+    (80, 24),
+    (100, 30),
+    (160, 50),
+    (60, 20),
+    (40, 12),
+    (80, 3),
+    (80, 1),
+];
 const PROJECT: &str = "~/code/acme-api";
 const PROMPT: &str =
     "Add rate limiting to /v1/orders (token bucket, 100 req/min per key) and cover it with tests";
@@ -283,14 +301,15 @@ fn check(buf: &Buffer) {
             let c = &buf[(x, y)];
             // Nothing paints a background: the terminal's own ground shows on dark and light alike.
             assert_eq!(c.bg, Color::Reset, "a background at ({x},{y}):\n{text}");
-            // Status colours are ANSI-16; the only truecolour values are the accent and the tree's
-            // own grey for an unknown state.
+            // Status colours are ANSI-16; the only truecolour values are the theme's accent and
+            // its grey for an unknown state, each with its 256-colour entry.
             if let Color::Rgb(..) | Color::Indexed(_) = c.fg {
                 assert!(
                     [
                         home::theme::ACCENT_RGB,
                         home::theme::ACCENT_256,
-                        tree::greyed().fg.unwrap()
+                        home::theme::GREY_RGB,
+                        home::theme::GREY_256,
                     ]
                     .contains(&c.fg),
                     "an off-palette colour {:?} at ({x},{y}):\n{text}",
@@ -491,6 +510,7 @@ fn agents_view(cursor: usize, preview: Preview) -> AgentsView {
         cursor,
         preview: Some(preview),
         full: false,
+        empty: String::new(),
     }
 }
 
@@ -542,7 +562,7 @@ fn screen<'a>(body: Body<'a>, footer: Footer) -> Screen<'a> {
         body,
         footer,
         notice: None,
-        frame: 0,
+        notice_sticky: false,
     }
 }
 
@@ -565,11 +585,29 @@ fn at_every_size(screen: &Screen) -> String {
 // ------------------------------------------------------------------------------ the snapshots
 
 /// The main screen: the list, sorted by what needs the operator, and the selected agent's preview
-/// beside it from 100 columns, under it below that.
+/// beside it from 120 columns, under it below that.
 #[test]
 fn agents_a_blocked_agent_selected() {
     let v = agents_view(1, live_preview());
     insta::assert_snapshot!(at_every_size(&screen(Body::Agents(&v), live_keys())));
+}
+
+/// **A resize redraws the whole screen at the new size**: shrinking through every size and
+/// growing back leaves exactly the cells a fresh draw at that size has, nothing left from before.
+#[test]
+fn a_resize_draws_what_a_fresh_screen_at_that_size_draws() {
+    let v = agents_view(1, live_preview());
+    let sc = screen(Body::Agents(&v), live_keys());
+    let mut t = Terminal::new(TestBackend::new(160, 50)).expect("TestBackend");
+    for &(w, h) in SIZES.iter().rev().chain(SIZES.iter()) {
+        t.backend_mut().resize(w, h);
+        t.draw(|f| f.render_widget(&sc, f.area())).expect("draw");
+        assert_eq!(
+            t.backend().buffer(),
+            &draw(&sc, w, h),
+            "after a resize to {w}x{h}"
+        );
+    }
 }
 
 /// A finished agent previews how it ended and the branch it left.
@@ -581,7 +619,10 @@ fn agents_a_landed_agent_selected() {
 
 #[test]
 fn agents_none_yet() {
-    let v = AgentsView::default();
+    let v = AgentsView {
+        empty: s("no agents yet; `n` starts one"),
+        ..AgentsView::default()
+    };
     let footer = keys(&[
         ("n", "new"),
         (":", "command"),
@@ -645,18 +686,6 @@ fn agents_new_task_line() {
 }
 
 #[test]
-fn agents_steer_line() {
-    let v = agents_view(1, live_preview());
-    let footer = Footer::Input {
-        target: s("steer codex 91cd"),
-        note: String::new(),
-        text: s("use the shared limiter crate"),
-        keys: vec![Hint::new("enter", "send"), Hint::new("esc", "cancel")],
-    };
-    insta::assert_snapshot!(report(&screen(Body::Agents(&v), footer), 120, 32));
-}
-
-#[test]
 fn agents_confirm_cancel() {
     let v = agents_view(4, live_preview());
     let footer = Footer::Confirm {
@@ -681,7 +710,7 @@ fn help_page() {
                 vec![
                     k("enter", "attach a pane agent", "marion attach <id>"),
                     k("n", "new task", "marion run <type> --prompt <text>"),
-                    k("s", "steer a running agent", "marion steer <id> <text>"),
+                    k(":", "any marion command", "marion <command> [<id>]"),
                 ],
             ),
             (s("input line"), vec![k("tab", "next agent type", "")]),

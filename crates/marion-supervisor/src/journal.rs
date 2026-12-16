@@ -70,8 +70,8 @@ use marion_core::contract::AgentId;
 use marion_core::encoding::SystemTime;
 use marion_core::ir::Provenance;
 use marion_core::journal::{
-    EncodeError, JournalRecord, PermissionDenied, RecordKind, Spawned, StateChanged, UsageRecorded,
-    WriterId, encode,
+    EncodeError, JournalRecord, PermissionDenied, RecordKind, Spawned, StateChanged, UsageExtent,
+    UsageRecorded, WriterId, encode,
 };
 use marion_core::node::NodeState;
 use marion_core::paths::ProjectDir;
@@ -384,13 +384,25 @@ pub fn record(project: &ProjectDir, kind: RecordKind) {
 /// stream stated a figure, since no record is how the journal says "no claim", and zero would be
 /// one. [`record`]'s policy: losing it costs a figure, never the run.
 pub fn record_usage(project: &ProjectDir, agent_id: &AgentId, spent: crate::spending::Spent) {
+    record_usage_as(project, agent_id, spent, UsageExtent::Whole);
+}
+
+/// [`record_usage`], of the whole run or of its figure so far ([`UsageExtent`]).
+pub fn record_usage_as(
+    project: &ProjectDir,
+    agent_id: &AgentId,
+    spent: crate::spending::Spent,
+    extent: UsageExtent,
+) {
     if let Some(usage) = spent.usage {
         record(
             project,
             RecordKind::UsageRecorded(UsageRecorded {
+                extent,
                 agent_id: agent_id.clone(),
                 usage,
                 turns: spent.turns,
+                model: spent.model,
             }),
         );
     }
@@ -505,6 +517,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         })
     }
 
@@ -741,7 +756,7 @@ mod tests {
         let replayed = crate::registry::Registry::boot_path(&project.journal()).unwrap();
         let node = replayed.tree().get(&agent_id).expect("the node replays");
         assert!(
-            node.state.is_exited(),
+            node.state.is_terminal(),
             "the exit still lands on the running node: {:?}",
             node.state
         );

@@ -1,0 +1,35 @@
+# Shape allowlist — read by crates/marion-testsupport/tests/three_axis (run: scripts/three-axis.sh).
+#
+# Format: `path:item  one-line reason`. A finding not listed here fails the check; an entry nothing
+# matches fails it too, so a fix deletes its line. THIS LIST ONLY SHRINKS. A lifecycle belongs in
+# one explicit enum; an entry is either independent facts that only look like a phase (say which),
+# or a state machine waiting for its refactor (name the planned enum).
+
+# --- scheduled: high-risk lifecycles, refactored separately (the planned enum is named) --------
+crates/marion-core/src/registry.rs:ReplayedNode  scheduled: a process-lifetime enum (Intended, Spawned{pid, …}, Exited{exit}) beside the node's durable facts; folds every journal record, so done on its own
+crates/marion-supervisor/src/handler/lifecycle.rs:RegistryHandle::registry_stopped  scheduled with handler/lifecycle.rs: name every registry Status in the match
+crates/marion-supervisor/src/home/mod.rs:Setup  scheduled with the home screen rework (home/ is being edited elsewhere): a Profiles enum (Unasked, Listed, Failed(error))
+crates/marion-supervisor/src/home/mod.rs:Home  scheduled with the home screen rework: a Notice enum (None, Transient, Sticky) and a checking phase
+crates/marion-supervisor/src/home/mod.rs:Watch  scheduled with the home screen rework: a watch enum over the supervisor dial and its detail
+crates/marion-supervisor/src/home/session.rs:Session  scheduled with the home screen rework: a Dial enum (Idle, Moved, Subscribed{sub}) and a Profiles enum
+crates/marion-supervisor/src/home/view.rs:needs  scheduled with the home screen rework: name every NodeState and ReapState
+crates/marion-supervisor/src/pty.rs:PaneFlow  scheduled with the pane splice: one flow enum (Pulling(cursor), EndDelivered, Installed, Stopped) in place of the cursor Option and its three bools
+crates/marion-supervisor/src/pty.rs:Shared::finish_pane_flow  scheduled with PaneFlow: the wildcard is the unreachable arm after the slot was matched as Transitioning
+crates/marion-supervisor/src/pty/input.rs:ModeScan  scheduled with pty/input.rs: a Boot enum and an Ask enum over the screen scan's latches
+crates/marion-supervisor/src/pty/input.rs:InputState  scheduled with pty/input.rs: an operator-input phase enum beside the terminal modes it mirrors
+
+# --- independent facts that only look like a phase ----------------------------------------------
+crates/marion-harness/src/grammar.rs:UsageMeter  accumulators: ended, current and stranded are three running token sums of one meter, each absent until counted, not stages
+crates/marion-supervisor/src/attach.rs:Session  independent: the view arrives with the attach answer, writable is which half this client holds, keyboard is a worker handle
+crates/marion-supervisor/src/export/cli.rs:Args  parsed flags; written by name in bin/marion/cli.rs's flag parser (`self.repo = …`), never a phase
+crates/marion-supervisor/src/gateway/from_chat.rs:Completion  accumulator: one chat.completion folded from its chunks, each field the last chunk that carried it
+crates/marion-supervisor/src/handler.rs:NodeHandle  independent: task_id is fixed at claim (a same-named field elsewhere is what counts it), branch and trust are each recorded once by their own hook; its lifecycle is the Proc, Thread and Ending enums
+crates/marion-supervisor/src/handler/summary.rs:Extra  a value compared for change, rebuilt each time; its names collide with fields other structs write
+crates/marion-supervisor/src/native_relay/sequence.rs:StreamPosition  independent terminal modes the node's byte stream switches (private, synchronized, alternate screen) and an overflow latch
+crates/marion-supervisor/src/pty.rs:PtyChild  independent: the stdin handle, the reap latch and the operator's session id are separate facts about one child
+crates/marion-supervisor/src/rollup.rs:Own  accumulator: one node's own totals, folded from its records; its names collide with fields other structs write
+crates/marion-supervisor/src/search/digest.rs:RootFacts  accumulator: one root's facts folded from its records for the search digest
+crates/marion-tui/src/sticky.rs:Sticky  independent terminal modes (alternate screen, four mouse reporting modes) the operator's terminal must have undone on exit
+
+# --- external wire data ------------------------------------------------------------------------
+crates/marion-supervisor/src/bin/marion.rs:render_acp_tool_update  wire data: an ACP tool_call_update's `status` is the agent's string, rendered as it arrives

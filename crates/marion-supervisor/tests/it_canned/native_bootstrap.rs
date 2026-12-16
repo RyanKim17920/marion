@@ -587,7 +587,7 @@ mod enabled_launch {
             .as_ref()
             .expect("an Exited record closes the node");
         assert_eq!(exit.code, Some(37), "{exit:?}");
-        assert!(node.state.is_exited(), "{:?}", node.state);
+        assert!(node.state.is_terminal(), "{:?}", node.state);
         assert!(
             bed.project_dir.agents_dir().read_dir().unwrap().count() == 1,
             "exactly one agent directory holds the native session's cast"
@@ -712,9 +712,12 @@ mod enabled_launch {
         let paths = socket_paths(&bed.state, &project_root(&bed.project), own_uid());
         let mut client = crate::common::client::Client::dial(&paths);
         client.send(Call::AgentSpawn(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "claude".into(),
             prompt: "a child of the operator's own native session".into(),

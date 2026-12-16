@@ -7,14 +7,15 @@
 //! ```
 //!
 //! **stdout** is one `<program> <version>` line per harness whose installed release its row does
-//! not list — with `--admitted`, only those this machine's conformance battery admitted for that
+//! not list (an ACP adapter that has no `--version`, by the release its handshake states) — with `--admitted`, only those this machine's conformance battery admitted for that
 //! exact binary (`marion_testsupport::gate`, the gate's own verdict). The nightly canary
 //! (`.github/workflows/canary.yml`) runs the battery on the first list and lists the second.
 //! **stderr** is a table of every gated harness and what the gate made of it.
 //!
 //! It always exits 0: drift is the finding it reports, not a failure of the report.
 
-use marion_testsupport::{Gate, gate, gated_rows};
+use marion_harness::acp::Release;
+use marion_testsupport::{Gate, gate, gated_agents, gated_rows};
 
 fn main() {
     let admitted_only = match std::env::args().nth(1).as_deref() {
@@ -25,8 +26,14 @@ fn main() {
             std::process::exit(2);
         }
     };
-    for spec in gated_rows() {
-        let program = spec.program.expect("a gated row names its program");
+    // Every gated row's program, then every adapter whose release only its handshake states.
+    let programs = gated_rows()
+        .map(|spec| spec.program.expect("a gated row names its program"))
+        .chain(gated_agents().filter_map(|a| match a.release {
+            Release::Handshake { program, .. } => Some(program),
+            _ => None,
+        }));
+    for program in programs {
         match gate(program) {
             Gate::Admitted {
                 version,

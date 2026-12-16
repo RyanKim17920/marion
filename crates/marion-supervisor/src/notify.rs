@@ -51,7 +51,7 @@ pub enum NoticeKind {
     Finished,
     /// Ended failed, unreported or killed, or orphaned.
     Failed,
-    /// Ended on a limit: its wall clock, or its token budget.
+    /// Ended on a limit: its wall clock, or its dollar budget.
     Limit,
 }
 
@@ -83,6 +83,7 @@ pub fn kind_of(node: &ReplayedNode) -> Option<NoticeKind> {
             NodeState::Exited(ExitStatus::Failed | ExitStatus::Unreported | ExitStatus::Killed),
             _,
         ) => Some(NoticeKind::Failed),
+        (NodeState::LaunchFailed, _) => Some(NoticeKind::Failed),
         (_, ReapState::Orphaned) => Some(NoticeKind::Failed),
         (_, ReapState::ReapedIdle) => None,
         (NodeState::Blocked(_), ReapState::Live) => Some(NoticeKind::NeedsYou),
@@ -677,6 +678,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             }));
             self.write(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -882,10 +886,12 @@ mod tests {
         node.state = NodeState::Exited(ExitStatus::Cancelled);
         node.cancel = Some(marion_core::registry::CancelView {
             by: CancelBy::Budget {
+                basis: marion_core::price::Basis::Listed,
+                priced: Default::default(),
                 owner: AgentId("r".into()),
                 scope: marion_core::budget::BudgetScope::Tree,
-                spent: 2,
-                limit: 1,
+                spent: marion_core::price::Usd::from_micros(2),
+                limit: marion_core::price::Usd::from_micros(1),
             },
             forced: false,
             verb: "none".into(),

@@ -81,11 +81,28 @@ It records the verdict for that exact binary under marion's state directory
 whose basics fail, or that was never probed, or whose record is another binary's, fails every
 gated test naming the harness, the version and why; `marion doctor` says the same on its row.
 
+**Rows with no canned route** (every ACP agent but opencode, and agy) still get a tier that needs
+no model at all, run on a scratch launch: the row's launch shape with no login, `HOME` and the XDG
+directories under scratch, its own no-self-update switch.
+
+| probe | what it checks |
+|---|---|
+| P-version | the release: `--version`, or an ACP adapter's `agentInfo.version` where its row reads it off the handshake (`acp::Release::Handshake`) |
+| P-flags | every flag the row renders is still in `--help`; for an ACP row, the words after its harness word (`acp::Agent::harness_word`) and its argv declaration flag |
+| P-handshake | ACP `initialize` (protocol, identity, release, capabilities), `session/new` with marion's declaration, the exit at stdin EOF; no prompt. The capability set is the cell: a release that drops one its verified release had fails, one that only adds passes |
+
+Such a row is admitted when P-version and P-handshake pass and nothing fails
+(`row_file::admits_usage_free`). The gate reads an adapter's release off the same handshake
+(`gate_agent_at`), and its record is filed as `acp-<id>`.
+
 `.github/workflows/canary.yml` does this every night on a macOS runner and needs no hand: it
-installs the newest release of every harness (npm, and Homebrew for goose; no logins), runs the
-battery on each unlisted one, runs the whole suite strict, and, only after a wholly green run,
-opens one pull request adding every release the battery admitted to its row's `verified` list
-(`scripts/admit-harness.sh`). An npm release is listed only once its publish is seven days old,
+installs the newest release of every harness (npm, the codex-acp adapter included, and Homebrew
+for goose; no logins), runs the
+battery on each unlisted one, runs the whole suite strict, and opens one pull request adding
+every release the battery admitted to its row's `verified` list (`scripts/admit-harness.sh`).
+Each harness is judged alone: a release that fails its basic tests fails every test that drives
+it and stays unlisted, while the others are still listed, as long as every failing test is the
+gate refusing such a release (`scripts/canary-refusals.sh`); any other failure lists nothing. An npm release is listed only once its publish is seven days old,
 and never at or below a listed version. The pull request auto-merges where `main` has required
 status checks and otherwise waits for a person; CI on it does not drive the harnesses, so those
 checks are the gate, not CI. Any red result (a regressed conformance
@@ -128,9 +145,10 @@ cargo test --workspace --lib
 scripts/three-axis.sh
 ```
 
-## The three axes: generality, efficiency, security
+## The three axes: generality, efficiency, security (and shape)
 
-Every change is judged on three axes before it lands, and `scripts/three-axis.sh` automates the
+Every change is judged on three axes before it lands, plus the shape of its state, and
+`scripts/three-axis.sh` automates the
 part a syntax tree can answer. It runs `cargo test -p marion-testsupport --test three_axis`,
 which parses every shipped source file and fails on:
 
@@ -148,13 +166,21 @@ which parses every shipped source file and fails on:
   argv, or a credential-bearing file written without `mode(0o600)`; and any test that spells a
   login or device flow. Do instead: a secret type with a redacting `Debug`, env instead of argv,
   `OpenOptionsExt::mode(0o600)`, and a BLOCKED report naming the login command for the user.
+- **Shape** (no implicit state machines): a non-serde struct with three or more `bool`,
+  `Option<_>` or `Instant` fields that methods in the same crate write through `self` after
+  construction (`phase-fields`); a `_ =>` arm beside variants of an enum named `…State`,
+  `…Phase`, `Ending` or `Status` (`state-wildcard`); a `status`/`state` binding compared with or
+  matched against a string literal outside a parsing function (`stringly-status`). Do instead:
+  one explicit enum with the transitions as methods in one place (`NodeState` with
+  `Delivery::for_state`, the workflow's `StepState` with `Next`), matched exhaustively and
+  rendered to text only at the edge.
 
 The security axis also runs `scripts/fixture-privacy.py` over `tests/fixtures/` (and
 `scripts/conformance.sh` runs it on every capture): a home path, an email, or the name of a
 skill, plugin or MCP server installed on your machine in a committed capture fails it. Scrub with
 `--fix <tsv>` (same-length replacements) and record the pass in `tests/fixtures/REVIEW.md`.
 
-Known findings live in `checks/{generality,efficiency,security}.allow` as `path:item  reason`.
+Known findings live in `checks/{generality,efficiency,security,shape}.allow` as `path:item  reason`.
 The lists are a ratchet: a new finding fails the check, and so does an entry nothing matches any
 more, so a fix deletes its line in the same commit. Add an entry only with a reason a reviewer can
 check (a bounded deadline, a verified false positive, or the tracked wave that removes it).

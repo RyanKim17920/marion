@@ -1,0 +1,2 @@
+requests: 3
+tools: ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']

@@ -1,6 +1,6 @@
 ---
 source: crates/marion-supervisor/src/home/tests.rs
-assertion_line: 468
+assertion_line: 475
 expression: screen
 ---
  marion  keys
@@ -17,11 +17,11 @@ expression: screen
   also      / search, pgup/dn scroll     enter     login: make it the default
                                          enter     agent types: edit them
   commands                               enter     notify: turn on or off
-  :         run ls search race           a         add a login, or a key
-            workflow harness attach      del       remove a login or key, asks
-            diff merge shell steer       r         re-check
-            cancel resume key profile    esc       back
-            export trust notify doctor
+  :         run ls search race workflow  a         add a login, or a key
+            runs harness attach diff     del       remove a login or key, asks
+            merge shell steer cancel     r         re-check
+            resume key profile export    esc       back
+            trust notify doctor
 
 
 

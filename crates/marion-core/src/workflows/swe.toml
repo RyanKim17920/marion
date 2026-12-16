@@ -1,0 +1,130 @@
+# swe: plan, build, review, land; one replan and rebuild if the review still blocks.
+#
+# It runs on three agent types this workflow does not define: planner, coder and reviewer. Name
+# each in the project's .marion/agents.toml on whatever harness you like, for example:
+#
+#   [[agent]]
+#   name = "planner"
+#   harness = "<harness>"
+#   description = "plans a change"
+#   tools = ["read"]
+#
+# and the same for reviewer; coder writes, so its row lists ["read", "write", "edit", "bash"].
+# Then `marion trust allow .marion/agents.toml`. A row gets only the tools it lists; the planner
+# and reviewer steps run read-only whatever their rows list. To change this workflow, save a copy as
+# ~/.config/marion/workflows/swe.toml (`marion workflow show swe` prints it) and edit that: your
+# own file wins over the one built into marion.
+#
+# How it ends: a clean first review lands the work on its branch and skips the rest. A first review
+# that still blocks gets exactly one replan and rebuild, reviewed again; if that review also
+# blocks, nothing handles it and the run fails. Nothing loops.
+#
+# To cap what the whole run may spend, add budget = { usd = 10 } at the top of your copy: US
+# dollars, each token priced at its model's rate (an API-equivalent estimate on a subscription
+# login).
+#
+# The coder is told to run the project's own checks. To make them a hard gate, add
+# verify = ["<your test command>"] to build and rebuild in your copy.
+
+schema = 1
+name = "swe"
+inputs = ["task"]
+
+[[step]]
+id = "plan"
+kind = "agent"
+on = "planner"
+read_only = true
+prompt = """
+You are the planner. Read the code this task touches and write a plan for it: the files to \
+change, the change in each, the tests to add or update, and the risks. Do not change any file.
+
+The task:
+{input.task}"""
+
+[[step]]
+id = "build"
+kind = "agent"
+on = "coder"
+prompt = """
+You are the coder. Carry out the task by following the plan. Add or update tests for what you \
+change, run the project's own tests and checks before you report, and say in your report which \
+ones you ran and how they ended.
+
+The task:
+{input.task}
+
+The plan:
+{plan.report}"""
+
+[[step]]
+id = "gate"
+kind = "review"
+of = "build"
+on = "reviewer"
+max_rounds = 3
+
+[[step]]
+id = "ship"
+kind = "land"
+of = "gate"
+mode = "branch"
+when = "gate:clean"
+
+[[step]]
+id = "replan"
+kind = "agent"
+on = "planner"
+read_only = true
+when = "gate:blocked"
+prompt = """
+You are the planner. A first attempt at this task still had blocking problems after review. \
+Read the code and the findings, and write a revised plan that fixes them: what to change, what \
+to keep, and the tests that show each finding is fixed. Do not change any file.
+
+The task:
+{input.task}
+
+The first plan:
+{plan.report}
+
+What the first attempt changed:
+{build.diffstat}
+
+The review's findings:
+{gate.findings}"""
+
+[[step]]
+id = "rebuild"
+kind = "agent"
+on = "coder"
+when = "replan:succeeded"
+prompt = """
+You are the coder. A first attempt at this task was blocked in review, and your work starts from \
+that attempt's commit. Revise it by following the new plan, fix every finding, run the project's \
+own tests and checks before you report, and say in your report which ones you ran and how they \
+ended.
+
+The task:
+{input.task}
+
+The new plan:
+{replan.report}
+
+The review's findings:
+{gate.findings}"""
+
+[[step]]
+id = "gate2"
+kind = "review"
+of = "rebuild"
+on = "reviewer"
+max_rounds = 2
+when = "rebuild:succeeded"
+
+[[step]]
+id = "ship2"
+kind = "land"
+of = "gate2"
+mode = "branch"
+when = "gate2:clean"

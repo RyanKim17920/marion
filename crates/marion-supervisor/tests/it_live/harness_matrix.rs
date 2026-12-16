@@ -184,6 +184,7 @@ fn drive(cell: &Cell) -> Evidence {
         cell.agent_type,
     );
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: cell.agent_type.into(),
@@ -201,6 +202,9 @@ fn drive(cell: &Cell) -> Evidence {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     // A root caller: depth 0, so §6.1 step 2's gates see a top-level `spawn` — the same thing
     // `marion run` hands the bridge. `claude` is marion's root type and its `max_depth` is the

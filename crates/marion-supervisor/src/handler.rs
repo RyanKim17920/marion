@@ -92,6 +92,7 @@ use lifecycle::{
     journal_failure_before_signal_in,
 };
 use panes::{Attachment, Panes};
+use session::ReadScope;
 use summary::{Told, collect, project};
 
 pub use broadcast::read_point;
@@ -130,7 +131,9 @@ use summary::Extra;
 
 #[derive(Default)]
 struct Shared {
-    subs: Vec<Outbound>,
+    /// Each `tree/subscribe` connection, with what its principal may read: every event sent to it
+    /// is about a node in that scope ([`ReadScope::sees_event`]).
+    subs: Vec<(Outbound, ReadScope)>,
     /// Connections that asked to show desktop notices in their terminal (`notify/claim`), oldest
     /// first: only the first is sent them, and its departure hands them to the next.
     claimers: Vec<Outbound>,
@@ -210,37 +213,12 @@ pub struct NodeHandle {
     /// existed ([`crate::run::SpawnObserver::trust_recorded`]): what a node it spawns inherits.
     /// `None` between its claim and that record.
     trust: Option<marion_core::journal::TrustRecord>,
-    /// `None` until the process exists. The window is one `write(2)` plus one fsync wide — step 1
-    /// made `Spawned` durable at `command.spawn()`, and this is filled from the same hook.
-    pid: Option<i32>,
-    /// **The process this node's tree hangs from**: what its bridge's `session/hello` must descend
-    /// from (§5.4, [`crate::peer_tree`]). [`Self::pid`] for a managed node; a native root's pane
-    /// process, which `pid` leaves unset for the kill and quit paths.
-    /// Recorded with its start ([`crate::peer_tree::Root`]); `None` until the process exists, or
-    /// where its start could not be read.
-    tree_root: Option<crate::peer_tree::Root>,
-    /// The node's own process group, read with `getpgid(2)` rather than assumed equal to the pid.
-    /// `socket.rs` already records why assuming it is wrong: a reader that *computes* `getpgid(pid)`
-    /// and then treats it as `pid` has checked nothing. `None` where the call failed.
-    pgid: Option<i32>,
-    /// When the process came into existence — not when the node was claimed. The two differ by a
-    /// worktree, a config document and a `--version` probe, and only the second is a fact about a
-    /// process.
-    started_at: Option<std::time::SystemTime>,
-    /// The node's thread. Kept for §5.7's exit, which needs the *thread* joined and not merely its
-    /// answer read — `background.rs` argues the same distinction for the same reason.
-    join: Option<std::thread::JoinHandle<()>>,
-    /// What the node's own thread produced. `None` means **still running**, and that is the reading
-    /// §5.7's exit predicate takes as a second guard beside the journal's.
-    outcome: Option<NodeOutcome>,
-    /// Who records how this node's process ended — see [`Ending`].
+    /// The node's process, as far as this supervisor knows it — see [`Proc`].
+    process: Proc,
+    /// The node's thread, and what it produced — see [`Thread`].
+    thread: Thread,
+    /// Who records how this node's process ended, and whether it has — see [`Ending`].
     ending: Ending,
-    /// The node's thread has seen its process end ([`RegistryHandle::process_ended`]). What a
-    /// cancel waits on before it moves up a level, and why it never signals a reaped pid.
-    process_gone: bool,
-    /// A `node/kill` asked for this node while it was being cancelled: the cancel stops waiting
-    /// out its grace and kills what is left.
-    escalated: bool,
 }
 
 /// **Who writes a node's terminal record**, decided once, under [`RegistryHandle::nodes`]'s lock.
@@ -252,19 +230,269 @@ pub struct NodeHandle {
 /// would rewrite a deliberate cancellation as a failure. The thread already has this answer for its
 /// own timeout kill (`timed_out`); this is the same attribution for a kill marion made from outside
 /// the thread, and whichever side gets here first settles it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// **Whether the thread has seen the process end** is carried inside the claimed arms rather than
+/// beside the enum: `Running` is a process nobody has seen end and `ProcessEnded` one that has, so
+/// only a claimed node can be either. `gone` is what a cancel waits on before it moves up a level,
+/// and why it never signals a reaped pid.
+///
+/// Every transition is a method below, called under that lock; every match is exhaustive.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Ending {
     /// Neither has happened yet.
-    #[default]
     Running,
-    /// A kill claimed the node first: its thread records the cancellation and no `Exited`.
-    KillRequested,
+    /// A kill claimed the node first: its thread records the cancellation and no `Exited`. A kill
+    /// always signals, so its process ends by marion's `SIGKILL`.
+    KillRequested { gone: bool },
     /// A graceful cancel claimed the node first, on behalf of `by`: its running turn is being
     /// ended by the row's abort. Its thread records the cancellation and no `Exited`, as for a
     /// kill; the cancel writes the `KillConfirmed` once the process is gone.
-    CancelRequested(marion_core::journal::CancelBy),
+    CancelRequested {
+        by: marion_core::journal::CancelBy,
+        /// A `node/kill` asked for this node while it was being cancelled: the cancel stops
+        /// waiting out its grace and kills what is left.
+        escalated: bool,
+        /// The cancel decided to `SIGKILL` what was left of the node ([`Ending::claim_signal`]),
+        /// so its end is that signal, whatever the thread then reads off the exit.
+        signalled: bool,
+        gone: bool,
+    },
     /// The thread saw its process end first and records the exit it observed.
     ProcessEnded,
+    /// **A budget stop that found the node's work already reported.** The stop still ended the
+    /// process, but the result is the node's: its thread records its own exit and the overrun
+    /// beside it, and the cancel confirms nothing over it.
+    Overrun { by: marion_core::journal::CancelBy },
+}
+
+pub(crate) use crate::run::MarionEnd;
+
+/// The signal every marion kill sends (`kill::kill_process_tree`), as the journal records it.
+pub(crate) const SIGKILL: i32 = 9;
+
+impl Ending {
+    /// **A kill's claim** on a node whose thread is still running. `false` where the thread saw
+    /// its process end first. A kill of a node already cancelling is the cancel's escalation: the
+    /// cancel keeps its attribution, and the kill signals now rather than after the grace.
+    fn claim_kill(&mut self) -> bool {
+        match self {
+            Ending::Running => {
+                *self = Ending::KillRequested { gone: false };
+                true
+            }
+            Ending::KillRequested { .. } | Ending::CancelRequested { .. } => true,
+            Ending::ProcessEnded | Ending::Overrun { .. } => false,
+        }
+    }
+
+    /// **A cancel's claim** on a node whose thread is still running: only one nobody claimed yet.
+    fn claim_cancel(&mut self, by: &marion_core::journal::CancelBy) -> bool {
+        match self {
+            Ending::Running => {
+                *self = Ending::CancelRequested {
+                    by: by.clone(),
+                    escalated: false,
+                    signalled: false,
+                    gone: false,
+                };
+                true
+            }
+            Ending::KillRequested { .. }
+            | Ending::CancelRequested { .. }
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => false,
+        }
+    }
+
+    /// **A cancel about to `SIGKILL` what is left of its node**: `true`, and recorded, unless the
+    /// thread already saw the process end — then there is nothing to signal.
+    fn claim_signal(&mut self) -> bool {
+        match self {
+            Ending::CancelRequested {
+                gone: false,
+                signalled,
+                ..
+            } => {
+                *signalled = true;
+                true
+            }
+            Ending::KillRequested { gone } => !*gone,
+            Ending::CancelRequested { gone: true, .. }
+            | Ending::Running
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => false,
+        }
+    }
+
+    /// **Hand a cancel's claim back**, unless its process has already ended: the thread was told
+    /// then that the cancel ended it, so the end stays the cancel's.
+    fn unclaim_cancel(&mut self) {
+        match self {
+            Ending::CancelRequested { gone: false, .. } => *self = Ending::Running,
+            Ending::CancelRequested { gone: true, .. }
+            | Ending::Running
+            | Ending::KillRequested { .. }
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => {}
+        }
+    }
+
+    /// **`node/kill` on a node being cancelled.** Its caller has just read the node cancelling,
+    /// under the same `quit` lock every hand-back is made under, so only a cancel is escalated.
+    fn escalate(&mut self) {
+        match self {
+            Ending::CancelRequested { escalated, .. } => *escalated = true,
+            Ending::Running
+            | Ending::KillRequested { .. }
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => {}
+        }
+    }
+
+    /// **The thread saw its process end**, and whether the node had reported by then. `true`
+    /// means marion ended it on request, so the thread records the cancellation; `false` settles
+    /// it as the thread's own to record.
+    ///
+    /// **The one rule for a stop that lands on finished work**: a budget's cancel of a node that
+    /// had already reported becomes [`Ending::Overrun`] — its result is kept and the overrun is
+    /// said beside it. Every other claim stays marion's, and a node still working is stopped and
+    /// recorded cancelled exactly as before.
+    fn process_ended(&mut self, reported: bool) -> bool {
+        match self {
+            Ending::CancelRequested {
+                by: by @ marion_core::journal::CancelBy::Budget { .. },
+                ..
+            } if reported => {
+                *self = Ending::Overrun { by: by.clone() };
+                false
+            }
+            Ending::KillRequested { gone } | Ending::CancelRequested { gone, .. } => {
+                *gone = true;
+                true
+            }
+            Ending::Running | Ending::ProcessEnded => {
+                *self = Ending::ProcessEnded;
+                false
+            }
+            Ending::Overrun { .. } => false,
+        }
+    }
+
+    fn process_gone(&self) -> bool {
+        match self {
+            Ending::Running => false,
+            Ending::KillRequested { gone } | Ending::CancelRequested { gone, .. } => *gone,
+            Ending::ProcessEnded | Ending::Overrun { .. } => true,
+        }
+    }
+
+    fn escalated(&self) -> bool {
+        match self {
+            Ending::CancelRequested { escalated, .. } => *escalated,
+            Ending::Running
+            | Ending::KillRequested { .. }
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => false,
+        }
+    }
+
+    fn cancelling(&self) -> bool {
+        match self {
+            Ending::CancelRequested { .. } => true,
+            Ending::Running
+            | Ending::KillRequested { .. }
+            | Ending::ProcessEnded
+            | Ending::Overrun { .. } => false,
+        }
+    }
+
+    /// Whether the end is the thread's to record with an overrun beside it, and the cancel
+    /// confirms nothing over it.
+    fn overrun(&self) -> bool {
+        matches!(self.marion_end(), Some(MarionEnd::Overrun { .. }))
+    }
+
+    /// How marion ended the node, if it did. A kill is always the operator's, and always signals.
+    fn marion_end(&self) -> Option<MarionEnd> {
+        match self {
+            Ending::KillRequested { .. } => Some(MarionEnd::Ended {
+                by: marion_core::journal::CancelBy::Operator,
+                signal: Some(SIGKILL),
+            }),
+            Ending::CancelRequested { by, signalled, .. } => Some(MarionEnd::Ended {
+                by: by.clone(),
+                signal: signalled.then_some(SIGKILL),
+            }),
+            Ending::Overrun { by } => Some(MarionEnd::Overrun { by: by.clone() }),
+            Ending::Running | Ending::ProcessEnded => None,
+        }
+    }
+
+    /// Who ended the node, if marion did. A stop overtaken by the node's report ended nothing.
+    fn ended_by(&self) -> Option<marion_core::journal::CancelBy> {
+        match self.marion_end()? {
+            MarionEnd::Ended { by, .. } => Some(by),
+            MarionEnd::Overrun { .. } => None,
+        }
+    }
+}
+
+/// **A node's process**, as this supervisor recorded it, in one value rather than four optional
+/// fields that could disagree — a pid with no start time, a group with no pid.
+///
+/// Written under [`RegistryHandle::nodes`]'s lock by [`NodeHandle::start`] and
+/// [`NodeHandle::root_native`] only; read through the accessors on [`NodeHandle`].
+#[derive(Debug)]
+enum Proc {
+    /// Claimed, and no process exists yet. The window to [`Proc::Started`] is one `write(2)` plus
+    /// one fsync wide — `Spawned` is made durable at `command.spawn()`, and the start is filled
+    /// from the same hook. A spawn that aborts before its process existed stays here.
+    Claimed,
+    /// A process this supervisor started and signals: the kill, quit and cancel paths' target.
+    Started {
+        pid: i32,
+        /// The node's own process group, read with `getpgid(2)` rather than assumed equal to the
+        /// pid. `socket.rs` already records why assuming it is wrong: a reader that *computes*
+        /// `getpgid(pid)` and then treats it as `pid` has checked nothing. `None` where the call
+        /// failed.
+        pgid: Option<i32>,
+        /// **The process this node's tree hangs from**: what its bridge's `session/hello` must
+        /// descend from (§5.4, [`crate::peer_tree`]). Recorded with its start
+        /// ([`crate::peer_tree::Root`]); `None` where its start could not be read.
+        root: Option<crate::peer_tree::Root>,
+        /// When the process came into existence — not when the node was claimed. The two differ
+        /// by a worktree, a config document and a `--version` probe, and only the second is a fact
+        /// about a process.
+        at: std::time::SystemTime,
+    },
+    /// A native root's pane process: the tree its bridge must descend from, and nothing the kill
+    /// and quit paths would signal — they have always read a native root as having no pid.
+    NativeRoot {
+        root: Option<crate::peer_tree::Root>,
+    },
+}
+
+/// **A node's thread**: running, or finished with what it produced. `Running` is the reading
+/// §5.7's exit predicate takes as a second guard beside the journal's.
+///
+/// The join handle is in both arms because it is filed independently of the finish: a launch
+/// files it once it learns the node's id ([`NodeHandle::file_join`]), which a fast thread may
+/// already have outlived; a native root has no thread to file at all; and the exit takes it from
+/// a finished node to join ([`NodeHandle::take_finished_join`]). It is kept for §5.7's exit,
+/// which needs the *thread* joined and not merely its answer read — `background.rs` argues the
+/// same distinction for the same reason.
+///
+/// Written under [`RegistryHandle::nodes`]'s lock by those two methods and
+/// [`NodeHandle::finish`] only.
+#[derive(Debug)]
+enum Thread {
+    Running {
+        join: Option<std::thread::JoinHandle<()>>,
+    },
+    Finished {
+        outcome: NodeOutcome,
+        join: Option<std::thread::JoinHandle<()>>,
+    },
 }
 
 /// What a node's thread produced, in the vocabulary of the kind of node it was.
@@ -339,7 +567,98 @@ impl NodeHandle {
     /// terminal journal write failed is exactly the case a journal-only predicate would let the
     /// supervisor exit through, and it is the case that leaves a live process behind.
     fn running(&self) -> bool {
-        self.outcome.is_none()
+        match self.thread {
+            Thread::Running { .. } => true,
+            Thread::Finished { .. } => false,
+        }
+    }
+
+    /// What the node's thread produced; `None` while it runs.
+    fn outcome(&self) -> Option<&NodeOutcome> {
+        match &self.thread {
+            Thread::Running { .. } => None,
+            Thread::Finished { outcome, .. } => Some(outcome),
+        }
+    }
+
+    /// **The thread has returned** with `outcome`. A second finish replaces the first's outcome;
+    /// the filed join handle is kept either way.
+    fn finish(&mut self, outcome: NodeOutcome) {
+        let join = match &mut self.thread {
+            Thread::Running { join } | Thread::Finished { join, .. } => join.take(),
+        };
+        self.thread = Thread::Finished { outcome, join };
+    }
+
+    /// File the launch thread's handle, whether or not the thread has finished yet.
+    fn file_join(&mut self, handle: std::thread::JoinHandle<()>) {
+        match &mut self.thread {
+            Thread::Running { join } | Thread::Finished { join, .. } => *join = Some(handle),
+        }
+    }
+
+    /// Take a *finished* thread's handle to join; never a running one's, which would block.
+    fn take_finished_join(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        match &mut self.thread {
+            Thread::Running { .. } => None,
+            Thread::Finished { join, .. } => join.take(),
+        }
+    }
+
+    /// **A process exists**: its pid, group, tree root and start time, recorded together. A
+    /// launch that starts a second process for the same node (a key rotation's next attempt)
+    /// replaces the first's.
+    fn start(
+        &mut self,
+        pid: i32,
+        pgid: Option<i32>,
+        root: Option<crate::peer_tree::Root>,
+        at: std::time::SystemTime,
+    ) {
+        self.process = Proc::Started {
+            pid,
+            pgid,
+            root,
+            at,
+        };
+    }
+
+    /// **A native root's pane process exists**: only its tree root is recorded.
+    fn root_native(&mut self, root: Option<crate::peer_tree::Root>) {
+        match &mut self.process {
+            Proc::Started { root: was, .. } => *was = root,
+            Proc::Claimed | Proc::NativeRoot { .. } => self.process = Proc::NativeRoot { root },
+        }
+    }
+
+    /// The pid the kill, quit and cancel paths signal; `None` until a managed process exists, and
+    /// always for a native root.
+    fn pid(&self) -> Option<i32> {
+        match self.process {
+            Proc::Started { pid, .. } => Some(pid),
+            Proc::Claimed | Proc::NativeRoot { .. } => None,
+        }
+    }
+
+    fn pgid(&self) -> Option<i32> {
+        match self.process {
+            Proc::Started { pgid, .. } => pgid,
+            Proc::Claimed | Proc::NativeRoot { .. } => None,
+        }
+    }
+
+    fn tree_root(&self) -> Option<crate::peer_tree::Root> {
+        match self.process {
+            Proc::Started { root, .. } | Proc::NativeRoot { root } => root,
+            Proc::Claimed => None,
+        }
+    }
+
+    fn started_at(&self) -> Option<std::time::SystemTime> {
+        match self.process {
+            Proc::Started { at, .. } => Some(at),
+            Proc::Claimed | Proc::NativeRoot { .. } => None,
+        }
     }
 }
 
@@ -368,12 +687,16 @@ mod steer;
 mod cancel;
 
 mod broadcast;
-/// Token budgets: register each node's, and act on a line its spend crosses.
+/// Dollar budgets: register each node's, and act on a line its spend crosses.
 mod budget;
 mod delivery;
+/// Landing a finished node's branch: `node/land`.
+mod land;
 mod launch;
 mod lifecycle;
 mod panes;
+/// Runs: nodes sharing one budget and clock.
+mod runs;
 mod summary;
 mod workflow;
 
@@ -548,6 +871,7 @@ impl RegistryHandle {
         );
         handle.redrive_open_races();
         handle.redrive_open_workflows();
+        handle.reopen_runs();
         handle
     }
 
@@ -569,6 +893,7 @@ impl RegistryHandle {
         );
         handle.redrive_open_races();
         handle.redrive_open_workflows();
+        handle.reopen_runs();
         handle
     }
 
@@ -750,11 +1075,13 @@ impl RegistryHandle {
             g.collected_at = Some((generation, self.spending.version()));
             g.collected_when = Some(std::time::Instant::now());
             let events = collect(r, &mut g, &panes, &self.spending);
+            // Against the tree the events came from, so each subscriber's scope is judged by the
+            // parentage they describe.
+            deliver(&mut g, &events, r.tree());
             // Told first, then forgotten: an ended node's row is the journal's from here on.
             self.spending.forget_ended(r.tree());
             events
         });
-        deliver(&mut g, &events);
         events.len()
     }
 
@@ -844,64 +1171,69 @@ impl RegistryHandle {
         Ok(marion_core::proto::result::NotifyConfigureResult { enabled })
     }
 
-    fn subscribe(&self, out: &Outbound) -> TreeSubscribeResult {
+    /// `scope` is what the subscriber may read: its snapshot holds those nodes alone, and so does
+    /// every event it is sent after.
+    fn subscribe(&self, out: &Outbound, scope: &ReadScope) -> TreeSubscribeResult {
         let panes = self.pane_ids();
         let mut g = lock(&self.shared);
         // **One read, three uses.** See the module doc: catching up existing subscribers, building
         // this one's snapshot, and recording what it has been told all happen against the same view,
         // under one lock, so there is no instant at which a notification could slip between the
         // snapshot and the subscription.
-        let (events, nodes, read_point) = self.live.read(|r| {
+        let (nodes, read_point) = self.live.read(|r| {
             self.spending.announced();
             g.collected_at = Some((r.generation(), self.spending.version()));
             g.collected_when = Some(std::time::Instant::now());
             let events = collect(r, &mut g, &panes, &self.spending);
-            let nodes = project(r.tree(), &mut g, &panes, &self.spending);
-            (events, nodes, r.read_point())
+            deliver(&mut g, &events, r.tree());
+            let nodes = project(r.tree(), &mut g, &panes, &self.spending, scope);
+            (nodes, scope.read_point(r.read_point()))
         });
-        deliver(&mut g, &events);
-        g.subs.push(out.clone());
+        g.subs.push((out.clone(), scope.clone()));
         TreeSubscribeResult { nodes, read_point }
     }
 
+    /// `node/get` of `id`, as `scope` may read it: a node outside it is answered exactly as one
+    /// the journal never recorded.
     fn node_get(
         &self,
+        scope: &ReadScope,
         id: &AgentId,
         cursor: Option<marion_core::proto::params::ActivityCursor>,
+        task: Option<&marion_core::contract::TaskId>,
     ) -> Result<NodeGetResult, RpcError> {
         let pane = lock(&self.panes).has_live(id);
-        self.live.read(|r| match r.tree().get(id) {
-            None => Err(RpcError::not_found(
-                &id.0,
-                format!(
-                    "this project's journal records no node `{}`. The registry is current as of \
-                     {} records read; a node spawned by another process appears here once its \
-                     `SpawnIntent` is on disk (§6.1 step 7).",
-                    id.0,
-                    r.read_point().records
-                ),
-                "§3.2",
-            )),
-            Some(node) => summarize(node, pane)
-                .map(|summary| (summary, crate::node_detail::inputs(node), r.project()))
-                .map_err(|e| e.as_error(id)),
-        })
-        .map(|(node, inputs, project)| {
-            // The detail's file reads happen here, after the registry lock is released: a long
-            // stream or a slow disk must never hold up the tree for everyone else.
-            let mut detail: marion_core::proto::result::NodeDetail = match (inputs, project) {
-                (Some(i), Some(p)) => {
-                    crate::node_detail::read(&p, id, &i, cursor, self.spending.get(id).as_ref())
+        self.live
+            .read(|r| match scope.node(r.tree(), id) {
+                None => Err(scope.unknown(id, r.read_point().records, "")),
+                Some(node) => summarize(node, pane)
+                    .map(|summary| (summary, crate::node_detail::inputs(node), r.project()))
+                    .map_err(|e| e.as_error(id)),
+            })
+            .and_then(|(node, inputs, project)| {
+                // The detail's file reads happen here, after the registry lock is released: a long
+                // stream or a slow disk must never hold up the tree for everyone else.
+                let contract = match task {
+                    None => None,
+                    Some(task) => Some(Box::new(task_contract(project.as_ref(), id, task)?)),
+                };
+                let mut detail: marion_core::proto::result::NodeDetail = match (inputs, project) {
+                    (Some(i), Some(p)) => {
+                        crate::node_detail::read(&p, id, &i, cursor, self.spending.get(id).as_ref())
+                    }
+                    _ => Default::default(),
+                };
+                let mut node = node;
+                node.tokens = detail.usage.map(|u| u.total());
+                if detail.task.is_none() {
+                    detail.task = lock(&self.sent).get(id).cloned();
                 }
-                _ => Default::default(),
-            };
-            let mut node = node;
-            node.tokens = detail.usage.map(|u| u.total());
-            if detail.task.is_none() {
-                detail.task = lock(&self.sent).get(id).cloned();
-            }
-            NodeGetResult { node, detail }
-        })
+                Ok(NodeGetResult {
+                    node,
+                    detail,
+                    contract,
+                })
+            })
     }
 
     // ----------------------------------------------------------------------------------------
@@ -976,6 +1308,33 @@ impl RegistryHandle {
     }
 }
 
+/// **Task `task`'s contract, as a parent is handed it** (`courier::read_contract`, capped for
+/// return), for `node/get`. A task the node never ran, a root's (which has none) and a file marion
+/// cannot read back are all `NotFound`, in a sentence naming the node and the task, so a client
+/// that asks over the wire never has to know where marion keeps the file.
+fn task_contract(
+    project: Option<&marion_core::paths::ProjectDir>,
+    id: &AgentId,
+    task: &marion_core::contract::TaskId,
+) -> Result<marion_core::contract::TaskContract, RpcError> {
+    let missing = |why: &str| {
+        RpcError::not_found(
+            &task.0,
+            format!(
+                "node `{}` has no contract for task `{}` that marion can return: {why}. A root has \
+                 none; a child's is the task id `agent/spawn` answered with.",
+                id.0, task.0
+            ),
+            "§6.7",
+        )
+    };
+    let project = project.ok_or_else(|| missing("this registry names no project directory"))?;
+    crate::courier::read_contract(project, id, task).map_err(|e| match e {
+        crate::spawn::SpawnError::NoContract { why, .. } => missing(&why),
+        other => missing(&other.to_string()),
+    })
+}
+
 impl Handle for RegistryHandle {
     fn connected(&self, conn: ConnId) {
         lock(&self.shared).clients.insert(conn);
@@ -994,14 +1353,14 @@ impl Handle for RegistryHandle {
                 .session_hello(conn, p, out)
                 .map(MethodResult::SessionHello);
         }
-        self.authorize(conn, call)?;
+        let scope = self.authorize(conn, call)?;
         match call {
             Call::NodeGet(p) => self
-                .node_get(&p.agent_id, p.activity)
+                .node_get(&scope, &p.agent_id, p.activity, p.contract.as_ref())
                 .map(MethodResult::NodeGet),
-            Call::TreeSubscribe(_) => Ok(MethodResult::TreeSubscribe(self.subscribe(out))),
+            Call::TreeSubscribe(_) => Ok(MethodResult::TreeSubscribe(self.subscribe(out, &scope))),
             Call::NodeAttach(p) => self
-                .node_attach(&p.agent_id, p.pane_stream.is_some(), out)
+                .node_attach(&scope, &p.agent_id, p.pane_stream.is_some(), out)
                 .map(MethodResult::NodeAttach),
             // **Not keyed by the connection**, and that is §7.3.1 restated on the way *in*
             // rather than defended on the way out: a node this supervisor owns is not a resource
@@ -1021,6 +1380,11 @@ impl Handle for RegistryHandle {
             Call::WorkflowCancel(p) => self
                 .workflow_cancel(p, out.peer())
                 .map(MethodResult::WorkflowCancel),
+            Call::RunOpen(p) => self.run_open(p, out.peer()).map(MethodResult::RunOpen),
+            Call::RunGet(p) => self.run_get(&scope, p).map(MethodResult::RunGet),
+            Call::RunList(_) => Ok(MethodResult::RunList(self.run_list())),
+            Call::RunCancel(p) => self.run_cancel(p, out.peer()).map(MethodResult::RunCancel),
+            Call::NodeLand(p) => self.node_land(p, out.peer()).map(MethodResult::NodeLand),
             Call::SessionQuit(p) => self
                 .session_quit(&p.disposition)
                 .map(MethodResult::SessionQuit),
@@ -1037,8 +1401,7 @@ impl Handle for RegistryHandle {
                 "node/prompt",
                 "`node/prompt` is not built. A message for a node's next turn is `node/steer`, which \
                  queues it for the node's next turn boundary whatever the node is doing; a \
-                 separate prompt verb for an idle node lands with the delivery lanes that take \
-                 turns (§6.3).",
+                 separate prompt verb for an idle node is not part of this build.",
                 "§2, §6.3",
             )),
             // Everything else is specified and not built. `Unimplemented` and not `Unsupported`,
@@ -1047,7 +1410,7 @@ impl Handle for RegistryHandle {
             other => Err(RpcError::unimplemented(
                 other.method().as_str(),
                 format!(
-                    "`{}` is specified (§2) and not built. This supervisor answers `node/get`, \
+                    "`{}` is part of the protocol but not built yet. This supervisor answers `node/get`, \
                      `tree/subscribe`, `node/attach`, `agent/spawn`, `session/quit`, \
                      `node/resume`, `node/steer`, `node/collected`, `node/cancel` and `node/kill`; \
                      the remaining methods land with the milestone that needs them.",
@@ -1086,10 +1449,10 @@ impl Handle for RegistryHandle {
     fn gone(&self, conn: ConnId, gone: &ClientGone, _why: &Departure) {
         debug_assert!(
             gone.nodes_must_be_untouched() || gone.disposition().is_some(),
-            "§7.3.1 admits exactly two readings and both are handled"
+            "a departing client either leaves its nodes alone or carries a disposition"
         );
         let mut g = lock(&self.shared);
-        g.subs.retain(|s| s.conn() != conn);
+        g.subs.retain(|(s, _)| s.conn() != conn);
         // The next claimer in line, if any, is the head now.
         g.claimers.retain(|c| c.conn() != conn);
         // A node stream this connection was following. Dropping the cursor is the whole of it:

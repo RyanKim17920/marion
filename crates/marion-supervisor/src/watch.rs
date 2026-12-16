@@ -84,11 +84,73 @@ pub enum ChildEvent {
 #[derive(Debug, Default)]
 struct Announced {
     agent_type: Option<String>,
-    started: bool,
-    aborted: bool,
-    exited: bool,
+    /// `Spawned` records read so far, across every poll. Each poll replays only its own bytes, so
+    /// the node's `spawn_generation` there counts that chunk's records; the sum is the node's.
+    spawns: u32,
+    said: Said,
     /// How many of this node's denials have been reported. The journal's list only grows.
     denials: usize,
+}
+
+/// How far the announcements about one node have got, in its current process lifetime.
+///
+/// A `life` is a process lifetime as `ReplayedNode::spawn_generation` counts them: the intent and
+/// the first `Spawned` are life 1, and each later `Spawned` is a resume that starts the next one.
+/// Carrying the life is what lets a resumed node's second start and exit be news again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Said {
+    #[default]
+    Nothing,
+    Started {
+        life: u32,
+    },
+    /// The intent's other resolution, said after the start of the same life.
+    Aborted {
+        life: u32,
+    },
+    Exited {
+        life: u32,
+    },
+}
+
+impl Said {
+    fn life(self) -> u32 {
+        match self {
+            Said::Nothing => 0,
+            Said::Started { life } | Said::Aborted { life } | Said::Exited { life } => life,
+        }
+    }
+
+    /// Whether `life` is a start not yet announced; if so, it is now.
+    fn start(&mut self, life: u32) -> bool {
+        let news = self.life() < life;
+        if news {
+            *self = Said::Started { life };
+        }
+        news
+    }
+
+    /// Whether the current life's abort is news; if so, it is now said.
+    fn abort(&mut self) -> bool {
+        match *self {
+            Said::Started { life } => {
+                *self = Said::Aborted { life };
+                true
+            }
+            Said::Nothing | Said::Aborted { .. } | Said::Exited { .. } => false,
+        }
+    }
+
+    /// Whether the current life's exit is news; if so, it is now said.
+    fn exit(&mut self) -> bool {
+        match *self {
+            Said::Started { life } | Said::Aborted { life } => {
+                *self = Said::Exited { life };
+                true
+            }
+            Said::Nothing | Said::Exited { .. } => false,
+        }
+    }
 }
 
 /// A byte cursor over one project's `journal.jsonl`.
@@ -189,8 +251,9 @@ impl JournalWatch {
                 known.agent_type = Some(t.to_string());
             }
             let agent_type = known.agent_type.clone();
-            if !known.started {
-                known.started = true;
+            known.spawns += node.spawn_generation;
+            // An intent with no `Spawned` yet is the first life too: its confirmation is not news.
+            if known.said.start(known.spawns.max(1)) {
                 out.push(ChildEvent::Started {
                     agent_id: node.agent_id.clone(),
                     agent_type: agent_type.clone(),
@@ -209,17 +272,15 @@ impl JournalWatch {
             }
             known.denials = node.denied_permissions.len();
             if let Some(reason) = &node.spawn_aborted
-                && !known.aborted
+                && known.said.abort()
             {
-                known.aborted = true;
                 out.push(ChildEvent::Aborted {
                     agent_id: node.agent_id.clone(),
                     agent_type: agent_type.clone(),
                     reason: reason.clone(),
                 });
             }
-            if node.state.is_exited() && !known.exited {
-                known.exited = true;
+            if matches!(node.state, marion_core::node::NodeState::Exited(_)) && known.said.exit() {
                 out.push(ChildEvent::Exited {
                     agent_id: node.agent_id.clone(),
                     agent_type,
@@ -312,6 +373,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         })
     }
 
@@ -513,6 +577,93 @@ mod tests {
         );
         // Silent from here, whatever else is written — including the exit it will now never show.
         append(&path, &line(3, exited(child_id(1), ExitStatus::Failed)));
+        assert_eq!(watch.poll(), Vec::new());
+    }
+
+    fn spawned(agent_id: AgentId, pid: i32) -> RecordKind {
+        RecordKind::Spawned(Spawned {
+            repo_config_held: Default::default(),
+            agent_id,
+            harness_version: "0.146.0".into(),
+            model: None,
+            pid: Some(pid),
+            start_id: None,
+            provider: None,
+            route: None,
+            credential: None,
+        })
+    }
+
+    /// **A resumed child lives again, and its second life is news too.** A second `Spawned` puts
+    /// the node back to `Spawning` (registry's `fold_spawned`), so its second start and second
+    /// exit are as much an event as the first ones, whether each record lands in its own poll or
+    /// a whole life lands in one.
+    #[test]
+    fn a_resumed_childs_second_start_and_exit_are_reported_like_the_first() {
+        let dir = scratch("watch-resume");
+        let path = dir.join("journal.jsonl");
+        let mut watch = JournalWatch::at_end(&path, root_id());
+        append(
+            &path,
+            &line(1, intent(child_id(1), Some(root_id()), "codex")),
+        );
+        append(&path, &line(2, spawned(child_id(1), 4242)));
+        append(&path, &line(3, exited(child_id(1), ExitStatus::Ok)));
+        let first = watch.poll();
+        assert!(
+            matches!(
+                first.as_slice(),
+                [ChildEvent::Started { .. }, ChildEvent::Exited { .. }]
+            ),
+            "{first:?}"
+        );
+
+        // The resume, record by record.
+        append(&path, &line(4, spawned(child_id(1), 4343)));
+        let events = watch.poll();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [ChildEvent::Started { agent_id, pid: Some(4343), agent_type, .. }]
+                    if *agent_id == child_id(1) && agent_type.as_deref() == Some("codex")
+            ),
+            "the resumed process's start went unannounced: {events:?}"
+        );
+        assert_eq!(watch.poll(), Vec::new(), "and is not repeated");
+        append(&path, &line(5, exited(child_id(1), ExitStatus::Failed)));
+        let events = watch.poll();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [ChildEvent::Exited {
+                    status: Some(ExitStatus::Failed),
+                    ..
+                }]
+            ),
+            "the resumed process's exit went unannounced: {events:?}"
+        );
+        assert_eq!(watch.poll(), Vec::new(), "and is not repeated");
+
+        // A third life arriving whole in one poll.
+        append(&path, &line(6, spawned(child_id(1), 4444)));
+        append(&path, &line(7, exited(child_id(1), ExitStatus::Ok)));
+        let events = watch.poll();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ChildEvent::Started {
+                        pid: Some(4444),
+                        ..
+                    },
+                    ChildEvent::Exited {
+                        status: Some(ExitStatus::Ok),
+                        ..
+                    }
+                ]
+            ),
+            "{events:?}"
+        );
         assert_eq!(watch.poll(), Vec::new());
     }
 

@@ -29,6 +29,8 @@ fn main() {
     let _ = marion_supervisor::private_fs::forbid_core_dumps();
     // Every process — the supervisor, each node's bridge — knows the rows the CLI does.
     marion_supervisor::install_harness_rows();
+    // Before anything prices a token: the supervisor's budgets and the CLI's figures agree.
+    marion_supervisor::install_operator_prices();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match argv.first().map(String::as_str) {
         Some("--version" | "-V") => out!("marion-supervisor {}", env!("CARGO_PKG_VERSION")),

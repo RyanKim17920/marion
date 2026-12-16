@@ -1,0 +1,1 @@
+bin=opencode v2.2.6 mode=bash route=inline perm={"edit":"deny","bash":"deny","execute":"deny","opencode_*":"deny"} args=--standalone

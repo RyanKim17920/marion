@@ -145,7 +145,7 @@ pub fn workflow_of_row(id: &str) -> Option<&str> {
 
 /// **A workflow run, summed from its step nodes** — the header row's facts, as a race's are from
 /// its seats: the run's name and step count, the step it is on (and the review round), which node
-/// that is, its tokens against its budget, its clock, and how it closed.
+/// that is, its spend against its budget in dollars, its clock, and how it closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowSummary {
     pub name: String,
@@ -155,7 +155,10 @@ pub struct WorkflowSummary {
     /// The node the run is on: the latest step's running node, else its last.
     pub current_node: Option<String>,
     pub tokens: Option<u64>,
-    pub budget: Option<u64>,
+    /// What its steps' nodes spent, and how it was priced: an estimate where any part rested on
+    /// the fallback rate, so a view showing it carries the mark ([`marion_core::price::Cost`]).
+    pub spent: Option<marion_core::price::Cost>,
+    pub budget: Option<marion_core::price::Usd>,
     /// From the first step's start to now, or to the last end once closed.
     pub elapsed_secs: Option<u64>,
     pub closed: Option<marion_core::workflow::Outcome>,
@@ -178,7 +181,7 @@ impl WorkflowSummary {
                 .filter(move |(_, b)| Some((b.step, b.round)) == latest)
         };
         let current_node = at_latest()
-            .find(|(n, _)| !n.state.is_exited())
+            .find(|(n, _)| !n.state.is_terminal())
             .or_else(|| at_latest().next_back())
             .map(|(n, _)| n.agent_id.0.clone());
         let first = steps.first().map(|(_, b)| *b);
@@ -208,7 +211,18 @@ impl WorkflowSummary {
                 .iter()
                 .filter_map(|(n, _)| n.tokens)
                 .fold(None, |sum: Option<u64>, t| Some(sum.unwrap_or(0) + t)),
-            budget: first.and_then(|b| b.budget_tokens),
+            spent: steps
+                .iter()
+                .filter_map(|(n, _)| {
+                    n.spent_usd.map(|usd| marion_core::price::Cost {
+                        usd,
+                        basis: n.spent_basis,
+                    })
+                })
+                .fold(None, |sum: Option<marion_core::price::Cost>, c| {
+                    Some(sum.unwrap_or_default().plus(c))
+                }),
+            budget: first.and_then(|b| b.budget_usd),
             elapsed_secs: started
                 .zip(until)
                 .and_then(|(s, u)| u.duration_since(s).ok())
@@ -217,10 +231,10 @@ impl WorkflowSummary {
         }
     }
 
-    /// The header row's label: `workflow ship · 3/4 gate r2 · Σ1.4M/2M · 12m04s`, or how it closed
-    /// in place of the step once it has.
+    /// The header row's label: `workflow ship · 3/4 gate r2 · Σ$1.40/$20.00 · 12m04s`, or how it
+    /// closed in place of the step once it has.
     pub fn label(&self) -> String {
-        use marion_tui::home::text::{elapsed, tokens};
+        use marion_tui::home::text::elapsed;
         let mut parts = vec![format!("workflow {}", self.name)];
         match (self.closed, &self.current) {
             (Some(outcome), _) => parts.push(outcome.word().to_string()),
@@ -233,9 +247,10 @@ impl WorkflowSummary {
             }
             (None, None) => parts.push("starting".into()),
         }
-        match (self.tokens, self.budget) {
-            (t, Some(b)) => parts.push(format!("Σ{}/{}", tokens(t.unwrap_or(0)), tokens(b))),
-            (Some(t), None) => parts.push(format!("Σ{}", tokens(t))),
+        // The row stays compact: dollars only; the preview's budget line carries the mark.
+        match (self.spent.map(|c| c.usd), self.budget) {
+            (t, Some(b)) => parts.push(format!("Σ{}/{b}", t.unwrap_or_default())),
+            (Some(t), None) => parts.push(format!("Σ{t}")),
             (None, None) => {}
         }
         if let Some(secs) = self.elapsed_secs {
@@ -251,6 +266,221 @@ impl WorkflowSummary {
             None => Tone::Live,
         }
     }
+
+    /// The run's state as one word: how it closed, or `running`.
+    pub fn state_word(&self) -> &'static str {
+        self.closed.map_or("running", |o| o.word())
+    }
+
+    /// **What the run spent, against its budget**: `budget $1.40 of $20.00`, or
+    /// `spent $1.40 (no budget)`. A [`marion_core::price::Cost`], so a figure resting on the
+    /// fallback rate reads `$1.40 (estimate)`. The one spelling the preview, `marion workflow
+    /// status` and `workflow run`'s last line print.
+    pub fn spend_words(&self) -> String {
+        let spent = self.spent.unwrap_or_default();
+        match self.budget {
+            Some(b) => format!("budget {spent} of {b}"),
+            None => format!("spent {spent} (no budget)"),
+        }
+    }
+}
+
+/// The workflow run `target` names among `nodes`' step badges: its whole id, or a start of one
+/// that only it has. `None` where no run matches, or more than one does.
+pub fn resolve_workflow(
+    target: &str,
+    nodes: &[NodeSummary],
+) -> Option<marion_core::workflow::WorkflowId> {
+    let mut runs: Vec<&marion_core::workflow::WorkflowId> = nodes
+        .iter()
+        .filter_map(|n| n.workflow.as_ref().map(|b| &b.wf_id))
+        .filter(|id| id.0.starts_with(target))
+        .collect();
+    runs.sort();
+    runs.dedup();
+    match runs.as_slice() {
+        [one] => Some((*one).clone()),
+        many => many
+            .iter()
+            .find(|id| id.0 == target)
+            .map(|id| (*id).clone()),
+    }
+}
+
+/// **A workflow run as one `marion ls` line**: `<glyph> <state> <label> <wf id>`, the header
+/// `ls --plain` prints above the run's step nodes, as the tree's header row heads them.
+pub fn workflow_list_line(
+    wf_id: &marion_core::workflow::WorkflowId,
+    nodes: &[NodeSummary],
+    now: std::time::SystemTime,
+) -> String {
+    let s = WorkflowSummary::of(wf_id, nodes, now);
+    format!(
+        "{} {} {} {}",
+        s.tone().glyph(),
+        s.state_word(),
+        s.label(),
+        wf_id.0
+    )
+}
+
+/// **A workflow run's status, as `marion workflow status` and `marion ls <wf id>` print it**: its
+/// [`workflow_list_line`], what it spent against its budget, then every step of the run as
+/// `marion workflow run`'s scoreboard prints it ([`StepRow::lines`]) — run, skipped, landed or
+/// not yet reached — each followed by its nodes' `marion ls` lines. The head and spend are read off
+/// the step nodes, as the home screen's header row and preview are; the steps off the journal's
+/// workflow records ([`crate::workflow::recorded_steps`]). Where those are not to be had (`steps`
+/// empty), each step's nodes in step order.
+///
+/// [`StepRow::lines`]: marion_core::workflow::StepRow::lines
+pub fn workflow_status_lines(
+    wf_id: &marion_core::workflow::WorkflowId,
+    nodes: &[NodeSummary],
+    now: std::time::SystemTime,
+    steps: &[marion_core::workflow::StepRow],
+) -> Vec<String> {
+    let s = WorkflowSummary::of(wf_id, nodes, now);
+    let mut ran: Vec<(&NodeSummary, &marion_core::proto::model::WorkflowBadge)> = nodes
+        .iter()
+        .filter_map(|n| Some((n, n.workflow.as_ref().filter(|b| &b.wf_id == wf_id)?)))
+        .collect();
+    ran.sort_by_key(|(_, b)| (b.step, b.round));
+    let mut lines = vec![
+        workflow_list_line(wf_id, nodes, now),
+        format!("  {}", s.spend_words()),
+    ];
+    if steps.is_empty() {
+        for (n, b) in ran {
+            let mut step = format!("step {}/{} {}", u16::from(b.step) + 1, s.steps, b.step_id);
+            if b.round > 0 {
+                step.push_str(&format!(" r{}", u16::from(b.round) + 1));
+            }
+            lines.push(format!("  {step}  {}", list_line(n)));
+        }
+        return lines;
+    }
+    let closed = ran.iter().any(|(_, b)| b.closed.is_some());
+    for (i, row) in steps.iter().enumerate() {
+        let mine: Vec<_> = ran
+            .iter()
+            .filter(|(_, b)| usize::from(b.step) == i)
+            .collect();
+        lines.extend(row.lines(
+            i + 1,
+            undecided(closed, !mine.is_empty() || !row.nodes.is_empty()),
+        ));
+        for (n, b) in mine {
+            let round = match b.round {
+                0 => String::new(),
+                r => format!("r{} ", u16::from(r) + 1),
+            };
+            lines.push(format!("   {round}{}", list_line(n)));
+        }
+    }
+    lines
+}
+
+/// **What a step with no verdict yet is**: running where it has started a node and pending where
+/// it has not, while the run is open; once it closed, not reached, or not decided where a node of
+/// it had started.
+fn undecided(closed: bool, started: bool) -> &'static str {
+    match (closed, started) {
+        (true, false) => "not reached",
+        (true, true) => "not decided",
+        (false, true) => "running",
+        (false, false) => "pending",
+    }
+}
+
+/// **The node a task id names**, from the project's journal: a backgrounded spawn hands its parent
+/// the child's task id as its handle, and that is the id a parent's operator has to hand. Whole or
+/// as an unambiguous prefix; `None` where no node's task matches, or more than one does.
+pub fn agent_of_task(repo: &Path, state_dir: &Path, task: &str) -> Option<AgentId> {
+    let project =
+        marion_core::paths::ProjectDir::new(state_dir, &crate::socket::project_root(repo));
+    let replay = crate::journal::read(&project).ok()?;
+    agent_of_task_in(&replay, task)
+}
+
+/// [`agent_of_task`] over a journal already read.
+pub fn agent_of_task_in(replay: &marion_core::registry::Replay, task: &str) -> Option<AgentId> {
+    let tasks = || {
+        replay
+            .nodes()
+            .iter()
+            .filter_map(|n| Some((n.task_id()?.0.as_str(), &n.agent_id)))
+    };
+    if let Some((_, agent)) = tasks().find(|(t, _)| *t == task) {
+        return Some(agent.clone());
+    }
+    let mut hits = tasks().filter(|(t, _)| !task.is_empty() && t.starts_with(task));
+    match (hits.next(), hits.next()) {
+        (Some((_, agent)), None) => Some(agent.clone()),
+        _ => None,
+    }
+}
+
+/// **A recorded workflow run's status**, for a run no step node names: its head line, then every
+/// step as [`workflow_status_lines`] prints one ([`crate::workflow::recorded_steps`]'s rows).
+pub fn workflow_record_lines(
+    run: &marion_core::registry::ReplayedWorkflow,
+    steps: &[marion_core::workflow::StepRow],
+) -> Vec<String> {
+    let mut lines = vec![workflow_record_head(run)];
+    for (i, row) in steps.iter().enumerate() {
+        lines.extend(row.lines(
+            i + 1,
+            undecided(run.closed.is_some(), !row.nodes.is_empty()),
+        ));
+    }
+    lines
+}
+
+/// **The recorded workflow run `target` names**: by its whole id, or a start of it only one run
+/// in the journal has.
+pub fn recorded_workflow<'a>(
+    replay: &'a marion_core::registry::Replay,
+    target: &str,
+) -> Option<&'a marion_core::registry::ReplayedWorkflow> {
+    let runs: Vec<&marion_core::registry::ReplayedWorkflow> = replay
+        .workflows()
+        .iter()
+        .filter(|w| w.wf_id.0.starts_with(target))
+        .collect();
+    match runs.as_slice() {
+        [one] => Some(*one),
+        many => many.iter().find(|w| w.wf_id.0 == target).copied(),
+    }
+}
+
+/// A recorded workflow run's head line: `workflow <name> <wf id> — <state>`.
+fn workflow_record_head(run: &marion_core::registry::ReplayedWorkflow) -> String {
+    let name = run.opened.as_ref().map_or("?", |o| o.name.as_str());
+    let state = match (&run.closed, run.cancel_requested) {
+        (Some(outcome), _) => outcome.word(),
+        (None, true) => "cancelling",
+        (None, false) => "running",
+    };
+    format!("workflow {name} {} — {state}", run.wf_id.0)
+}
+
+/// **The workflow runs no step node names**, each as its recorded head line
+/// ([`workflow_record_lines`]' first): a run whose first step failed before it launched a node,
+/// which a list built from the nodes would otherwise leave out. In the journal's order.
+pub fn nodeless_workflow_lines(
+    replay: &marion_core::registry::Replay,
+    nodes: &[NodeSummary],
+) -> Vec<String> {
+    replay
+        .workflows()
+        .iter()
+        .filter(|w| {
+            !nodes
+                .iter()
+                .any(|n| n.workflow.as_ref().is_some_and(|b| b.wf_id == w.wf_id))
+        })
+        .map(workflow_record_head)
+        .collect()
 }
 
 /// The tree id of a race's header row. Not an agent id: nothing is launched or attached by it, and
@@ -307,7 +537,7 @@ impl RaceSummary {
         RaceSummary {
             race_id: race_id.clone(),
             seats: seats.len(),
-            ended: seats.iter().filter(|n| n.state.is_exited()).count(),
+            ended: seats.iter().filter(|n| n.state.is_terminal()).count(),
             decided,
             tokens,
         }
@@ -351,6 +581,7 @@ fn tone_of(state: NodeState, reap: ReapState) -> Tone {
             Tone::Failed
         }
         (NodeState::Exited(ExitStatus::Cancelled | ExitStatus::Unreported), _) => Tone::Unknown,
+        (NodeState::LaunchFailed, _) => Tone::Failed,
         (_, ReapState::Orphaned | ReapState::ReapedIdle) => Tone::Unknown,
         (NodeState::Blocked(_), ReapState::Live) => Tone::Blocked,
         (_, ReapState::Live) => Tone::Live,
@@ -365,7 +596,8 @@ fn tone_of(state: NodeState, reap: ReapState) -> Tone {
 /// * **blocked** — waiting on somebody: a permission, an elicitation, its own descendants;
 /// * **an exit that went wrong or went unreported** — `Failed`, `TimedOut`, `Killed`,
 ///   `Unreported`. A failed verification is already `Exited(Failed)` (§5.4), so it is here with
-///   no field of its own;
+///   no field of its own — and a **launch that failed** before its process existed, with the
+///   abort's reason;
 /// * **orphaned** — §7.2's *no record of deciding*: marion cannot say what became of it.
 ///
 /// Not a clean exit, not a cancel (a decision somebody already made) — **except a cancel whose
@@ -390,6 +622,7 @@ pub fn attention_of(node: &NodeSummary) -> Option<String> {
     let needs = match (state, reap) {
         (NodeState::Exited(ExitStatus::Ok | ExitStatus::Cancelled), _) => false,
         (NodeState::Exited(_), _) => true,
+        (NodeState::LaunchFailed, _) => true,
         (_, ReapState::Orphaned) => true,
         (_, ReapState::ReapedIdle) => false,
         (NodeState::Blocked(_), ReapState::Live) => true,
@@ -507,17 +740,22 @@ pub fn snapshot(repo: &Path, state_dir: &Path) -> Result<Vec<NodeSummary>, Refus
 /// The state word is [`state_label`]'s and so, for a node that needs attention, it *is*
 /// [`attention_of`]'s reason — `--attention` filters these lines rather than printing another
 /// shape. The whole id, unlike the tree row's short one, because a list is what `marion attach`
-/// is copied from; the parent short, because it is only there to place the node.
+/// is copied from; the parent short, because it is only there to place the node. A child the
+/// operator's opt-in let start wider than its caller ends in [`widened_note`], as its tree row does.
 pub fn list_line(node: &NodeSummary) -> String {
     let what = attention_of(node).and(node.attention.as_deref());
-    line_of(
+    let line = line_of(
         node.state,
         node.reap_state,
         &node.agent_type,
         &node.agent_id,
         node.parent_id.as_ref(),
         what,
-    )
+    );
+    match widened_note(node) {
+        Some(note) => format!("{line} · {note}"),
+        None => line,
+    }
 }
 
 /// **A node on a retired harness as one `marion list` line**: [`list_line`]'s shape, from the
@@ -529,7 +767,7 @@ pub fn retired_line(node: &marion_core::registry::ReplayedNode) -> Option<String
     // Nothing runs a retired harness, so a node its journal leaves live is an orphan, as
     // [`stopped_with_its_supervisor`] reads any node nobody serves.
     let reap = match node.reap_state {
-        ReapState::Live if !node.state.is_exited() => ReapState::Orphaned,
+        ReapState::Live if !node.state.is_terminal() => ReapState::Orphaned,
         other => other,
     };
     Some(line_of(
@@ -568,13 +806,14 @@ fn line_of(
     line
 }
 
-/// **A subtree in the words `marion ls` prints**: `Σ1.3M 14f 12m04s 6 nodes (2 running)` — tokens
-/// where some node reported them, files its contracts changed, wall clock, and nodes.
+/// **A subtree in the words `marion ls` prints**: `Σ1.3M $4.20 14f 12m04s 6 nodes (2 running)` —
+/// tokens and what they cost where some node reported them, files its contracts changed, wall
+/// clock, and nodes.
 pub fn subtree_words(t: &crate::rollup::Totals) -> String {
     use marion_tui::home::text::{elapsed, tokens};
     let mut words = Vec::new();
     if t.claimed > 0 {
-        words.push(format!("Σ{}", tokens(t.tokens)));
+        words.push(format!("Σ{} {}", tokens(t.tokens), t.cost()));
     }
     words.push(format!("{}f", t.changed));
     if let Some(wall) = t.wall_to(std::time::SystemTime::now()) {
@@ -749,7 +988,7 @@ impl JournalView {
 /// `stopped (supervisor gone) — marion resume <id>`. A live-looking `running` line here would
 /// describe a node nothing is running.
 fn stopped_with_its_supervisor(mut node: NodeSummary) -> NodeSummary {
-    if !node.state.is_exited() && node.reap_state == ReapState::Live {
+    if !node.state.is_terminal() && node.reap_state == ReapState::Live {
         node.reap_state = ReapState::Orphaned;
         node.attention = Some(format!(
             "stopped (supervisor gone) — marion resume {}",
@@ -765,7 +1004,7 @@ fn stopped_with_its_supervisor(mut node: NodeSummary) -> NodeSummary {
 pub fn running(nodes: &[NodeSummary]) -> usize {
     nodes
         .iter()
-        .filter(|n| !n.state.is_exited() && !n.reap_state.is_terminal_for_gating())
+        .filter(|n| !n.state.is_terminal() && !n.reap_state.is_terminal_for_gating())
         .count()
 }
 
@@ -791,7 +1030,7 @@ fn urgency(node: &NodeSummary, landed: &dyn Fn(&NodeSummary) -> bool) -> u8 {
         0
     } else if landed(node) {
         1
-    } else if !node.state.is_exited() {
+    } else if !node.state.is_terminal() {
         2
     } else {
         3
@@ -1133,6 +1372,9 @@ mod tests {
 
     fn summary(id: &str, harness: Harness, pane: bool, version: Option<&str>) -> NodeSummary {
         NodeSummary {
+            spent_usd: None,
+            spent_basis: None,
+            run: None,
             widened: vec![],
             budget: None,
             changed: None,
@@ -1274,7 +1516,7 @@ mod tests {
             ts,
         };
         assert!(fold_tree_event(&mut nodes, &a_exits));
-        assert!(nodes[0].state.is_exited());
+        assert!(nodes[0].state.is_terminal());
 
         let stranger = Event::NodeState {
             agent_id: AgentId("nobody".into()),
@@ -1387,9 +1629,10 @@ mod tests {
     #[test]
     fn a_pane_node_is_not_offered_what_only_its_headless_key_can_do() {
         // claude-code headless: §3.4's `Typed(StreamJson)`, and S9 measured a real `can_use_tool`
-        // round trip — so `permissions` is offered.
+        // round trip — so `permissions` is offered, and its row delivers a mid-turn `user` frame,
+        // so `steer` is.
         let headless = summary("a", Harness::ClaudeCode, false, Some("2.1.223"));
-        assert_eq!(offered(&headless), ["interrupt", "permissions"]);
+        assert_eq!(offered(&headless), ["steer", "interrupt", "permissions"]);
 
         // The same binary on a pane: §3.4's `opaque`, where marion "can write, but cannot address
         // a turn". The ceiling clips `permissions`, and `interrupt` survives because S1/S11
@@ -1528,6 +1771,25 @@ mod tests {
         assert_eq!(
             row(&n).label,
             "codex-impl kid · wider than its parent: write, shell (operator opt-in)"
+        );
+    }
+
+    /// **`marion ls --plain` and `marion ls <id>` say it too**: both print [`list_line`], which
+    /// ends in the same note the row carries, so no view of a widened child can leave it out.
+    #[test]
+    fn a_widened_child_says_so_on_its_list_line() {
+        let mut n = summary("kid", Harness::Codex, false, None);
+        assert_eq!(list_line(&n), "● idle codex-impl kid");
+        n.widened = vec!["containment".into()];
+        assert_eq!(
+            list_line(&n),
+            "● idle codex-impl kid · uncontained child (operator opt-in)"
+        );
+        n.widened = vec!["write".into()];
+        assert!(
+            list_line(&n).ends_with(&format!(" · {}", widened_note(&n).unwrap())),
+            "{}",
+            list_line(&n)
         );
     }
 
@@ -1729,6 +1991,25 @@ mod tests {
             ..summary("d", Harness::Codex, false, None)
         };
         assert_eq!(stopped_with_its_supervisor(done.clone()), done);
+
+        // A launch that failed is terminal: no orphan, no resume, and its reason on the line.
+        let failed = NodeSummary {
+            state: NodeState::LaunchFailed,
+            attention: Some("codex: no mapping for marion tool `read`".into()),
+            ..summary("01a0e64e-5b04", Harness::Codex, false, None)
+        };
+        assert_eq!(stopped_with_its_supervisor(failed.clone()), failed);
+        let line = list_line(&failed);
+        assert!(
+            line.contains(" launch failed ")
+                && line.ends_with(" — codex: no mapping for marion tool `read`")
+                && !line.contains("resume"),
+            "{line}"
+        );
+        assert_eq!(
+            attention_of(&failed).as_deref(),
+            Some("launch failed: codex: no mapping for marion tool `read`")
+        );
     }
 
     #[test]

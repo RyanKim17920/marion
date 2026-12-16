@@ -565,23 +565,18 @@ impl RegistryHandle {
     /// answer's `pane` is `None` and no write half is taken: the attach is the event stream alone.
     pub(super) fn node_attach(
         &self,
+        scope: &super::ReadScope,
         id: &AgentId,
         pane_stream_v1: bool,
         out: &Outbound,
     ) -> Result<NodeAttachResult, RpcError> {
         let (mut summary, state, reap_state, project) = self.live.read(|r| {
-            let Some(node) = r.tree().get(id) else {
-                return Err(RpcError::not_found(
-                    &id.0,
-                    format!(
-                        "this project's journal records no node `{}`, so there is no stream to \
-                         attach to. The registry is current as of {} records read; a node spawned \
-                         by another process appears here once its `SpawnIntent` is on disk \
-                         (§6.1 step 7).",
-                        id.0,
-                        r.read_point().records
-                    ),
-                    "§3.2",
+            // A node outside what `scope` may read takes the unknown id's branch.
+            let Some(node) = scope.node(r.tree(), id) else {
+                return Err(scope.unknown(
+                    id,
+                    r.read_point().records,
+                    ", so there is no stream to attach to",
                 ));
             };
             let summary = summarize(node, false).map_err(|e| e.as_error(id))?;
@@ -612,7 +607,7 @@ impl RegistryHandle {
         // what marion keeps of it), and its vendor may exit before the operator's client attaches.
         // So the refusal comes after the pane reservation: only an exited node with neither a
         // stream nor a pane to replay is refused, and then nothing was reserved to roll back.
-        let unrecorded = !opening.ever_written() && state.is_exited();
+        let unrecorded = !opening.ever_written() && state.is_terminal();
 
         // A versioned pane reservation is the first side effect. If its bounded cursor, entropy,
         // or retained generation is unavailable, no NodeEvent, cursor, or lease has moved. It
@@ -630,7 +625,7 @@ impl RegistryHandle {
                     "node `{}` has exited and marion has no `{}` for it, so there is nothing to \
                      replay and nothing more will be written. This is **not** an empty transcript: \
                      it is a node whose stream was never recorded — the recorder could not open the \
-                     file, or this node ran under a build that did not record one (§4.1). Reporting \
+                     file, or this node ran under a build that did not record one. Reporting \
                      it as a node that said nothing would be a claim marion cannot make.",
                     id.0,
                     events_path.display()
@@ -1251,7 +1246,7 @@ impl RegistryHandle {
                  until somebody presses return, so a contracted child in a pane is a task that can \
                  only time out — and the contract would record that as the child's failure. Spawn \
                  it without a pane and watch its structured events through `node/attach`, or start \
-                 it as a root. Refused rather than dropped (§11 item 23).",
+                 it as a root.",
                 "§9 M3, §11 item 23",
             ));
         }
@@ -1275,7 +1270,7 @@ pub(super) fn attach_mode(
 ) -> AttachMode {
     if reap_state != ReapState::Live {
         AttachMode::ReplayResumable(point)
-    } else if state.is_exited() {
+    } else if state.is_terminal() {
         AttachMode::ReplayOnly(point)
     } else {
         AttachMode::ResubscribeFrom(point)

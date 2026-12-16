@@ -56,7 +56,7 @@ pub mod sub {
     pub const REMOVE: &str = "remove";
     /// `marion trust allow`.
     pub const ALLOW: &str = "allow";
-    /// `marion workflow cancel`.
+    /// `marion workflow cancel` and `marion runs cancel`.
     pub const CANCEL: &str = "cancel";
 }
 
@@ -95,6 +95,12 @@ pub const SPECS: &[Spec] = &[
     verb(
         "workflow",
         "list, check, run or cancel the workflows this project defines",
+        false,
+    )
+    .asking(Asks::Sub(&[sub::CANCEL])),
+    verb(
+        "runs",
+        "open, list, show or cancel a run: one budget and clock for the agents in it",
         false,
     )
     .asking(Asks::Sub(&[sub::CANCEL])),
@@ -152,4 +158,13 @@ pub const SPECS: &[Spec] = &[
 /// The command `name` names, by its word.
 pub fn spec(name: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|s| s.name == name)
+}
+
+/// What `marion <harness>` does, in `marion --help`'s words.
+pub const NATIVE_SUMMARY: &str = "run that harness's own TUI with marion connected";
+
+/// The `marion <harness>` commands: every harness whose native lane is on, as the facade registry
+/// lists them. No harness is named here.
+pub fn native_commands() -> Vec<&'static str> {
+    marion_core::production_native_facades().enabled_native_commands()
 }

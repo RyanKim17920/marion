@@ -24,14 +24,91 @@ use marion_core::review::{self, ReviewSpec, Verdict};
 
 /// What a reviewer's launch knows about the node it reviews, read off that node's contract once,
 /// when the review is asked for.
+///
+/// **The change under review is the whole change, not the node's own increment.** A fixer or a
+/// rebuild is cut at an earlier node's commit, so its own diff is only its delta; judged alone, a
+/// part the earlier node wrote reads as missing. Where the node is built on earlier work
+/// ([`built_on`]), `diff` and `changed_paths` run from the base that work started from to the
+/// reviewed commit, and `increment` names what the node itself changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub agent_id: AgentId,
     /// The commit the reviewer's worktree is cut at: the reviewed work as marion landed it on its
     /// branch, or `None` where nothing was landed (a shared-cwd node), which cuts at HEAD.
     pub commit: Option<Oid>,
-    /// The paths the reviewed change touched — what a finding must name to be grounded.
+    /// The paths the change under review touched — what a finding must name to be grounded.
     pub changed_paths: Vec<PathBuf>,
+    /// The commit the change under review is measured from: the base of the earliest node it is
+    /// built on, else the reviewed node's own base.
+    pub base: Option<Oid>,
+    /// The earlier nodes whose work the reviewed node carries, oldest first. Empty for a node cut
+    /// from the branch its work lands on.
+    pub built_on: Vec<AgentId>,
+    /// The patch from `base` to `commit`, capped at [`PROMPT_DIFF_CAP`].
+    pub diff: Option<marion_core::contract::Capped<String>>,
+    /// What the reviewed node changed itself, against its own base, when it is built on others.
+    pub increment: Vec<PathBuf>,
+}
+
+/// **Where a node's worktree was cut**, as far as [`built_on`] needs to know: whether its base
+/// commit can be an earlier node's work, and whose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CutAt {
+    /// The repository's `HEAD`: the branch the work lands on. Nothing earlier is carried.
+    Head,
+    /// A ref its spawn named (`agent/spawn`'s `base`): any node's landed work.
+    NamedRef,
+    /// A workflow step's base: an earlier node of the same workflow.
+    Workflow(marion_core::workflow::WorkflowId),
+}
+
+impl CutAt {
+    /// Where the node `intent` records was cut: a workflow seat's base, a named ref, or `HEAD`.
+    pub fn of(intent: &marion_core::journal::SpawnIntent) -> Self {
+        match (&intent.workflow, &intent.base) {
+            (Some(seat), _) => CutAt::Workflow(seat.wf_id.clone()),
+            (None, Some(_)) => CutAt::NamedRef,
+            (None, None) => CutAt::Head,
+        }
+    }
+}
+
+/// One node's landed work, for [`built_on`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    pub agent_id: AgentId,
+    pub base: Option<Oid>,
+    pub commit: Option<Oid>,
+    pub cut_at: CutAt,
+}
+
+/// **The earlier nodes `reviewed` is built on**, oldest first: follow its base commit to the node
+/// that landed it, while each link is one its cut can make ([`CutAt`]): a named ref may be any
+/// node's work, a workflow step's base only its own workflow's, and `HEAD` ends the chain. Bounded
+/// by `others`, so a cycle in damaged records cannot loop.
+pub fn built_on<'a>(reviewed: &'a Work, others: &'a [Work]) -> Vec<&'a Work> {
+    let mut chain: Vec<&Work> = Vec::new();
+    let mut at = reviewed;
+    while chain.len() < others.len() {
+        let Some(base) = at.base.as_ref() else { break };
+        let next = others.iter().find(|o| {
+            o.agent_id != reviewed.agent_id
+                && !chain.iter().any(|c| c.agent_id == o.agent_id)
+                && o.commit.as_ref() == Some(base)
+                // A node that landed nothing carries nothing.
+                && o.base != o.commit
+                && match &at.cut_at {
+                    CutAt::Head => false,
+                    CutAt::NamedRef => true,
+                    CutAt::Workflow(wf) => o.cut_at == CutAt::Workflow(wf.clone()),
+                }
+        });
+        let Some(next) = next else { break };
+        chain.push(next);
+        at = next;
+    }
+    chain.reverse();
+    chain
 }
 
 /// The built-in agent types a review falls back to when none is named, in order of preference.
@@ -42,13 +119,12 @@ const REVIEWERS: &[&str] = &["codex", "claude"];
 /// What a reviewer on a row that cannot refuse a write is told, and its contract records.
 pub const UNGUARDED: &str = "this harness cannot be made read-only; any write is recorded as a scope violation, not blocked";
 
-/// [`UNGUARDED`] for a harness whose row's read-only strategy records a write rather than
-/// refusing it — read off the row, never off the harness's name.
-pub fn unguarded(harness: Harness) -> Option<&'static str> {
-    (!marion_harness::adapter::harness_spec(harness)
-        .read_only
-        .blocks_writes())
-    .then_some(UNGUARDED)
+/// [`UNGUARDED`] for an agent type whose read-only strategy records a write rather than refusing
+/// it — read off its row and ACP agent ([`marion_harness::adapter::read_only_rule`]), never off
+/// the harness's name.
+pub fn unguarded(harness: Harness, acp_agent: Option<&str>) -> Option<&'static str> {
+    (!marion_harness::adapter::read_only_rule(harness, acp_agent).blocks_writes())
+        .then_some(UNGUARDED)
 }
 
 /// **Who reviews when nobody said**: of the `REVIEWERS` whose row refuses a write, the first
@@ -61,7 +137,7 @@ pub fn default_reviewer(harness: Harness, model: Option<&str>) -> &'static str {
     let guarded = || {
         REVIEWERS.iter().copied().filter_map(|name| {
             marion_core::agent_type::builtin(name)
-                .filter(|t| unguarded(t.harness).is_none())
+                .filter(|t| unguarded(t.harness, t.acp_agent.as_deref()).is_none())
                 .map(|t| (name, t))
         })
     };
@@ -100,17 +176,103 @@ pub fn target(agent_id: &AgentId, contract: &TaskContract) -> Result<Target, Str
         agent_id: agent_id.clone(),
         commit: c.commit.clone(),
         changed_paths: c.changed_paths.clone(),
+        base: contract.base_commit.clone(),
+        built_on: vec![],
+        diff: c.diff.clone().map(capped),
+        increment: vec![],
     })
+}
+
+/// **The most patch a reviewer's prompt carries inline**: a prompt rides to the harness as one
+/// argument or one message, and a whole change can be any size. Past it the prompt says so and
+/// names the `git diff` that shows the rest in the reviewer's checkout ([`change_text`]).
+pub const PROMPT_DIFF_CAP: usize = 64 * 1024;
+
+/// The most changed paths a reviewer's prompt lists; past it, how many more there are.
+const PROMPT_PATHS: usize = marion_core::cap::MAX_PATHS;
+
+fn capped(d: marion_core::contract::Capped<String>) -> marion_core::contract::Capped<String> {
+    marion_core::cap::capped_head(d, PROMPT_DIFF_CAP)
+}
+
+impl Target {
+    /// This target as the whole change from `base`, carried by `built_on` (oldest first): `diff`
+    /// and `changed_paths` are the patch and paths from `base` to the reviewed commit, the
+    /// node's own paths kept as its increment. The diff is capped at [`PROMPT_DIFF_CAP`], keeping
+    /// its leading bytes.
+    pub fn spanning(
+        mut self,
+        base: Oid,
+        built_on: Vec<AgentId>,
+        diff: String,
+        changed_paths: Vec<PathBuf>,
+    ) -> Self {
+        self.increment = std::mem::replace(&mut self.changed_paths, changed_paths);
+        self.diff = Some(capped(marion_core::contract::Capped::whole(diff)));
+        self.base = Some(base);
+        self.built_on = built_on;
+        self
+    }
+}
+
+/// **What the reviewer is told it is looking at**: the change under review as a whole — which
+/// commit it is measured from and, where the node carries earlier nodes' work, that it is judged
+/// as one change with this node's own increment named — then its files and its patch. A patch cut
+/// short says so and names the `git diff` that shows the rest in the reviewer's checkout.
+fn change_text(target: &Target) -> String {
+    let mut p = String::new();
+    let base = target.base.as_ref().map(|b| b.0.as_str());
+    if !target.built_on.is_empty() {
+        let earlier: Vec<&str> = target.built_on.iter().map(|a| a.0.as_str()).collect();
+        let _ = write!(
+            p,
+            "\n## The change under review\nThis node continued earlier work: it was cut at the \
+             work of marion node{} {}. Judge the whole change, from commit {} to this node's \
+             commit, as one: a part an earlier node wrote is part of it, not missing from it.\n",
+            if earlier.len() == 1 { "" } else { "s" },
+            earlier.join(", then "),
+            base.unwrap_or("its base"),
+        );
+        p.push_str("\nThis node's own increment changed:\n");
+        paths(&mut p, &target.increment);
+    }
+    p.push_str("\n## Changed files\n");
+    paths(&mut p, &target.changed_paths);
+    if let Some(d) = &target.diff {
+        let _ = write!(p, "\n## Diff\n```diff\n{}\n```\n", d.value);
+        if d.truncated {
+            let _ = writeln!(
+                p,
+                "The diff above is the first {} of its {} bytes.{}",
+                d.value.len(),
+                d.original_bytes,
+                base.map(|b| format!(" Run `git diff {b} HEAD` in your checkout for all of it."))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    p
+}
+
+/// `list` as a bulleted list of at most [`PROMPT_PATHS`], then how many more there are.
+fn paths(p: &mut String, list: &[PathBuf]) {
+    for path in list.iter().take(PROMPT_PATHS) {
+        let _ = writeln!(p, "- {}", path.display());
+    }
+    if list.len() > PROMPT_PATHS {
+        let _ = writeln!(p, "- … and {} more", list.len() - PROMPT_PATHS);
+    }
 }
 
 /// The reply a reviewer is asked for — the JSON report [`review::parse`] reads first.
 const REPLY_SHAPE: &str = r#"{"verdict": "allow" | "block", "summary": "<one paragraph>", "findings": [{"severity": "critical" | "high" | "medium" | "low", "file": "<a path from the changed files>", "line": <number, optional>, "claim": "<what is wrong>", "evidence": "<what shows it>", "recommendation": "<what to do>"}]}"#;
 
 /// The task a reviewer receives: the reviewed node's own task, what it said it did, how its
-/// verification went, which files it changed and its diff, then the reply shape.
+/// verification went, the change under review ([`change_text`]), then the reply shape.
 ///
 /// Every part is read from the reviewed node's contract, whose strings marion already bounded as
-/// it wrote them (the narrative and diff are `Capped`), so the prompt is bounded by construction.
+/// it wrote them (the narrative is `Capped`), or from the target, whose diff and path lists are
+/// capped here ([`PROMPT_DIFF_CAP`]), so the prompt is bounded by construction.
 pub fn prompt(target: &Target, contract: &TaskContract) -> String {
     let mut p = format!(
         "Review the work of marion node {}. You are read-only: do not modify, create or delete \
@@ -150,14 +312,8 @@ pub fn prompt(target: &Target, contract: &TaskContract) -> String {
                 );
             }
         }
-        p.push_str("\n## Changed files\n");
-        for path in &c.changed_paths {
-            let _ = writeln!(p, "- {}", path.display());
-        }
-        if let Some(d) = &c.diff {
-            let _ = write!(p, "\n## Diff\n```diff\n{}\n```\n", d.value);
-        }
     }
+    p.push_str(&change_text(target));
     let _ = write!(
         p,
         "\n## Your reply\nPut your review in the `narrative` of your report, as exactly this \
@@ -196,9 +352,12 @@ pub fn request(
     let spawned = crate::courier::spawn(
         sock,
         marion_core::proto::params::AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: Some(target.clone()),
+            run: None,
+            base: None,
             notify_parent: false,
             candidates: vec![],
             race: None,
@@ -252,9 +411,13 @@ pub fn summary_lines(reviewer: &AgentId, contract: &TaskContract) -> Vec<String>
             "review {short}: the reviewer's contract has no completion"
         )];
     };
-    let warning = (contract.child.harness.known())
-        .and_then(unguarded)
-        .map(|w| format!("review {short}: {w}"));
+    // What `run::record_review` wrote into the exit from the reviewer's own read-only switch: the
+    // contract names the harness but not an ACP agent, and the switch can be the agent's.
+    let warning = c
+        .exit
+        .description
+        .contains(UNGUARDED)
+        .then(|| format!("review {short}: {UNGUARDED}"));
     let Some(f) = c.findings.as_ref() else {
         return warning
             .into_iter()
@@ -307,7 +470,85 @@ mod tests {
             agent_id: AgentId("019f-child".into()),
             commit: Some(Oid("abc123".into())),
             changed_paths: vec![PathBuf::from("src/a.rs")],
+            base: None,
+            built_on: vec![],
+            diff: None,
+            increment: vec![],
         }
+    }
+
+    fn work(agent: &str, base: &str, commit: &str, cut_at: CutAt) -> Work {
+        Work {
+            agent_id: AgentId(agent.into()),
+            base: Some(Oid(base.into())),
+            commit: Some(Oid(commit.into())),
+            cut_at,
+        }
+    }
+
+    /// **The chain a review spans**: a fixer cut at a rebuild cut at a build reaches back to the
+    /// build, oldest first; a workflow's link stays in its workflow, a named ref links to any node,
+    /// `HEAD` links to none, a node that landed nothing is passed over, and a cycle ends.
+    #[test]
+    fn a_review_spans_the_nodes_its_work_was_cut_from() {
+        let wf = |w: &str| CutAt::Workflow(marion_core::workflow::WorkflowId(w.into()));
+        let others = [
+            work("build", "main", "b1", wf("a")),
+            work("rebuild", "b1", "b2", wf("a")),
+            work("beside", "main", "b2", wf("b")),
+            work("noop", "b2", "b2", wf("a")),
+        ];
+        let ids = |reviewed: &Work| -> Vec<String> {
+            built_on(reviewed, &others)
+                .iter()
+                .map(|w| w.agent_id.0.clone())
+                .collect()
+        };
+        assert_eq!(
+            ids(&work("fixer", "b2", "b3", wf("a"))),
+            ["build", "rebuild"]
+        );
+        assert_eq!(
+            ids(&work("fixer", "b2", "b3", wf("c"))),
+            Vec::<String>::new(),
+            "another workflow's nodes are not this one's work"
+        );
+        assert_eq!(ids(&work("named", "b1", "b3", CutAt::NamedRef)), ["build"]);
+        assert!(ids(&work("head", "b2", "b3", CutAt::Head)).is_empty());
+        let cycle = [
+            work("x", "c2", "c1", CutAt::NamedRef),
+            work("y", "c1", "c2", CutAt::NamedRef),
+        ];
+        assert_eq!(
+            built_on(&work("z", "c1", "c3", CutAt::NamedRef), &cycle).len(),
+            2
+        );
+    }
+
+    /// **A patch past the prompt's cap says how much it shows and how to see the rest**; one
+    /// within it is shown whole and says nothing of the sort.
+    #[test]
+    fn a_long_whole_change_is_cut_and_says_where_the_rest_is() {
+        let long = format!("+{}\n", "x".repeat(PROMPT_DIFF_CAP * 2));
+        let t = target().spanning(
+            Oid("base0".into()),
+            vec![AgentId("build".into())],
+            long.clone(),
+            vec![PathBuf::from("src/a.rs"), PathBuf::from("CHANGELOG.md")],
+        );
+        let d = t.diff.as_ref().unwrap();
+        assert!(d.truncated && d.value.len() == PROMPT_DIFF_CAP);
+        assert_eq!(d.original_bytes, long.len());
+        let text = change_text(&t);
+        assert!(text.contains("Run `git diff base0 HEAD`"), "{text}");
+        assert!(text.len() < PROMPT_DIFF_CAP + 2048);
+        let short = target().spanning(
+            Oid("base0".into()),
+            vec![AgentId("build".into())],
+            "+x\n".into(),
+            vec![PathBuf::from("src/a.rs")],
+        );
+        assert!(!change_text(&short).contains("git diff"));
     }
 
     /// **A default reviewer can always refuse a write**, whatever the reviewed node ran — decided
@@ -322,12 +563,16 @@ mod tests {
             ] {
                 let name = default_reviewer(h, model);
                 let t = marion_core::agent_type::builtin(name).expect("a built-in reviewer");
-                assert_eq!(unguarded(t.harness), None, "{h} {model:?} picked {name}");
+                assert_eq!(
+                    unguarded(t.harness, t.acp_agent.as_deref()),
+                    None,
+                    "{h} {model:?} picked {name}"
+                );
             }
         }
         for h in Harness::ALL {
             assert_eq!(
-                unguarded(h).is_some(),
+                unguarded(h, None).is_some(),
                 !marion_harness::adapter::harness_spec(h)
                     .read_only
                     .blocks_writes(),

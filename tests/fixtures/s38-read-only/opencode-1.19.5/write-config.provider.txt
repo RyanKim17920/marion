@@ -1,0 +1,2 @@
+requests: 752
+tools: ['glob', 'grep', 'read', 'skill', 'task', 'todowrite', 'webfetch']

@@ -308,7 +308,7 @@ pub fn socket_paths(state: &Path, canonical_root: &Path, uid: u32) -> SocketPath
         overflow: Some(format!(
             "{} is {len} bytes and a unix socket path may be at most {MAX_SOCKET_PATH_BYTES} \
              (sun_path is {SUN_PATH_MAX} including its NUL), so marion put this project's socket \
-             under /tmp instead (§2). The per-child MCP bridge derives the same path by the same \
+             under /tmp instead. The per-child MCP bridge derives the same path by the same \
              rule, so nothing has to be told.",
             primary.display()
         )),
@@ -803,7 +803,8 @@ impl Sentry {
             "the supervisor lock {} is no longer the file this process holds, or {} is no longer \
              the socket it bound. This platform intentionally publishes no native descriptor \
              socket until process-wide spawn/receive exclusion exists. Removing a project's state \
-             directory can permit a second supervisor, so this one stands down (§5.7).",
+             directory can permit a second supervisor, so this one stands down. The next marion \
+             command starts a fresh one.",
             self.lock_path.display(),
             self.socket.display(),
         );
@@ -815,7 +816,7 @@ impl Sentry {
              the flock that makes one supervisor per project is an agreement about inodes. A \
              second supervisor can be started at those names against no opposition, so this one \
              stands down rather than serve a socket nobody can dial over a journal it can no \
-             longer append its own exit to (§5.7).",
+             longer append its own exit to. The next marion command starts a fresh one.",
             self.lock_path.display(),
             self.socket.display(),
             self.native_bootstrap_socket.display()
@@ -855,7 +856,7 @@ fn remove_if_still(path: &Path, want: Option<FileId>) {
 pub enum SocketError {
     #[error(
         "marion could not resolve a state directory: none of $MARION_STATE_DIR, $XDG_STATE_HOME \
-         or $HOME is set (§4.3). It has nowhere to put this project's socket, and guessing one \
+         or $HOME is set. It has nowhere to put this project's socket, and guessing one \
          would put a supervisor somewhere a second invocation would not look."
     )]
     NoStateDir,
@@ -1322,6 +1323,45 @@ mod tests {
     use marion_core::paths::project_hash;
     use marion_testsupport::{scratch, until};
     use std::sync::{Arc, Barrier};
+
+    /// **An SDK finds the socket by this module's rule, checked against `sdk/fixtures/paths.json`**:
+    /// a short state directory's socket under `<state>/<project-hash>`, and a long one's under
+    /// the `/tmp` fallback. The SDK's own test reads the same file, so the two derivations cannot
+    /// drift apart; `MARION_UPDATE_SDK=1` writes it again.
+    #[test]
+    fn the_sdk_path_fixture_is_this_modules_rule() {
+        let root = Path::new("/fake/repo/.git");
+        let long = Path::new(
+            "/fake/a-rather-long-account-name/Library/Application Support/state/marion-supervisor",
+        );
+        let cases: Vec<serde_json::Value> = [Path::new("/fake/state"), long]
+            .into_iter()
+            .map(|state| {
+                let p = socket_paths(state, root, 501);
+                serde_json::json!({
+                    "state": state,
+                    "root": root,
+                    "uid": 501,
+                    "project_hash": project_hash(root),
+                    "fallback_key": fallback_key(state, root),
+                    "socket": p.socket(),
+                    "fallback": p.overflow().is_some(),
+                })
+            })
+            .collect();
+        let text =
+            serde_json::to_string_pretty(&serde_json::json!({ "cases": cases })).unwrap() + "\n";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/fixtures/paths.json");
+        if std::env::var_os("MARION_UPDATE_SDK").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_default(),
+            text,
+            "sdk/fixtures/paths.json is not this module's rule; write it again with \
+             MARION_UPDATE_SDK=1 cargo test -p marion-supervisor --lib sdk_path_fixture"
+        );
+    }
 
     /// §2/§4.3's path, and the `/tmp` fallback, from one rule with no environment involved.
     #[test]

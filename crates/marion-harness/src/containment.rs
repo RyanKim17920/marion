@@ -11,7 +11,8 @@
 use marion_core::agent_type::AgentType;
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::{harness_spec, runs_commands, writes_files};
+use crate::adapter::harness_spec;
+use crate::authority::Acts;
 
 /// What a row's harness does to contain the node it runs. Row data, stated by every row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,12 @@ pub struct Host {
 }
 
 impl Host {
+    /// No sandbox of marion's: where a type is judged by its row and grants alone.
+    pub const NONE: Host = Host {
+        auth: crate::Auth::Inherited,
+        os_sandbox: false,
+    };
+
     /// This host, for a tree under `auth` whose supervisor has the sandbox `enabled`
     /// (`run::Env::os_sandbox`): on only where the host also supports it.
     pub fn here(auth: crate::Auth, enabled: bool) -> Host {
@@ -77,44 +84,45 @@ impl Host {
         }
     }
 
-    /// Whether marion's sandbox bounds a node of `t` here — the same decision the launch makes
-    /// ([`crate::os_sandbox::applies`]), so no node is labelled by one rule and run by another.
-    fn contains(self, t: &AgentType) -> bool {
+    /// Whether marion's sandbox bounds a node of `t` that does `acts` here — the same decision
+    /// the launch makes ([`crate::os_sandbox::applies`]), so no node is labelled by one rule and
+    /// run by another.
+    fn contains(self, t: &AgentType, acts: Acts) -> bool {
         self.os_sandbox
             && crate::os_sandbox::covers(
-                harness_spec(t.harness).os_sandbox,
+                crate::adapter::os_sandbox_rule(t.harness, t.acp_agent.as_deref()),
                 self.auth,
-                !writes_files(t),
+                !acts.write,
             )
     }
 }
 
-/// Where a node of type `t` stands on `host`: kept to its workspace (or read-only) by marion's
-/// own sandbox where it applies, else by its row's rule and its grants alone ([`of`]).
-pub fn on(t: &AgentType, host: Host) -> Containment {
-    if host.contains(t) {
-        return if writes_files(t) || runs_commands(t) {
+/// Where a node of type `t` that does `acts` ([`crate::authority::acts`]) stands on `host`: kept
+/// to its workspace (or read-only) by marion's own sandbox where it applies, else by its row's
+/// rule and what it does alone ([`of`]).
+pub fn on(t: &AgentType, host: Host, acts: Acts) -> Containment {
+    if host.contains(t, acts) {
+        return if acts.any() {
             Containment::WorkspaceWrites
         } else {
             Containment::ReadOnly
         };
     }
-    of(t)
+    of(t, acts)
 }
 
-/// Whether a node of `t` is kept in a sandbox on `host` — its harness's own, or marion's where
-/// it bounds something the node does. A node read-only by its grants is not sandboxed by marion's:
-/// it chose not to write, and delegating writes is what it is for ([`sandboxed`]).
-pub fn sandboxed_on(t: &AgentType, host: Host) -> bool {
-    sandboxed(t) || (host.contains(t) && (writes_files(t) || runs_commands(t)))
+/// Whether a node of `t` that does `acts` is kept in a sandbox on `host` — its harness's own, or
+/// marion's where it bounds something the node does. A node that does neither is not sandboxed by
+/// marion's: it chose not to write, and delegating writes is what it is for ([`sandboxed`]).
+pub fn sandboxed_on(t: &AgentType, host: Host, acts: Acts) -> bool {
+    sandboxed(t) || (host.contains(t, acts) && acts.any())
 }
 
-/// Where a node of type `t` stands, from its row's rule and its grants.
-pub fn of(t: &AgentType) -> Containment {
-    let acts = writes_files(t) || runs_commands(t);
+/// Where a node of type `t` that does `acts` stands, from its row's rule alone.
+pub fn of(t: &AgentType, acts: Acts) -> Containment {
     match harness_spec(t.harness).containment {
-        ContainmentRule::ToolsOnly if acts => Containment::Uncontained,
-        ContainmentRule::HarnessSandbox { .. } if writes_files(t) => Containment::WorkspaceWrites,
+        ContainmentRule::ToolsOnly if acts.any() => Containment::Uncontained,
+        ContainmentRule::HarnessSandbox { .. } if acts.write => Containment::WorkspaceWrites,
         _ => Containment::ReadOnly,
     }
 }
@@ -151,8 +159,14 @@ mod tests {
     use super::*;
     use marion_core::agent_type::builtin;
 
+    /// What a node of `t` does as its type launches it.
+    fn typed(t: &AgentType) -> Acts {
+        crate::authority::acts(t, crate::authority::Hold::of(t, false))
+    }
+
     fn at(name: &str) -> Containment {
-        of(&builtin(name).unwrap_or_else(|| panic!("{name} is built in")))
+        let t = builtin(name).unwrap_or_else(|| panic!("{name} is built in"));
+        of(&t, typed(&t))
     }
 
     /// **Where each built-in stands**: codex's implementer is kept to its workspace by codex's own
@@ -168,10 +182,8 @@ mod tests {
     }
 
     fn on_host(name: &str, auth: crate::Auth, os_sandbox: bool) -> Containment {
-        on(
-            &builtin(name).unwrap_or_else(|| panic!("{name} is built in")),
-            Host { auth, os_sandbox },
-        )
+        let t = builtin(name).unwrap_or_else(|| panic!("{name} is built in"));
+        on(&t, Host { auth, os_sandbox }, typed(&t))
     }
 
     /// **Under marion's own sandbox a wrapped row's implementer is contained to its workspace**

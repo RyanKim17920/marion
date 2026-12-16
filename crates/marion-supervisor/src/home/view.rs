@@ -189,6 +189,19 @@ fn agents(home: &Home, shown: &[(usize, bool)], now: std::time::SystemTime) -> A
         cursor,
         preview: highlighted.then(|| preview(home, now)).flatten(),
         full: w.full && home.selected().is_some(),
+        empty: empty_agents(home).to_string(),
+    }
+}
+
+/// What the agents page says with no row to show: that a search hides them all, or how to start
+/// the first agent, which with no supervisor here yet starts that too.
+fn empty_agents(home: &Home) -> &'static str {
+    if !home.watch.tree.is_empty() {
+        "no agent matches the search"
+    } else if home.watch.supervisor {
+        "no agents yet; `n` starts one"
+    } else {
+        "no supervisor for this project yet; `n` starts an agent and its supervisor"
     }
 }
 
@@ -235,7 +248,7 @@ fn node_time(n: &NodeSummary, now: std::time::SystemTime) -> String {
     let Some(started) = n.started_at else {
         return String::new();
     };
-    let until = if n.state.is_exited() {
+    let until = if n.state.is_terminal() {
         match n.ended_at {
             Some(e) => e.0,
             None => return String::new(),
@@ -298,6 +311,13 @@ fn needs(n: &NodeSummary) -> Option<String> {
     use marion_core::node::{BlockReason, NodeState, ReapState};
     let what = match (n.state, n.reap_state) {
         (NodeState::Exited(_), _) => return None,
+        // Its reason is the supervisor's words, so the state word goes before them.
+        (NodeState::LaunchFailed, _) => {
+            return Some(match &n.attention {
+                Some(why) => format!("launch failed: {}", marion_core::text::visible(why)),
+                None => "launch failed".to_string(),
+            });
+        }
         (_, ReapState::Orphaned) => "orphaned: marion has no record of it ending",
         (NodeState::Blocked(BlockReason::Permission), _) => "wants permission",
         (NodeState::Blocked(BlockReason::Elicitation), _) => "asks a question",
@@ -334,12 +354,12 @@ fn preview(home: &Home, now: std::time::SystemTime) -> Option<Preview> {
         let s = workflow_summary(run, &w.nodes, now);
         let mut facts = Vec::new();
         if let Some(b) = s.budget {
-            let spent = s.tokens.unwrap_or(0);
-            let ink = if spent >= b { Ink::Warn } else { Ink::Plain };
-            facts.push(vec![(
-                format!("budget {} of {}", tokens(spent), tokens(b)),
-                ink,
-            )]);
+            let ink = if s.spent.unwrap_or_default().usd >= b {
+                Ink::Warn
+            } else {
+                Ink::Plain
+            };
+            facts.push(vec![(s.spend_words(), ink)]);
         }
         return Some(Preview {
             who: format!("workflow {}", short_id(run)),
@@ -414,10 +434,16 @@ fn ended_facts(n: &NodeSummary, d: &NodeDetail) -> Vec<Vec<(String, Ink)>> {
     };
     let mut first = vec![(format!("{}{ran}", c.status.word()), ink)];
     if let Some(u) = d.usage {
-        first.push((
-            format!("  {} in  {} out", tokens(u.input), tokens(u.output)),
-            Ink::Dim,
-        ));
+        // Every counter the total and a budget count, so the parts add up to the `tokens` figure
+        // beside it: a codex run of 52k in and 1.4k out showed 476k tokens, the rest cache reads.
+        let mut spent = format!("  {} in  {} out", tokens(u.input), tokens(u.output));
+        if u.cache_read > 0 {
+            spent.push_str(&format!("  {} cached", tokens(u.cache_read)));
+        }
+        if u.cache_write > 0 {
+            spent.push_str(&format!("  {} cache written", tokens(u.cache_write)));
+        }
+        first.push((spent, Ink::Dim));
     }
     let mut facts = vec![first];
     if let Some(line) = c.narrative.as_deref().and_then(|t| t.lines().next()) {
@@ -450,7 +476,9 @@ fn stream(home: &Home) -> Vec<StreamLine> {
                 ActionKind::Call => LineKind::Call,
                 ActionKind::Files => LineKind::Files,
                 ActionKind::Ended if crate::activity::succeeded(l) => LineKind::Done,
-                ActionKind::Ended => LineKind::Failed,
+                // A provider refusing the harness's request is drawn as a failure is: its text
+                // says it is being retried, and which attempt.
+                ActionKind::Ended | ActionKind::Retry => LineKind::Failed,
                 ActionKind::Said => LineKind::Said,
             },
             // What a model said is drawn, never obeyed: a control in it reads as its escape.
@@ -459,8 +487,8 @@ fn stream(home: &Home) -> Vec<StreamLine> {
         .collect()
 }
 
-/// **A parent's subtree, in one line**: its tokens, files, agents and how many run, and its tree
-/// budget where it has one — whether it is past the budget's warn line beside it. `None` for a
+/// **A parent's subtree, in one line**: its tokens and what they cost, files, agents and how many
+/// run, and its tree budget in dollars where it has one — whether it is past the budget's warn line beside it. `None` for a
 /// leaf without a budget, whose figures are its own row's.
 fn subtree_line(
     home: &Home,
@@ -473,7 +501,7 @@ fn subtree_line(
         return None;
     }
     let mut parts = vec![if t.claimed > 0 {
-        format!("{} tokens", tokens(t.tokens))
+        format!("{} tokens {}", tokens(t.tokens), t.cost())
     } else {
         "tokens not reported".to_string()
     }];
@@ -485,7 +513,7 @@ fn subtree_line(
     parts.push(format!("{} agents, {} running", t.nodes, t.live));
     let over = budget.is_some_and(|(_, _, over)| over);
     if let Some((spent, limit, _)) = budget {
-        parts.push(format!("budget {} of {}", tokens(spent), tokens(limit)));
+        parts.push(format!("budget {spent} of {limit}"));
     }
     Some((parts.join("  "), over))
 }
@@ -829,19 +857,25 @@ fn help(home: &Home) -> HelpView {
 
 /// The widest a row of command words is drawn on help: what is left of a column beside the key
 /// at 80 columns, where help lays out two.
-const COMMAND_ROW: usize = 26;
+const COMMAND_ROW: usize = 27;
 
 /// The `:` line's commands as help rows: their words, packed into as few rows as fit, after a
 /// `:` — `marion --help` says what each does, and the `:` line's note says it as one is typed.
 fn commands() -> Vec<KeyRow> {
     let mut lines: Vec<String> = Vec::new();
-    for s in super::completions("") {
+    // The `marion <harness>` commands are left to `tab` and the line's note, as `marion --help`
+    // leaves them to its usage line: listed here they push Setup's keys off an 80x24 page.
+    let native = crate::verbs::native_commands();
+    for (name, _) in super::completions("") {
+        if native.contains(&name) {
+            continue;
+        }
         match lines.last_mut() {
-            Some(l) if l.len() + 1 + s.name.len() <= COMMAND_ROW => {
+            Some(l) if l.len() + 1 + name.len() <= COMMAND_ROW => {
                 l.push(' ');
-                l.push_str(s.name);
+                l.push_str(name);
             }
-            _ => lines.push(s.name.to_string()),
+            _ => lines.push(name.to_string()),
         }
     }
     lines
@@ -961,8 +995,8 @@ fn command_note(home: &Home, text: &str) -> String {
         let found = super::completions(word);
         return match found.as_slice() {
             [] => "no such command".to_string(),
-            [one] if one.name == word => one.summary.unwrap_or_default().to_string(),
-            many => many.iter().map(|s| s.name).collect::<Vec<_>>().join(" "),
+            [(name, summary)] if *name == word => summary.to_string(),
+            many => many.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" "),
         };
     }
     let words = super::options::words(text).unwrap_or_default();
@@ -970,6 +1004,9 @@ fn command_note(home: &Home, text: &str) -> String {
     match (crate::verbs::spec(name), home.command_agent(&words)) {
         (Some(s), Some((id, _))) if s.on_agent => format!("on {}", who_short(home, &id)),
         (Some(s), _) => s.summary.unwrap_or_default().to_string(),
+        (None, _) if crate::verbs::native_commands().contains(&name) => {
+            crate::verbs::NATIVE_SUMMARY.to_string()
+        }
         (None, _) => "no such command".to_string(),
     }
 }
@@ -993,7 +1030,7 @@ fn agent_keys(home: &Home) -> Vec<Hint> {
         }
     }
     k.push(("n", "new"));
-    if home.selected().is_some_and(|n| !n.state.is_exited()) {
+    if home.selected().is_some_and(|n| !n.state.is_terminal()) {
         k.push(("x", "cancel"));
     }
     // `?` last: on a narrow row it is the one kept, and it leads to every other.
@@ -1093,7 +1130,7 @@ fn live_below(nodes: &[NodeSummary], id: &AgentId) -> usize {
             .filter(|n| n.parent_id.as_ref() == Some(&parent))
         {
             frontier.push(n.agent_id.clone());
-            if !n.state.is_exited() {
+            if !n.state.is_terminal() {
                 count += 1;
             }
         }

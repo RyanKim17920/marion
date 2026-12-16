@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use marion_core::contract::{AgentId, Isolation, TaskId};
 use marion_core::paths::ProjectDir;
+use marion_core::report_schema::ReportSchema;
 use marion_harness::mcp_bridge::{
     AGENT_ID_ENV, AGENT_TYPE_ENV, DEPTH_ENV, NODE_TOKEN_FILE_ENV, READY_FILE_ENV, REPO_ENV,
 };
@@ -284,7 +285,7 @@ fn handle_tool_call(
     // unreachable socket. Both halves are a finished frame; flattening them here is what lets
     // each arm read top to bottom with `?` instead of a `return` inside every `match`.
     match name {
-        "report" => tool_report(who, id),
+        "report" => tool_report(who, id, args),
         "spawn" => tool_spawn(who, bg, id, args).unwrap_or_else(|refused| refused),
         "wait" => tool_wait(who, bg, id, args).unwrap_or_else(|refused| refused),
         "status" => tool_status(who, bg, id, args).unwrap_or_else(|refused| refused),
@@ -303,16 +304,55 @@ fn handle_tool_call(
 /// A top-level client has no contract to report into and is not a node, so §5.4's rule cannot even
 /// be evaluated for it — there is no depth to read. Declared and refused rather than withheld, on
 /// `bridge::tools`' own grounds: an absent verb carries no sentence.
-fn tool_report(who: &Principal, id: &serde_json::Value) -> serde_json::Value {
+fn tool_report(
+    who: &Principal,
+    id: &serde_json::Value,
+    args: &serde_json::Value,
+) -> serde_json::Value {
     match who {
         Principal::TopLevel(_) => bridge::tool_result(id, TOP_LEVEL_REPORT, true),
         Principal::Node => match report_refusal(std::env::var(DEPTH_ENV).ok()) {
             // §5.4, at the execution point. See [`report_refusal`].
             Some(msg) => bridge::tool_result(id, &msg, true),
-            // Staged, not delivered: the contract is written at the node's terminal transition.
-            None => bridge::tool_result(id, "report recorded", false),
+            // A typed report whose data does not match is refused in words the child can act on
+            // within its turn ([`bridge::typed_report_refusal`]).
+            None => match typed_report_mismatch(node_report_schema().as_ref(), args) {
+                Some(errors) => {
+                    bridge::tool_result(id, &bridge::typed_report_refusal(&errors), false)
+                }
+                // Staged, not delivered: the contract is written at the node's terminal transition.
+                None => bridge::tool_result(id, "report recorded", false),
+            },
         },
     }
+}
+
+/// Why `args`' `data` does not match `schema`, or `None` where it does or no schema was declared.
+/// A report with no `data` does not match: the schema asked for it.
+fn typed_report_mismatch(
+    schema: Option<&ReportSchema>,
+    args: &serde_json::Value,
+) -> Option<Vec<String>> {
+    let schema = schema?;
+    match args.get("data") {
+        None => Some(vec![
+            "`data` is missing; this task's report must carry it".into(),
+        ]),
+        Some(data) => schema.validate(data).err(),
+    }
+}
+
+/// **The `report_schema` this bridge's node was spawned with**, from the copy the supervisor wrote
+/// into the node's agent dir before it launched ([`marion_core::paths::AgentDir::report_schema`]).
+/// `None` for an untyped node, and for a file that is gone or no longer a schema marion checks:
+/// the copy is advisory, the supervisor holds the reports to its own, so a bridge that cannot read
+/// it only stops refusing early.
+fn node_report_schema() -> Option<ReportSchema> {
+    let agent = std::env::var(AGENT_ID_ENV).ok()?;
+    let project = project_dir().ok()?;
+    let path = project.agent(&AgentId(agent)).report_schema();
+    let text = std::fs::read(path).ok()?;
+    ReportSchema::new(serde_json::from_slice(&text).ok()?).ok()
 }
 
 /// The two refusals every supervisor-talking verb makes before anything is sent, and both are
@@ -598,18 +638,26 @@ fn spawn_params(
     repo: Option<std::path::PathBuf>,
 ) -> marion_core::proto::params::AgentSpawnParams {
     marion_core::proto::params::AgentSpawnParams {
+        // A parent asking for its child's result as data; the supervisor checks the schema and
+        // refuses one it cannot hold a report to.
+        report_schema: args.get("report_schema").filter(|s| !s.is_null()).cloned(),
         wider_children: None,
-        // The child's tree budget, as the caller stated it; the supervisor narrows it to what the
-        // caller's tree has left, so a node can never grant more than it was given. Declared flat,
-        // as the wire names it; the nested `budget: {tokens}` it replaced is still read.
-        budget_tokens: args["budget_tokens"]
-            .as_u64()
-            .or_else(|| args["budget"]["tokens"].as_u64())
-            .filter(|n| *n > 0),
+        // The child's tree budget in US dollars, as the caller stated it; the supervisor narrows it
+        // to what the caller's tree has left, so a node can never grant more than it was given.
+        // Declared flat, as the wire names it; a nested `budget: {usd}` is read too.
+        budget_usd: args["budget_usd"]
+            .as_f64()
+            .or_else(|| args["budget"]["usd"].as_f64())
+            .and_then(marion_core::price::Usd::from_dollars)
+            .filter(|u| *u > marion_core::price::Usd::ZERO),
         // A parent asking for its child's review: the same spawn, the supervisor decides the rest.
         review_of: args["review_of"]
             .as_str()
             .map(|id| marion_core::contract::AgentId(id.to_string())),
+        // Runs and bases are the SDK's: an MCP tool call's children are in its own run already,
+        // and are cut from its own tree.
+        run: None,
+        base: None,
         // A node that backgrounds a child is owed its end as a message (turn delivery); read
         // before `caller` moves into its field below.
         notify_parent: caller.is_some() && args["background"].as_bool() == Some(true),
@@ -1066,9 +1114,6 @@ fn tool_cancel(
 ) -> Result<serde_json::Value, serde_json::Value> {
     let refuse = |text: &str| bridge::tool_result(id, text, true);
     if let Some(wf_id) = workflow_named(who, bg, args) {
-        if matches!(who, Principal::Node) {
-            return Err(refuse(NODE_WORKFLOW));
-        }
         let (sock, _) = paths_or_refuse(who, id)?;
         return match courier::workflow_cancel(
             &sock,
@@ -1117,11 +1162,18 @@ fn workflow_of(
 
 /// **The workflow run a `cancel` names**: one this bridge started, or any run of this project by its
 /// id — the operator's client may stop a run `marion workflow run` started.
+///
+/// **Never for a node**: workflows are the operator's alone ([`NODE_WORKFLOW`]), and a node may see
+/// only its own subtree. Looking the id up for a node would answer an existing run differently from
+/// an unknown id and so tell it which runs exist; skipped, both reach the same node-cancel refusal.
 fn workflow_named(
     who: &Principal,
     bg: &background::Background,
     args: &serde_json::Value,
 ) -> Option<marion_core::workflow::WorkflowId> {
+    if matches!(who, Principal::Node) {
+        return None;
+    }
     let handle = args["id"].as_str()?;
     if let Some((wf_id, _)) = bg.workflow(handle) {
         return Some(wf_id);
@@ -1174,6 +1226,8 @@ fn tool_workflow(
             name: name.to_string(),
             inputs,
             repo: t.repo.clone(),
+            budget_usd: None,
+            wall_secs: None,
         },
     )
     .map_err(|e| refuse(&e.to_string()))?;
@@ -1285,10 +1339,10 @@ fn cancelled_text(
 
 /// **§5.4's `list`: discovery, filtered to what §5.4 authorizes this caller to see.**
 ///
-/// `tree/subscribe` is the only method of §2's fifteen that enumerates nodes and it answers with
-/// the whole project — every root, every unrelated subtree. The filter below is therefore not a
-/// convenience: an unfiltered answer would hand a child node the entire fleet, which is wider than
-/// §5.4's *"descendants or parent"* by everything else running.
+/// `tree/subscribe` is the only method of §2's fifteen that enumerates nodes. The supervisor
+/// already answers a node's connection with that node and its subtree alone (`handler::session`'s
+/// `ReadScope`); the filter below is what turns that into *"who did I delegate to"*, leaving the
+/// caller itself out.
 fn tool_list(
     who: &Principal,
     id: &serde_json::Value,
@@ -1340,11 +1394,10 @@ fn list_scope(
 /// answers a subtree, and adding one to save this loop would be a sixteenth method for an
 /// arithmetic that fits in a dozen lines.
 ///
-/// **The caller itself is excluded and its descendants are not.** §5.4's row reads *"descendants or
-/// parent"*; a caller asking what it delegated is not asking about itself, and including the node
-/// doing the asking is how a model comes to `wait` on its own handle. The parent is likewise
-/// omitted: §5.4 permits reading it, but `list` answers *"who did I delegate to"*, and a parent in
-/// that list is an invitation to address upward that §5.4's `wait` row explicitly refuses.
+/// **The caller itself is excluded and its descendants are not.** A caller asking what it delegated
+/// is not asking about itself, and including the node doing the asking is how a model comes to
+/// `wait` on its own handle. Nothing above the caller can appear: a node reads only its own
+/// subtree.
 ///
 /// Pure and separate from the dispatch arm so the filter is testable as a filter — the same split
 /// [`unimplemented_parameter`] keeps, and for the same reason: this is the whole of the
@@ -2098,6 +2151,11 @@ fn answer(
                 tree_agent_types().as_ref().map_err(String::as_str),
                 report_offered(who),
                 workflows_offered(who).as_deref(),
+                match who {
+                    Principal::Node => node_report_schema(),
+                    Principal::TopLevel(_) => None,
+                }
+                .as_ref(),
             )),
             true,
         ),
@@ -2119,6 +2177,96 @@ fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_schema() -> ReportSchema {
+        ReportSchema::new(serde_json::json!({
+            "type": "object",
+            "properties": {"tasks": {"type": "array", "items": {"type": "string"}}},
+            "required": ["tasks"],
+            "additionalProperties": false
+        }))
+        .unwrap()
+    }
+
+    /// **A typed node's bridge refuses a report whose data does not match, in words it can act
+    /// on, and not as an error**: an error-shaped `report` fails the whole run on some rows, and
+    /// this refusal is meant to be corrected within the turn. Untyped, nothing is checked.
+    #[test]
+    fn a_report_whose_data_does_not_match_is_refused_with_each_mismatch() {
+        let schema = plan_schema();
+        let bad = serde_json::json!({"narrative": "n", "data": {"tasks": [1], "x": 2}});
+        let errors = typed_report_mismatch(Some(&schema), &bad).unwrap();
+        assert_eq!(
+            errors,
+            vec![
+                "/tasks/0: expected string, found integer".to_string(),
+                "/x: no value is allowed here".to_string()
+            ]
+        );
+        let missing = typed_report_mismatch(Some(&schema), &serde_json::json!({"narrative": "n"}));
+        assert!(missing.unwrap()[0].contains("`data` is missing"));
+        let good = serde_json::json!({"narrative": "n", "data": {"tasks": ["a"]}});
+        assert_eq!(typed_report_mismatch(Some(&schema), &good), None);
+        assert_eq!(typed_report_mismatch(None, &bad), None);
+
+        let refused = bridge::tool_result(
+            &serde_json::json!(7),
+            &bridge::typed_report_refusal(&errors),
+            false,
+        );
+        assert_eq!(refused["result"]["isError"], false);
+        let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("report NOT recorded"), "{text}");
+        assert!(text.contains("- /tasks/0: expected string"), "{text}");
+    }
+
+    /// **`report`'s declared schema carries the node's own**: `data` described by it and
+    /// required, so a harness that checks a tool's arguments holds the child to it too.
+    #[test]
+    fn a_typed_nodes_report_tool_requires_data_of_its_schema() {
+        let types = marion_core::agent_type::AgentTypes::builtins_only();
+        let schema = plan_schema();
+        let listed =
+            bridge::tools_list_result(&serde_json::json!(1), Ok(&types), true, None, Some(&schema));
+        let report = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "report")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            report["inputSchema"]["properties"]["data"],
+            *schema.as_value()
+        );
+        assert_eq!(
+            report["inputSchema"]["required"],
+            serde_json::json!(["narrative", "data"])
+        );
+        let plain = bridge::tools_list_result(&serde_json::json!(1), Ok(&types), true, None, None);
+        assert!(!plain.to_string().contains("\"data\""), "{plain}");
+    }
+
+    /// **An agent parent can ask for typed data**: the `spawn` tool's `report_schema` reaches the
+    /// wire as given, and its absence stays absent.
+    #[test]
+    fn the_spawn_tool_passes_report_schema_through() {
+        let schema = serde_json::json!({"type": "object"});
+        let p = spawn_params(
+            "codex-impl",
+            &serde_json::json!({"prompt": "p", "report_schema": schema}),
+            None,
+            None,
+        );
+        assert_eq!(p.report_schema, Some(schema));
+        let p = spawn_params(
+            "codex-impl",
+            &serde_json::json!({"prompt": "p"}),
+            None,
+            None,
+        );
+        assert_eq!(p.report_schema, None);
+    }
 
     /// **A top-level writer gets a worktree; the checkout only when stated; a reader stays a
     /// root.** A spawn with no parent that can change files, or that states what a contract checks,
@@ -2166,6 +2314,9 @@ mod tests {
         use marion_core::proto::model::{NodeSummary, RaceBadge};
         let race = marion_core::race::RaceId("r-1".into());
         let node = |id: &str, badge: Option<RaceBadge>| NodeSummary {
+            spent_usd: None,
+            spent_basis: None,
+            run: None,
             widened: vec![],
             review_of: None,
             review: None,
@@ -2316,11 +2467,17 @@ mod tests {
             Ok(&types),
             true,
             None,
+            None,
         ));
         assert!(!node.iter().any(|n| n == "workflow"), "{node:?}");
         let offered = bridge::workflow_names_description(&["ship".into(), "plan".into()]);
-        let op =
-            bridge::tools_list_result(&serde_json::json!(1), Ok(&types), false, Some(&offered));
+        let op = bridge::tools_list_result(
+            &serde_json::json!(1),
+            Ok(&types),
+            false,
+            Some(&offered),
+            None,
+        );
         assert!(names(op.clone()).iter().any(|n| n == "workflow"));
         assert!(op.to_string().contains("One of: ship, plan."), "{op}");
         let many: Vec<String> = (0..40).map(|i| format!("w{i}")).collect();
@@ -3000,21 +3157,26 @@ mod tests {
         );
     }
 
-    /// **The budget is declared flat and the nested spelling it replaced is still read**; a zero
-    /// is no cap, either way.
+    /// **The budget is US dollars, declared flat or nested**; a zero, a negative or a token count
+    /// is no cap.
     #[test]
     fn a_budget_is_read_flat_or_nested_and_zero_is_no_cap() {
-        let budget =
-            |args: serde_json::Value| spawn_params("codex", &args, None, None).budget_tokens;
+        let budget = |args: serde_json::Value| spawn_params("codex", &args, None, None).budget_usd;
+        let usd = marion_core::price::Usd::from_micros;
         assert_eq!(
-            budget(serde_json::json!({"budget_tokens": 5000})),
-            Some(5000)
+            budget(serde_json::json!({"budget_usd": 2.5})),
+            Some(usd(2_500_000))
         );
+        assert_eq!(
+            budget(serde_json::json!({"budget": {"usd": 7}})),
+            Some(usd(7_000_000))
+        );
+        assert_eq!(budget(serde_json::json!({"budget_usd": 0})), None);
+        assert_eq!(budget(serde_json::json!({"budget_usd": -1})), None);
         assert_eq!(
             budget(serde_json::json!({"budget": {"tokens": 7000}})),
-            Some(7000)
+            None
         );
-        assert_eq!(budget(serde_json::json!({"budget_tokens": 0})), None);
         assert_eq!(budget(serde_json::json!({"prompt": "go"})), None);
     }
 
@@ -3123,6 +3285,9 @@ mod tests {
 
         fn node(id: &str, parent: Option<&str>) -> NodeSummary {
             NodeSummary {
+                spent_usd: None,
+                spent_basis: None,
+                run: None,
                 widened: vec![],
                 budget: None,
                 changed: None,
@@ -3192,6 +3357,9 @@ mod tests {
         use marion_core::proto::model::NodeSummary;
 
         let cyclic = |id: &str, parent: &str| NodeSummary {
+            spent_usd: None,
+            spent_basis: None,
+            run: None,
             widened: vec![],
             budget: None,
             changed: None,

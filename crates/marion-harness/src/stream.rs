@@ -53,6 +53,26 @@ pub struct StreamOutcome {
     /// carries the harness's own words, and `None` here never means "it succeeded", only "the
     /// stream itself made no failure claim".
     pub failure: Option<String>,
+    /// **The arguments of each `report` call the narrative was read from**, in stream order, the
+    /// last [`MAX_REPORTS`] kept. Read only where the spawn declared a `report_schema`: a typed
+    /// report is the last of these whose `data` matched it, which need not be the last call
+    /// (`marion_core::report_schema`). Unread otherwise.
+    pub reports: Vec<Value>,
+}
+
+/// How many `report` calls [`StreamOutcome::reports`] keeps: a child correcting a refused report
+/// makes a few, and the list must stay bounded whatever it does.
+pub const MAX_REPORTS: usize = 8;
+
+impl StreamOutcome {
+    /// Record one `report` call's arguments ([`Self::reports`]), dropping the oldest past
+    /// [`MAX_REPORTS`].
+    pub fn note_report(&mut self, args: &Value) {
+        if self.reports.len() == MAX_REPORTS {
+            self.reports.remove(0);
+        }
+        self.reports.push(args.clone());
+    }
 }
 
 /// `result_commits` out of a `report` call's arguments — **one derivation, four wires**.
@@ -230,6 +250,18 @@ pub fn json_frames(stdout: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The report calls kept for a typed report are bounded**: the newest [`MAX_REPORTS`], in
+    /// stream order, whatever a child sends.
+    #[test]
+    fn the_report_calls_kept_are_the_newest_few_in_order() {
+        let mut s = StreamOutcome::default();
+        for i in 0..MAX_REPORTS + 3 {
+            s.note_report(&serde_json::json!({ "n": i }));
+        }
+        let kept: Vec<u64> = s.reports.iter().filter_map(|r| r["n"].as_u64()).collect();
+        assert_eq!(kept, (3..MAX_REPORTS as u64 + 3).collect::<Vec<_>>());
+    }
 
     /// The corpus every framing test below is run against: two real frames, a `\r\n` terminator, a
     /// non-JSON warning line of the family S12 recorded, and a multi-byte character *inside* a

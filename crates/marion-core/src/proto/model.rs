@@ -1,4 +1,4 @@
-//! The values the fifteen methods carry, as distinct from the methods themselves.
+//! The values the methods carry, as distinct from the methods themselves.
 //!
 //! Everything the registry is authoritative about is imported from `marion-core`. What is declared
 //! here is only what is *about the conversation*: how a node is projected for a tree pane, which
@@ -89,10 +89,19 @@ pub struct NodeSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<crate::encoding::SystemTime>,
     /// Every token its stream says it has spent so far (`TokenUsage::total`), kept current as usage
-    /// frames arrive. `None` when the harness has stated none — which is not zero. Tokens only:
-    /// marion never prices a run.
+    /// frames arrive. `None` when the harness has stated none — which is not zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// What those tokens cost in US dollars, each class at its rate for the model that ran
+    /// ([`crate::price`]) — what a budget counts. An API-equivalent estimate on a subscription
+    /// login. `None` exactly where [`Self::tokens`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_usd: Option<crate::price::Usd>,
+    /// How [`Self::spent_usd`] was priced: `fallback` where some run's model had no price row (or
+    /// none was known), so the figure is an over-counted estimate a view must say is one. `None`
+    /// exactly where `spent_usd` is, and from a supervisor that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_basis: Option<crate::price::Basis>,
     /// What the operator is asked to do about a `Blocked` state, in marion's words, where the state
     /// alone does not say — a held boot dialog names its harness, repository and the one action.
     /// `None` otherwise, and from a supervisor that predates the field.
@@ -129,7 +138,7 @@ pub struct NodeSummary {
     /// over a subtree. `None` for a node with no contract yet, and from an older supervisor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<u32>,
-    /// **The node's token budget** as its intent recorded it ([`crate::budget`]) — what Watch
+    /// **The node's dollar budget** as its intent recorded it ([`crate::budget`]) — what Watch
     /// measures its subtree's spend against. `None` for an unbudgeted node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<crate::budget::Budget>,
@@ -137,6 +146,10 @@ pub struct NodeSummary {
     /// node no workflow started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<WorkflowBadge>,
+    /// **The run this node is a member of** ([`crate::runs`]), as its intent recorded it: `run/get`
+    /// reads the run's state and spend. Absent for a node in no run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::runs::RunId>,
 }
 
 impl NodeSummary {
@@ -202,9 +215,9 @@ pub struct WorkflowBadge {
     pub steps: u8,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_id: String,
-    /// The run's token budget, where it has one.
+    /// The run's dollar budget, where it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -242,8 +255,9 @@ impl Delivery {
     /// state*, and writing it as a scattered set of `if`s at the call sites is how
     /// `Blocked(Permission)` ends up treated as idle in one branch and running in another.
     ///
-    /// `None` means the node cannot take input at all yet. That is `Spawning` alone — the process
-    /// does not exist, so there is nothing to prompt and nothing to interrupt.
+    /// `None` means the node cannot take input: `Spawning`, whose process does not exist yet, and
+    /// `LaunchFailed`, whose process never will — there is nothing to prompt and nothing to
+    /// interrupt, and no session a resume could continue.
     ///
     /// The three arms that are easy to get wrong, each with its citation:
     ///
@@ -259,7 +273,7 @@ impl Delivery {
     ///   is `caps.resume`, which is a separate refusal — not a reason to misclassify the verb.
     pub const fn for_state(state: NodeState) -> Option<Delivery> {
         match state {
-            NodeState::Spawning => None,
+            NodeState::Spawning | NodeState::LaunchFailed => None,
             NodeState::Ready | NodeState::Idle => Some(Delivery::Prompt),
             NodeState::Running => Some(Delivery::Steer),
             NodeState::Blocked(
@@ -826,6 +840,9 @@ mod tests {
     #[test]
     fn a_node_summary_round_trips_and_encodes_its_bound_in_seconds() {
         let n = NodeSummary {
+            spent_usd: None,
+            spent_basis: None,
+            run: None,
             widened: vec![],
             budget: None,
             changed: None,

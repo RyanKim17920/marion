@@ -908,9 +908,12 @@ mod tests {
             "geometry": { "cols": 80, "rows": 24, "xpixel": 0, "ypixel": 0 },
         });
         let params = AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "t".into(),
             prompt: "p".into(),

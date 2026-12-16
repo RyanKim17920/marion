@@ -100,6 +100,7 @@ fn fixture(root: &Path, cwd: PathBuf) -> Fixture {
 
 fn request(fx: &Fixture, isolation: Isolation) -> SpawnRequest {
     SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: "codex-impl".into(),
@@ -117,6 +118,9 @@ fn request(fx: &Fixture, isolation: Isolation) -> SpawnRequest {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 

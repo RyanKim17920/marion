@@ -11,7 +11,8 @@
 //!   authenticate`], the check `agent/spawn` uses, token first and decoy-timed), and it may steer
 //!   only a **strict descendant**: the target's `parent_id` chain must reach the caller. Itself, a
 //!   sibling, an ancestor, an unknown target, an unknown caller and a wrong token are all refused
-//!   with one error, so the refusal says nothing about which it was.
+//!   with one error, so the refusal says nothing about which it was. On a node's own connection
+//!   the session gate answers first (`session.rs`): a target outside its subtree is an unknown id.
 //!
 //! # What "accepted" means in this build
 //!
@@ -64,7 +65,7 @@ impl RegistryHandle {
                     "§2",
                 )
             })?;
-        if node.state.is_exited() || node.reap_state != ReapState::Live {
+        if node.state.is_terminal() || node.reap_state != ReapState::Live {
             return Err(refusal(Refusal::Ended));
         }
         if node.state == NodeState::Spawning {
@@ -337,9 +338,8 @@ impl RegistryHandle {
             }),
             None => Err(RpcError::refused(
                 "caller",
-                "a node may steer or cancel only a node below it in the tree (§5.4), and marion \
-                 could not \
-                 establish that of this caller: either its token is not one this supervisor minted \
+                "a node may steer or cancel only a node below it in the tree, and marion could \
+                 not establish that of this caller: either its token is not one this supervisor minted \
                  for the node it names, or the target is not its descendant. One refusal for every \
                  case, so it says nothing about which.",
                 "§5.4",
@@ -388,7 +388,15 @@ fn arrival(delivery: TurnDelivery, state: NodeState) -> &'static str {
             "at once: it is held between turns for its descendants, and this message is its next \
              turn"
         }
-        _ => delivery.arrival(),
+        NodeState::Blocked(
+            BlockReason::Permission | BlockReason::Elicitation | BlockReason::BootDialog,
+        )
+        | NodeState::Spawning
+        | NodeState::Ready
+        | NodeState::Running
+        | NodeState::Idle
+        | NodeState::Exited(_)
+        | NodeState::LaunchFailed => delivery.arrival(),
     }
 }
 
@@ -536,6 +544,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             }));
             self.handle.live.refresh();
         }
@@ -676,7 +687,7 @@ mod tests {
         ];
         let first = forbidden[0].1.clone().expect_err("refused");
         assert_eq!(first.kind(), Some(FailureKind::Refused));
-        assert!(first.message.contains("§5.4"), "{first}");
+        assert!(first.message.contains("only a node below it"), "{first}");
         for (case, r) in forbidden {
             assert_eq!(
                 r.expect_err(case),

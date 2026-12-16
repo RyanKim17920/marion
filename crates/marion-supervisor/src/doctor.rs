@@ -350,6 +350,13 @@ fn probe_one(h: Harness, opts: &Options, agent: Option<&acp::Binding>) -> Vec<Ro
             state.as_deref(),
         ));
     }
+    if let Some(lane) = agent
+        .is_none()
+        .then(|| headless_lane(h, identity.version.as_deref()))
+        .flatten()
+    {
+        return on_headless_lane_rows(h, opts, &lane, adapter.as_ref(), &identity, notes, started);
+    }
     let adapter_check = match opts.mode {
         ProbeMode::Capabilities => None,
         ProbeMode::Adapter => Some(micro_contract(
@@ -382,6 +389,71 @@ fn probe_one(h: Harness, opts: &Options, agent: Option<&acp::Binding>) -> Vec<Ro
             )
         })
         .collect()
+}
+
+/// **The ACP agent a headless node of `h` runs through at the release doctor read**, or `None`
+/// where it runs on `h`'s own lane. Asked through [`crate::run::on_headless_lane_at`], the one
+/// function every launch picks its lane with, at the release of the binary doctor located, so the
+/// row describes the surface a node of this binary would actually run on (opencode 2.x runs on
+/// `opencode acp`, not on `opencode run`).
+fn headless_lane(h: Harness, version: Option<&str>) -> Option<acp::Binding> {
+    use crate::run::{LaneRelease, on_headless_lane_at, release_in};
+    let release = LaneRelease::Stated(release_in(version.unwrap_or_default()));
+    let ty = marion_core::agent_type::AgentType::defaults(h.as_str(), "", h);
+    let ran = on_headless_lane_at(ty, &release);
+    if ran.harness == h {
+        return None;
+    }
+    acp::Binding::resolve(ran.acp_agent.as_deref()?).ok()
+}
+
+/// The rows of a harness whose headless node runs on an ACP agent ([`headless_lane`]): the node
+/// row is that agent's own, probed (and under `--try` exercised) as the `acp` row probes it,
+/// under this harness's name and saying so; the pane row stays on the harness's own surfaces,
+/// because an interactive pane does not change lane.
+fn on_headless_lane_rows(
+    h: Harness,
+    opts: &Options,
+    lane: &acp::Binding,
+    adapter: &dyn HarnessAdapter,
+    identity: &Identity,
+    notes: Vec<String>,
+    started: Instant,
+) -> Vec<Row> {
+    let said = format!(
+        "headless lane: {} {} runs a node through the ACP agent `{}`, so this row is that \
+         agent's",
+        h.as_str(),
+        identity.version.as_deref().unwrap_or("(version unread)"),
+        lane.argv().join(" ")
+    );
+    let mut rows: Vec<Row> = probe_one(Harness::Acp, opts, Some(lane))
+        .into_iter()
+        .filter(|r| r.role == SurfaceRole::Node)
+        .map(|mut r| {
+            // The row names the binary, at the release its own `--version` gave; the agent's
+            // `initialize` answer, which keyed the capabilities, stays in the notes. The lane's
+            // note names the agent in place of the `acp` row's, so the row's label stays the
+            // harness's own.
+            r.report.harness = h;
+            r.report.harness_version.clone_from(&identity.version);
+            r.report.notes.retain(|n| !n.starts_with("acp agent: "));
+            r.report.notes.insert(0, said.clone());
+            r
+        })
+        .collect();
+    if let Some(pane) = adapter.pane_surfaces() {
+        rows.push(surface_row(
+            h,
+            (SurfaceRole::Pane, pane),
+            false,
+            identity,
+            None,
+            notes,
+            Millis(started.elapsed()),
+        ));
+    }
+    rows
 }
 
 /// **What doctor says of a built-in row's release newer than the last one marion verified**: the
@@ -509,7 +581,7 @@ fn abort_note(row: &marion_harness::spec::HarnessSpec) -> String {
 fn agent_notes(agent: &acp::Agent) -> Vec<String> {
     agent
         .unreported_usage
-        .map(|why| format!("usage: none over ACP — {why}; a token budget on it is refused"))
+        .map(|why| format!("usage: none over ACP — {why}; a budget on it is refused"))
         .into_iter()
         .chain(
             agent
@@ -521,7 +593,7 @@ fn agent_notes(agent: &acp::Agent) -> Vec<String> {
 }
 
 /// The requests the row's usage figure leaves out (`UsageRule::uncounted`), for an operator
-/// setting a token budget on it: a budget reads that figure alone. `None` where it counts them all.
+/// setting a budget on it: a budget prices that figure alone. `None` where it counts them all.
 fn usage_note(row: &marion_harness::spec::HarnessSpec) -> Option<String> {
     let rule = row.stream?.usage.as_ref()?;
     rule.uncounted.map(|n| format!("usage leaves out: {n}"))
@@ -1368,6 +1440,10 @@ fn probe_launch(
         .map_err(|e| format!("could not create the probe's working dir: {e}"))?;
     spec.config_dir = agent;
     spec.cwd = work.clone();
+    // Compiled against the installed release, and held to its gate, as a node's launch is.
+    spec.extra.release = crate::run::launch_release(adapter);
+    marion_harness::adapter::launchable_at(adapter.spec(), &spec.extra.release)
+        .map_err(|e| e.to_string())?;
     let ctx = SpawnCtx {
         repo: work,
         ..probe_ctx()
@@ -1948,31 +2024,10 @@ fn keyed_version(read: Option<&str>) -> &str {
     read.unwrap_or("")
 }
 
-/// The first `major.minor.patch` in a `--version` line.
-///
-/// A scan rather than "the whole first line", because the binaries do not agree on the shape:
-/// some print a bare `0.147.0` and some prefix it with their own name. `advertised` compares this
-/// numerically, so a value it cannot parse must not reach it.
-///
-/// One trailing full stop is stripped from each token before its shape is judged, generically:
-/// copilot prints its version as a sentence (`GitHub Copilot CLI 1.0.83.`), and until this strip
-/// the doctor read that as `version undetermined`. A single stop, not every trailing stop, so a
-/// truncated `1.2.` still reads as the truncation it is. A trailing commit id is dropped
-/// ([`marion_harness::probe::release_of`]: Cursor's `2026.10.16-e3cb207`), and a pre-release is
-/// not read at all.
+/// The release a `--version` output names, owned: [`marion_harness::probe::version_in`], the one
+/// reading every version gate makes, so the doctor and the gates cannot disagree on a shape.
 pub fn version_token(out: &str) -> Option<String> {
-    out.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
-        .map(|t| t.trim_start_matches('v'))
-        .map(|t| t.strip_suffix('.').unwrap_or(t))
-        .map(marion_harness::probe::release_of)
-        .find(|t| {
-            let mut parts = t.split('.');
-            let ok = |maybe: Option<&str>| {
-                maybe.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            };
-            ok(parts.next()) && ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
-        })
-        .map(str::to_string)
+    marion_harness::probe::version_in(out).map(str::to_string)
 }
 
 /// First executable match on `$PATH`, with §7.7's symlink resolution applied.
@@ -2054,6 +2109,10 @@ fn probe_spec(
 /// real spawn builds — and one qwen refuses by name, because an empty `--core-tools` is silently no
 /// allowlist at all (s25 item 16), so a probe that carried none would print marion's own omission
 /// as a finding about the operator's binary.
+///
+/// Compiled at an unread release: the steps that launch nothing read only the program and the
+/// declaration route off it and need no binary, and a launch the probe runs is compiled against
+/// the installed release and held to its gate instead ([`probe_launch`]).
 fn child_shaped(adapter: &dyn HarnessAdapter, mut spec: LaunchSpec) -> LaunchSpec {
     spec.allowed_tools = vec![adapter.marion_tool_name("report")];
     spec
@@ -3006,6 +3065,64 @@ mod tests {
         dir.as_os_str().to_owned()
     }
 
+    /// `marion doctor --harness opencode` against a stub `opencode` that answers `--version` as
+    /// `opencode v{version}` and anything else as an ACP agent answering `initialize`, so the rows
+    /// depend on the release stated here, never on the one installed.
+    fn opencode_rows(scratch: &str, version: &str) -> Vec<Row> {
+        let dir = marion_testsupport::scratch(scratch);
+        let path = acp_stub_path(&dir);
+        let acp = std::fs::read_to_string(dir.join("opencode")).unwrap();
+        let answer = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'opencode v{version}'; exit 0; }}\n"
+        );
+        let body = acp.replacen("#!/bin/sh\n", &answer, 1);
+        marion_testsupport::write_executable(&dir.join("opencode"), body);
+        run(&Options {
+            mode: ProbeMode::Capabilities,
+            harness: Some(Harness::OpenCode),
+            model: None,
+            acp_command: None,
+            path: Some(path),
+        })
+    }
+
+    /// **A row describes the lane its release launches on.** opencode 2.x runs a headless node
+    /// through `opencode acp` (`run::on_headless_lane`), so doctor's node row for a 2.x binary is
+    /// that agent's, refined by its `initialize`, and says so; a 1.x binary's is `opencode run`'s
+    /// launch-only one. The pane row stays opencode's own either way.
+    #[test]
+    fn a_node_row_shows_the_lane_its_installed_release_launches_on() {
+        let own = surfaces_at(Harness::OpenCode, SurfaceRole::Node).unwrap();
+        let acp_node = surfaces_at(Harness::Acp, SurfaceRole::Node).unwrap();
+        for (version, laned) in [("2.3.0", true), ("1.18.33", false)] {
+            let rows = opencode_rows(&format!("doctor-lane-{version}"), version);
+            let node = rows.iter().find(|r| r.role == SurfaceRole::Node).unwrap();
+            let notes = &node.report.notes;
+            assert_eq!(node.report.harness, Harness::OpenCode, "{version}");
+            assert_eq!(label(node), "opencode", "{version}");
+            assert_eq!(node.report.harness_version.as_deref(), Some(version));
+            let said = notes.iter().any(|n| n.starts_with("headless lane:"));
+            assert_eq!(said, laned, "{version}: {notes:?}");
+            let expected = if laned { &acp_node } else { &own };
+            assert_eq!(&node.surfaces, expected, "{version}");
+            if laned {
+                assert!(!node.capabilities.granted().is_empty(), "{notes:?}");
+                assert!(
+                    notes
+                        .iter()
+                        .any(|n| n.contains("refined by this agent's own")),
+                    "{notes:?}"
+                );
+            }
+            let pane = rows.iter().find(|r| r.role == SurfaceRole::Pane);
+            assert_eq!(
+                pane.map(|r| r.surfaces.clone()),
+                surfaces_at(Harness::OpenCode, SurfaceRole::Pane),
+                "{version}"
+            );
+        }
+    }
+
     /// A `PATH` of one scratch directory holding a stub that exits 1 under every program a row
     /// launches, built-in and ACP agent alike: a sweep reaches every step a found binary unlocks
     /// and runs nothing real.
@@ -3227,7 +3344,7 @@ mod tests {
         let notes = agent_notes(&acp::CURSOR);
         assert!(
             notes[0].starts_with("usage: none over ACP")
-                && notes[0].ends_with("a token budget on it is refused"),
+                && notes[0].ends_with("a budget on it is refused"),
             "{notes:?}"
         );
         assert_eq!(notes.len(), 1 + acp::CURSOR.residuals.len(), "{notes:?}");
@@ -3563,6 +3680,69 @@ mod tests {
         assert!(out.contains("[node]") && out.contains("[pane]"), "{out}");
     }
 
+    /// **No row's lines contradict each other on interrupt and steer**: a row whose abort line
+    /// names a verb for its shape (not "killed at once") does not list `interrupt` as unmeasured,
+    /// on every row doctor prints — the ACP agents' rows (opencode 2.x's headless lane among them)
+    /// were the ones that did, beside a `session/cancel` abort and a measured `session/prompt`
+    /// delivery, which now publish `interrupt` and `steer`.
+    #[test]
+    fn no_rows_abort_line_contradicts_its_capability_lines() {
+        let rows: Vec<Row> = caps_rows(None)
+            .into_iter()
+            .chain(caps_rows(Some(Harness::Acp)))
+            .collect();
+        let mut channelled = 0;
+        for r in &rows {
+            let line = |prefix: &str| {
+                r.report
+                    .notes
+                    .iter()
+                    .find(|n| n.starts_with(prefix))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let abort = line("abort: ");
+            let (headless, interactive) = abort
+                .trim_start_matches("abort: headless ")
+                .split_once(", interactive ")
+                .unwrap_or_default();
+            let verb = match r.role {
+                SurfaceRole::Node => headless,
+                SurfaceRole::Pane => interactive,
+            };
+            let unmeasured = line("not measured on this surface: ");
+            if !verb.is_empty()
+                && !verb.starts_with("none")
+                && Capabilities::ceiling(&r.surfaces).interrupt
+            {
+                channelled += 1;
+                assert!(
+                    r.capabilities.interrupt && !unmeasured.contains("interrupt"),
+                    "{} [{}]: {abort} beside {unmeasured}",
+                    r.report.harness.cli_name(),
+                    r.role.as_str()
+                );
+            }
+        }
+        assert!(
+            channelled > 0,
+            "no row has a channel abort, so this checked nothing"
+        );
+        let acp: Vec<&Row> = rows
+            .iter()
+            .filter(|r| r.report.harness == Harness::Acp && r.role == SurfaceRole::Node)
+            .collect();
+        assert!(!acp.is_empty());
+        for r in acp {
+            assert!(
+                r.capabilities.steer && r.capabilities.interrupt,
+                "an ACP node is steered with session/prompt and cancelled with session/cancel: \
+                 {:?}",
+                r.capabilities.granted()
+            );
+        }
+    }
+
     /// The pane row is the *same binary at a different key*, not a second contract test — so it
     /// must not inherit a verdict for an invocation it never named.
     #[test]
@@ -3618,7 +3798,7 @@ mod tests {
             marion_harness::advertised(Harness::OpenCode, v).resume,
             "the software can; this is the half that must stay true for the clip to mean anything"
         );
-        let node = caps_rows(Some(Harness::OpenCode))
+        let node = opencode_rows("doctor-ceiling-opencode", v)
             .into_iter()
             .find(|r| r.role == SurfaceRole::Node)
             .expect("a node row");

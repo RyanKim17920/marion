@@ -79,10 +79,13 @@ pub fn params(
     timeout_secs: u64,
 ) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         // A root in these beds is the operator's, opted in: they test delegation, and a codex root
         // delegating to opencode is exactly that. `containment.rs` tests the gate itself.
         wider_children: repo.map(|_| true),
         review_of: None,
+        run: None,
+        base: None,
         race: None,
         candidates: vec![],
         agent_type: agent_type.into(),
@@ -101,7 +104,7 @@ pub fn params(
         allow_concurrent_writes: None,
         notify_parent: false,
         profile: None,
-        budget_tokens: None,
+        budget_usd: None,
     }
 }
 

@@ -1,4 +1,4 @@
-//! The fifteen methods' results.
+//! The methods' results.
 //!
 //! Tolerant of unknown fields, unlike [`crate::proto::params`] — the module doc argues why the asymmetry is
 //! deliberate rather than an oversight. The short form: an ignored parameter changes what runs, an
@@ -26,6 +26,9 @@ use crate::proto::model::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeSubscribeResult {
     pub nodes: Vec<NodeSummary>,
+    /// The journal's position for the operator. A node's connection is told `{"records": 0}`:
+    /// the journal holds the whole tree, and its length would tell a node how much happened
+    /// outside its subtree. The seam is the supervisor's to keep, so neither needs it to resume.
     pub read_point: ReplayPoint,
 }
 
@@ -37,6 +40,13 @@ pub struct NodeGetResult {
     /// older keeps parsing and one talking to an older supervisor reads an empty detail.
     #[serde(default, skip_serializing_if = "NodeDetail::is_empty")]
     pub detail: NodeDetail,
+    /// **The task contract the call asked for** with
+    /// [`crate::proto::params::NodeGetParams::contract`], as marion returns it to a parent: capped
+    /// by §6.7's rules for return, exactly the copy the MCP `wait` hands a model. `completion` is
+    /// `None` while the task runs. Absent when none was asked for, so every other answer is byte for
+    /// byte what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<Box<crate::contract::TaskContract>>,
 }
 
 /// `node/get`'s detail. Every field is optional because a node reports them at different times: a
@@ -184,6 +194,9 @@ pub enum ActionKind {
     /// A call finished: the text is its outcome (`✓`, `exit 1`, `failed`), not the call again.
     Ended,
     Said,
+    /// The harness retrying a request the provider refused: the text is `retrying (attempt N):`
+    /// and the fault, and its id is the fault's, so a later attempt revises the one line.
+    Retry,
 }
 
 impl NodeDetail {
@@ -508,6 +521,74 @@ pub struct WorkflowCancelResult {
     pub nodes: Vec<CancelledNode>,
 }
 
+/// `run/open`'s answer: the run's id, and when its clock ends where it has one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOpenResult {
+    pub run_id: crate::runs::RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<crate::encoding::SystemTime>,
+}
+
+/// `run/get`'s answer: the run as the journal has it, its spend, and every member's row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunGetResult {
+    pub run_id: crate::runs::RunId,
+    pub state: crate::runs::RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<crate::price::Usd>,
+    /// Tokens its members and everything below them have spent.
+    pub spent_usd: crate::price::Usd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<crate::encoding::SystemTime>,
+    /// Every member, its members' descendants included, in spawn order.
+    pub nodes: Vec<crate::proto::model::NodeSummary>,
+}
+
+/// `run/list`'s answer: every opened run, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunListResult {
+    pub runs: Vec<RunSummary>,
+}
+
+/// One run in `run/list`: what `run/get` says of it, with its members counted rather than listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub run_id: crate::runs::RunId,
+    pub state: crate::runs::RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<crate::price::Usd>,
+    /// Tokens its members and everything below them have spent, as `run/get` sums them.
+    pub spent_usd: crate::price::Usd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<crate::encoding::SystemTime>,
+    /// Its members, their descendants included.
+    pub nodes: u32,
+}
+
+/// `run/cancel`'s answer: each member it ended. The run is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCancelResult {
+    pub run_id: crate::runs::RunId,
+    pub nodes: Vec<CancelledNode>,
+}
+
+/// `node/land`'s answer: what was landed where. `landed` is whether `onto` now holds the commit;
+/// `note` says where the work is, and for `mode: "branch"` the command that merges it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeLandResult {
+    pub agent_id: crate::contract::AgentId,
+    pub branch: String,
+    pub commit: crate::contract::Oid,
+    pub onto: String,
+    pub mode: crate::workflow::LandMode,
+    pub landed: bool,
+    pub note: String,
+}
+
 /// `notify/claim`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyClaimResult {
@@ -531,6 +612,10 @@ pub enum SessionPrincipal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHelloResult {
     pub principal: SessionPrincipal,
+    /// **The protocol number this supervisor speaks** ([`crate::proto::PROTOCOL_VERSION`]),
+    /// whatever the client stated. `None` only from a supervisor that predates the number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
 }
 
 #[cfg(test)]
@@ -632,6 +717,7 @@ mod tests {
                 turns: Vec::new(),
                 repo_config_held: vec![".mcp.json".into()],
             },
+            contract: None,
         };
         let s = serde_json::to_string(&full).unwrap();
         assert_eq!(

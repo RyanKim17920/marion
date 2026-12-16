@@ -143,9 +143,12 @@ impl Bed {
 
     fn root_params(&self) -> AgentSpawnParams {
         AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "claude".into(),
             prompt: "unused because native launch is gated".into(),

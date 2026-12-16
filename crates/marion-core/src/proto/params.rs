@@ -1,4 +1,4 @@
-//! The fifteen methods' parameters.
+//! The methods' parameters.
 //!
 //! **Every params struct here declares only parameters the supervisor acts on.** That is the rule
 //! §11 item 23 (commit `77557e3`) established for the agent-facing `spawn` schema after five of its
@@ -31,11 +31,15 @@ use crate::proto::native::NativeLaunchContext;
 /// pane renders all of it, so a filter would be applied by the client either way and declaring it
 /// here would mean marion accepting a narrowing it does not perform. An empty struct rather than
 /// `null` params so the shape is stable when the first real parameter arrives.
+///
+/// The one narrowing marion does perform is authority, not a filter: a node's connection is
+/// answered, and told, of that node and its subtree alone; the operator's, of everything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreeSubscribeParams {}
 
-/// `node/get`.
+/// `node/get`. A node's connection reads itself and its subtree; any other id is answered as one
+/// the journal never recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeGetParams {
@@ -44,6 +48,13 @@ pub struct NodeGetParams {
     /// carries no stream, which is what every caller that only wants the row needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<ActivityCursor>,
+    /// **Ask for the contract of this task of the node** in the answer
+    /// ([`crate::proto::result::NodeGetResult::contract`]), so a client never reads marion's state
+    /// directory for it. The task id is the one `agent/spawn` answered with. A node's connection may
+    /// ask only about itself or a node below it, which is whose contracts its bridge already
+    /// returned. Absent, the answer carries no contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<crate::contract::TaskId>,
 }
 
 impl NodeGetParams {
@@ -52,6 +63,7 @@ impl NodeGetParams {
         NodeGetParams {
             agent_id,
             activity: None,
+            contract: None,
         }
     }
 }
@@ -302,7 +314,7 @@ pub struct ElicitationReplyParams {
 ///    would have to either implement to marion's guess or refuse per-variant, and a client written
 ///    against the guess is a client that must be un-taught.
 /// 3. Uninhabited. `policy/set` remains a name the protocol knows — [`crate::proto::Method::PolicySet`]
-///    exists, is counted in the fifteen, and round-trips — but no call to it can be constructed in
+///    exists, is counted in [`crate::proto::Method::ALL`], and round-trips — but no call to it can be constructed in
 ///    Rust and none can be deserialized from the wire. The refusal arrives as a sentence naming the
 ///    reason, not as a dropped field.
 ///
@@ -316,8 +328,8 @@ pub enum UnspecifiedPolicy {}
 
 /// The sentence a `policy/set` call is refused with. A constant so the test asserts the same text
 /// the wire carries.
-pub const POLICY_SET_UNSPECIFIED: &str = "policy/set names no policy this build implements: §2 lists the method and no design section \
-     specifies a policy key, so accepting one would be an accept-and-ignore (§11 item 23)";
+pub const POLICY_SET_UNSPECIFIED: &str = "policy/set names no policy this build implements: the method exists in the protocol but no \
+     policy key is defined yet, so any key would be accepted and ignored. It is refused instead";
 
 impl Serialize for UnspecifiedPolicy {
     fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
@@ -368,8 +380,8 @@ pub struct SpawnCaller {
 /// `agent/spawn` — a client creating a **root**, or a node spawning a **child**.
 ///
 /// The two are one method and one params type, distinguished by [`Self::caller`]: `None` is the
-/// client, `Some` is the node. There is deliberately no sixteenth method for the child case. §2
-/// enumerates fifteen, [`crate::proto::Method::ALL`] is pinned at fifteen by test, and the distinction is
+/// client, `Some` is the node. There is deliberately no second method for the child case.
+/// [`crate::proto::Method::ALL`] is pinned by test, and the distinction is
 /// an `Option` — a second method would have duplicated every field below to carry one extra one.
 ///
 /// Everything from here down is the **root** argument, and it is unchanged because it stays true
@@ -443,8 +455,8 @@ pub struct AgentSpawnParams {
     ///   type keeps `agent_type` and `depth` off [`SpawnCaller`] for exactly that reason: every
     ///   gated fact is derived from what the supervisor minted, never asserted by the frame.
     ///
-    /// A single `Option` and not a second method, for the reason the doc above already gives: §2
-    /// enumerates fifteen methods and [`crate::proto::Method::ALL`] is pinned at fifteen by test.
+    /// A single `Option` and not a second method, for the reason the doc above already gives: a
+    /// method is a change [`crate::proto::Method::ALL`]'s pinning test makes say so.
     #[serde(default)]
     pub repo: Option<PathBuf>,
     /// §9's contract terms. Empty is *"none stated"*, which is what a root has.
@@ -555,20 +567,95 @@ pub struct AgentSpawnParams {
     /// it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
-    /// **The new node's tree token budget**: tokens it and everything it spawns may spend
-    /// together ([`crate::budget`]). Replaces its agent type's tree limit, and is narrowed to what
+    /// **The new node's tree budget**: US dollars it and everything it spawns may spend together
+    /// ([`crate::budget`]), its tokens priced at each model's rates. Replaces its agent type's tree limit, and is narrowed to what
     /// the caller's nearest budgeted ancestor has left, so it can never grant more than the tree
     /// above has. Skipped on the wire when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
     /// **A review of an ended node**: the spawn becomes a read-only reviewer of that node's work,
     /// placed under it in the tree, shown its task, report, verification and diff, and asked for
     /// findings. `prompt` is then marion's own review prompt, and a caller's is ignored in favour
-    /// of it. With a `caller` the asker is that node (a parent reviewing its child); without one it
-    /// is the operator, on a root spawn's authorization and `repo`. Skipped on the wire when absent,
+    /// of it. With a `caller` the asker is that node, which reviews only a node below it (any
+    /// other is answered as unknown); without one it is the operator, on a root spawn's authorization and `repo`. Skipped on the wire when absent,
     /// so every other frame is byte for byte what it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_of: Option<crate::contract::AgentId>,
+    /// **The run the new node joins** ([`crate::runs`]): it shares the run's dollar budget and wall
+    /// clock, and `run/cancel` ends it. Only the operator names a run for a node it starts; a node's
+    /// children are in its own run already, so a node may name only that one. Skipped on the wire
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::runs::RunId>,
+    /// **The commit-ish the new node's worktree is cut from**, in place of `HEAD`: a branch, a tag
+    /// or a commit id of this repository. Refused unless it resolves to a commit here; the commit
+    /// it named is the contract's `base_commit`, and the name its `base_ref`. Worktree only.
+    /// Skipped on the wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// **A typed report**: the JSON Schema the child's `report` must carry `data` for
+    /// ([`crate::report_schema`]). The child is shown it; a report whose `data` does not match is
+    /// refused with the reasons, and a child that never makes one that matches ends `Unreported`.
+    /// The matching value is the contract's `completion.data`. Refused at the spawn when it uses a
+    /// keyword marion does not check, and on a root, which has no contract. Skipped on the wire
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_schema: Option<serde_json::Value>,
+}
+
+/// `run/open` — **open a run**: a group of nodes sharing `budget_usd` (what its members and
+/// everything below them may spend together) and `timeout_secs` (its wall clock, under which each
+/// member's own is clamped). The operator's alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOpenParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<crate::price::Usd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// A name for the operator's own reading; at most 120 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// `run/get` — **a run's state, members and spend**. A node reads only the run it is in: its
+/// state, budget, deadline and whole spend, which bind the node, and of its members only the node
+/// and its subtree. Any other run is answered as one the journal never recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunGetParams {
+    pub run_id: crate::runs::RunId,
+}
+
+/// `run/list` — **every run this project's journal has opened**, oldest first, each with its state
+/// and spend. The operator's alone. Empty, so the shape is stable when a filter
+/// arrives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunListParams {}
+
+/// `run/cancel` — **end a run**: it takes no member from now on, every live member is cancelled as
+/// `node/cancel` would (keeping the work each committed) — or with `force` killed now — and the run
+/// closes. Cancelling a run with no live member just closes it. The operator's alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunCancelParams {
+    pub run_id: crate::runs::RunId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+/// `node/land` — **land a finished node's branch onto `onto`**, a branch of the operator's
+/// repository, the way a workflow's `land` step does: `mode: "branch"` names the branch and the
+/// command that merges it; `mode: "ff"` fast-forwards `onto` to the node's commit. Never a merge
+/// commit, never a force. Refused unless the node passed its verification and its branch is still
+/// at its contract's commit. The operator's alone: this is the operator landing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeLandParams {
+    pub agent_id: crate::contract::AgentId,
+    pub onto: String,
+    pub mode: crate::workflow::LandMode,
 }
 
 /// `doctor/run`. §8's two modes, plus an optional single-harness filter — which *is* performed:
@@ -618,6 +705,11 @@ pub struct SessionHelloParams {
     pub operator: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<SpawnCaller>,
+    /// **The protocol number this client speaks** ([`crate::proto::PROTOCOL_VERSION`]). A client
+    /// stating another number is refused before its principal is proved. Absent is a client that
+    /// predates the number, and it is served as it always was: the field is additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
 }
 
 /// `notify/configure` — **turn the running supervisor's desktop notices on or off**, as `marion
@@ -641,6 +733,13 @@ pub struct WorkflowRunParams {
     #[serde(default)]
     pub inputs: std::collections::BTreeMap<String, String>,
     pub repo: PathBuf,
+    /// The dollars the run's nodes may spend together, in place of the workflow's own
+    /// `budget.usd` — so a built-in or a shared file is budgeted without being copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<crate::price::Usd>,
+    /// The run's wall clock in seconds, in place of the workflow's own `budget.wall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_secs: Option<u64>,
 }
 
 /// `workflow/cancel` — **stop a workflow run**: it launches nothing more, each of its running
@@ -677,11 +776,13 @@ mod tests {
         rt!(NodeGetParams::of(agent()));
         rt!(NodeGetParams {
             agent_id: agent(),
-            activity: Some(ActivityCursor::From(812))
+            activity: Some(ActivityCursor::From(812)),
+            contract: None,
         });
         rt!(NodeGetParams {
             agent_id: agent(),
-            activity: Some(ActivityCursor::Tail)
+            activity: Some(ActivityCursor::Tail),
+            contract: Some(crate::contract::TaskId("t".into())),
         });
         rt!(NodeAttachParams {
             agent_id: agent(),
@@ -732,9 +833,12 @@ mod tests {
             response: ElicitationResponse::Provided(serde_json::json!({"branch": "main"}))
         });
         rt!(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "codex-impl".into(),
             prompt: "implement §6.3".into(),
@@ -755,9 +859,12 @@ mod tests {
             race: None,
         });
         rt!(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "codex-impl".into(),
             prompt: "implement §6.3".into(),
@@ -874,9 +981,12 @@ mod tests {
         // makes the legacy shape one thing.
         assert_eq!(
             serde_json::to_string(&AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
-                budget_tokens: None,
+                budget_usd: None,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: "codex-impl".into(),
                 prompt: "go".into(),
@@ -901,9 +1011,12 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
-                budget_tokens: None,
+                budget_usd: None,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: "codex-impl".into(),
                 prompt: "go".into(),
@@ -1102,7 +1215,7 @@ mod tests {
             e.to_string().contains("policy/set names no policy"),
             "the refusal must be a sentence, got: {e}"
         );
-        assert!(e.to_string().contains("§11 item 23"), "{e}");
+        assert!(e.to_string().contains("accepted and ignored"), "{e}");
     }
 
     /// **A node token never reaches a debug print.** `SpawnCaller` rides every child spawn and
@@ -1117,5 +1230,22 @@ mod tests {
         let printed = format!("{caller:?} {caller:#?}");
         assert!(!printed.contains("SENTINEL"), "{printed}");
         assert!(printed.contains("agent_id"), "{printed}");
+    }
+
+    /// **A hello from a client that predates the protocol number is the frame it always was**: it
+    /// parses with no number, and a hello built without one writes no `protocol` key. The answer
+    /// from a supervisor that predates it parses too.
+    #[test]
+    fn a_hello_without_a_protocol_number_keeps_the_legacy_frame() {
+        let legacy: SessionHelloParams =
+            serde_json::from_str(r#"{"operator":"fake-operator-key"}"#).unwrap();
+        assert_eq!(legacy.protocol, None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("protocol"));
+        let stated: SessionHelloParams =
+            serde_json::from_str(r#"{"operator":"fake-operator-key","protocol":1}"#).unwrap();
+        assert_eq!(stated.protocol, Some(1));
+        let answer: crate::proto::result::SessionHelloResult =
+            serde_json::from_str(r#"{"principal":"operator"}"#).unwrap();
+        assert_eq!(answer.protocol, None);
     }
 }

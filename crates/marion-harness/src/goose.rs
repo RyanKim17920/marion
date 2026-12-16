@@ -41,7 +41,7 @@ use marion_core::provider::Wire;
 use crate::adapter::{DataAdapter, Row, Serve};
 use crate::env_filter::LoginEnv;
 use crate::grammar::{
-    ActivityRule, CallShape, Cond, ErrorRule, Failure, Name, OnRefusedReport, Pairing,
+    ActivityRule, CallShape, Cond, ErrorRule, Failure, ModelName, Name, OnRefusedReport, Pairing,
     StreamGrammar, TextUnit, ToolUnit, UsageFold, UsageRule, Verdict, Where,
 };
 pub use crate::mcp_bridge::BridgeEnv;
@@ -158,11 +158,17 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // and `edit` and `bash` → the same extension's `edit` and `shell` (s26 item: `--with-builtin
     // developer` gives exactly `edit read_image shell tree write`). `read` is absent on purpose: the
     // extension has no read-only tool, and the `--with-builtin` it would compile carries `shell`
-    // and `write` too.
+    // and `write` too. Beside `write`, `edit` or `bash` that same extension is already granted, and
+    // its `shell` and `tree` read, so there `read` is satisfied by it (`read_granted_by`).
     tool_names: &[
         (agent_type::TOOL_WRITE, "write"),
         (agent_type::TOOL_EDIT, "edit"),
         (agent_type::TOOL_BASH, "shell"),
+    ],
+    read_granted_by: &[
+        agent_type::TOOL_WRITE,
+        agent_type::TOOL_EDIT,
+        agent_type::TOOL_BASH,
     ],
     // `<extension>__<tool>`, a double underscore and no `mcp` prefix — measured in `tools[]` and in
     // `toolCall.value.name` (`goose-report.stdout.jsonl`).
@@ -325,6 +331,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // watched `isError`, a provider 500 and the three approval modes, none of which is one of
     // the ten; `--resume` exists on 1.49.0's `--help` and no frame carries the id it takes, so
     // nothing is claimed. §3.3: a `false` here is "not measured", and it degrades visibly.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // Measured on 1.49.0 (`tests/fixtures/s26/`): under `--no-profile` the model is offered
     // marion's tools and nothing else; `write` arrives with `--with-builtin developer`.
@@ -409,6 +416,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/error"],
         },
         ErrorRule {
@@ -422,12 +430,22 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/text"],
         },
     ],
     file_changes: None,
-    // No stream frame was measured naming the model (`s26`).
-    model: None,
+    // Each assistant `message` names the model goose asked its provider for, the configured
+    // default included, in `metadata.inference.requestedModel` — the `model` of the request the
+    // provider saw (`s26/goose-report.*`: `canned-1` in both; conformance 1.55.0 alike).
+    model: Some(ModelName {
+        at: Where {
+            frame: &[Cond::Eq("/type", "message")],
+            each: None,
+            unit: &[],
+        },
+        path: "/message/metadata/inference/requestedModel",
+    }),
     session: None,
     // The terminal `complete` frame (`s26/*.stdout.jsonl`) totals the run at the top level, with
     // `total_tokens` = input + output and the cache counters beside them. Its `input_tokens` is the

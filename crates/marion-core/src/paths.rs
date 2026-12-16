@@ -171,6 +171,16 @@ impl ProjectDir {
         self.0.join("authority").join(format!("{}.json", id.0))
     }
 
+    /// `prompts/<agent_id>.txt` — the task a node was launched with, as its caller asked it, 0600:
+    /// a root's, so a watcher can show it (§9 gives a root no contract), and any node's, so one
+    /// whose harness never wrote a session can start again with it. Written once, at a fresh
+    /// launch; a resume's message is not the task and leaves it alone. **Outside the node's agent
+    /// directory on purpose**, as [`Self::authority`] is: a sandboxed node may write its own agent
+    /// directory, and a task it could rewrite would be the task it is started again with.
+    pub fn prompt(&self, id: &AgentId) -> PathBuf {
+        self.0.join("prompts").join(format!("{}.txt", id.0))
+    }
+
     pub fn races_dir(&self) -> PathBuf {
         self.0.join("races")
     }
@@ -276,13 +286,6 @@ impl AgentDir {
         self.0.join("root-change.json")
     }
 
-    /// `prompt.txt` — the prompt a **root** was launched with, 0600, so a watcher can show its
-    /// task: a child's task is in its contract, and §9 gives a root none. Written once, at a fresh
-    /// launch; a resume's message is not the task and leaves it alone.
-    pub fn prompt(&self) -> PathBuf {
-        self.0.join("prompt.txt")
-    }
-
     /// IR, append-only.
     pub fn events(&self) -> PathBuf {
         self.0.join("events.jsonl")
@@ -296,6 +299,14 @@ impl AgentDir {
     /// 0600, per-node Stop-hook token (§5.4). The mode is the supervisor's to set.
     pub fn hook_token(&self) -> PathBuf {
         self.0.join("hook-token")
+    }
+
+    /// `report-schema.json` — the spawn's `report_schema`, for the node's MCP bridge to state in
+    /// `report`'s schema and to refuse a report whose `data` does not match. **A copy for the
+    /// bridge, not the authority**: the node may write its agent dir, so the supervisor holds its
+    /// reports to the schema it was given, never to this file.
+    pub fn report_schema(&self) -> PathBuf {
+        self.0.join("report-schema.json")
     }
 
     /// Isolated harness config dir, if any (§6.4).

@@ -45,6 +45,7 @@ use marion_harness::spec::AbortVerb;
 use marion_harness::{ControlTransport, ExecutionSurfaces, surfaces::TypedKind};
 use serde_json::{Value, json};
 
+use crate::inbox::{Boundary, Descendants};
 use crate::kill::{DRAIN_GRACE, kill_process_tree};
 use crate::run::Drain;
 
@@ -318,8 +319,8 @@ pub fn unsupported_request_response(request_id: &str, subtype: &str) -> String {
             "subtype": "error",
             "request_id": request_id,
             "error": format!(
-                "marion does not implement the `{subtype}` control_request (design §11 item 14: \
-                 unmeasured, no fixture exists). Answered rather than dropped, so the session is \
+                "marion does not implement the `{subtype}` control_request (it has not been \
+                 measured against a real session yet). Answered rather than dropped, so the session is \
                  not left waiting for a control_response that would never arrive."
             ),
         },
@@ -396,16 +397,59 @@ pub fn deny_response(request_id: &str, reason: &str) -> String {
 /// is silent. The wait is a [`crate::wake::Watch`] on the marker (its directory, until it exists),
 /// armed before the first look, so the marker's creation ends it at once and nothing polls.
 pub fn wait_for_ready(path: &Path, timeout: StdDuration) -> bool {
+    matches!(watch_for_ready(path, None, timeout), Ok(Readiness::Ready))
+}
+
+/// How a wait for the bridge's marker ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    /// The marker appeared.
+    Ready,
+    /// The node exited first: no marker can follow, so waiting out the bound would only hide why.
+    Exited,
+    /// The bound passed with the node still alive and no marker.
+    TimedOut,
+}
+
+/// [`wait_for_ready`], ended as well by `child`'s exit. The exit is a [`crate::wake::ProcExit`]
+/// beside the marker's watch in the one `poll`, so a node that dies during startup ends the wait
+/// at once and nothing polls; a node that stays alive is still held to `timeout`.
+pub fn wait_for_ready_or_exit(
+    path: &Path,
+    child: &std::process::Child,
+    timeout: StdDuration,
+) -> std::io::Result<Readiness> {
+    watch_for_ready(path, Some(child), timeout)
+}
+
+fn watch_for_ready(
+    path: &Path,
+    child: Option<&std::process::Child>,
+    timeout: StdDuration,
+) -> std::io::Result<Readiness> {
     let deadline = Instant::now() + timeout;
     let mut watch = crate::wake::Watch::new(path);
-    while Instant::now() < deadline {
+    // Registered before the first look, as the marker's watch is: an exit between the two shows on
+    // the look, and one after it on the descriptor.
+    let exit = child.map(|c| crate::wake::ProcExit::new(c.id() as i32));
+    loop {
         if path.exists() {
-            return true;
+            return Ok(Readiness::Ready);
         }
-        crate::wake::wait_until(&[watch.fd()], Some(deadline));
+        if let Some(child) = child
+            && crate::wake::has_exited(child)?
+        {
+            return Ok(Readiness::Exited);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Readiness::TimedOut);
+        }
+        match &exit {
+            Some(exit) => crate::wake::wait_until(&[watch.fd(), exit.fd()], Some(deadline)),
+            None => crate::wake::wait_until(&[watch.fd()], Some(deadline)),
+        };
         watch.rearm();
     }
-    path.exists()
 }
 
 /// Everything the driver observes on a node's stdout, handed to a [`DuplexSpec::sink`] **as it is
@@ -551,6 +595,12 @@ pub struct DuplexOutcome {
     /// Where in [`Self::stdout`] the last turn marion delivered begins — 0 until a second turn is
     /// written. What the node wrote from here on is what it said in that turn.
     pub last_turn_at: usize,
+    /// Where the last turn stood toward the node's report when the driver left it:
+    /// [`crate::inbox::AfterReport::Spent`] where it ran past the grace and marion ended it.
+    pub after_report: crate::inbox::AfterReport,
+    /// When the last report any turn made arrived ([`crate::inbox::AfterReport::reported_at`]).
+    /// `None` where no turn reported.
+    pub reported_at: Option<marion_core::encoding::SystemTime>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -572,6 +622,46 @@ pub enum DuplexError {
     /// and exited, and the parent was told only that it had exited.
     #[error("the node exited before answering marion's opening handshake; {}", last_words(.stderr))]
     DiedBeforeInitialize { stderr: String },
+    /// The node exited before the bridge's marker appeared. Its exit and its stderr's last lines
+    /// are the reason, said at once rather than after the readiness bound as "never fetched".
+    #[error(
+        "the node {status} before fetching marion's tool list; {}",
+        last_words(.stderr)
+    )]
+    DiedBeforeReady { status: ExitWords, stderr: String },
+}
+
+/// A process's exit, as a refusal says it: its code, or the signal that ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitWords {
+    Code(i32),
+    Signal(i32),
+    Unknown,
+}
+
+impl ExitWords {
+    pub fn of(status: std::process::ExitStatus) -> Self {
+        Self::of_parts(status.code(), status.signal())
+    }
+
+    /// From an exit already read apart into its code and signal (a driver's `ChildExit`).
+    pub fn of_parts(code: Option<i32>, signal: Option<i32>) -> Self {
+        match (code, signal) {
+            (Some(code), _) => Self::Code(code),
+            (None, Some(signal)) => Self::Signal(signal),
+            (None, None) => Self::Unknown,
+        }
+    }
+}
+
+impl std::fmt::Display for ExitWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Code(code) => write!(f, "exited with code {code}"),
+            Self::Signal(signal) => write!(f, "was killed by signal {signal}"),
+            Self::Unknown => write!(f, "exited with an unreadable status"),
+        }
+    }
 }
 
 /// The last few non-empty lines of a node's stderr, printable, for a refusal that quotes why the
@@ -680,12 +770,25 @@ pub fn run_duplex(
 
     let mut outcome = DuplexOutcome::default();
 
-    if !wait_for_ready(spec.ready_file, spec.mcp_ready_timeout) {
-        guard.stop(true, &mut child);
-        return Err(DuplexError::McpNeverReady(
-            spec.mcp_ready_timeout,
-            spec.ready_file.to_path_buf(),
-        ));
+    match wait_for_ready_or_exit(spec.ready_file, &child, spec.mcp_ready_timeout)? {
+        Readiness::Ready => {}
+        Readiness::TimedOut => {
+            guard.stop(true, &mut child);
+            return Err(DuplexError::McpNeverReady(
+                spec.mcp_ready_timeout,
+                spec.ready_file.to_path_buf(),
+            ));
+        }
+        Readiness::Exited => {
+            // The leader is gone; what it left in its session is swept and its status read, as
+            // on a run's normal end, and only then is stderr drained to its end.
+            let status = crate::kill::end_node(&mut child)?;
+            let (stderr, _) = guard.stop(false, &mut child);
+            return Err(DuplexError::DiedBeforeReady {
+                status: ExitWords::of(status),
+                stderr,
+            });
+        }
     }
 
     // One round trip through the harness's event loop, after the tool list was flushed to it.
@@ -711,7 +814,7 @@ pub fn run_duplex(
     // Closing stdin is what ends a `--input-format stream-json` session — but not one retrying a
     // refused credential, which runs its whole backoff first: that one marion ends itself.
     drop(stdin);
-    if outcome.stopped.is_some() {
+    if outcome.stopped.is_some() || outcome.after_report.spent() {
         guard.end_now(&mut child);
     }
     // The leader's exit, observed unreaped; then the watchdog is disarmed, so its expiry kill can
@@ -1012,6 +1115,24 @@ fn concluded_by_report(
     memo.0
 }
 
+/// **Where [`drive`] is in the node's turns** — one value, moved only by `drive`'s loop. The
+/// session's end (an `Ok` return) and the abort of a running turn ([`abort_turn`]) are where the
+/// loop leaves, not phases it stays in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnPhase {
+    /// A turn is running. `folded`: a message was written into it, which the node may yet run as
+    /// a turn of its own after this one's end ([`FOLD_SETTLE`]).
+    InTurn { folded: bool },
+    /// The turn that took a mid-turn write has ended; watching until `until` for the turn the node
+    /// queued from it. The only phase with a timer of its own.
+    Settling { until: Instant },
+    /// Between turns: the inbox decides the next one.
+    Boundary,
+    /// The inbox is empty but owed a background child's end: waiting for its wake, a turn the node
+    /// starts itself, or the wall clock.
+    Held,
+}
+
 /// Drive the node from its first turn to its last, answering every inbound `control_request` on
 /// the way.
 ///
@@ -1020,7 +1141,9 @@ fn concluded_by_report(
 /// still owed a background child's end is waited on (bounded by the wall clock's watchdog, whose
 /// kill ends stdout); and an empty inbox that seals ends the session. On a folding row a message
 /// queued mid-turn is written at once. A child's turn that ended without a report is asked once
-/// for it ([`crate::inbox::TurnFeed::ask_for_report`]) before the inbox may seal.
+/// for it before the inbox may seal ([`crate::inbox::TurnFeed::boundary`]).
+///
+/// The phases and every move between them are [`TurnPhase`]'s, all in this one loop.
 fn drive(
     rx: &Receiver<Event>,
     stdin: &mut std::process::ChildStdin,
@@ -1030,109 +1153,135 @@ fn drive(
 ) -> std::io::Result<()> {
     let feed = spec.turns.as_ref();
     let folds = feed.is_some_and(crate::inbox::TurnFeed::folds);
-    let mut running = true;
-    // A mid-turn write in the turn that just ended, which the node may yet run as a turn of its own.
-    let mut unsettled = false;
     // Whether the node's stream holds its report, and how much of it that was read over: a held
     // boundary re-reads only a stream that grew, and a report once made stays made.
     let mut concluded = (false, 0);
+    let mut phase = TurnPhase::InTurn { folded: false };
+    // The running turn's standing toward the report: its wait runs to the grace once it reported.
+    let mut after = crate::inbox::AfterReport::Unreported;
     loop {
-        if running {
-            let Some(event) = next_before(rx, abort_at) else {
-                outcome.timed_out = true;
-                return abort_turn(rx, stdin, spec, outcome);
-            };
-            match event {
-                Event::Line(line) => {
-                    if handle_line(stdin, spec, outcome, &line)? == Seen::TurnEnded {
-                        running = false;
+        phase = match phase {
+            TurnPhase::InTurn { folded } => {
+                let Some(event) = next_before(rx, after.bound_of(abort_at)) else {
+                    // The grace, or the clock: the turn is ended the same way either way.
+                    after = after.expired(abort_at);
+                    outcome.after_report = after;
+                    outcome.timed_out = !after.spent();
+                    return abort_turn(rx, stdin, spec, outcome);
+                };
+                match event {
+                    Event::Line(line) => {
+                        let seen = handle_line(stdin, spec, outcome, &line)?;
+                        if outcome.stopped.is_some() {
+                            return Ok(());
+                        }
+                        if let Some(feed) = feed {
+                            after = feed.after_line(after, &line, || {
+                                let turn = outcome.stdout.get(outcome.last_turn_at..);
+                                turn.unwrap_or_default().to_string()
+                            });
+                            outcome.reported_at = after.reported_at().or(outcome.reported_at);
+                        }
+                        match seen {
+                            Seen::TurnEnded if folded => TurnPhase::Settling {
+                                until: Instant::now() + FOLD_SETTLE,
+                            },
+                            Seen::TurnEnded => TurnPhase::Boundary,
+                            // Recorded and answered; the turn runs on.
+                            Seen::TurnStarted | Seen::Other => TurnPhase::InTurn { folded },
+                        }
                     }
-                    if outcome.stopped.is_some() {
-                        return Ok(());
-                    }
-                }
-                Event::Wake => {
-                    if let Some(feed) = feed.filter(|_| folds) {
-                        while let Some(msg) = feed.source.take_next() {
-                            if !deliver(stdin, spec, feed, &msg, true) {
-                                return Ok(());
+                    Event::Wake => {
+                        let mut folded = folded;
+                        if let Some(feed) = feed.filter(|_| folds) {
+                            while let Some(msg) = feed.source.take_next() {
+                                if !deliver(stdin, spec, feed, &msg, true) {
+                                    return Ok(());
+                                }
+                                outcome.last_turn_at = outcome.stdout.len();
+                                folded = true;
                             }
-                            outcome.last_turn_at = outcome.stdout.len();
-                            unsettled = true;
                         }
+                        // A queueing row's message waits for the boundary.
+                        TurnPhase::InTurn { folded }
                     }
+                    // A cancel: end the turn by the row's abort; closing stdin then ends the session.
+                    Event::Abort => return abort_turn(rx, stdin, spec, outcome),
+                    Event::Eof => return Ok(()),
                 }
-                // A cancel: end the turn by the row's abort; closing stdin then ends the session.
-                Event::Abort => return abort_turn(rx, stdin, spec, outcome),
-                Event::Eof => return Ok(()),
             }
-            continue;
-        }
-        let Some(feed) = feed else {
-            return Ok(());
-        };
-        if std::mem::take(&mut unsettled) {
-            let until = Instant::now() + FOLD_SETTLE;
-            loop {
-                let left = until.saturating_duration_since(Instant::now());
-                match rx.recv_timeout(left) {
+            TurnPhase::Settling { until } => {
+                match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                     Ok(Event::Line(line)) => {
-                        if handle_line(stdin, spec, outcome, &line)? == Seen::TurnStarted {
-                            running = true;
-                            break;
+                        match handle_line(stdin, spec, outcome, &line)? {
+                            Seen::TurnStarted => TurnPhase::InTurn { folded: false },
+                            // Not a turn of its own (yet): the window runs on to its end.
+                            Seen::TurnEnded | Seen::Other => TurnPhase::Settling { until },
                         }
                     }
-                    // Still queued; the boundary below takes it.
-                    Ok(Event::Wake) => {}
+                    // Still queued; the boundary after the window takes it.
+                    Ok(Event::Wake) => TurnPhase::Settling { until },
                     // Cancelled between turns: there is no turn to abort, and closing stdin ends
                     // the session.
                     Ok(Event::Abort) => return Ok(()),
-                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Timeout) => TurnPhase::Boundary,
                     Ok(Event::Eof) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 }
             }
-            if running {
-                continue;
-            }
-        }
-        // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
-        let time_left = abort_at.is_none_or(|at| Instant::now() < at);
-        feed.ask_for_report(
-            outcome
-                .stdout
-                .get(outcome.last_turn_at..)
-                .unwrap_or_default(),
-            time_left,
-        );
-        match feed.source.take_or_seal() {
-            Some(msg) => {
-                if !deliver(stdin, spec, feed, &msg, false) {
+            TurnPhase::Boundary => {
+                let Some(feed) = feed else {
                     return Ok(());
-                }
-                outcome.last_turn_at = outcome.stdout.len();
-                running = true;
-            }
-            // Owed a background child's end — unless the node reported, which concludes it.
-            None if feed.source.held() && !concluded_by_report(feed, outcome, &mut concluded) => {
-                match next_before(rx, abort_at) {
-                    // A turn the node queued itself, starting late.
-                    Some(Event::Line(line)) => {
-                        if handle_line(stdin, spec, outcome, &line)? == Seen::TurnStarted {
-                            running = true;
+                };
+                // The shared rule, §7.6's grace turn included (`TurnFeed::boundary`).
+                let time_left = abort_at.is_none_or(|at| Instant::now() < at);
+                let since = outcome
+                    .stdout
+                    .get(outcome.last_turn_at..)
+                    .unwrap_or_default();
+                let decided = feed.boundary(
+                    None,
+                    feed.report_of(since),
+                    time_left,
+                    Descendants::AfterSession,
+                    || concluded_by_report(feed, outcome, &mut concluded),
+                );
+                match decided {
+                    Boundary::Deliver(msg) | Boundary::AskForReport(msg) => {
+                        if !deliver(stdin, spec, feed, &msg, false) {
+                            return Ok(());
                         }
+                        outcome.last_turn_at = outcome.stdout.len();
+                        after = crate::inbox::AfterReport::Unreported;
+                        TurnPhase::InTurn { folded: false }
                     }
-                    Some(Event::Wake) => {}
-                    Some(Event::Eof | Event::Abort) => return Ok(()),
-                    // The clock ran out while the node was idle and held: there is no turn to abort,
-                    // and closing stdin ends the session.
-                    None => {
+                    Boundary::Hold => TurnPhase::Held,
+                    // Idle at the clock with a turn waiting: no turn to abort, and closing stdin
+                    // ends the session.
+                    Boundary::Expired => {
                         outcome.timed_out = true;
                         return Ok(());
                     }
+                    Boundary::End => return Ok(()),
                 }
             }
-            None => return Ok(()),
-        }
+            TurnPhase::Held => match next_before(rx, abort_at) {
+                // A turn the node queued itself, starting late.
+                Some(Event::Line(line)) => match handle_line(stdin, spec, outcome, &line)? {
+                    Seen::TurnStarted => TurnPhase::InTurn { folded: false },
+                    // Recorded; the boundary looks again.
+                    Seen::TurnEnded | Seen::Other => TurnPhase::Boundary,
+                },
+                // Something reached the inbox (a message, a settled debt): the boundary looks.
+                Some(Event::Wake) => TurnPhase::Boundary,
+                Some(Event::Eof | Event::Abort) => return Ok(()),
+                // The clock ran out while the node was idle and held: there is no turn to abort,
+                // and closing stdin ends the session.
+                None => {
+                    outcome.timed_out = true;
+                    return Ok(());
+                }
+            },
+        };
     }
 }
 
@@ -1361,7 +1510,8 @@ mod tests {
         assert!(v["response"]["response"].is_null(), "no invented payload");
         let msg = v["response"]["error"].as_str().unwrap();
         assert!(msg.contains("request_user_dialog"), "{msg}");
-        assert!(msg.contains("§11 item 14"), "{msg}");
+        assert!(msg.contains("does not implement"), "{msg}");
+        assert!(!msg.contains('§'), "{msg}");
         // A subtype-less request still gets an answer, since the hang is what matters.
         let v: Value = serde_json::from_str(&unsupported_request_response("d-2", "")).unwrap();
         assert_eq!(v["response"]["request_id"], "d-2");
@@ -1850,6 +2000,61 @@ printf '{{"type":"result","subtype":"success","result":"{SENTINEL}"}}\n'"#
         // Joined before the guard drops, so the writing thread cannot still be holding a path
         // inside a directory this test has already removed.
         h.join().unwrap();
+    }
+
+    /// **A node that dies during startup ends the readiness wait at once**, with its exit and its
+    /// last words, instead of the whole bound and a "never fetched" that hides why (live, codex: a
+    /// child that exited at launch was held 30 s and recorded as never ready, its stderr dropped).
+    #[test]
+    fn a_node_that_exits_before_its_marker_is_refused_at_once_with_its_exit_and_stderr() {
+        let dir = scratch("duplex-died-before-ready");
+        let marker = dir.join("mcp-ready");
+        let started = Instant::now();
+        let err = run_duplex(
+            SysCommand::new("sh").args(["-c", "echo 'error: no such model' >&2; exit 3"]),
+            &DuplexSpec {
+                ready_file: &marker,
+                prompt: "do the task",
+                init_id: "marion-init-test".into(),
+                mcp_ready_timeout: StdDuration::from_secs(30),
+                depth: crate::depth::ROOT_DEPTH + 1,
+                wall_clock: Some(StdDuration::from_secs(60)),
+                sink: None,
+                on_started: None,
+                turns: None,
+                stop_on: None,
+                dialect: Dialect::StreamJson,
+                abort: AbortVerb::None { note: "test" },
+            },
+        )
+        .expect_err("a node that died during startup is refused");
+        assert!(
+            started.elapsed() < StdDuration::from_secs(10),
+            "the wait ended at the exit, not the bound: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                err,
+                DuplexError::DiedBeforeReady {
+                    status: ExitWords::Code(3),
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        let said = err.to_string();
+        assert!(
+            said.contains("exited with code 3") && said.contains("error: no such model"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_signalled_exit_is_said_as_its_signal() {
+        let status = std::process::ExitStatus::from_raw(9);
+        assert_eq!(ExitWords::of(status), ExitWords::Signal(9));
+        assert_eq!(ExitWords::Signal(9).to_string(), "was killed by signal 9");
     }
 
     /// The gate refuses **before** anything is written to the node's stdin: a marker that never
@@ -2373,6 +2578,45 @@ exit 0"#
         assert_eq!(results(&out), ["REPORTED"]);
     }
 
+    /// **A turn that runs on after its report is ended at the grace, not at the wall clock**: the
+    /// frame that carries the report arms it, the turn never ends, and the driver aborts it one
+    /// grace later and kills the tree, recording [`crate::inbox::AfterReport::Spent`] rather than a
+    /// timeout.
+    ///
+    /// Mutation: drop the `after_line` arm and the node runs to its fifteen-second bound.
+    #[test]
+    fn a_turn_that_runs_on_after_its_report_is_ended_at_the_grace() {
+        let dir = scratch("duplex-after-report");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let fx = fed(MidTurn::Queue);
+        let feed = fx
+            .feed
+            .clone()
+            .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")))
+            .with_report_grace(StdDuration::from_millis(300));
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"assistant","input":{{"narrative":"REPORTED"}}}}\n'
+sleep 30"#
+        );
+        let started = Instant::now();
+        let out = run_duplex(
+            SysCommand::new("sh").args(["-c", &script]),
+            &fed_spec(&marker, &feed, StdDuration::from_secs(15)),
+        )
+        .expect("the run returns");
+        assert!(started.elapsed() < StdDuration::from_secs(10));
+        assert_eq!(out.after_report, crate::inbox::AfterReport::Spent);
+        assert!(!out.timed_out, "the grace ended it, not the clock");
+        // Dated at the report's arrival, a whole grace before the turn was ended.
+        let reported = out.reported_at.expect("the report's arrival is kept").0;
+        assert!(reported.elapsed().unwrap() >= StdDuration::from_millis(300));
+    }
+
     /// A hold is bounded by the node's wall clock: a child's end that never comes costs the node
     /// its bound, reported as marion's kill, and not an unbounded wait.
     #[test]
@@ -2400,6 +2644,264 @@ exit 0"#
         assert!(out.timed_out, "held past its bound");
         assert!(started.elapsed() < StdDuration::from_secs(10));
         assert_eq!(results(&out), ["one"]);
+    }
+
+    // --- the between-turns phases, pinned over the event sequences that move them ---------------
+
+    /// **A turn that had a mid-turn write settles for the whole [`FOLD_SETTLE`] window**, and a
+    /// frame that is not a turn's start does not end the window early: the driver records it and
+    /// keeps watching, then seals.
+    #[test]
+    fn a_folded_turn_settles_its_whole_window_through_other_output_then_seals() {
+        let dir = scratch("duplex-settle-window");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (held, extra) = (dir.join("held"), dir.join("extra"));
+        let fx = fed(MidTurn::Fold);
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+: > '{held}'
+read -r mid
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+sleep 0.3
+printf '{{"type":"assistant","message":{{"content":[]}}}}\n'
+read -r more && printf '%s\n' "$more" > '{extra}'
+exit 0"#,
+            held = held.display(),
+            extra = extra.display()
+        );
+        let started = Instant::now();
+        let (out, id) = std::thread::scope(|s| {
+            let steer = s.spawn(|| {
+                wait_for_file(&held);
+                fx.steer("fold this")
+            });
+            let out = run_duplex(
+                SysCommand::new("sh").args(["-c", &script]),
+                &fed_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+            )
+            .expect("the run returns");
+            (out, steer.join().unwrap().0)
+        });
+        assert!(
+            started.elapsed() >= FOLD_SETTLE,
+            "the settle window was cut short"
+        );
+        assert_eq!(results(&out), ["one"]);
+        let last = out.transcript.last().expect("frames");
+        assert_eq!(last["type"], "assistant", "recorded during the settle");
+        assert_eq!(fx.delivered(), [(id, "stream-json:mid-turn".to_string())]);
+        assert!(!extra.exists(), "nothing was written after the settle");
+        assert!(fx.sealed());
+    }
+
+    /// **No mid-turn write, no settle**: on a folding row a turn that took nothing mid-turn goes
+    /// straight to its boundary, so the timer exists only after a write that could become a turn.
+    #[test]
+    fn a_turn_with_no_mid_turn_write_goes_to_its_boundary_without_settling() {
+        let dir = scratch("duplex-no-settle");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let fx = fed(MidTurn::Fold);
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+read -r more
+exit 0"#
+        );
+        let started = Instant::now();
+        let out = run_duplex(
+            SysCommand::new("sh").args(["-c", &script]),
+            &fed_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+        )
+        .expect("the run returns");
+        assert!(started.elapsed() < FOLD_SETTLE, "a settle was armed");
+        assert_eq!(results(&out), ["one"]);
+        assert!(fx.sealed());
+    }
+
+    /// **A wake with nothing queued is a boundary like any other**: a held node whose debt is
+    /// settled with no message (`release`) is woken, finds the inbox empty and owed nothing, and
+    /// seals — it is neither held to its bound nor given a turn.
+    #[test]
+    fn a_held_node_whose_debt_is_released_with_no_message_seals_at_once() {
+        let dir = scratch("duplex-held-released");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let done = dir.join("done");
+        let fx = fed(MidTurn::Queue);
+        assert!(fx.inboxes.owe(&fx.agent));
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+: > '{done}'
+read -r next
+exit 0"#,
+            done = done.display()
+        );
+        let started = Instant::now();
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                wait_for_file(&done);
+                // Well past the boundary: the driver has found nothing and is holding.
+                std::thread::sleep(StdDuration::from_millis(300));
+                fx.inboxes.release(&fx.agent);
+            });
+            run_duplex(
+                SysCommand::new("sh").args(["-c", &script]),
+                &fed_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+            )
+            .expect("the run returns")
+        });
+        assert!(!out.timed_out, "held past a settled debt");
+        assert!(started.elapsed() < StdDuration::from_secs(10));
+        assert_eq!(results(&out), ["one"]);
+        assert!(fx.delivered().is_empty());
+        assert!(fx.sealed());
+    }
+
+    /// **A child's turn that ends without a report is asked for one once, as its next turn** —
+    /// and a second unreported turn is not asked again: the inbox then seals.
+    #[test]
+    fn an_unreported_turn_is_asked_once_for_its_report_and_then_sealed() {
+        let dir = scratch("duplex-ask-report");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (turn2, extra) = (dir.join("turn2"), dir.join("extra"));
+        let fx = fed(MidTurn::Queue);
+        let feed = fx
+            .feed
+            .clone()
+            .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")));
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+read -r next
+printf '%s\n' "$next" > '{turn2}'
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"two"}}\n'
+read -r more && printf '%s\n' "$more" > '{extra}'
+exit 0"#,
+            turn2 = turn2.display(),
+            extra = extra.display()
+        );
+        let out = run_duplex(
+            SysCommand::new("sh").args(["-c", &script]),
+            &fed_spec(&marker, &feed, StdDuration::from_secs(20)),
+        )
+        .expect("the run returns");
+        assert_eq!(
+            user_text(&turn2),
+            fx.rendered(Source::ReportRequested, crate::inbox::REPORT_REQUEST)
+        );
+        assert_eq!(results(&out), ["one", "two"]);
+        let vias: Vec<String> = fx.delivered().into_iter().map(|(_, via)| via).collect();
+        assert_eq!(vias, ["stream-json:next-turn"], "asked exactly once");
+        assert!(!extra.exists(), "asked a second time");
+        assert!(fx.sealed());
+    }
+
+    /// **A steer waiting at an unreported turn's end is taken first, and the report is asked for
+    /// only at a boundary with nothing waiting**: a node that reports in the steered turn is never
+    /// asked (the request used to be queued behind the steer and delivered after the report).
+    #[test]
+    fn a_waiting_steer_is_taken_before_the_report_is_asked_for() {
+        let dir = scratch("duplex-steer-before-ask");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (turn2, extra) = (dir.join("turn2"), dir.join("extra"));
+        let fx = fed(MidTurn::Queue);
+        let (_, steer) = fx.steer("also check the docs");
+        let feed = fx
+            .feed
+            .clone()
+            .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")));
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"one"}}\n'
+read -r next
+printf '%s\n' "$next" > '{turn2}'
+printf '{{"type":"system","subtype":"init"}}\n'
+printf '{{"type":"result","subtype":"success","result":"REPORTED"}}\n'
+read -r more && printf '%s\n' "$more" > '{extra}'
+exit 0"#,
+            turn2 = turn2.display(),
+            extra = extra.display()
+        );
+        let out = run_duplex(
+            SysCommand::new("sh").args(["-c", &script]),
+            &fed_spec(&marker, &feed, StdDuration::from_secs(20)),
+        )
+        .expect("the run returns");
+        assert_eq!(user_text(&turn2), steer, "the steer first");
+        assert_eq!(results(&out), ["one", "REPORTED"]);
+        assert!(!extra.exists(), "a node that reported was asked anyway");
+        let vias: Vec<String> = fx.delivered().into_iter().map(|(_, via)| via).collect();
+        assert_eq!(vias, ["stream-json:next-turn"], "only the steer");
+        assert!(fx.sealed());
+    }
+
+    /// **A node whose stdout ends mid-turn ends the drive there**: a message queued on a queueing
+    /// row during that turn (its wake does nothing mid-turn) is never written, and the driver
+    /// leaves the inbox unsealed for the node's close to resolve.
+    #[test]
+    fn a_node_whose_stdout_ends_mid_turn_leaves_its_queued_message_to_the_close() {
+        let dir = scratch("duplex-eof-mid-turn");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (held, go) = (dir.join("held"), dir.join("go"));
+        let fx = fed(MidTurn::Queue);
+        // The watchdog's subshell must not hold stdout open, or the node's exit is no end of it.
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) >/dev/null 2>&1 &
+read -r init
+printf '%s\n' '{INIT_REPLY}'
+read -r user
+printf '{{"type":"system","subtype":"init"}}\n'
+: > '{held}'
+while [ ! -e '{go}' ]; do sleep 0.05; done
+exit 0"#,
+            held = held.display(),
+            go = go.display()
+        );
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                wait_for_file(&held);
+                fx.steer("too late");
+                std::fs::write(&go, b"").unwrap();
+            });
+            run_duplex(
+                SysCommand::new("sh").args(["-c", &script]),
+                &fed_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+            )
+            .expect("the run returns")
+        });
+        assert!(results(&out).is_empty());
+        assert!(fx.delivered().is_empty(), "written after the stream ended");
+        assert!(
+            !fx.sealed(),
+            "the driver sealed an inbox it never reached a boundary of"
+        );
+        assert!(!out.timed_out);
     }
 
     // --- a row's JSONL command channel ([`Dialect::Jsonl`]) -------------------------------------
@@ -2739,6 +3241,58 @@ exit 0"#,
         assert_eq!(ends(&out), ["aborted"]);
         assert!(fx.sealed());
         assert!(started.elapsed() < StdDuration::from_secs(10));
+    }
+
+    /// **A cancel during the fold settle writes no abort**: there is no turn to end, so the driver
+    /// closes stdin at once rather than finish the settle window.
+    #[test]
+    fn a_cancel_during_the_fold_settle_ends_the_session_without_an_abort() {
+        let dir = scratch("duplex-jsonl-settle-cancel");
+        let marker = dir.join("mcp-ready");
+        std::fs::write(&marker, b"ready\n").unwrap();
+        let (held, ended, after) = (dir.join("held"), dir.join("ended"), dir.join("after"));
+        let fx = fed(MidTurn::Fold);
+        let script = format!(
+            r#"( sleep 20; kill -9 $$ ) 2>/dev/null &
+read -r hs
+printf '%s\n' '{JSONL_REPLY}'
+read -r first
+printf '%s\n' '{AGENT_START}'
+: > '{held}'
+read -r mid
+printf '%s\n' '{end}'
+: > '{ended}'
+while read -r rest; do printf '%s\n' "$rest" >> '{after}'; done
+exit 0"#,
+            held = held.display(),
+            ended = ended.display(),
+            after = after.display(),
+            end = agent_end("one"),
+        );
+        let (out, cut) = std::thread::scope(|s| {
+            let fx = &fx;
+            let run = s.spawn(|| {
+                run_duplex(
+                    SysCommand::new("sh").args(["-c", &script]),
+                    &jsonl_spec(&marker, &fx.feed, StdDuration::from_secs(20)),
+                )
+            });
+            wait_for_file(&held);
+            fx.steer("fold this");
+            wait_for_file(&ended);
+            // Past the turn's end: the driver is in its settle window.
+            std::thread::sleep(StdDuration::from_millis(300));
+            let cut = Instant::now();
+            fx.inboxes.cancel(&fx.agent);
+            assert!(fx.inboxes.abort(&fx.agent), "the driver takes the abort");
+            let out = run.join().unwrap().expect("the run returns");
+            (out, cut.elapsed())
+        });
+        assert!(!after.exists(), "a frame was written after the turn ended");
+        assert!(cut < FOLD_SETTLE, "the settle ran on after the cancel");
+        assert_eq!(ends(&out), ["one"]);
+        assert!(!out.timed_out, "a cancel is not a timeout");
+        assert_eq!(out.signal, None, "ended by its own exit, not marion's kill");
     }
 
     /// A row whose dialect cannot abort answers a cancel with `false`, so the canceller kills it:

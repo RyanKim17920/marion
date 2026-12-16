@@ -199,6 +199,8 @@ impl Bed {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             repo: self.repo.clone(),
+            budget_usd: None,
+            wall_secs: None,
         }))?;
         let MethodResult::WorkflowRun(r) = Method::WorkflowRun.decode_result(&body).unwrap() else {
             panic!("wrong result")
@@ -553,6 +555,7 @@ fn marion_workflow_run_prints_the_scoreboard_and_exits_with_the_outcome() {
         .arg(&bed.state)
         .env("XDG_CONFIG_HOME", &bed.config)
         .env("XDG_DATA_HOME", &bed.data)
+        .env_remove("MARION_STATE_DIR")
         .output()
         .expect("marion runs");
     let (stdout, stderr) = (
@@ -635,6 +638,11 @@ const REVIEWED_FILE: &str = "src/feature.txt";
 
 /// A reviewer's report as JSON: `block` with one high finding on the reviewed file, or `allow`.
 fn reviewer(marker: &str, block: bool) -> NodeScript {
+    reviewer_claiming(marker, block, "the feature line is wrong")
+}
+
+/// [`reviewer`], its blocking finding claiming `claim`.
+fn reviewer_claiming(marker: &str, block: bool, claim: &str) -> NodeScript {
     let report = if block {
         json!({
             "verdict": "block",
@@ -643,7 +651,7 @@ fn reviewer(marker: &str, block: bool) -> NodeScript {
                 "severity": "high",
                 "file": REVIEWED_FILE,
                 "line": 1,
-                "claim": "the feature line is wrong",
+                "claim": claim,
                 "evidence": "line 1",
                 "recommendation": "write the right line"
             }]
@@ -750,7 +758,8 @@ fn a_review_still_blocking_at_its_last_round_fails_the_run() {
         .arg("--repo")
         .arg(&bed.repo)
         .arg("--state-dir")
-        .arg(&bed.state);
+        .arg(&bed.state)
+        .env_remove("MARION_STATE_DIR");
     for (k, v) in [
         ("XDG_CONFIG_HOME", &bed.config),
         ("XDG_DATA_HOME", &bed.data),
@@ -767,6 +776,163 @@ fn a_review_still_blocking_at_its_last_round_fails_the_run() {
     assert!(
         bed.requests_with("AFTERMARK").is_empty(),
         "nothing ran after the blocked review"
+    );
+}
+
+/// The built-in `swe` workflow's prompts, each keyed on a phrase only its own step's prompt has:
+/// a first review that blocks through all three rounds, one replan, a rebuild, and a second review
+/// that is clean. Listed so the first marker a request carries is its own (a review or a fix
+/// quotes the work it is about, so those come first).
+fn swe_script() -> Script {
+    Script {
+        nodes: vec![
+            reviewer("its report: REBUILT-3z", false),
+            reviewer("its report: FIXED-2y", true),
+            // The second round claims something new, so the second fixer's prompt carries a
+            // marker of its own and the fixer writes the file anew: a fix that rewrote the same
+            // bytes would change nothing, and marion refuses to review a change of nothing.
+            reviewer_claiming(
+                "its report: FIXED-9x",
+                true,
+                "the fixed line is still wrong",
+            ),
+            reviewer("its report: WORK-1a", true),
+            node(
+                "A first attempt at this task was blocked in review",
+                &[REVIEWED_FILE],
+                "REBUILT-3z",
+            ),
+            node(
+                "the fixed line is still wrong",
+                &[REVIEWED_FILE],
+                "FIXED-2y",
+            ),
+            node("found blocking problems", &[REVIEWED_FILE], "FIXED-9x"),
+            node("You are the planner. A first attempt", &[], "PLAN-2"),
+            node(
+                "You are the coder. Carry out the task",
+                &[REVIEWED_FILE],
+                "WORK-1a",
+            ),
+            node(
+                "You are the planner. Read the code this task touches",
+                &[],
+                "PLAN-1",
+            ),
+        ],
+        ..Script::default()
+    }
+}
+
+/// **(s) The built-in `swe` workflow: blocked, replanned, rebuilt, reviewed clean, landed on a
+/// branch.** Its three role types are the repository's rows, all on claude here (any harness
+/// fills any role), trusted into the bed's own store. The first review blocks through its three
+/// rounds, so its land is skipped and the replan is given the findings and the first attempt's
+/// diffstat; the rebuild is given the new plan; the second review is clean and its land names the
+/// branch and leaves the checkout alone.
+#[test]
+fn swe_replans_once_after_a_blocked_review_and_lands_the_clean_rebuild() {
+    let Some(bed) = bed("wf-swe", swe_script()) else {
+        return;
+    };
+    let file = bed.repo.join(marion_supervisor::run::AGENT_TYPES_FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let row = |name: &str, tools: &str| {
+        format!(
+            "[[agent]]\nname = \"{name}\"\nharness = \"claude\"\ndescription = \"{name}\"\n\
+             tools = [{tools}]\n"
+        )
+    };
+    std::fs::write(
+        &file,
+        [
+            row("planner", "\"read\""),
+            row("coder", "\"read\", \"write\""),
+            row("reviewer", "\"read\""),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    marion_testsupport::git(&bed.repo, &["add", "-A"]);
+    marion_testsupport::git(
+        &bed.repo,
+        &[
+            "-c",
+            "user.email=marion@example.invalid",
+            "-c",
+            "user.name=marion",
+            "commit",
+            "-qm",
+            "role types",
+        ],
+    );
+    marion_supervisor::trust::run(
+        &["allow".into()],
+        &bed.repo,
+        bed.data
+            .join("marion")
+            .join(marion_supervisor::trust::STORE_FILE),
+        &mut Vec::new(),
+    )
+    .expect("the role rows are allowed");
+    let head = marion_testsupport::git(&bed.repo, &["rev-parse", "HEAD"]);
+
+    let result = bed.run_to_close("swe", &[("task", "SWETASK-4k: fix the feature line")]);
+    assert_eq!(
+        result.outcome,
+        RunOutcome::Succeeded,
+        "{}",
+        result.scoreboard()
+    );
+    use StepVerdict::*;
+    assert_eq!(
+        verdicts(&result),
+        [
+            Some(Succeeded),
+            Some(Succeeded),
+            Some(Blocked),
+            Some(Skipped),
+            Some(Succeeded),
+            Some(Succeeded),
+            Some(Clean),
+            Some(Succeeded),
+        ],
+        "{}",
+        result.scoreboard()
+    );
+    assert_eq!(
+        result.steps[2].nodes.len(),
+        5,
+        "reviewer, fixer, reviewer, fixer, reviewer"
+    );
+    assert_eq!(result.steps[6].nodes.len(), 1, "one clean review");
+
+    let replan = bed.requests_with("You are the planner. A first attempt");
+    assert!(
+        replan
+            .iter()
+            .any(|r| r.contains("the feature line is wrong")
+                && r.contains(REVIEWED_FILE)
+                && r.contains("SWETASK-4k")),
+        "the replan was given the findings, the first diffstat and the task"
+    );
+    let rebuild = bed.requests_with("A first attempt at this task was blocked in review");
+    assert!(
+        rebuild.iter().any(|r| r.contains("PLAN-2")),
+        "the rebuild was given the new plan"
+    );
+    let note = result.steps[7]
+        .note
+        .clone()
+        .expect("the second land says where the work is");
+    assert!(
+        note.contains("changes on branch") && note.contains("git merge"),
+        "{note}"
+    );
+    assert_eq!(
+        marion_testsupport::git(&bed.repo, &["rev-parse", "HEAD"]),
+        head,
+        "marion never merges for the operator"
     );
 }
 
@@ -916,7 +1082,7 @@ fn step_nodes_carry_their_share_of_the_runs_budget_and_wall() {
         "budgeted",
         r#"schema = 1
 name = "budgeted"
-budget = { tokens = 1000, wall = "10m" }
+budget = { usd = 10, wall = "10m" }
 
 [[step]]
 id = "a"
@@ -937,7 +1103,7 @@ id = "c"
 kind = "agent"
 on = "claude"
 prompt = "CAPMARK"
-tokens = 100
+usd = 1
 "#,
     );
     let result = bed.run_to_close("budgeted", &[]);
@@ -948,26 +1114,29 @@ tokens = 100
         result.scoreboard()
     );
     let journal = records(&bed.project.journal());
-    let mut caps: Vec<(u8, Option<u64>, Option<u64>)> = journal
+    let mut caps: Vec<(u8, Option<marion_core::price::Usd>, Option<u64>)> = journal
         .iter()
         .filter_map(|k| match k {
             RecordKind::SpawnIntent(i) => i
                 .workflow
                 .as_ref()
-                .map(|s| (s.step, i.budget.and_then(|b| b.tree_tokens), i.timeout_secs)),
+                .map(|s| (s.step, i.budget.and_then(|b| b.tree_usd), i.timeout_secs)),
             _ => None,
         })
         .collect();
     caps.sort();
-    let tokens: Vec<_> = caps.iter().map(|(s, t, _)| (*s, *t)).collect();
+    let dollars: Vec<_> = caps
+        .iter()
+        .map(|(s, t, _)| (*s, t.map(marion_core::price::Usd::micros)))
+        .collect();
     // The canned claude spends nothing, so each allowance is the whole of what is left.
     assert_eq!(
-        tokens,
+        dollars,
         [
-            (0, Some(300)),
-            (1, Some(500)),
-            (1, Some(500)),
-            (2, Some(100))
+            (0, Some(3_000_000)),
+            (1, Some(5_000_000)),
+            (1, Some(5_000_000)),
+            (2, Some(1_000_000))
         ]
     );
     assert!(
@@ -1299,6 +1468,7 @@ impl McpClient {
             .arg(&bed.state)
             .env("XDG_CONFIG_HOME", &bed.config)
             .env("XDG_DATA_HOME", &bed.data)
+            .env_remove("MARION_STATE_DIR")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())

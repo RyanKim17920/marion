@@ -7,7 +7,8 @@
 //! ([`marion_provider::USAGE`]), measures the three places the figure must land:
 //!
 //! 1. the contract `run_spawn` returns, and the copy it persisted;
-//! 2. exactly one `UsageRecorded` journal record for the node, carrying the same figure;
+//! 2. exactly one whole `UsageRecorded` journal record for the node, carrying the same figure
+//!    (the figures so far journaled as the run went are replaced by it, not added to it);
 //! 3. a fresh replay of the journal file — what a restarted supervisor folds — which puts the same
 //!    figure on the node with no read of its stream at all.
 //!
@@ -77,6 +78,7 @@ fn a_childs_usage_lands_in_its_contract_and_one_journal_record_and_survives_repl
     let contract = run_spawn(
         &env,
         &SpawnRequest {
+            report_schema: None,
             budget: None,
             review: None,
             agent_type: "codex-impl".into(),
@@ -94,6 +96,9 @@ fn a_childs_usage_lands_in_its_contract_and_one_journal_record_and_survives_repl
             race: None,
             read_only: false,
             workflow: None,
+            run: None,
+            base: None,
+            base_ref: None,
         },
         &task,
         &Caller::root(
@@ -167,7 +172,9 @@ fn usage_records(journal: &Path, agent: &AgentId) -> Vec<TokenUsage> {
         .filter(|l| !l.is_empty())
         .filter_map(decode)
         .filter_map(|r| match r.kind {
-            RecordKind::UsageRecorded(u) if &u.agent_id == agent => Some(u.usage),
+            RecordKind::UsageRecorded(u) if &u.agent_id == agent && u.extent.is_whole() => {
+                Some(u.usage)
+            }
             _ => None,
         })
         .collect()

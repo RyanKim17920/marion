@@ -64,7 +64,9 @@ use marion_core::contract::{
 };
 use marion_core::harness::Harness;
 use marion_core::ids::uuid_v7;
-use marion_core::journal::{Exited, RecordKind, SpawnAborted, SpawnIntent, Spawned, TrustRecord};
+use marion_core::journal::{
+    CancelBy, Exited, RecordKind, SpawnAborted, SpawnIntent, Spawned, TrustRecord,
+};
 use marion_core::paths::{AgentDir, ProjectDir};
 use marion_core::proto::NativeLaunchContext;
 use marion_core::root_change::{
@@ -216,8 +218,11 @@ pub use crate::duplex::{LaunchPath as RootPath, launch_path as root_path};
 pub struct RootResume {
     /// The node's own id, reused so the relaunch is a second lifetime and not a second node.
     pub agent_id: AgentId,
-    /// The harness's own name for the conversation, handed back verbatim.
-    pub session: String,
+    /// The harness's own name for the conversation, handed back verbatim — or `None` where the
+    /// harness has none to hand back (a row whose session exists only once the model has replied,
+    /// for a root lost before its first reply): that root starts again in place, under its id,
+    /// with its kept task, as `run::ChildResume` does for a child.
+    pub session: Option<String>,
     /// What the node's earlier runs recorded spending (`ReplayedNode::usage`).
     pub usage: Option<TokenUsage>,
     /// What the root's repository-config trust was held to at its first launch, from its intent:
@@ -304,6 +309,9 @@ pub struct RootSpec {
     /// number the launch enforces and the number the journal reports are the same value, so
     /// `marion tree` cannot show a bound the run is not actually keeping to.
     pub bound_secs: u64,
+    /// The release a headless root's lane is chosen at: the installed one for every real launch;
+    /// a test states one so its outcome is the same on any machine.
+    pub lane_release: crate::run::LaneRelease,
     /// **The profile this root runs on**, overriding its agent type's `profile` and
     /// `profiles.toml`'s `[default]` — a caller's own choice, or on a resume the profile the
     /// session was recorded under. See [`crate::profiles::Launch::resolve`].
@@ -312,8 +320,8 @@ pub struct RootSpec {
     /// children with more authority than their own, each one journaled. Or-ed with their user-level config
     /// when the root starts ([`crate::user_config`]); nothing in the repository can set it.
     pub wider_children: bool,
-    /// **The root's token budget, resolved** — its type's, with the tree limit `marion run
-    /// --budget-tokens` states — or on a resume the budget its intent recorded.
+    /// **The root's dollar budget, resolved** — its type's, with the tree limit `marion run
+    /// --budget-usd` states — or on a resume the budget its intent recorded.
     pub budget: Option<marion_core::budget::Budget>,
 }
 
@@ -400,6 +408,10 @@ pub struct RootNode {
     /// The per-run bearer token (§9). Never a real credential: the endpoint is the canned server.
     pub token: Secret,
     pub invocation: Invocation,
+    /// **The release [`Self::invocation`] was compiled against**, read off the launch: what the
+    /// release gate asks before the process starts ([`launch_inner`]). Preparing a root needs no
+    /// binary; starting one of a row that reads its release at an unread one is refused.
+    pub release: marion_harness::spec::Release,
     /// Which harness this root is, for the error messages that must name a cause.
     pub harness: Harness,
     /// The auth the launch compiled under — read off the launch, since an endpoint root's type or
@@ -598,6 +610,14 @@ pub enum RootError {
         crate::duplex::last_words(.stderr)
     )]
     DiedBeforeInitialize { stderr: String },
+    #[error(
+        "the root {status} before fetching marion's tool list; {}",
+        crate::duplex::last_words(.stderr)
+    )]
+    DiedBeforeReady {
+        status: crate::duplex::ExitWords,
+        stderr: String,
+    },
     #[error("compiling the root's launch: {0}")]
     Harness(#[from] marion_harness::HarnessError),
     #[error("unknown agent type {0}")]
@@ -628,10 +648,9 @@ pub enum RootError {
     #[error(
         "the agent type declares built-in tool(s) [{declared}] and marion cannot record what a \
          root does with them in {repo}: {reason}. A grant with no diff behind it produces \
-         `changed_paths: []` and no record — indistinguishable from a write that escaped (§11 \
-         item 24) — so the grant is refused rather than issued blind. What the grant would have \
-         bought is a git-visible working-tree delta: paths git ignores are outside it either way \
-         (§11 item 26). Either `git init` that directory, or run an agent type that declares no \
+         `changed_paths: []` and no record — indistinguishable from a write that escaped — so \
+         the grant is refused rather than issued blind. What the grant would have bought is a \
+         git-visible working-tree delta: paths git ignores are outside it either way. Either `git init` that directory, or run an agent type that declares no \
          tools, or pass `--no-change-record` to launch with no built-in tool at all."
     )]
     NoChangeRecord {
@@ -644,7 +663,7 @@ pub enum RootError {
     },
     #[error(
         "{0} drives its node through a terminal, and marion MUST NOT give a headless node a pty \
-         on stdin (§5.2). There is no root launch path for that surface, so the run is refused \
+         on stdin. There is no root launch path for that surface, so the run is refused \
          rather than pushed down one that does not fit it."
     )]
     UnsupportedRootSurface(Harness),
@@ -668,7 +687,7 @@ pub enum RootError {
     #[error(
         "the adapter for {harness} declares marion's bridge by {route}, and none arrived — the \
          node would take its turn with no bridge at all, so the run is refused rather than allowed \
-         to end in plain text with no error anywhere (§6.1 step 8)"
+         to end in plain text with no error anywhere"
     )]
     NoMcpDeclaration { harness: Harness, route: String },
     /// §6.1 step 8's post-hoc assertion, failed. **The loud error that must exist**: the alternative
@@ -710,7 +729,7 @@ pub enum RootError {
     #[error(
         "{harness}: the root reached marion's bridge and not one of the {calls} verb(s) it called \
          was answered — {detail}. It cannot have delegated anything, so the run is refused rather \
-         than reported as the success its exit code claims (§6.1 step 8). child exit \
+         than reported as the success its exit code claims. child exit \
          {exit:?}{failure}{stderr}"
     )]
     NoVerbAnswered {
@@ -788,13 +807,11 @@ pub fn prepare(spec: &RootSpec) -> Result<RootNode, RootError> {
 ///
 /// **It differs from a child's in one respect, and the difference is stated rather than smoothed
 /// over.** For a child the `SpawnIntent` is already durable when `identified` fires; a root's is
-/// journaled at the *end* of this function, where it has always been, because that is the last
-/// instant at which everything immutable about the node is known and no process exists yet. So a
-/// `prepare` that fails between the two leaves the supervisor holding a claimed node with no record
-/// in the journal — which is why the supervisor's root thread files an outcome on **every** exit
-/// path (`handler::spawn_root`), rather than only on the ones that got as far as a process. Moving
-/// the intent earlier would trade that for an *unresolved* intent on the same failure, which is
-/// strictly worse: §7.2 reads one of those as a node marion may have lost.
+/// journaled once its agent type resolves, since the intent records the type and its harness. A
+/// `prepare` refused before that (a type no table names) leaves no record, and the supervisor's
+/// root thread says so; one refused after it journals a `SpawnAborted` with the refusal's words
+/// beside the intent, so the root is in the tree as `LaunchFailed` — never an *unresolved* intent,
+/// which §7.2 reads as a node marion may have lost.
 pub fn prepare_watched(
     spec: &RootSpec,
     observer: &dyn crate::run::SpawnObserver,
@@ -859,7 +876,131 @@ pub fn prepare_watched(
         Err(SpawnError::UnknownAgentType(name)) => Err(RootError::UnknownAgentType(name)),
         other => other.map_err(RootError::Run),
     }?;
+    // A headless root runs on its row's lane for the installed release; a pane is the row's TUI.
+    let agent_type = match spec.pane {
+        true => agent_type,
+        false => crate::run::on_headless_lane_at(agent_type, &spec.lane_release),
+    };
+    // §6.1 step 7, first half, for a **root**: *"journal the spawn intent, start the process,
+    // journal confirmation."* Written **the moment the node's type is known**, the first instant
+    // everything the intent records is: its canonical type, its harness, its bound and the
+    // operator's checkout. Every refusal after this line is journaled beside it as the node's
+    // `SpawnAborted` (below), so a root that cannot launch is in the tree as `LaunchFailed` with
+    // its reason, as a child is; a refusal before it (a type no table names) journals nothing and
+    // says so. A crash in the window leaves an intent with no confirmation — recoverable — rather
+    // than a live root marion has no record of, which is the untracked live process M2's criteria
+    // forbid.
+    //
+    // §9's two absences are written as absences, not placeholders: a root has **no parent** and
+    // **no `TaskContract`**. Its depth is `ROOT_DEPTH`, from the same constant the declaration its
+    // own bridge reads is stamped from.
+    //
+    // A barrier: `append`, and the root is refused when it fails, because a root launched without
+    // its intent is exactly the untracked live process this ordering exists to prevent.
+    crate::journal::append(
+        &project,
+        RecordKind::SpawnIntent(SpawnIntent {
+            budget: spec.budget,
+            review_of: None,
+            agent_id: agent_id.clone(),
+            parent_id: None,
+            // The **canonical** name, not `spec.agent_type`: `marion run codex` and `marion run
+            // codex-impl` are one definition, and the journal must not record two.
+            agent_type: agent_type.name.clone(),
+            harness: agent_type.harness,
+            depth: ROOT_DEPTH,
+            task_id: None,
+            // §3.1's bound as this run resolved it (`blocked_bound_secs`, on the spec), so the
+            // tree reports the clock the operator asked for instead of the agent type's default.
+            timeout_secs: Some(spec.bound_secs),
+            verification: vec![],
+            race: None,
+            workflow: None,
+            trust: trust_record.clone(),
+            run: None,
+            base: None,
+            report_schema: None,
+        }),
+    )
+    .map_err(|source| SpawnError::SpawnIntentBarrier {
+        agent_id: agent_id.clone(),
+        source,
+    })?;
+    let journaled = (project.clone(), agent_id.clone());
+    let prepared = prepare_journaled(
+        spec,
+        observer,
+        Journaled {
+            agent_id,
+            node_token,
+            trust_record,
+            project_root,
+            project,
+            agent_dir,
+            snapshot,
+            agent_type,
+        },
+    );
+    // The intent is on the record, so a refusal from here on is the node's end, in its words.
+    if let Err(e) = &prepared {
+        crate::journal::record(
+            &journaled.0,
+            RecordKind::SpawnAborted(SpawnAborted {
+                agent_id: journaled.1,
+                reason: e.to_string(),
+            }),
+        );
+    }
+    prepared
+}
+
+/// What [`prepare_watched`] has decided about a root by the time its `SpawnIntent` is journaled.
+struct Journaled {
+    agent_id: AgentId,
+    node_token: Option<Secret>,
+    trust_record: TrustRecord,
+    project_root: PathBuf,
+    project: ProjectDir,
+    agent_dir: marion_core::paths::AgentDir,
+    snapshot: crate::types_snapshot::TypesSnapshot,
+    agent_type: marion_core::agent_type::AgentType,
+}
+
+/// The rest of [`prepare_watched`], once the root's `SpawnIntent` is journaled: whatever fails
+/// here, the caller journals as the node's `SpawnAborted`.
+fn prepare_journaled(
+    spec: &RootSpec,
+    observer: &dyn crate::run::SpawnObserver,
+    journaled: Journaled,
+) -> Result<RootNode, RootError> {
+    let Journaled {
+        agent_id,
+        node_token,
+        trust_record,
+        project_root,
+        project,
+        agent_dir,
+        snapshot,
+        agent_type,
+    } = journaled;
+    // A type that may only read runs read-only, decided as its child's launch decides it, and
+    // refused before anything is written where its row cannot refuse a write.
+    let hold = crate::run::read_only_launch(&agent_type, false, false).map_err(RootError::Run)?;
+    let read_only = hold.is_read_only();
+    // **The authority the root's own spawns are judged by**, recorded by this launch over the type
+    // as it runs (its lane, its switch) — or, for a session the operator started in its harness's
+    // read-only mode, that mode, which delegates nothing that writes.
+    let hold = match snapshot.read_only_session() {
+        true => marion_harness::authority::Hold::OperatorSession,
+        false => hold,
+    };
+    let host = marion_harness::containment::Host::here(spec.auth, spec.os_sandbox);
     snapshot
+        .launched_with(marion_harness::authority::Authority::launched(
+            &agent_type,
+            host,
+            hold,
+        ))
         .write(&project, &agent_id)
         .map_err(RootError::Run)?;
     crate::run::check_budget_enforceable(
@@ -867,23 +1008,24 @@ pub fn prepare_watched(
         agent_type.acp_agent.as_deref(),
         spec.budget.as_ref(),
     )?;
+    // Kept as the operator asked it, as a child's task is: for a watcher to show (a root has no
+    // contract to hold it, §9), and for a start-again, which is prefixed below like any launch.
+    // A resume's prompt is its next message, not the task, and leaves it alone.
+    if spec.resume.is_none() {
+        crate::node_detail::persist_prompt(&project, &agent_id, &spec.prompt);
+    }
     // The type's standing instruction, once, exactly where `run_spawn_watched` applies it; `spec`
     // is the prefixed spec from this line on, so the node and the record read one prompt.
     let spec = &RootSpec {
         prompt: crate::run::prefixed_prompt(&agent_type, &spec.prompt),
         ..spec.clone()
     };
-    // Kept for a watcher to show as the root's task, as delivered: a root has no contract to hold
-    // it (§9). A resume's prompt is its next message, not the task, and leaves the file alone.
-    if spec.resume.is_none() {
-        crate::node_detail::persist_root_prompt(&agent_dir, &spec.prompt);
-    }
     let harness = agent_type.harness;
     // Which of the operator's own logins the root runs on, refused before any side effect.
     let mut profiles = crate::profiles::Launch::resolve(
         spec.auth,
         &spec.state,
-        harness,
+        crate::profiles::harness_of(&agent_type),
         spec.profile.as_deref(),
         spec.resume.is_some(),
         &agent_type.profiles,
@@ -935,6 +1077,7 @@ pub fn prepare_watched(
         adapter.as_ref(),
         &agent_dir,
         Extras {
+            read_only,
             // A node: marion's own sandbox applies wherever its row and auth allow.
             os_sandbox: spec.os_sandbox,
             // The repository's own harness config loads only where the operator trusted it.
@@ -952,6 +1095,7 @@ pub fn prepare_watched(
             profile_dir: profiles.dir(0),
             env_passthrough: crate::child_env::passthrough(&agent_type.name)
                 .map_err(|e| RootError::Run(SpawnError::EnvFile(e)))?,
+            release: crate::run::launch_release(adapter.as_ref()),
             ..Extras::default()
         },
     );
@@ -1034,45 +1178,6 @@ pub fn prepare_watched(
         .mcp_route(&launch)
         .verify(&written, &invocation, session.as_ref())
         .map_err(|route| RootError::NoMcpDeclaration { harness, route })?;
-    // §6.1 step 7, first half, for a **root**: *"journal the spawn intent, start the process,
-    // journal confirmation."* Written here, at the end of `prepare`, because this is the last
-    // instant at which everything immutable about the node is known and **no process exists yet**:
-    // `launch` is the act. A crash in the window between the two therefore leaves an intent with no
-    // confirmation — recoverable — rather than a live root marion has no record of, which is
-    // precisely the untracked-live-process M2's criteria forbid.
-    //
-    // §9's two absences are written as absences, not placeholders: a root has **no parent** and
-    // **no `TaskContract`**. Its depth is `ROOT_DEPTH`, from the same constant the declaration its
-    // own bridge reads is stamped from.
-    //
-    // A barrier: `append`, and the root is refused when it fails, because a root launched without
-    // its intent is exactly the untracked live process this ordering exists to prevent.
-    crate::journal::append(
-        &project,
-        RecordKind::SpawnIntent(SpawnIntent {
-            budget: spec.budget,
-            review_of: None,
-            agent_id: agent_id.clone(),
-            parent_id: None,
-            // The **canonical** name, not `spec.agent_type`: `marion run codex` and `marion run
-            // codex-impl` are one definition, and the journal must not record two.
-            agent_type: agent_type.name.clone(),
-            harness,
-            depth: ROOT_DEPTH,
-            task_id: None,
-            // §3.1's bound as this run resolved it (`blocked_bound_secs`, on the spec), so the
-            // tree reports the clock the operator asked for instead of the agent type's default.
-            timeout_secs: Some(spec.bound_secs),
-            verification: vec![],
-            race: None,
-            workflow: None,
-            trust: trust_record,
-        }),
-    )
-    .map_err(|source| SpawnError::SpawnIntentBarrier {
-        agent_id: agent_id.clone(),
-        source,
-    })?;
     // **§6.1 step 7's shape, applied to the other thing this function decides.**
     //
     // `journal_the_roots_outcome` writes the change record when `launch_watched` *returns*, so
@@ -1130,6 +1235,7 @@ pub fn prepare_watched(
         ready_file,
         token,
         harness,
+        release: launch.extra.release.clone(),
         auth: launch.auth,
         repo_trusted: launch.extra.repo_trusted,
         surfaces,
@@ -1148,7 +1254,7 @@ pub fn prepare_watched(
         invocation,
         acp_agent: agent_type.acp_agent.clone(),
         boot: adapter.boot(),
-        resumed: spec.resume.as_ref().map(|r| r.session.clone()),
+        resumed: spec.resume.as_ref().and_then(|r| r.session.clone()),
         resumed_usage: spec.resume.as_ref().and_then(|r| r.usage),
         spending: observer.spending(),
     })
@@ -1325,7 +1431,7 @@ fn root_launch_spec(
         // The session this launch resumes, handed to the row's measured resume flag — or `None`
         // for a fresh run. A row with no measured flag for this shape refuses at `compile`, by
         // name, rather than starting fresh under the resumed session's id.
-        resume: spec.resume.as_ref().map(|r| r.session.clone()),
+        resume: spec.resume.as_ref().and_then(|r| r.session.clone()),
         base_url: spec.base_url.clone(),
         // The per-run token, through the neutral field on every path: it is **not** an env var
         // marion can push after the fact — claude wants `ANTHROPIC_AUTH_TOKEN` beside a blanked
@@ -1487,9 +1593,10 @@ pub trait PaneOwner: Send + Sync {
 /// as it would have, with nobody able to attach: the recording at `AgentDir::pty_cast()` is written
 /// either way, because what marion observed is not a function of who was watching.
 ///
-/// `ended_by_kill` is the owner's [`crate::run::SpawnObserver::process_ended`] for this root, asked
-/// once when the process has ended and before anything terminal is written. `None` is a caller that
-/// holds the root for its whole turn and so can never have been asked to kill it from outside.
+/// `ended_by` is the owner's [`crate::run::SpawnObserver::process_ended`] for this root, asked
+/// once when the process has ended and before anything terminal is written, answered with who the
+/// owner ended it for ([`crate::run::SpawnObserver::ended_by`]) where it did. `None` is a caller
+/// that holds the root for its whole turn and so can never have been asked to end it from outside.
 /// `kill_requested` is its `crate::run::SpawnObserver::kill_requested`: the check between one
 /// attempt and a key rotation's next, which settles nothing.
 #[allow(clippy::too_many_arguments)]
@@ -1500,7 +1607,7 @@ pub fn launch_owned(
     watcher: Option<duplex::StreamSink<'_>>,
     on_started: Option<&dyn Fn(i32)>,
     pane: Option<&dyn PaneOwner>,
-    ended_by_kill: Option<&dyn Fn() -> bool>,
+    ended_by: Option<&dyn Fn() -> Option<CancelBy>>,
     kill_requested: Option<&dyn Fn() -> bool>,
 ) -> Result<RootOutcome, RootError> {
     launch_inner(
@@ -1510,7 +1617,7 @@ pub fn launch_owned(
         watcher,
         on_started,
         pane,
-        ended_by_kill,
+        ended_by,
         kill_requested,
     )
 }
@@ -1523,9 +1630,15 @@ fn launch_inner(
     watcher: Option<duplex::StreamSink<'_>>,
     on_started: Option<&dyn Fn(i32)>,
     pane: Option<&dyn PaneOwner>,
-    ended_by_kill: Option<&dyn Fn() -> bool>,
+    ended_by: Option<&dyn Fn() -> Option<CancelBy>>,
     kill_requested: Option<&dyn Fn() -> bool>,
 ) -> Result<RootOutcome, RootError> {
+    // **The release gate, before anything of this launch exists** — a row whose argv depends on
+    // the installed release refuses one its `--version` did not answer, by name, rather than start
+    // a process without the token that release may need. `prepare` compiled against it and needed
+    // no binary; this is the real launch.
+    let adapter = adapter_for_type(node.harness, node.acp_agent.as_deref())?;
+    marion_harness::adapter::launchable_at(adapter.spec(), &node.release)?;
     // **§6.1 step 7's confirmation, at the instant the process exists** — §11 item 28 step 1's rule,
     // applied to the node it had left out. Written here rather than after the run returns, and
     // carrying the pid rather than an absence, because both halves are what a *second* process needs
@@ -1572,7 +1685,9 @@ fn launch_inner(
         for key in node.invocation.credential_values() {
             es.scrub_key(&key);
         }
+        es.asked_for(node.invocation.model.as_deref());
         es.publishing_to(&node.agent_id, node.spending.clone())
+            .journaling_to(&node.project, &node.agent_id)
     });
     if let Some(es) = &events {
         es.lifecycle(marion_core::event::Lifecycle::Opened);
@@ -1717,7 +1832,7 @@ fn launch_inner(
     let node: &RootNode = &current;
     // **The process has ended; nothing terminal is written yet** — the one instant the owner's
     // attribution can be asked and settled (`SpawnObserver::process_ended`).
-    let ended_by_kill = ended_by_kill.is_some_and(|asked| asked());
+    let ended_by = ended_by.and_then(|asked| asked());
     // A root has no contract (§9), so the journal's record is the one place its spend is kept.
     crate::journal::record_usage(
         &node.project,
@@ -1729,10 +1844,10 @@ fn launch_inner(
         &result,
         spawned.get(),
         &harness_version,
-        ended_by_kill,
+        ended_by.is_some(),
     );
     // The closing bookend, from the same reading the journal's `Exited` record is written from.
-    let terminal = roots_terminal_lifecycle(&result, spawned.get(), ended_by_kill);
+    let terminal = roots_terminal_lifecycle(&result, spawned.get(), ended_by.as_ref());
     // The run's search line, from that reading too: a root that never started has no run to find.
     if let marion_core::event::Lifecycle::Exited { status, .. } = &terminal {
         let mut keys: Vec<Secret> = node.held_keys().map(Secret::new).collect();
@@ -2059,22 +2174,18 @@ fn refused_after_running(e: &RootError, spawned: bool) -> bool {
         )
 }
 
-/// **§6.7's reading of a root marion ended on an operator's kill**: `Cancelled`, whatever the run
-/// would otherwise have been read as — the precedence a timeout has in [`roots_exit`], because both
-/// are marion's own attributed act. The description keeps what marion observed of the process and
-/// names marion as the sender first.
+/// **§6.7's reading of a root marion ended for `by`** — an operator's kill or cancel, a budget, a
+/// workflow's cancel: `Cancelled`, whatever the run would otherwise have been read as — the
+/// precedence a timeout has in [`roots_exit`], because both are marion's own attributed act. The
+/// description names who it was ended for, then keeps what marion observed of the process.
 ///
 /// Only the stream's bookend is written from this: the journal's terminal record for such a root
 /// is the killer's `KillConfirmed`, which folds to the same `Exited(Cancelled)`.
-fn cancelled_exit(exit: ProcessExit) -> (ExitStatus, ProcessExit) {
+fn cancelled_exit(exit: ProcessExit, by: &CancelBy) -> (ExitStatus, ProcessExit) {
     (
         ExitStatus::Cancelled,
         ProcessExit {
-            description: format!(
-                "marion ended this root on the operator's kill (node/kill or session/quit \
-                 KillTree); {}",
-                exit.description
-            ),
+            description: crate::run::ended_on_cancel("root", by, &exit.description),
             ..exit
         },
     )
@@ -2085,14 +2196,13 @@ fn cancelled_exit(exit: ProcessExit) -> (ExitStatus, ProcessExit) {
 fn roots_terminal_lifecycle(
     result: &Result<RootOutcome, RootError>,
     spawned: bool,
-    ended_by_kill: bool,
+    ended_by: Option<&CancelBy>,
 ) -> marion_core::event::Lifecycle {
     use marion_core::event::Lifecycle;
     let exited = |status: ExitStatus, exit: ProcessExit| {
-        let (status, exit) = if ended_by_kill {
-            cancelled_exit(exit)
-        } else {
-            (status, exit)
+        let (status, exit) = match ended_by {
+            Some(by) => cancelled_exit(exit, by),
+            None => (status, exit),
         };
         Lifecycle::Exited { status, exit }
     };
@@ -2505,7 +2615,7 @@ fn launch_only(
         .relaunch
         .as_ref()
         .and(node.turns.as_ref())
-        .map(|feed| crate::continuation::Turns::attach(std::sync::Arc::clone(&feed.source)));
+        .map(|feed| crate::continuation::Turns::attach(feed.clone()));
     let mut outcome = launch_only_generation(
         node,
         &node.invocation,
@@ -2702,9 +2812,9 @@ fn launch_only_generation(
         match refusal {
             Some(why) => {
                 stopped.borrow_mut().get_or_insert(why);
-                std::ops::ControlFlow::Break(())
+                crate::run::LineStep::Stop
             }
-            None => std::ops::ControlFlow::Continue(()),
+            None => crate::run::LineStep::Continue,
         }
     };
     let out = run_bounded_watched(&mut cmd, bound, on_started, Some(&on_line));
@@ -2823,6 +2933,7 @@ fn launch_app_server(
         on_line: Some(&on_line),
         turns: node.turns.clone(),
         stop_on: Some(&stop_on),
+        abort: adapter.spec().abort.headless,
     })?;
     let exit = crate::rpc::turn_exit(run.exit);
     Ok(RootOutcome {
@@ -3471,6 +3582,9 @@ fn root_error(e: DuplexError, mcp_ready_timeout: StdDuration) -> RootError {
         DuplexError::Io(e) => RootError::Io(e),
         DuplexError::McpNeverReady(_, path) => RootError::McpNeverReady(mcp_ready_timeout, path),
         DuplexError::DiedBeforeInitialize { stderr } => RootError::DiedBeforeInitialize { stderr },
+        DuplexError::DiedBeforeReady { status, stderr } => {
+            RootError::DiedBeforeReady { status, stderr }
+        }
     }
 }
 

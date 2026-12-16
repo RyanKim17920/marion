@@ -101,6 +101,7 @@ fn spawn_in(
     isolation: Isolation,
 ) -> Result<TaskContract, String> {
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: "codex-impl".into(),
@@ -118,6 +119,9 @@ fn spawn_in(
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     // A root caller: depth 0, the same thing `marion run` hands the bridge.
     let caller = Caller::root(
@@ -191,6 +195,9 @@ fn kinds_of(bytes: &[u8]) -> Vec<&'static str> {
             RecordKind::WorkflowStepDecided(_) => "WorkflowStepDecided",
             RecordKind::WorkflowClosed(_) => "WorkflowClosed",
             RecordKind::WorkflowCancelRequested(_) => "WorkflowCancelRequested",
+            RecordKind::RunOpened(_) => "RunOpened",
+            RecordKind::RunCancelRequested(_) => "RunCancelRequested",
+            RecordKind::RunClosed(_) => "RunClosed",
             RecordKind::RetiredHarness(_) => "RetiredHarness",
         })
         .collect()

@@ -147,9 +147,12 @@ impl Bed {
         let answered = self
             .supervisor
             .call(Call::AgentSpawn(AgentSpawnParams {
+                report_schema: None,
                 wider_children: None,
-                budget_tokens: None,
+                budget_usd: None,
                 review_of: None,
+                run: None,
+                base: None,
                 notify_parent: false,
                 agent_type: "codex".into(),
                 prompt: format!("{marker}: run the test's script, then hold until the gate opens"),

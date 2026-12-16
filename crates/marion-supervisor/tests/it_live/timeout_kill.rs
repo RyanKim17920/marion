@@ -189,12 +189,19 @@ fn a_timed_out_opencode_child_leaves_no_surviving_tool_call_descendant() {
         "this cell drives a REAL opencode child; put `opencode` ({}) on PATH",
         pinned_version("opencode")
     );
+    // The built-in type runs on the lane its release takes: `opencode run`'s launch-only sweep
+    // below 2.0.0, the ACP driver's expiry from it (the supervisor's own lane choice).
+    let opencode = marion_core::agent_type::builtin("opencode").expect("the built-in resolves");
+    let expiry = match marion_supervisor::run::on_headless_lane(opencode).harness {
+        marion_core::harness::Harness::Acp => Expiry::Driver,
+        _ => Expiry::TwoStepSweep,
+    };
     a_timed_out_child_leaves_no_surviving_tool_call_descendant(
         "s7-timeout-opencode",
         "opencode",
         Some(marion_core::agent_type::OPENCODE_DEFAULT_MODEL.into()),
         &format!("{OPENCODE_MARKER}: Start the long-running command and keep it running."),
-        Expiry::TwoStepSweep,
+        expiry,
         Bounds::QuietThenBudget,
         || None,
         opencode_bash_script,
@@ -396,6 +403,7 @@ fn expire_one_child(
         ..canned_env(&state, &repo, Some(server.base_url()))
     };
     let req = SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: agent_type.into(),
@@ -413,6 +421,9 @@ fn expire_one_child(
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     };
     let started = Instant::now();
     // A root caller (§6.1 step 2): depth 0, the same top-level `spawn` `marion run` produces.

@@ -1,5 +1,6 @@
 ---
 source: crates/marion-tui/tests/home_screens.rs
+assertion_line: 946
 expression: "at_every_size(&setup_screen(&v, footer))"
 ---
 --- 80x24 ---
@@ -13,7 +14,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
       CODEX_HOME='/Users/me/.local/share/marion/profiles/codex/cx' codex login
   ◐ qwen         0.9.1     sign-in needed              headless · pane
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -31,7 +32,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
    83  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexq"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
   337  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
    83  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "CODEX_HOME='/Users/me/.l"
    12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐cxloggedout"
     9  Style::new().green().bg(Color::Reset)  "●●●●●●●●✓"
@@ -49,7 +50,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
       CODEX_HOME='/Users/me/.local/share/marion/profiles/codex/cx' codex login
   ◐ qwen         0.9.1     sign-in needed              headless · pane
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -73,7 +74,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
    85  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexq"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
   384  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
    83  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "CODEX_HOME='/Users/me/.l"
    12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐cxloggedout"
    10  Style::new().green().bg(Color::Reset)  "●●●●●●●●✓●"
@@ -91,7 +92,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
       CODEX_HOME='/Users/me/.local/share/marion/profiles/codex/cx' codex login
   ◐ qwen         0.9.1     sign-in needed              headless · pane
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -135,9 +136,80 @@ expression: "at_every_size(&setup_screen(&v, footer))"
    85  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexq"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
   384  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
    83  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "CODEX_HOME='/Users/me/.l"
    12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐cxloggedout"
    10  Style::new().green().bg(Color::Reset)  "●●●●●●●●✓●"
    21  Style::new().red().bg(Color::Reset)  "✗tooold,needs≥0.0.350"
    14  Style::new().yellow().bg(Color::Reset)  "◐sign-inneeded"
+
+--- 60x20 ---
+ marion  setup                                 3 of 6 ready
+  harnesses
+  ● claude       2.1.268   ready                       hea…
+    ● work       default · logged in · last limit allowed_…
+    ● personal   logged in
+  ● codex        0.61.0    ready                       hea…
+    ◐ cx         logged out
+      CODEX_HOME='/Users/me/.local/share/marion/profiles/co
+      dex/cx' codex login
+  ◐ qwen         0.9.1     sign-in needed              hea…
+  ● opencode     1.2.3     ready                       hea…
+    ◌ oc         checking…
+  ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    hea…
+  ○ 1 not installed  agy
+
+  api keys
+  ● anthropic    anthropic
+  ● openrouter   openrouter
+  ● openrouter   openrouter:work
+ enter use  a add login  del remove  r re-check  esc back
+--- styles ---
+   73  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexq"
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+  219  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
+   83  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "CODEX_HOME='/Users/me/.l"
+   12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐cxloggedout"
+    8  Style::new().green().bg(Color::Reset)  "●●●●●●●●"
+   21  Style::new().red().bg(Color::Reset)  "✗tooold,needs≥0.0.350"
+   14  Style::new().yellow().bg(Color::Reset)  "◐sign-inneeded"
+
+--- 40x12 ---
+ marion  setup             3 of 6 ready
+  harnesses
+  ● claude       2.1.268   ready      …
+    ● work       default · logged in ·…
+    ● personal   logged in
+  ● codex        0.61.0    ready      …
+    ◐ cx         logged out
+      CODEX_HOME='/Users/me/.local/shar
+      e/marion/profiles/codex/cx' codex
+       login
+  ◐ qwen         0.9.1     sign-in nee…
+ enter use  a add login  esc back
+--- styles ---
+   27  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexq"
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+   86  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
+    8  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·"
+   79  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "CODEX_HOME='/Users/me/.l"
+   12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐cxloggedout"
+    4  Style::new().green().bg(Color::Reset)  "●●●●"
+   12  Style::new().yellow().bg(Color::Reset)  "◐sign-innee…"
+
+--- 80x3 ---
+ marion  setup                                                     3 of 6 ready
+    ◐ cx         logged out
+ enter use  a add login  del remove  r re-check  esc back
+--- styles ---
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+   43  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyuseaddlogi"
+   13  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "enteradelresc"
+   12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "◐cxloggedout"
+
+--- 80x1 ---
+ enter use  a add login  del remove  r re-check  esc back
+--- styles ---
+   29  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "useaddloginremovere-chec"
+   13  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "enteradelresc"

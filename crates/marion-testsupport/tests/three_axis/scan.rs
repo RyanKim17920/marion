@@ -1,8 +1,9 @@
-//! One walk over each file's syntax tree, emitting findings for all three axes.
+//! One walk over each file's syntax tree, emitting findings for all four axes.
 //!
 //! The walker only tracks context — which item it is in, whether that item is test code, how
 //! many loops enclose the current expression, whether the enclosing function sets a file mode —
-//! and hands each node to the per-axis rules in `generality`, `efficiency` and `security`.
+//! and hands each node to the per-axis rules in `generality`, `efficiency`, `security` and
+//! `shape`.
 //! Keeping the context in one place is what lets every rule agree on what "test code" and "the
 //! item a finding belongs to" mean.
 
@@ -10,13 +11,15 @@ use proc_macro2::{Span, TokenStream};
 use syn::visit::{self, Visit};
 
 use crate::walk::Source;
-use crate::{efficiency, generality, security};
+use crate::{efficiency, generality, prose, security, shape};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Axis {
     Generality,
     Efficiency,
     Security,
+    Shape,
+    Prose,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,6 +78,8 @@ pub struct Scanner<'a> {
     pub loop_depth: usize,
     fns: Vec<FnFrame>,
     pub out: Vec<Finding>,
+    /// This file's share of the crate-wide phase-fields rule (see `shape::phase_fields`).
+    pub shape: shape::FileShape,
 }
 
 /// What a function body has done so far, for rules decided when the function ends.
@@ -99,6 +104,15 @@ pub struct FnFrame {
 }
 
 pub fn scan(src: &Source, vocab: &Vocabulary, facts: FileFacts) -> Vec<Finding> {
+    scan_with_shape(src, vocab, facts).0
+}
+
+/// [`scan`], with the facts the crate-wide phase-fields rule judges once every file is read.
+pub fn scan_with_shape(
+    src: &Source,
+    vocab: &Vocabulary,
+    facts: FileFacts,
+) -> (Vec<Finding>, shape::FileShape) {
     let mut s = Scanner {
         vocab,
         file: &src.rel,
@@ -113,11 +127,12 @@ pub fn scan(src: &Source, vocab: &Vocabulary, facts: FileFacts) -> Vec<Finding> 
         loop_depth: 0,
         fns: Vec::new(),
         out: Vec::new(),
+        shape: shape::FileShape::default(),
     };
     s.visit_file(&src.ast);
     s.out.sort();
     s.out.dedup();
-    s.out
+    (s.out, s.shape)
 }
 
 /// Whether a function body spawns marion's own binary and no other: it names
@@ -289,8 +304,13 @@ fn type_name(ty: &syn::Type) -> String {
 }
 
 impl<'ast> Visit<'ast> for Scanner<'_> {
-    // Doc comments and `#[cfg]`s are attributes; nothing in them is code.
-    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+    // Doc comments and `#[cfg]`s are attributes; nothing in them is code. A `#[error("…")]`
+    // message is printed, so the prose rule reads it.
+    fn visit_attribute(&mut self, a: &'ast syn::Attribute) {
+        if !self.in_test() {
+            prose::check_attribute(self, a);
+        }
+    }
 
     fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
         let body = &i.block;
@@ -346,6 +366,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         self.scoped(Some(i.ident.to_string()), &i.attrs, |s| {
             if !s.in_test() {
                 security::check_struct(s, i);
+                shape::check_struct(s, i);
             }
             visit::visit_item_struct(s, i)
         });
@@ -408,6 +429,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         if !self.in_test() {
             efficiency::check_call(self, i);
             security::check_call(self, i);
+            shape::check_call(self, i);
         }
         // A test helper named for marion's binary (`marion(&home, &["login", …])`), or marion's
         // own command-line table (`cli::verb("login")`).
@@ -441,6 +463,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     fn visit_expr_assign(&mut self, i: &'ast syn::ExprAssign) {
         if !self.in_test() {
             security::check_assign(self, i);
+            shape::check_assign(self, i);
         }
         visit::visit_expr_assign(self, i);
     }
@@ -457,6 +480,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
             efficiency::check_method(self, i);
             security::check_method(self, i);
             generality::check_method(self, i);
+            shape::check_method(self, i);
         }
         const EXPECTATION: &[&str] = &["contains", "starts_with", "ends_with", "eq", "ne"];
         let method = i.method.to_string();
@@ -476,8 +500,16 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     fn visit_expr_binary(&mut self, i: &'ast syn::ExprBinary) {
         if !self.in_test() {
             generality::check_binary(self, i);
+            shape::check_binary(self, i);
         }
         visit::visit_expr_binary(self, i);
+    }
+
+    fn visit_expr_match(&mut self, i: &'ast syn::ExprMatch) {
+        if !self.in_test() {
+            shape::check_match(self, i);
+        }
+        visit::visit_expr_match(self, i);
     }
 
     fn visit_pat(&mut self, i: &'ast syn::Pat) {
@@ -492,6 +524,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
             security::check_test_literal(self, i);
         } else {
             generality::check_literal(self, i);
+            prose::check_literal(self, i);
         }
     }
 

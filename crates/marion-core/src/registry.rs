@@ -56,6 +56,16 @@ pub struct ReplayedContract {
     pub changed: Option<u32>,
 }
 
+/// [`ReplayedNode::on_record`]: a node's spend as the journal states it, its run in progress up
+/// to its last figure so far included.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpentOnRecord {
+    pub usage: Option<crate::contract::TokenUsage>,
+    pub cost: crate::price::Cost,
+    /// Oldest first, the latest [`crate::journal::MAX_RECORDED_TURNS`].
+    pub turns: Vec<u64>,
+}
+
 /// One node of the replayed tree.
 ///
 /// The immutable half is the [`SpawnIntent`] itself, held whole rather than copied field by field
@@ -84,6 +94,12 @@ pub struct ReplayedNode {
     /// records were about", which nothing else on the node says once [`Self::pid`] has been
     /// overwritten.
     pub spawn_generation: u32,
+    /// **How many of its process lifetimes ended with no exit on record** — lost with the
+    /// supervisor that ran them, before a later lifetime started. What such a lifetime spent is
+    /// counted only as far as it recorded it: a turn in flight on a lane whose usage arrives at the
+    /// turn's end (or a run on one whose usage arrives at the run's end) is lost for good, so
+    /// [`Self::usage`] and [`Self::cost`] are then a floor, not the node's spend.
+    pub lost_runs: u32,
     pub harness_version: Option<String>,
     pub model: Option<String>,
     pub pid: Option<i32>,
@@ -190,6 +206,14 @@ pub struct ReplayedNode {
     /// Each turn's spend across those runs, oldest first, the latest
     /// [`crate::journal::MAX_RECORDED_TURNS`]: what a sparkline draws for an ended node.
     pub turns: Vec<u64>,
+    /// What those runs cost: each run's tokens priced at the model its record names
+    /// ([`crate::price`]). Zero, with no basis, while no run has recorded one.
+    pub cost: crate::price::Cost,
+    /// **The run in progress's figure so far**, its latest [`crate::journal::UsageExtent::SoFar`]
+    /// record, until the run's whole figure replaces it. Not in [`Self::usage`], [`Self::cost`]
+    /// or [`Self::turns`], which a view adds the running run's live figure to; a reader with no
+    /// live figure (a supervisor that restarted, an offline view) asks [`Self::on_record`].
+    pub so_far: Option<crate::journal::UsageRecorded>,
     /// **This process lifetime was cancelled**: who asked, and whether marion had to kill it
     /// after its grace ([`CancelView::forced`]). `None` for a node never cancelled; a resume
     /// clears it with the rest of the lifetime.
@@ -216,6 +240,7 @@ impl ReplayedNode {
             retired: None,
             spawn_confirmed: false,
             spawn_generation: 0,
+            lost_runs: 0,
             harness_version: None,
             model: None,
             pid: None,
@@ -250,6 +275,8 @@ impl ReplayedNode {
             spawned_ts: None,
             usage: None,
             turns: Vec::new(),
+            cost: Default::default(),
+            so_far: None,
             cancel: None,
         }
     }
@@ -377,7 +404,7 @@ impl ReplayedNode {
     /// tree rather than a record, so counting it as "on record" would make the marking justify
     /// itself.
     pub(crate) fn fate_on_record(&self) -> bool {
-        self.state.is_exited()
+        self.state.is_terminal()
             || self.reap_state == ReapState::ReapedIdle
             || self.reap_intent.is_some()
             || self.spawn_aborted.is_some()
@@ -388,6 +415,32 @@ impl ReplayedNode {
     /// policy decision taken on restart and this is a reading of the journal.
     pub fn is_unresolved(&self) -> bool {
         self.reap_state == ReapState::Live && !self.fate_on_record()
+    }
+
+    /// **Everything the journal says this node spent**: its ended runs, and the run in progress
+    /// as far as its last figure so far — what a reader with no live figure for the run shows, so a
+    /// supervisor killed mid-run loses only what its node spent since that figure.
+    pub fn on_record(&self) -> SpentOnRecord {
+        let Some(s) = &self.so_far else {
+            return SpentOnRecord {
+                usage: self.usage,
+                cost: self.cost,
+                turns: self.turns.clone(),
+            };
+        };
+        let mut turns: Vec<u64> = self.turns.iter().chain(&s.turns).copied().collect();
+        turns.drain(
+            ..turns
+                .len()
+                .saturating_sub(crate::journal::MAX_RECORDED_TURNS),
+        );
+        SpentOnRecord {
+            usage: crate::contract::add_usage_claims(self.usage, Some(s.usage)),
+            cost: self
+                .cost
+                .plus(crate::price::cost(s.model.as_deref(), Some(&s.usage))),
+            turns,
+        }
     }
 
     /// **Whether the journal shows marion deciding this node's fate** — an exit observed or a reap
@@ -415,7 +468,7 @@ impl ReplayedNode {
     /// more a node no supervisor holds. Counting the relaunch as a decision here would make the
     /// second orphaning silent.
     pub fn fate_decided(&self) -> bool {
-        self.state.is_exited() || self.reap_state == ReapState::ReapedIdle
+        self.state.is_terminal() || self.reap_state == ReapState::ReapedIdle
     }
 }
 
@@ -431,7 +484,7 @@ impl ReplayedNode {
         match kind {
             RecordKind::SpawnIntent(i) => self.fold_spawn_intent(i),
             RecordKind::Spawned(s) => self.fold_spawned(s),
-            RecordKind::SpawnAborted(a) => self.spawn_aborted = Some(a.reason),
+            RecordKind::SpawnAborted(a) => self.fold_spawn_aborted(a),
             RecordKind::StateChanged(s) => self.fold_state_changed(s),
             RecordKind::Exited(e) => self.fold_exited(e),
             RecordKind::ReapIntent(i) => self.reap_intent = Some(i.reason),
@@ -441,7 +494,7 @@ impl ReplayedNode {
             // The first cancel of a lifetime is the one that decided it; a second (an escalation,
             // a cascade reaching a node already cancelling) changes nothing about who asked.
             RecordKind::CancelRequested(c) => {
-                if self.cancel.is_none() && !self.state.is_exited() {
+                if self.cancel.is_none() && !self.state.is_terminal() {
                     self.cancel = Some(CancelView {
                         by: c.by,
                         forced: false,
@@ -488,16 +541,28 @@ impl ReplayedNode {
             | RecordKind::WorkflowOpened(_)
             | RecordKind::WorkflowStepDecided(_)
             | RecordKind::WorkflowClosed(_)
-            | RecordKind::WorkflowCancelRequested(_) => {
+            | RecordKind::WorkflowCancelRequested(_)
+            | RecordKind::RunOpened(_)
+            | RecordKind::RunCancelRequested(_)
+            | RecordKind::RunClosed(_) => {
                 unreachable!("a record about no one node returned before selecting a node")
             }
         }
     }
 
-    /// One record per run, so a resumed node's runs add, and their turns follow one another in a
-    /// window as bounded as each record's.
+    /// One whole record per run, so a resumed node's runs add, and their turns follow one another
+    /// in a window as bounded as each record's. A run's figure so far replaces the one before it,
+    /// and its whole figure replaces both, so a run is counted once.
     fn fold_usage_recorded(&mut self, u: crate::journal::UsageRecorded) {
+        if u.extent == crate::journal::UsageExtent::SoFar {
+            self.so_far = Some(u);
+            return;
+        }
+        self.so_far = None;
         self.usage = crate::contract::add_usage_claims(self.usage, Some(u.usage));
+        self.cost = self
+            .cost
+            .plus(crate::price::cost(u.model.as_deref(), Some(&u.usage)));
         self.turns.extend(u.turns);
         let over = self
             .turns
@@ -522,6 +587,10 @@ impl ReplayedNode {
     /// the *process* — the intent, the contracts, the denials, the root readings, the record count,
     /// when it first appeared — is left exactly as the earlier records built it.
     fn fold_spawned(&mut self, s: Spawned) {
+        // A lifetime before this one that never exited was lost, not ended.
+        if self.spawn_generation > 0 && !self.state.is_terminal() {
+            self.lost_runs += 1;
+        }
         self.spawn_confirmed = true;
         self.spawn_generation += 1;
         self.harness_version = Some(s.harness_version);
@@ -542,11 +611,23 @@ impl ReplayedNode {
         }
     }
 
+    /// **An abort before any process of this lifetime existed is a failed launch**: the node moves
+    /// to [`NodeState::LaunchFailed`], terminal, with the abort's reason as what it says. One written
+    /// over a process the journal saw spawn (`restart.rs`'s `AbortedOverALiveSpawn`) or one that
+    /// already ended moves nothing: that process's own records say what became of it.
+    fn fold_spawn_aborted(&mut self, a: crate::journal::SpawnAborted) {
+        if !self.spawn_confirmed && !self.state.is_terminal() {
+            self.state = NodeState::LaunchFailed;
+            self.state_reason = Some(a.reason.clone());
+        }
+        self.spawn_aborted = Some(a.reason);
+    }
+
     /// `Exited` is written by the `Exited` record, which carries the `ProcessExit` too. A
     /// `StateChanged` naming an exit is accepted all the same — it is what the journal says — but
     /// it cannot un-exit a node.
     fn fold_state_changed(&mut self, s: StateChanged) {
-        if !self.state.is_exited() {
+        if !self.state.is_terminal() {
             self.state = s.state;
             self.state_reason = s.reason;
         }
@@ -696,6 +777,8 @@ pub struct Replay {
     races: Vec<ReplayedRace>,
     /// Workflow runs in first-mention order. See [`Replay::workflows`].
     workflows: Vec<ReplayedWorkflow>,
+    /// Runs in first-mention order. See [`Replay::runs`].
+    runs: Vec<ReplayedRun>,
 }
 
 /// **Which nodes a fold touched, in touch order**, so a reader that has seen the tree up to some
@@ -742,14 +825,14 @@ impl Changes {
 }
 
 /// **A step node's run, as a view heads it**: the run's name, how many steps it has, the node's own
-/// step's id, and the run's token budget — copied off the run's opening record onto each node it
+/// step's id, and the run's dollar budget — copied off the run's opening record onto each node it
 /// launched, so a node's summary can carry them without a second lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowHead {
     pub name: String,
     pub steps: u8,
     pub step_id: String,
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
 }
 
 /// A workflow run, as the journal knows it: that it opened, which nodes ran each step, how each
@@ -784,6 +867,18 @@ impl ReplayedWorkflow {
             .map(|(_, a)| a)
             .collect()
     }
+}
+
+/// A run ([`crate::runs`]), as the journal knows it: how it opened, where it is in its life, and
+/// which nodes are its members, in intent order (its members' descendants included, since a node's
+/// run is its parent's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayedRun {
+    pub run_id: crate::runs::RunId,
+    /// `None` only where the journal's head no longer holds the opening record.
+    pub opened: Option<crate::journal::RunOpened>,
+    pub state: crate::runs::RunState,
+    pub nodes: Vec<AgentId>,
 }
 
 /// A race, as the journal knows it: that it opened, which nodes took its seats, and how it was
@@ -856,6 +951,57 @@ impl Replay {
 
     pub fn workflow(&self, id: &crate::workflow::WorkflowId) -> Option<&ReplayedWorkflow> {
         self.workflows.iter().find(|w| &w.wf_id == id)
+    }
+
+    /// Every run the journal mentions, in first-mention order.
+    pub fn runs(&self) -> &[ReplayedRun] {
+        &self.runs
+    }
+
+    pub fn run(&self, id: &crate::runs::RunId) -> Option<&ReplayedRun> {
+        self.runs.iter().find(|r| &r.run_id == id)
+    }
+
+    fn run_mut(&mut self, id: &crate::runs::RunId) -> &mut ReplayedRun {
+        let i = match self.runs.iter().position(|r| &r.run_id == id) {
+            Some(i) => i,
+            None => {
+                self.runs.push(ReplayedRun {
+                    run_id: id.clone(),
+                    opened: None,
+                    state: crate::runs::RunState::Open,
+                    nodes: Vec::new(),
+                });
+                self.runs.len() - 1
+            }
+        };
+        &mut self.runs[i]
+    }
+
+    /// A run's record, or a member's intent: the run's own entry. Each record moves the run's state
+    /// through [`crate::runs::RunState::on`], and one the state refuses moves nothing.
+    fn apply_run(&mut self, kind: &RecordKind) {
+        use crate::runs::RunEvent;
+        let mut step = |id: &crate::runs::RunId, event: RunEvent| {
+            let run = self.run_mut(id);
+            if let Ok(next) = run.state.on(event) {
+                run.state = next;
+            }
+        };
+        match kind {
+            RecordKind::RunOpened(o) => self.run_mut(&o.run_id).opened = Some(o.clone()),
+            RecordKind::RunCancelRequested(c) => step(&c.run_id, RunEvent::Cancel),
+            RecordKind::RunClosed(c) => step(&c.run_id, RunEvent::Close),
+            RecordKind::SpawnIntent(i) => {
+                if let Some(id) = &i.run {
+                    let run = self.run_mut(id);
+                    if !run.nodes.contains(&i.agent_id) {
+                        run.nodes.push(i.agent_id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn workflow_mut(&mut self, id: &crate::workflow::WorkflowId) -> &mut ReplayedWorkflow {
@@ -1065,6 +1211,7 @@ impl Replay {
         }
         self.apply_race(&r.kind);
         self.apply_workflow(&r.kind);
+        self.apply_run(&r.kind);
         let Some(agent_id) = r.agent_id().cloned() else {
             debug_assert!(
                 matches!(r.kind, RecordKind::SupervisorExited(_)) || r.kind.is_group_record()
@@ -1083,7 +1230,7 @@ impl Replay {
                         .get(usize::from(seat.step))
                         .cloned()
                         .unwrap_or_default(),
-                    budget_tokens: opened.budget_tokens,
+                    budget_usd: opened.budget_usd,
                 })
             }),
             _ => None,
@@ -1278,6 +1425,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             })),
             next(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -1304,6 +1454,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             })),
             next(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -1623,7 +1776,7 @@ mod tests {
         // marion measured.
         let root = r.get(&id("root")).unwrap();
         assert!(
-            !root.state.is_exited(),
+            !root.state.is_terminal(),
             "Orphaned is not an exit; nothing observed one"
         );
         assert_eq!(root.exit, None, "no ProcessExit was invented to justify it");
@@ -2025,6 +2178,9 @@ mod tests {
                     race: None,
                     workflow: None,
                     trust: Default::default(),
+                    run: None,
+                    base: None,
+                    report_schema: None,
                 }),
             ),
             record(
@@ -2037,6 +2193,43 @@ mod tests {
         ];
         let r = replay(&bytes(&j));
         assert!(!r.get(&id("a")).unwrap().is_unresolved());
+
+        // **The abort is the node's terminal state**, with its reason, not `Spawning` forever: the
+        // same bytes an older supervisor wrote replay to it, for nothing new is journaled.
+        let a = r.get(&id("a")).unwrap();
+        assert_eq!(a.state, NodeState::LaunchFailed);
+        assert_eq!(
+            a.state_reason.as_deref(),
+            Some("the bridge never handshook within 30 s")
+        );
+        assert!(a.fate_decided() && a.state.is_terminal());
+        assert!(a.state_ts.is_some(), "the abort is what moved it");
+
+        // An abort written over a process the journal saw spawn moves nothing: that process's own
+        // records say what became of it (`restart.rs`'s `AbortedOverALiveSpawn`).
+        let mut over = j.clone();
+        over.insert(
+            1,
+            record(
+                1,
+                RecordKind::Spawned(Spawned {
+                    repo_config_held: Default::default(),
+                    agent_id: id("a"),
+                    harness_version: "2.1.220".into(),
+                    model: None,
+                    pid: Some(11),
+                    start_id: None,
+                    provider: None,
+                    route: None,
+                    credential: None,
+                }),
+            ),
+        );
+        for (seq, r) in over.iter_mut().enumerate() {
+            r.seq = seq as u64;
+        }
+        let r = replay(&bytes(&over));
+        assert_eq!(r.get(&id("a")).unwrap().state, NodeState::Spawning);
     }
 
     /// **`fate_decided` is the observed half of `fate_on_record`, and it survives the `Orphaned`
@@ -2124,6 +2317,9 @@ mod tests {
                     race: None,
                     workflow: None,
                     trust: Default::default(),
+                    run: None,
+                    base: None,
+                    report_schema: None,
                 }),
             ),
             at(
@@ -2351,6 +2547,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             }),
         )];
         if let Some(observation) = change {
@@ -2650,7 +2849,54 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         })
+    }
+
+    /// **Each run is priced at the model its record names, and a node's cost is their sum** — so a
+    /// resumed node's earlier runs count what they cost, and a record that names no model is
+    /// priced at the fallback rate and marks the sum as an estimate.
+    #[test]
+    fn a_nodes_cost_on_replay_prices_each_run_at_its_own_model() {
+        use crate::price::{Basis, Usd};
+        let run = |model: Option<&str>, output| {
+            RecordKind::UsageRecorded(crate::journal::UsageRecorded {
+                extent: Default::default(),
+                model: model.map(str::to_string),
+                agent_id: id("a-1"),
+                usage: crate::contract::TokenUsage {
+                    output,
+                    ..Default::default()
+                },
+                turns: vec![],
+            })
+        };
+        let with_model = run(Some("claude-haiku-4-5"), 1_000_000);
+        assert!(
+            serde_json::to_string(&with_model)
+                .unwrap()
+                .contains(r#""model":"claude-haiku-4-5""#)
+        );
+        let mut bytes = Vec::new();
+        for (seq, kind) in [
+            intent(),
+            with_model,
+            run(Some("claude-sonnet-4-6"), 1_000_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bytes.extend(encode(&record(seq as u64, kind)).unwrap());
+        }
+        let node = replay(&bytes).get(&id("a-1")).unwrap().clone();
+        assert_eq!(node.cost.usd, Usd::from_micros(5_000_000 + 15_000_000));
+        assert_eq!(node.cost.basis, Some(Basis::Listed));
+
+        bytes.extend(encode(&record(3, run(None, 1))).unwrap());
+        let node = replay(&bytes).get(&id("a-1")).unwrap().clone();
+        assert_eq!(node.cost.basis, Some(Basis::Fallback));
     }
 
     /// **A run's usage is one record, and a node's runs add on replay.** The record pins its wire
@@ -2662,6 +2908,8 @@ mod tests {
     fn usage_records_round_trip_and_a_nodes_runs_add_on_replay() {
         let spent = |input, output| {
             RecordKind::UsageRecorded(crate::journal::UsageRecorded {
+                extent: Default::default(),
+                model: None,
                 agent_id: id("a-1"),
                 usage: crate::contract::TokenUsage {
                     input,
@@ -2709,6 +2957,116 @@ mod tests {
 
         let silent = replay(&encode(&record(0, intent())).unwrap());
         assert_eq!(silent.get(&id("a-1")).unwrap().usage, None);
+    }
+
+    /// **A run's figures so far replace one another, its whole replaces them, and each run counts
+    /// once**: a journal ending on a figure so far (a supervisor killed mid-run) keeps the latest
+    /// one beside the ended runs; the run's whole, when it comes, is counted instead of it, never
+    /// beside it; and a lost run settled at its last figure (what a resume writes) adds to the next
+    /// run's. The wire spells the so-far extent and leaves the whole's out, as earlier builds wrote.
+    #[test]
+    fn a_runs_figures_so_far_are_kept_until_its_whole_replaces_them() {
+        use crate::journal::UsageExtent::{SoFar, Whole};
+        let spent = |extent, input| {
+            RecordKind::UsageRecorded(crate::journal::UsageRecorded {
+                extent,
+                model: None,
+                agent_id: id("a-1"),
+                usage: crate::contract::TokenUsage {
+                    input,
+                    ..Default::default()
+                },
+                turns: vec![input],
+            })
+        };
+        assert!(
+            serde_json::to_string(&spent(SoFar, 1))
+                .unwrap()
+                .contains(r#""extent":"so_far""#)
+        );
+        assert!(
+            !serde_json::to_string(&spent(Whole, 1))
+                .unwrap()
+                .contains("extent")
+        );
+        let fold = |kinds: Vec<RecordKind>| {
+            let mut bytes = Vec::new();
+            for (seq, kind) in std::iter::once(intent()).chain(kinds).enumerate() {
+                bytes.extend(encode(&record(seq as u64, kind)).unwrap());
+            }
+            replay(&bytes).get(&id("a-1")).unwrap().clone()
+        };
+        let input = |n: &ReplayedNode| n.on_record().usage.map(|u| u.input);
+
+        // An ended run, then a run killed after two figures so far: the latest is kept, once.
+        let lost = fold(vec![spent(Whole, 100), spent(SoFar, 5), spent(SoFar, 9)]);
+        assert_eq!(lost.usage.map(|u| u.input), Some(100), "only ended runs");
+        assert_eq!(input(&lost), Some(109));
+        assert_eq!(lost.on_record().turns, vec![100, 9]);
+        let cost = |n: &ReplayedNode| n.on_record().cost.usd;
+        assert_eq!(
+            cost(&lost),
+            fold(vec![spent(Whole, 100), spent(Whole, 9)]).cost.usd
+        );
+
+        // The run ends after all: its whole replaces the figures so far.
+        let ended = fold(vec![spent(Whole, 100), spent(SoFar, 9), spent(Whole, 12)]);
+        assert_eq!((ended.so_far.clone(), input(&ended)), (None, Some(112)));
+
+        // A resume settles the lost run at its figure so far, then the new run goes its own way.
+        let resumed = fold(vec![
+            spent(SoFar, 9),
+            spent(Whole, 9),
+            spent(SoFar, 4),
+            spent(Whole, 7),
+        ]);
+        assert_eq!(input(&resumed), Some(16));
+    }
+
+    /// **A lifetime lost with its supervisor is counted, and an ended one is not**: a resume after
+    /// a `kill -9` (no exit between the two `Spawned`) makes the node's recorded spend a floor;
+    /// a resume of a node that exited does not.
+    #[test]
+    fn a_lifetime_lost_before_its_resume_is_counted() {
+        let spawned = |pid| {
+            RecordKind::Spawned(Spawned {
+                agent_id: id("a-1"),
+                harness_version: "1".into(),
+                model: None,
+                pid: Some(pid),
+                start_id: None,
+                provider: None,
+                route: None,
+                credential: None,
+                repo_config_held: Default::default(),
+            })
+        };
+        let exited = || {
+            RecordKind::Exited(crate::journal::Exited {
+                agent_id: id("a-1"),
+                status: crate::contract::ExitStatus::Ok,
+                exit: crate::contract::ProcessExit {
+                    code: Some(0),
+                    signal: None,
+                    description: "exited".into(),
+                },
+            })
+        };
+        let fold = |kinds: Vec<RecordKind>| {
+            let mut bytes = Vec::new();
+            for (seq, kind) in std::iter::once(intent()).chain(kinds).enumerate() {
+                bytes.extend(encode(&record(seq as u64, kind)).unwrap());
+            }
+            replay(&bytes).get(&id("a-1")).unwrap().clone()
+        };
+        assert_eq!(fold(vec![spawned(1)]).lost_runs, 0, "running, not lost");
+        assert_eq!(fold(vec![spawned(1), spawned(2), exited()]).lost_runs, 1);
+        assert_eq!(fold(vec![spawned(1), exited(), spawned(2)]).lost_runs, 0);
+        assert_eq!(
+            fold(vec![spawned(1), spawned(2), spawned(3)]).lost_runs,
+            2,
+            "each lost lifetime counts"
+        );
     }
 
     /// **The harness's own name for the conversation**, journaled as its own record. It cannot
@@ -2971,6 +3329,9 @@ mod tests {
                 budget: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             })
         };
         let opened = RecordKind::RaceOpened(RaceOpened {
@@ -3054,6 +3415,9 @@ mod tests {
                     part: 0,
                 }),
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             })
         };
         let decided = |step: u8, round: u8, verdict: StepVerdict, nodes: &[&str]| {
@@ -3076,7 +3440,7 @@ mod tests {
                     requester: id(crate::workflow::OPERATOR),
                     base: Some("c0ffee".into()),
                     deadline: None,
-                    budget_tokens: Some(1000),
+                    budget_usd: Some(crate::price::Usd::from_micros(1000)),
                     step_ids: vec!["plan".into(), "gate".into()],
                 }),
             ),
@@ -3153,6 +3517,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             })
         };
         let early = RecordKind::StateChanged(StateChanged {
@@ -3283,6 +3650,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             });
             let records: Vec<JournalRecord> = std::iter::once(intent)
                 .chain(kinds)

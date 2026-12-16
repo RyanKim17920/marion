@@ -15,6 +15,7 @@
 
 use marion_core::contract::{AgentId, TokenUsage, add_usage_claims};
 use marion_core::journal::MAX_RECORDED_TURNS;
+use marion_core::price::Cost;
 use marion_core::registry::{Replay, ReplayedNode};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -26,23 +27,54 @@ pub struct Spent {
     pub usage: Option<TokenUsage>,
     /// Oldest first, the latest [`MAX_RECORDED_TURNS`].
     pub turns: Vec<u64>,
+    /// The model the spend is priced at ([`marion_core::price`]): the run's, as its stream named
+    /// it or its launch asked for it. `None` where neither said, or for a sum of recorded runs.
+    pub model: Option<String>,
 }
 
 impl Spent {
+    /// What this spend cost: its tokens priced at its model ([`marion_core::price::cost`]).
+    pub fn cost(&self) -> Cost {
+        marion_core::price::cost(self.model.as_deref(), self.usage.as_ref())
+    }
+
     /// What the journal recorded for `node`: every run that has ended, added.
     pub fn recorded(node: &ReplayedNode) -> Spent {
         Spent {
             usage: node.usage,
             turns: node.turns.clone(),
+            model: None,
         }
+    }
+
+    /// The journal's figure so far for `node`'s run in progress, if one was written
+    /// ([`ReplayedNode::so_far`]) — the run's spend to a view with no live figure for it.
+    pub fn so_far(node: &ReplayedNode) -> Option<Spent> {
+        node.so_far.as_ref().map(|s| Spent {
+            usage: Some(s.usage),
+            turns: s.turns.clone(),
+            model: s.model.clone(),
+        })
     }
 }
 
-/// What a view shows a node as having spent: every run the journal recorded, and while the node
-/// runs, the run in progress on top of them — its earlier runs (a resume) are recorded, the
-/// current one is not yet. An ended node's figure is the journal's alone.
-pub fn shown(exited: bool, recorded: &Spent, live: Option<&Spent>) -> Spent {
-    match live.filter(|_| !exited) {
+/// **The run in progress, as a view counts it**: the figure its sink published while the node
+/// runs — the newest, and this run's whole so far — else the journal's figure so far for it, which
+/// is all a view has once the supervisor that ran it is gone, or once the node ended before its
+/// run's whole figure was journaled.
+pub fn in_progress<'a>(
+    exited: bool,
+    live: Option<&'a Spent>,
+    so_far: Option<&'a Spent>,
+) -> Option<&'a Spent> {
+    live.filter(|_| !exited).or(so_far)
+}
+
+/// What a view shows a node as having spent: every run the journal recorded, and the run in
+/// progress ([`in_progress`]) on top of them — its earlier runs (a resume) are recorded, the
+/// current one is not yet.
+pub fn shown(recorded: &Spent, in_progress: Option<&Spent>) -> Spent {
+    match in_progress {
         None => recorded.clone(),
         Some(live) => {
             let mut turns: Vec<u64> = recorded.turns.iter().chain(&live.turns).copied().collect();
@@ -50,6 +82,7 @@ pub fn shown(exited: bool, recorded: &Spent, live: Option<&Spent>) -> Spent {
             Spent {
                 usage: add_usage_claims(recorded.usage, live.usage),
                 turns,
+                model: live.model.clone(),
             }
         }
     }
@@ -103,7 +136,7 @@ impl Spending {
     /// thread, each time a frame moves the figure: a short lock, no I/O.
     pub fn publish(&self, id: &AgentId, spent: Spent) {
         use std::sync::atomic::Ordering::SeqCst;
-        let total = spent.usage.map_or(0, |u| u.total());
+        let cost = spent.cost();
         if self.lock().insert(id.clone(), spent.clone()).as_ref() != Some(&spent) {
             self.version.fetch_add(1, SeqCst);
             if !self.unannounced.swap(true, SeqCst)
@@ -112,7 +145,7 @@ impl Spending {
                 wake.notify();
             }
             if let Some((book, crossed)) = &self.budgets {
-                for c in book.observe(id, total) {
+                for c in book.observe(id, cost) {
                     // Acted on off this reader thread; a dropped receiver is a supervisor exiting.
                     let _ = crossed.send(c);
                 }
@@ -145,13 +178,32 @@ impl Spending {
 
     /// [`shown`]'s total for `node`, without copying any turns: what a row carries.
     pub fn shown_total(&self, node: &ReplayedNode) -> Option<u64> {
-        let exited = node.state.is_exited();
-        let live = if exited {
+        let live = if node.state.is_terminal() {
             None
         } else {
             self.lock().get(&node.agent_id).and_then(|s| s.usage)
         };
-        add_usage_claims(node.usage, live).map(|u| u.total())
+        let run = live.or(node.so_far.as_ref().map(|s| s.usage));
+        add_usage_claims(node.usage, run).map(|u| u.total())
+    }
+
+    /// What `node` has cost, as a row carries it: every run the journal recorded, priced at each
+    /// run's model, and while it runs the run in progress on top. `None` where nothing claimed any
+    /// spend. Its basis says whether any part was priced at the fallback rate.
+    pub fn shown_cost(&self, node: &ReplayedNode) -> Option<Cost> {
+        let live = if node.state.is_terminal() {
+            None
+        } else {
+            self.lock()
+                .get(&node.agent_id)
+                .filter(|s| s.usage.is_some())
+                .map(Spent::cost)
+        };
+        let live = live.or_else(|| Spent::so_far(node).map(|s| s.cost()));
+        match (node.usage, live) {
+            (None, None) => None,
+            (_, live) => Some(node.cost.plus(live.unwrap_or_default())),
+        }
     }
 
     /// Drop the runs whose node has ended on `tree`: the journal holds their figure now. A run the
@@ -160,7 +212,7 @@ impl Spending {
         let mut runs = self.lock();
         if !runs.is_empty() {
             let before = runs.len();
-            runs.retain(|id, _| tree.get(id).is_none_or(|n| !n.state.is_exited()));
+            runs.retain(|id, _| tree.get(id).is_none_or(|n| !n.state.is_terminal()));
             if runs.len() != before {
                 self.version
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -176,9 +228,11 @@ impl Spending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use marion_core::price::Usd;
 
-    /// **A figure that moves is checked against the budgets, and only a move is**: the line it
-    /// crosses is sent once, and publishing the same figure again sends nothing.
+    /// **A figure that moves is priced and checked against the budgets, and only a move is**: the
+    /// line it crosses is sent once, and publishing the same figure again sends nothing. Haiku 4.5
+    /// input is $1 a million, a millionth of a dollar a token.
     #[test]
     fn a_published_figure_that_crosses_a_budget_line_sends_the_crossing() {
         let book = std::sync::Arc::new(crate::budget::BudgetBook::default());
@@ -187,14 +241,15 @@ mod tests {
             &id,
             None,
             Some(marion_core::budget::Budget {
-                tokens: Some(100),
+                usd: Some(Usd::from_micros(100)),
                 ..Default::default()
             }),
-            0,
+            Cost::default(),
         );
         let (tx, rx) = std::sync::mpsc::channel();
         let s = Spending::default().enforcing(book, tx);
         let spent = |n| Spent {
+            model: Some("claude-haiku-4-5".into()),
             usage: Some(tokens(n)),
             turns: vec![],
         };
@@ -205,7 +260,10 @@ mod tests {
         let c = rx.try_recv().expect("the limit crossed");
         assert_eq!(
             (c.level, c.spent),
-            (marion_core::budget::BudgetLevel::Stop, 120)
+            (
+                marion_core::budget::BudgetLevel::Stop,
+                Usd::from_micros(120)
+            )
         );
         assert!(rx.try_recv().is_err(), "once");
     }
@@ -223,26 +281,52 @@ mod tests {
     #[test]
     fn a_view_adds_the_run_in_progress_to_the_recorded_runs_only_while_the_node_runs() {
         let recorded = Spent {
+            model: None,
             usage: Some(tokens(100)),
             turns: vec![100],
         };
         let live = Spent {
+            model: None,
             usage: Some(tokens(7)),
             turns: vec![3, 4],
         };
-        let running = shown(false, &recorded, Some(&live));
+        let running = shown(&recorded, in_progress(false, Some(&live), None));
         assert_eq!(running.usage, Some(tokens(107)));
         assert_eq!(running.turns, vec![100, 3, 4]);
-        assert_eq!(shown(true, &recorded, Some(&live)), recorded);
-        assert_eq!(shown(false, &recorded, None), recorded);
-        assert_eq!(shown(false, &Spent::default(), None), Spent::default());
+        assert_eq!(
+            shown(&recorded, in_progress(true, Some(&live), None)),
+            recorded
+        );
+        assert_eq!(shown(&recorded, in_progress(false, None, None)), recorded);
+        assert_eq!(shown(&Spent::default(), None), Spent::default());
+        // The journal's figure so far stands in for the run where no live figure does — a
+        // restarted supervisor's view, or a node that ended before its run's whole was written —
+        // and never beside a live one, which already counts it.
+        let so_far = Spent {
+            model: None,
+            usage: Some(tokens(5)),
+            turns: vec![5],
+        };
+        assert_eq!(
+            shown(&recorded, in_progress(false, None, Some(&so_far))).usage,
+            Some(tokens(105))
+        );
+        assert_eq!(
+            shown(&recorded, in_progress(true, Some(&live), Some(&so_far))).usage,
+            Some(tokens(105))
+        );
+        assert_eq!(
+            shown(&recorded, in_progress(false, Some(&live), Some(&so_far))).usage,
+            Some(tokens(107))
+        );
 
         let long = Spent {
+            model: None,
             usage: None,
             turns: vec![1; MAX_RECORDED_TURNS],
         };
         assert_eq!(
-            shown(false, &recorded, Some(&long)).turns.len(),
+            shown(&recorded, Some(&long)).turns.len(),
             MAX_RECORDED_TURNS
         );
     }

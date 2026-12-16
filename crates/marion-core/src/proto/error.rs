@@ -152,6 +152,22 @@ impl RpcError {
         Self::of(FailureKind::Unimplemented, Some(subject), message, spec)
     }
 
+    /// **A client stating a protocol number this build does not speak**
+    /// ([`crate::proto::PROTOCOL_VERSION`]), refused at `session/hello`. `Unsupported`, not
+    /// `Refused`: no retry on this connection or another succeeds until one side is upgraded.
+    pub fn protocol_mismatch(theirs: u32) -> Self {
+        Self::unsupported(
+            "protocol",
+            format!(
+                "this client speaks marion protocol {theirs} and this supervisor speaks protocol \
+                 {}, so it cannot serve this connection. Upgrade whichever side is older; \
+                 `marion --version` names the supervisor's build.",
+                crate::proto::PROTOCOL_VERSION
+            ),
+            "§2",
+        )
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::of(FailureKind::Internal, None, message, "")
     }

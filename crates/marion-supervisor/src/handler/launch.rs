@@ -7,6 +7,7 @@ use marion_core::journal::{KillConfirmed, KillIntent, RecordKind, SpawnIntent};
 use marion_core::node::{NodeState, ReapState};
 use marion_core::proto::{FailureKind, NativeLaunchContext, RpcError, SpawnCaller};
 use marion_core::registry::ReplayedNode;
+use marion_core::report_schema::ReportSchema;
 use marion_core::secret::Secret;
 
 use super::lifecycle::{KillBy, StopReason, journal_failure_before_signal};
@@ -129,8 +130,8 @@ pub(super) fn caught<T, E>(
         Err(payload) => {
             eprintln!(
                 "marion-supervisor: the thread running the {what} node panicked, which is a defect \
-                 in marion: {}. The node is resolved as a failed run so this supervisor can still \
-                 exit (§5.7); its journal records end with the abort the unwind wrote.",
+                 in marion: {}. The node is recorded as a failed run so this supervisor can still \
+                 exit; its journal records end with the abort the unwind wrote.",
                 panic_text(&payload)
             );
             Err(panicked(what))
@@ -363,12 +364,16 @@ impl crate::run::SpawnObserver for NodeOwner {
     }
 
     /// [`RegistryHandle::process_ended`]: this supervisor is the one a `node/kill` reaches.
-    fn process_ended(&self, agent_id: &AgentId) -> bool {
-        self.handle.process_ended(agent_id)
+    fn process_ended(&self, agent_id: &AgentId, reported: bool) -> bool {
+        self.handle.process_ended_reported(agent_id, reported)
     }
 
     fn ended_by(&self, agent_id: &AgentId) -> Option<marion_core::journal::CancelBy> {
         self.handle.ended_by(agent_id)
+    }
+
+    fn marion_end(&self, agent_id: &AgentId) -> Option<crate::run::MarionEnd> {
+        self.handle.marion_end(agent_id)
     }
 }
 
@@ -416,14 +421,11 @@ pub(super) fn check_project(env: &crate::run::Env, repo: &Path) -> Result<(), Rp
         return Err(RpcError::refused(
             "repo",
             format!(
-                "this supervisor serves the project keyed at {}, and {} keys to {}. §2 keys a \
-                     supervisor and its state on the project root — the git common dir — so one \
-                     socket serves one repository and every linked worktree of it, and no other. A \
-                     root created here would be journaled under the project it named while this \
-                     supervisor kept following its own, so marion would report a node that no \
-                     `tree/subscribe` on this socket could ever show. Dial the supervisor for that \
-                     repository instead; refused before the node is claimed, so nothing was written \
-                     under either project.",
+                "this supervisor serves the project keyed at {}, and {} keys to {}. A supervisor \
+                     serves one repository (and every linked worktree of it) and no other, so a \
+                     node started here for another repository would never show in this \
+                     project's tree. Run marion from inside that repository instead. Nothing was \
+                     written under either project.",
                 env.project_dir.path().display(),
                 repo.display(),
                 named.path().display(),
@@ -458,6 +460,8 @@ fn child_request(
     timeout_secs: u64,
 ) -> crate::run::SpawnRequest {
     crate::run::SpawnRequest {
+        // Checked by `agent_spawn` before any launch (`spawn_report_schema`), so never dropped here.
+        report_schema: spawn_report_schema(p).ok().flatten(),
         budget,
         review: None,
         agent_type,
@@ -484,6 +488,151 @@ fn child_request(
         profile: None,
         read_only: false,
         workflow: None,
+        // The run it asked for; its launch decides the run it joins (`run_to_join`).
+        run: p.run.clone(),
+        base: None,
+        base_ref: None,
+    }
+}
+
+/// **A spawn's `base`, resolved**: the commit it names in the operator's repository, with the name
+/// as given, or `None` where it named none. Refused unless it is a plain branch, tag or commit id
+/// that names a commit here, read through landing's hardened git, so no hook or configured program
+/// runs.
+fn spawn_base(
+    env: &crate::run::Env,
+    p: &marion_core::proto::params::AgentSpawnParams,
+) -> Result<Option<(marion_core::contract::Oid, String)>, RpcError> {
+    let Some(name) = p.base.as_deref() else {
+        return Ok(None);
+    };
+    crate::landing::resolve_commit(&env.project_root, "base", name)
+        .map(|commit| Some((marion_core::contract::Oid(commit), name.to_string())))
+        .map_err(|why| RpcError::refused("base", why, "spawn"))
+}
+
+/// **A spawn's `report_schema`, checked**: one marion can hold every report to
+/// ([`ReportSchema::new`]), or `None` where it named none. Refused on a root, which is the
+/// operator's own session and has no contract to carry the data, and refused whole when it uses a
+/// keyword marion does not check, so no report passes a rule marion skipped.
+fn spawn_report_schema(
+    p: &marion_core::proto::params::AgentSpawnParams,
+) -> Result<Option<ReportSchema>, RpcError> {
+    let Some(schema) = &p.report_schema else {
+        return Ok(None);
+    };
+    let racing = !p.candidates.is_empty() || p.race.is_some();
+    if p.caller.is_none() && !racing && p.review_of.is_none() && !operator_contracted(p) {
+        return Err(RpcError::refused(
+            "report_schema",
+            "a root is the operator's own session and has no contract to carry a typed report; \
+             spawn with `isolation: \"worktree\"` for a node that returns data. Refused rather \
+             than dropped.",
+            "spawn",
+        ));
+    }
+    ReportSchema::new(schema.clone())
+        .map(Some)
+        .map_err(|why| RpcError::refused("report_schema", why, "spawn"))
+}
+
+/// **The prompt a relaunch is given.** A resumed session already holds the task, so only the
+/// message goes; a node starting again (no session to hand back) is given its task first, as its
+/// first life was, then the message. The task is read from where marion keeps it and the node
+/// cannot write it ([`marion_core::paths::ProjectDir::prompt`]), so it is the task the node was
+/// given, never one it rewrote. A node with none kept is refused by name, with what to do.
+fn relaunch_prompt(
+    project: &marion_core::paths::ProjectDir,
+    id: &AgentId,
+    session: Option<&str>,
+    message: &str,
+) -> Result<String, RpcError> {
+    if session.is_some() {
+        return Ok(message.to_string());
+    }
+    let task = crate::node_detail::kept_prompt(project, id).ok_or_else(|| {
+        RpcError::refused(
+            "agent_id",
+            format!(
+                "`{}` was lost before its harness wrote a session, so it can only start again, \
+                 and its task was not kept (it ran under an older marion). Nothing was started; \
+                 start the task again as a new node (`marion run` for a root).",
+                id.0
+            ),
+            "§8",
+        )
+    })?;
+    Ok(format!("{task}\n\n{message}"))
+}
+
+/// **The schema a resumed node's reports are held to**: the one its spawn journaled, checked
+/// again — never the copy in its agent dir, which the node may write. One this build cannot check
+/// is refused by name, since dropping it would let any report through.
+fn resumed_report_schema(node: &ReplayedNode) -> Result<Option<ReportSchema>, RpcError> {
+    let Some(schema) = node
+        .intent
+        .as_ref()
+        .and_then(|i| i.report_schema.as_deref().cloned())
+    else {
+        return Ok(None);
+    };
+    ReportSchema::new(schema).map(Some).map_err(|why| {
+        RpcError::refused(
+            "agent_id",
+            format!(
+                "`{}` was spawned with a report schema this marion cannot hold its reports to \
+                 ({why}). Nothing was started.",
+                node.agent_id.0
+            ),
+            "spawn",
+        )
+    })
+}
+
+/// **What `run` and `base` do not combine with**: a race's `base` (its seats are cut together by
+/// the race, which takes none yet), a review's `base` (a reviewer is cut at the work it reads), a
+/// `shared-cwd` node's `base` (it has no worktree to cut), and a root (the operator's own session
+/// in its checkout, which joins no run and is cut from nothing). Refused by name rather than
+/// dropped. A race takes a `run`: every seat joins it ([`RegistryHandle::spawn_race`]).
+fn check_run_and_base(p: &marion_core::proto::params::AgentSpawnParams) -> Result<(), RpcError> {
+    let racing = !p.candidates.is_empty() || p.race.is_some();
+    let root = p.caller.is_none() && !racing && p.review_of.is_none() && !operator_contracted(p);
+    let refused = [
+        (
+            "base",
+            p.base.is_some() && racing,
+            "a race takes no `base` yet",
+        ),
+        (
+            "base",
+            p.base.is_some() && p.review_of.is_some(),
+            "a reviewer is cut at the work it reviews",
+        ),
+        (
+            "base",
+            p.base.is_some() && p.isolation == Some(Isolation::SharedCwd),
+            "a `shared-cwd` node has no worktree to cut",
+        ),
+        (
+            "run",
+            p.run.is_some() && root,
+            "a root is the operator's own session and joins no run; spawn with \
+             `isolation: \"worktree\"` for a run's member",
+        ),
+        (
+            "base",
+            p.base.is_some() && root,
+            "a root runs in the operator's checkout and is cut from nothing; spawn with \
+             `isolation: \"worktree\"` for a node cut from a base",
+        ),
+    ];
+    match refused.into_iter().find(|(_, stated, _)| *stated) {
+        Some((field, _, why)) => Err(RpcError::refused(
+            field,
+            format!("{why}. Refused rather than dropped."),
+            "spawn",
+        )),
+        None => Ok(()),
     }
 }
 
@@ -493,7 +642,9 @@ fn sent_task(req: &crate::run::SpawnRequest) -> Option<marion_core::proto::resul
     let prompt = crate::run::agent_types(&req.repo)
         .ok()
         .and_then(|t| t.resolve(&req.agent_type))
-        .map(|t| crate::run::child_prompt(&t, &req.prompt))?;
+        .map(|t| {
+            crate::run::child_prompt(&t, &req.prompt, req.isolation, req.report_schema.as_ref())
+        })?;
     Some(crate::node_detail::task_of(
         &prompt,
         req.acceptance_criteria.clone(),
@@ -506,12 +657,14 @@ fn sent_task(req: &crate::run::SpawnRequest) -> Option<marion_core::proto::resul
 pub(super) fn unminted_token(agent: &AgentId) -> RpcError {
     RpcError::refused(
         &agent.0,
-        "this supervisor did not mint that node token, so it cannot tell the caller it claims to \
-         be from any other process that can reach this socket. §5.4 binds a capability token to an \
-         `AgentId`; the supervisor holds the binding and there is no round trip that could \
-         establish one for a node it does not own. A node whose supervisor has restarted is in \
-         this case and it is not a mistake the caller made — its parent is `Orphaned` (§7.2) and \
-         needs an operator, not a retry.",
+        format!(
+            "this supervisor did not mint that node token for node `{}`, so it cannot tell that \
+             the caller is that node. Check that the node id and its token belong together: a \
+             wrong or mistyped id is the usual cause. A token also stops working when the node's \
+             supervisor restarts; such a node cannot reconnect, and `marion ls` shows it as \
+             orphaned.",
+            agent.0
+        ),
         "§5.4, §6.1",
     )
 }
@@ -543,7 +696,7 @@ fn check_operator_contracted(
             format!(
                 "a spawn with no `caller` and a worktree is a contracted node the operator asked \
                  for: it runs in its own worktree under a contract, and `{field}` belongs to a \
-                 root in the operator's checkout. Refused rather than dropped (§11 item 23)."
+                 root in the operator's checkout. Drop `{field}` from this spawn."
             ),
             "§6.6, §9, §11 item 23",
         )),
@@ -561,9 +714,10 @@ pub(super) fn root_spawn_authorized(peer: Peer) -> Result<(), RpcError> {
                 "this connection's peer runs as uid {uid} and this supervisor runs as uid {own}. A \
                  spawn with no `caller` creates a **root**, which is the one call on this socket \
                  that starts work rather than describing it, and marion authorizes it by \
-                 filesystem permission on the socket: §2's path is under `<state>` (or \
-                 `/tmp/marion-<uid>`), created 0700 with the socket 0600, so another user reaching \
-                 it means the permissions are not what marion set."
+                 filesystem permission on the socket: its directory under `<state>` (or \
+                 `/tmp/marion-<uid>`) is created 0700 with the socket 0600, so another user \
+                 reaching it means the permissions are not what marion set. Check who owns the \
+                 socket's directory and run marion as that user."
             ),
             "§2, §5.4",
         )),
@@ -583,9 +737,8 @@ fn gate_refusal(e: marion_core::agent_type::SpawnGateError) -> RpcError {
         "caller",
         format!(
             "{e}. The bound and the value that broke it are read from the **caller's** agent type \
-             and the supervisor's own registry, never from the call — §6.1 step 2 says the gates \
-             read the caller's type, and a caller that could state its own depth or child count \
-             could state one that passes."
+             and the supervisor's own registry, never from the call: a caller that could state its \
+             own depth or child count could state one that passes."
         ),
         "§6.1, §3.1",
     )
@@ -597,7 +750,7 @@ fn spawn_refused_before_the_node_existed() -> RpcError {
         "marion refused this spawn before it minted a node: the agent type is not a built-in and \
          not a row of the tree's .marion/agents.toml, or the requested writable scope is outside \
          that type's ceiling. Nothing was journaled and nothing was started, so there is no node \
-         to look up. (§3.1, §5.4)",
+         to look up. Name a built-in type or add a row for it to .marion/agents.toml.",
         "§3.1",
     )
 }
@@ -621,10 +774,21 @@ fn tree_types(repo: &Path) -> Result<marion_core::agent_type::AgentTypes, RpcErr
 ///
 /// With `project`, the node's own recorded table ([`crate::types_snapshot`]) where it has one, so a
 /// resumed child is the type its tree started with, not whatever its parent's worktree now says.
+///
+/// **A headless node is compared on its lane** (`headless`, the release its relaunch will launch
+/// at; `None` for a pane, which is always the row's TUI): a launch journals the harness
+/// [`crate::run::on_headless_lane_at`] chose, so a plain `opencode` 2.x node is journaled as
+/// `acp`, and comparing the row's own harness refused every such resume. The relaunch resolves the
+/// lane again at the installed release, the one way a launch does, so **a node whose lane the
+/// installed release no longer picks is refused**, never moved: a session `opencode acp` created is
+/// one `opencode run` was never given, and the reverse, so resuming on the other lane would start
+/// a different session under the same id. The refusal names both lanes, the release and the floor
+/// that moves between them, and never the operator's file for a built-in.
 pub(super) fn recorded_type(
     project: Option<&marion_core::paths::ProjectDir>,
     repo: &Path,
     intent: &SpawnIntent,
+    headless: Option<&crate::run::LaneRelease>,
 ) -> Result<marion_core::agent_type::AgentType, RpcError> {
     let resolved = match project {
         Some(project) => {
@@ -637,21 +801,79 @@ pub(super) fn recorded_type(
     let ty = resolved.ok_or_else(|| {
         Unprojectable::UnknownAgentType(intent.agent_type.clone()).as_error(&intent.agent_id)
     })?;
-    if ty.harness != intent.harness {
+    let ran_as = match headless {
+        Some(at) => crate::run::on_headless_lane_at(ty.clone(), at).harness,
+        None => ty.harness,
+    };
+    if ran_as != intent.harness {
         return Err(RpcError::refused(
             "agent_type",
-            format!(
-                "`{}` was journaled as {} and {} now says {}; marion will not resume a node under \
-                 a different harness than it recorded",
-                intent.agent_type,
-                intent.harness,
-                crate::run::AGENT_TYPES_FILE,
-                ty.harness
-            ),
+            moved_harness(intent, &ty, ran_as, headless),
             "§3.1, §8",
         ));
     }
     Ok(ty)
+}
+
+/// [`recorded_type`]'s refusal, naming what moved: the row's lane at the installed release, a
+/// built-in's harness, or the operator's row.
+fn moved_harness(
+    intent: &SpawnIntent,
+    ty: &marion_core::agent_type::AgentType,
+    ran_as: marion_core::harness::Harness,
+    headless: Option<&crate::run::LaneRelease>,
+) -> String {
+    let name = &intent.agent_type;
+    let journaled = intent.harness;
+    let row = marion_harness::adapter::harness_spec(ty.harness);
+    // A lane change: one side is the row's own lane and the other the one it moves to from its
+    // floor, so the node ran on the moved lane exactly when it was not journaled as the row.
+    let own_lane = [journaled, ran_as].contains(&ty.harness);
+    let lane = match (headless, row.headless_lane) {
+        (Some(at), marion_harness::spec::HeadlessLane::AcpFrom { floor, .. }) if own_lane => {
+            Some((at, floor))
+        }
+        _ => None,
+    };
+    if let Some((at, (major, minor, patch))) = lane {
+        let program = row.program.unwrap_or("the harness");
+        let installed = match crate::run::lane_release_read(ty.harness, at) {
+            marion_harness::spec::Release::Known(r) => format!("{program} {r}"),
+            marion_harness::spec::Release::Unread => {
+                format!("{program}, whose `--version` did not answer,")
+            }
+        };
+        let side = match journaled == ty.harness {
+            true => format!("before {major}.{minor}.{patch}"),
+            false => format!("{major}.{minor}.{patch} or later"),
+        };
+        return format!(
+            "`{name}` ran on its {journaled} lane and the installed {installed} runs a headless \
+             `{name}` node on its {ran_as} lane; marion will not resume a node on another lane than \
+             it recorded, because a session one lane created is not one the other can continue. \
+             Install a {program} release {side} to resume it, or start a new run"
+        );
+    }
+    if marion_core::agent_type::builtin(name).is_some() {
+        return format!(
+            "`{name}` was journaled as {journaled} and the built-in `{name}` now runs as {ran_as}; \
+             marion will not resume a node under a different harness than it recorded"
+        );
+    }
+    format!(
+        "`{name}` was journaled as {journaled} and {} now says {ran_as}; marion will not resume a \
+         node under a different harness than it recorded",
+        crate::run::AGENT_TYPES_FILE,
+    )
+}
+
+/// **The lane a relaunch of `node` is compared on** ([`recorded_type`]): the installed release's,
+/// which is the one its relaunch launches at, for a headless node; none for a pane.
+fn headless_at(
+    node: &marion_core::registry::ReplayedNode,
+) -> Option<&'static crate::run::LaneRelease> {
+    const INSTALLED: crate::run::LaneRelease = crate::run::LaneRelease::Installed;
+    (!node.harness_pane).then_some(&INSTALLED)
 }
 
 /// A **child**'s launch failed between its intent and its process, and this is why.
@@ -672,10 +894,8 @@ pub(super) fn spawn_failed_before_the_process_existed(
         FailureKind::Internal,
         Some(&agent_id.0),
         format!(
-            "node `{}` was journaled and its launch failed before any process existed: {}. Its \
-             `SpawnIntent` is resolved by a `SpawnAborted` beside it, which after §11 item 28 step \
-             1 is evidence that **no process exists**, not merely consistent with it (§7.2). A \
-             worktree may be left behind; a process is not.",
+            "node `{}` failed to launch before any process started: {}. Nothing is left \
+             running, though a worktree may be left behind.",
             agent_id.0,
             launch_failed_reason(why)
         ),
@@ -701,13 +921,21 @@ fn launch_failed_reason(why: Option<&str>) -> String {
 /// harness with no root surface — each of which already names the directory and the remedy.
 /// Dropping that on the floor and answering "the launch failed" is a refusal an operator cannot
 /// act on.
-fn root_launch_failed(agent_id: &AgentId, why: Option<&str>) -> RpcError {
+///
+/// **What it says of the record is what the journal holds**: a root refused once its type resolved
+/// is journaled as failed, which `marion ls` shows; one refused before that left no record.
+fn root_launch_failed(agent_id: &AgentId, why: Option<&str>, journaled: bool) -> RpcError {
     let why = launch_failed_reason(why);
+    let record = if journaled {
+        "`marion ls` lists it as failed, with this reason"
+    } else {
+        "nothing was journaled for it"
+    };
     RpcError::of(
         FailureKind::Internal,
         Some(&agent_id.0),
         format!(
-            "root `{}` was journaled and its launch failed before any process existed: {why}",
+            "root `{}` failed to launch before any process existed: {why}. {record}.",
             agent_id.0
         ),
         "§7.2",
@@ -821,6 +1049,24 @@ fn listed_workspace(
     })
 }
 
+/// **A resumed node's wall clock, at either depth**: the bound its first life was launched under,
+/// off its own intent, and the type's only where an older intent recorded none. A child resumed
+/// under its type's bound instead came back with 900 s after a launch of 400 s.
+fn resumed_bound_secs(node: &ReplayedNode, type_secs: u64) -> u64 {
+    crate::root::blocked_bound_secs(node.intent.as_ref().and_then(|i| i.timeout_secs), type_secs)
+}
+
+/// Whether `node`'s harness writes its session only once the model has replied — its row's
+/// [`marion_harness::spec::Resume::written_once_replied`]. On such a row the journal names a
+/// session only after a turn has ended, so a node that names none never replied and has none.
+fn session_written_once_replied(node: &ReplayedNode) -> bool {
+    node.intent.as_ref().is_some_and(|i| {
+        marion_harness::adapter::harness_spec(i.harness)
+            .resume
+            .is_some_and(marion_harness::spec::Resume::written_once_replied)
+    })
+}
+
 fn resumable_root_cwd(project_root: &std::path::Path) -> PathBuf {
     match project_root.file_name() {
         Some(name) if name == ".git" => project_root
@@ -841,7 +1087,7 @@ pub(super) fn root_spec_from_spawn(
         os_sandbox: env.os_sandbox,
         wider_children: p.wider_children.unwrap_or(false),
         // A root has no ancestor to narrow it: its type's budget and the tree limit it was run with.
-        budget: marion_core::budget::resolve(agent_type.budget, p.budget_tokens, None),
+        budget: marion_core::budget::resolve(agent_type.budget, p.budget_usd, None),
         agent_type: p.agent_type.clone(),
         prompt: p.prompt.clone(),
         native_launch: p.native_launch.as_deref().cloned(),
@@ -871,6 +1117,7 @@ pub(super) fn root_spec_from_spawn(
         // `root::prepare` journals it onto the node's `SpawnIntent`, and `launch_root` enforces
         // the same value: one clock, enforced and reported.
         bound_secs: crate::root::blocked_bound_secs(p.timeout_secs, agent_type.timeout.0.as_secs()),
+        lane_release: crate::run::LaneRelease::Installed,
         // The operator's choice of login for this root, where the client stated one.
         profile: p.profile.clone(),
     }
@@ -892,10 +1139,9 @@ impl RegistryHandle {
         let (type_name, depth) = self.live.read(|r| {
             let node = r.tree().get(&c.agent_id).ok_or_else(|| {
                 RpcError::internal(format!(
-                    "this supervisor owns node `{}` and its journal has no `SpawnIntent` for it, \
-                     so §6.1 step 2's gates have no agent type and no depth to read. Refusing \
-                     rather than assuming a default: an assumed `max_depth` is a constant \
-                     pretending to be a lookup.",
+                    "this supervisor owns node `{}` but its journal has no spawn record for it, \
+                     so marion cannot read the node's agent type or depth to check this spawn's \
+                     limits. Refused rather than guessed; this is a defect in marion.",
                     c.agent_id.0
                 ))
             })?;
@@ -945,13 +1191,9 @@ impl RegistryHandle {
                 return Err(RpcError::refused(
                     "repo",
                     "a spawn with no `caller` is a client creating a root, and only the client \
-                     knows which tree the root is of. §2 keys this supervisor on `git rev-parse \
-                     --git-common-dir`, so it serves a repository *and every linked worktree of \
-                     it* over one socket and one journal — `<state>/<project-hash>` names the \
-                     project, never the working tree, and no derivation here could recover which \
-                     of them was meant. A worktree branched from the wrong tree's HEAD is a real \
-                     branch off real commits with nothing reporting a problem, so the field is \
-                     required rather than defaulted to the supervisor's own project root.",
+                     knows which tree the root is of. One supervisor serves a repository *and \
+                     every linked worktree of it*, so it cannot tell which of them was meant. \
+                     Name the working tree in `repo`.",
                     "§2, §6.6",
                 ));
             }
@@ -997,13 +1239,10 @@ impl RegistryHandle {
                 "isolation",
                 format!(
                     "a spawn without a `caller` creates a **root**, and a root's workspace is not a \
-                     choice: it is the operator's own checkout at the `repo` this call names, which \
-                     is what §9's change record measures. `isolation: {:?}` is therefore either a \
-                     description of what marion already does or a request to run the operator's own \
-                     run somewhere else. Refused rather than dropped, because a parameter that is \
-                     accepted and not acted on tells the caller their choice was honoured (§11 item \
-                     23). `isolation` belongs on a child spawn, where the parent really is choosing \
-                     between §6.6's two workspaces.",
+                     choice: it is the operator's own checkout at the `repo` this call names. \
+                     `isolation: {:?}` would be ignored, so it is refused instead. Drop it here; \
+                     `isolation` belongs on a child spawn, where the parent chooses between a \
+                     worktree and its own directory.",
                     iso.as_wire()
                 ),
                 "§6.6, §9, §11 item 23",
@@ -1019,10 +1258,9 @@ impl RegistryHandle {
         if p.caller.is_none() && p.allow_concurrent_writes.is_some() && !operator_contracted(p) {
             return Err(RpcError::refused(
                 "allow_concurrent_writes",
-                "a spawn without a `caller` creates a root, and §6.6's write-conflict rule is about \
-                 a *child* sharing a caller's cwd. A root has no parent to share with, so there is \
-                 no guard here to lift and nothing for this field to permit. Refused rather than \
-                 dropped (§11 item 23).",
+                "a spawn without a `caller` creates a root, and the write-conflict rule this field \
+                 lifts is about a *child* sharing a caller's directory. A root has no parent to \
+                 share with, so the field would be ignored; drop it from this spawn.",
                 "§6.6, §11 item 23",
             ));
         }
@@ -1057,11 +1295,11 @@ impl RegistryHandle {
         Err(RpcError::refused(
             field,
             format!(
-                "a spawn without a `caller` creates a **root**, and §9 gives a root no contract: it \
-                 runs in the operator's own checkout, and nothing would check `{field}` against \
-                 it. Refused rather than dropped, because a caller told nothing would believe its \
-                 checks ran (§11 item 23). State it on a child spawn, whose worktree and contract \
-                 are what it is checked against."
+                "a spawn without a `caller` creates a **root**, and a root has no task contract: \
+                 it runs in the operator's own checkout, and nothing would check `{field}` \
+                 against it. Refused rather than ignored, so no caller believes its checks ran. \
+                 State it on a child spawn, whose worktree and contract are what it is checked \
+                 against."
             ),
             "§6.7, §9, §11 item 23",
         ))
@@ -1074,12 +1312,10 @@ impl RegistryHandle {
         if p.caller.is_some() && p.no_change_record.is_some() {
             return Err(RpcError::refused(
                 "no_change_record",
-                "a spawn with a `caller` must not state `no_change_record`: §9's change record is \
+                "a spawn with a `caller` must not state `no_change_record`: the change record is \
                  a root's, because only a root runs in the operator's own checkout. A child runs \
-                 in a worktree marion made for it (§6.6) and its writes are judged against that \
-                 worktree's own scope, so there is no snapshot of anybody's tree here to decline. \
-                 Refused rather than dropped, because a parameter that is accepted and not acted \
-                 on tells the caller their choice was honoured (§11 item 23).",
+                 in a worktree marion made for it and its writes are judged against that \
+                 worktree's own scope, so the field would be ignored; drop it from this spawn.",
                 "§9, §11 item 23",
             ));
         }
@@ -1124,6 +1360,8 @@ impl RegistryHandle {
         Self::check_child_no_change_record(p)?;
         Self::check_child_pane(p)?;
         Self::check_child_wider(p)?;
+        check_run_and_base(p)?;
+        spawn_report_schema(p)?;
         crate::profiles::check_child_profile(p)?;
         crate::trust::check_child_spawn(p)?;
         let Some(env) = self.spawn_env.clone() else {
@@ -1191,19 +1429,22 @@ impl RegistryHandle {
         agent_type::check_spawn_gates(&caller.agent_type, caller.depth, caller.live_children)
             .map_err(gate_refusal)?;
 
+        let base = spawn_base(&env, p)?;
         let task_id = mint_task_id()?;
+        // A parent's remainder already counts the run it is in, so the run needs no second clamp.
         let budget = self.child_budget(
             &repo,
             &p.agent_type,
-            p.budget_tokens,
+            p.budget_usd,
             Some(&caller_id.agent_id),
+            None,
         );
         // Never past what is left of the clock above it: a child cannot outlive its parent.
         let wall = self.child_wall_secs(
             p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS),
             &caller_id.agent_id,
         )?;
-        let req = child_request(
+        let mut req = child_request(
             p,
             repo.clone(),
             p.agent_type.clone(),
@@ -1212,6 +1453,7 @@ impl RegistryHandle {
             budget,
             wall,
         );
+        (req.base, req.base_ref) = base.unzip();
         // A background spawn's end is owed to its caller as a message (turn delivery).
         let announce_to = p.notify_parent.then(|| caller_id.agent_id.clone());
         self.start_child(
@@ -1240,19 +1482,25 @@ impl RegistryHandle {
     ) -> Result<marion_core::proto::result::AgentSpawnResult, RpcError> {
         // Held to the intent for the same reason a child's spawn holds it: a quit or a race's
         // count must see this node once it is decided.
+        let base = spawn_base(&env, p)?;
         let decision = lock(&self.spawn_decision);
         self.live.refresh();
         let task_id = mint_task_id()?;
-        let budget = self.child_budget(&repo, &p.agent_type, p.budget_tokens, None);
-        let req = child_request(
+        // A member of a run is given no more than the run has left, and no longer than its clock:
+        // the run stands to it as a parent does.
+        let run = p.run.as_ref();
+        let budget = self.child_budget(&repo, &p.agent_type, p.budget_usd, None, run);
+        let wall = self.run_wall_secs(p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS), run)?;
+        let mut req = child_request(
             p,
             repo.clone(),
             p.agent_type.clone(),
             p.model.clone(),
             None,
             budget,
-            p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS),
+            wall,
         );
+        (req.base, req.base_ref) = base.unzip();
         let requester = crate::run::Requester::Operator {
             allow_wider_children: p.wider_children == Some(true),
         };
@@ -1386,6 +1634,9 @@ impl RegistryHandle {
 
         let decision = lock(&self.spawn_decision);
         self.live.refresh();
+        // The run every seat joins, decided once before the race is written: a run that takes no
+        // member refuses the race, not each seat in turn. Each seat's launch decides it again.
+        let run = self.run_to_join(p.run.as_ref(), caller_id.map(|c| &c.agent_id))?;
         // A node's race seats its children; the operator's seats contracted nodes of its own.
         let caller = match caller_id {
             Some(c) => {
@@ -1396,10 +1647,11 @@ impl RegistryHandle {
             None => None,
         };
         let asked = p.timeout_secs.unwrap_or(DEFAULT_SPAWN_TIMEOUT_SECS);
-        // Every seat's clock, never past what is left of the caller's: refused before any seat.
+        // Every seat's clock, never past what is left of the caller's, or the run's for the
+        // operator's seats: refused before any seat.
         let wall = match caller_id {
             Some(c) => self.child_wall_secs(asked, &c.agent_id)?,
-            None => asked,
+            None => self.run_wall_secs(asked, run.as_ref())?,
         };
         let (types, file) = crate::run::agent_types_read(&repo)
             .map_err(|e| RpcError::refused("agent_type", e.to_string(), "§3.1"))?;
@@ -1497,8 +1749,9 @@ impl RegistryHandle {
                     self.child_budget(
                         &repo,
                         &candidate.agent_type,
-                        p.budget_tokens,
+                        p.budget_usd,
                         caller_id.map(|c| &c.agent_id),
+                        run.as_ref(),
                     ),
                     wall,
                 );
@@ -1509,6 +1762,7 @@ impl RegistryHandle {
                         ..s.seat.clone()
                     },
                     base: s.base.clone(),
+                    task: s.task.clone(),
                 });
                 let sent = sent_task(&req);
                 let (agent_id, state) = self.launch_child(
@@ -1700,7 +1954,7 @@ impl RegistryHandle {
         let Some(node) = self.live.read(|r| r.tree().get(agent_id).cloned()) else {
             return false;
         };
-        if node.state.is_exited() {
+        if node.state.is_terminal() {
             return true;
         }
         let retire = node.reap_state == ReapState::ReapedIdle;
@@ -1747,17 +2001,23 @@ impl RegistryHandle {
     /// changed something. Every refusal is [`crate::review::refusal`]'s plain sentence. Shared by a
     /// fresh review and by the resume of a reviewer, so a resumed reviewer is as read-only and as
     /// grounded as the one it continues.
+    ///
+    /// `scope` is what the asker may read: a node asking to review a node outside its subtree is
+    /// answered as for an id the journal never recorded, since a review hands the reviewer that
+    /// node's task, report and diff.
     pub(super) fn reviewed(
         &self,
         env: &crate::run::Env,
+        repo: &Path,
         target: &AgentId,
+        scope: &super::ReadScope,
     ) -> Result<Reviewed, RpcError> {
         let refuse = |why: String| RpcError::refused(&target.0, why, "review");
         let (intent, state, model) = self
             .live
             .read(|r| {
-                r.tree()
-                    .get(target)
+                scope
+                    .node(r.tree(), target)
                     .map(|n| (n.intent.clone(), n.state, n.model.clone()))
             })
             .ok_or_else(|| {
@@ -1766,7 +2026,7 @@ impl RegistryHandle {
                     "no node with that id is in this project's journal",
                 ))
             })?;
-        if !state.is_exited() {
+        if !state.is_terminal() {
             return Err(refuse(crate::review::refusal(
                 target,
                 "it has not ended yet; wait for it to finish, then ask again",
@@ -1798,12 +2058,88 @@ impl RegistryHandle {
                 ))
             })?;
         let review = crate::review::target(target, &contract).map_err(refuse)?;
+        let review = self.whole_change(env, repo, review, &intent, &contract);
         Ok(Reviewed {
             review,
             contract,
             intent,
             model,
         })
+    }
+
+    /// **The whole change a review judges** ([`crate::review::Target`]): where the reviewed node
+    /// was cut at earlier nodes' work ([`crate::review::built_on`]), the patch and paths from the
+    /// base the earliest of them started from to the reviewed commit. A node cut at `HEAD`, or a
+    /// chain git cannot diff (a pruned object), keeps its own change: never a guessed one.
+    fn whole_change(
+        &self,
+        env: &crate::run::Env,
+        repo: &Path,
+        review: crate::review::Target,
+        intent: &SpawnIntent,
+        contract: &marion_core::contract::TaskContract,
+    ) -> crate::review::Target {
+        use crate::review::{CutAt, Work};
+        let cut_at = CutAt::of(intent);
+        if cut_at == CutAt::Head {
+            return review;
+        }
+        let reviewed = Work {
+            agent_id: review.agent_id.clone(),
+            base: contract.base_commit.clone(),
+            commit: review.commit.clone(),
+            cut_at: cut_at.clone(),
+        };
+        // Only the nodes a link can reach: the workflow's own, or any for a named ref.
+        let candidates: Vec<(AgentId, marion_core::contract::TaskId, CutAt)> =
+            self.live.read(|r| {
+                r.tree()
+                    .nodes()
+                    .iter()
+                    .filter(|n| n.agent_id != review.agent_id && n.state.is_terminal())
+                    .filter_map(|n| {
+                        let i = n.intent.as_ref()?;
+                        let theirs = CutAt::of(i);
+                        let reachable = match &cut_at {
+                            CutAt::Workflow(_) => theirs == cut_at,
+                            _ => true,
+                        };
+                        reachable.then(|| (n.agent_id.clone(), i.task_id.clone(), theirs))
+                    })
+                    .filter_map(|(a, t, c)| Some((a, t?, c)))
+                    .collect()
+            });
+        let others: Vec<Work> = candidates
+            .into_iter()
+            .filter_map(|(agent_id, task, cut_at)| {
+                let bytes = std::fs::read(env.project_dir.agent(&agent_id).contract(&task)).ok()?;
+                let c: marion_core::contract::TaskContract = serde_json::from_slice(&bytes).ok()?;
+                Some(Work {
+                    agent_id,
+                    base: c.base_commit,
+                    commit: c.completion.and_then(|c| c.commit),
+                    cut_at,
+                })
+            })
+            .collect();
+        let chain = crate::review::built_on(&reviewed, &others);
+        let (Some(first), Some(commit)) = (chain.first(), review.commit.as_ref()) else {
+            return review;
+        };
+        let Some(base) = first.base.clone() else {
+            return review;
+        };
+        let built_on = chain.iter().map(|w| w.agent_id.clone()).collect();
+        match crate::spawn::commits_change(repo, &base, commit) {
+            Ok((diff, paths)) => review.spanning(base, built_on, diff, paths),
+            Err(e) => {
+                eprintln!(
+                    "marion: the review of {} shows only its own change: {e}",
+                    review.agent_id.0
+                );
+                review
+            }
+        }
     }
 
     /// **`agent/spawn` with `review_of`: a read-only reviewer of an ended node** ([`crate::review`]).
@@ -1842,6 +2178,11 @@ impl RegistryHandle {
                 repo
             }
         };
+        // A node reviews only work it may read: its own subtree's.
+        let scope = match p.caller.as_ref() {
+            Some(c) => super::ReadScope::Subtree(c.agent_id.clone()),
+            None => super::ReadScope::Everything,
+        };
         let decision = lock(&self.spawn_decision);
         self.live.refresh();
         let Reviewed {
@@ -1849,7 +2190,7 @@ impl RegistryHandle {
             contract,
             intent,
             model,
-        } = self.reviewed(&env, target)?;
+        } = self.reviewed(&env, &repo, target, &scope)?;
         let agent_type = tree_types(&repo)?
             .resolve(&intent.agent_type)
             .ok_or_else(|| {
@@ -1873,11 +2214,13 @@ impl RegistryHandle {
         // said so in the answer; its contract says it again (`run::record_review`).
         let note = tree_types(&repo)?
             .resolve(&reviewer)
-            .and_then(|t| crate::review::unguarded(t.harness))
+            .and_then(|t| crate::review::unguarded(t.harness, t.acp_agent.as_deref()))
             .map(str::to_string);
         let req = crate::run::SpawnRequest {
+            // A reviewer may be asked for data beside its findings; checked by `agent_spawn`.
+            report_schema: spawn_report_schema(p).ok().flatten(),
             race: None,
-            budget: self.child_budget(&repo, &reviewer, None, Some(target)),
+            budget: self.child_budget(&repo, &reviewer, None, Some(target), None),
             agent_type: reviewer,
             prompt: crate::review::prompt(&review, &contract),
             repo: repo.clone(),
@@ -1894,6 +2237,11 @@ impl RegistryHandle {
             review: Some(review),
             read_only: false,
             workflow: None,
+            // A reviewer is in the run of the node it reviews; its launch decides
+            // (`run_to_join`), refusing a spawn that named another.
+            run: p.run.clone(),
+            base: None,
+            base_ref: None,
         };
         // A parent that asked for its child's review in the background is owed its end.
         let announce_to = p
@@ -1940,6 +2288,10 @@ impl RegistryHandle {
         decision: Decision,
         announce_to: Option<AgentId>,
     ) -> Result<(AgentId, NodeState), RpcError> {
+        // The run it joins, decided under the spawn decision the caller holds: the one it asked
+        // for, or its parent's, and only while that run takes members.
+        let mut req = req;
+        req.run = self.run_to_join(req.run.as_ref(), requester.parent_id().as_ref())?;
         let (tx, progress) = std::sync::mpsc::channel();
         let observer = NodeOwner {
             handle: me.clone(),
@@ -2028,9 +2380,7 @@ impl RegistryHandle {
         // deliberate rather than overlooked: the node is still claimed, so §5.7 still refuses to
         // exit while it runs, and the alternative — holding the handle somewhere keyed by nothing
         // — would be a second table to keep consistent with this one.
-        if let Some(node) = lock(&self.nodes).get_mut(&agent_id) {
-            node.join = Some(join);
-        }
+        self.file_join(&agent_id, join);
         match recv(deadline) {
             Ok(Progress::Started) => {}
             // The launch failed between the intent and the process: no worktree, a config that
@@ -2176,9 +2526,15 @@ impl RegistryHandle {
                 // `SpawnObserver` are visibly the same trait here as on the child path.
                 use crate::run::SpawnObserver as _;
                 let started = |pid: i32| observer.started(&node.agent_id, pid);
-                // The same attribution the child path asks through the trait: did a `node/kill`
-                // (or KillTree) end this root, so its terminal record is the kill's?
-                let ended_by_kill = || observer.process_ended(&node.agent_id);
+                // The same attribution the child path asks through the trait: did marion end
+                // this root (a kill, a cancel, a budget), so its terminal record is the kill's —
+                // and for whom, which its ending names.
+                let ended_by = || {
+                    observer
+                        .process_ended(&node.agent_id, false)
+                        .then(|| observer.ended_by(&node.agent_id))
+                        .flatten()
+                };
                 // And the ask between a failed attempt and a key rotation's next, which settles
                 // nothing: a kill asked for then ends the root rather than its next credential.
                 let kill_requested = || observer.ended_by(&node.agent_id).is_some();
@@ -2195,7 +2551,7 @@ impl RegistryHandle {
                     // because it is the same ownership — this supervisor answers `node/attach`,
                     // so it is the only process for which a registered pane means anything.
                     Some(&observer),
-                    Some(&ended_by_kill),
+                    Some(&ended_by),
                     Some(&kill_requested),
                 )
                 .map(|_| ())
@@ -2233,7 +2589,7 @@ impl RegistryHandle {
     /// keyed by nothing — would be a second table to keep consistent with this one.
     fn file_join(&self, agent_id: &AgentId, join: std::thread::JoinHandle<()>) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.join = Some(join);
+            node.file_join(join);
         }
     }
 
@@ -2260,6 +2616,10 @@ impl RegistryHandle {
             Ok(_) => Err(root_launch_failed(
                 agent_id,
                 self.owned_failure(agent_id).as_deref(),
+                {
+                    self.live.refresh();
+                    self.live.read(|r| r.tree().get(agent_id).is_some())
+                },
             )),
             Err(_) => Err(launch_bound_expired(Some(agent_id))),
         }
@@ -2352,11 +2712,27 @@ impl RegistryHandle {
                 "§4.3, §7.2",
             ));
         };
+        // **A launch that failed has nothing to resume**: no process ever existed, so no session
+        // was started and no work is in its tree. It is started again, once its cause is fixed.
+        if node.state == NodeState::LaunchFailed {
+            return Err(RpcError::refused(
+                "agent_id",
+                format!(
+                    "`{}`'s launch failed before its process existed ({}), so there is no session \
+                     to continue; fix that and start it again",
+                    p.agent_id.0,
+                    node.spawn_aborted
+                        .as_deref()
+                        .unwrap_or("no reason was recorded"),
+                ),
+                "§4.3, §7.2",
+            ));
+        }
         // **A live node is not resumed — it is attached to.** Only a node whose fate is decided (an
         // orphan the last restart marked, an idle node deliberately reaped, or one that exited) has
         // a process to relaunch in place of.
         let resumable = matches!(node.reap_state, ReapState::Orphaned | ReapState::ReapedIdle)
-            || node.state.is_exited();
+            || node.state.is_terminal();
         if !resumable {
             return Err(RpcError::refused(
                 "agent_id",
@@ -2374,9 +2750,14 @@ impl RegistryHandle {
         // once a response streams. Where the harness says so, that listing also says where the
         // session was created — the tree a child's resume must run in, which only a named session
         // would otherwise have journaled.
+        //
+        // **And a node whose harness writes its session only once replied** has none on the
+        // journal until a turn has ended (`SessionWatch`), so a node lost before its first reply
+        // has no session anywhere: it starts again in place with its task (`None` below).
         let mut node = node;
         let session = match node.harness_session.clone() {
-            Some(session) => session,
+            Some(session) => Some(session),
+            None if session_written_once_replied(&node) => None,
             None => {
                 let found = self.session_by_title(&node, &env).ok_or_else(|| {
                     RpcError::refused(
@@ -2398,7 +2779,7 @@ impl RegistryHandle {
                         .as_deref()
                         .and_then(|dir| listed_workspace(&node, &env, dir));
                 }
-                found.id
+                Some(found.id)
             }
         };
         // **The recorded process must be provably not still running before a second one is started
@@ -2417,7 +2798,7 @@ impl RegistryHandle {
                             "`{}` was still running its own process and marion journaled the intent \
                              to kill it before resuming, but could not observe its PID dead; the \
                              intent remains unconfirmed and marion will not start a second process \
-                             against one transcript (§6.7, §8)",
+                             against one transcript. Stop that process, then resume again.",
                             node.agent_id.0
                         )));
                     }
@@ -2451,10 +2832,36 @@ impl RegistryHandle {
         // hands a child its caller's, so one tree runs the whole fleet. A resumed node at any depth
         // therefore hands its own children what it would have handed them in its first life.
         let repo = resumable_root_cwd(&env.project_root);
+        // A root and a child alike: a node with no session to hand back starts again with its
+        // kept task, then the message.
+        let prompt = relaunch_prompt(
+            &env.project_dir,
+            &node.agent_id,
+            session.as_deref(),
+            &p.prompt,
+        )?;
+        // **The run marion lost is over, and its figure so far is all it will ever say.** Settled as
+        // that run's whole before the new one starts, so the new run's figures so far replace
+        // nothing of it, and its budget and its resume baseline (`usage` above) count it.
+        if let Some(so_far) = node.so_far.clone() {
+            self.journal_now(RecordKind::UsageRecorded(
+                marion_core::journal::UsageRecorded {
+                    extent: marion_core::journal::UsageExtent::Whole,
+                    ..so_far
+                },
+            ))
+            .map_err(|e| {
+                RpcError::internal(format!(
+                    "marion could not settle `{}`'s last run's spend before resuming it, so it \
+                     started nothing: {e}",
+                    node.agent_id.0
+                ))
+            })?;
+        }
         let (agent_id, state) = if depth == 0 {
-            self.relaunch_root(me, &node, &env, &p.prompt, repo, session)?
+            self.relaunch_root(me, &node, &env, &prompt, repo, session)?
         } else {
-            self.relaunch_child(me, &node, &env, &p.prompt, repo, session)?
+            self.relaunch_child(me, &node, &env, &prompt, repo, session)?
         };
         Ok(marion_core::proto::result::NodeResumeResult {
             agent_id,
@@ -2477,18 +2884,23 @@ impl RegistryHandle {
         env: &crate::run::Env,
     ) -> Option<marion_harness::grammar::TitledSession> {
         let harness = node.intent.as_ref()?.harness;
-        let lookup = marion_harness::adapter::adapter_for(harness)
-            .ok()?
-            .session_lookup()?;
+        let adapter = marion_harness::adapter::adapter_for(harness).ok()?;
+        let lookup = adapter.session_lookup()?;
         let spec = marion_harness::adapter::harness_spec(harness);
         let (vars, args) = marion_harness::probe::ProbeSwitch::bare(spec).ok()?;
         let cwd = resumable_root_cwd(&env.project_root);
+        // The listing is the installed release's, as the node's launch was: a release nobody read
+        // lists nothing rather than reaching the operator's own service.
+        let release = crate::run::launch_release(adapter.as_ref());
+        marion_harness::spec::release_gate(lookup.argv, &release).ok()?;
         let fields = marion_harness::spec::Fields {
             cwd: cwd.clone(),
             config_dir: env.project_dir.agent(&node.agent_id).config_dir(),
             auth: env.auth,
+            release,
             ..Default::default()
         };
+        let listing_args = marion_harness::spec::render_argv(spec, lookup.argv, &fields);
         let set: Vec<(String, String)> = marion_harness::spec::render_env(spec.env, &fields)
             .into_iter()
             .chain(vars)
@@ -2501,7 +2913,7 @@ impl RegistryHandle {
         let mut listing = std::process::Command::new(spec.program?);
         listing
             .args(args)
-            .args(lookup.argv)
+            .args(listing_args)
             .envs(set.iter().cloned())
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null());
@@ -2528,14 +2940,14 @@ impl RegistryHandle {
         env: &crate::run::Env,
         prompt: &str,
         repo: PathBuf,
-        session: String,
+        session: Option<String>,
     ) -> Result<(AgentId, NodeState), RpcError> {
         // §6.1 step 5's type resolution, for the wall clock the relaunch runs under — the same
         // number `marion run` and `agent/spawn` resolve, from the node's own recorded type.
         let agent_type = node
             .intent
             .as_ref()
-            .map(|i| recorded_type(Some(&env.project_dir), &repo, i))
+            .map(|i| recorded_type(Some(&env.project_dir), &repo, i, headless_at(node)))
             .transpose()?
             .ok_or_else(spawn_refused_before_the_node_existed)?;
         let spec = crate::root::RootSpec {
@@ -2565,7 +2977,7 @@ impl RegistryHandle {
             resume: Some(crate::root::RootResume {
                 agent_id: node.agent_id.clone(),
                 session,
-                usage: node.usage,
+                usage: node.on_record().usage,
                 trust: node
                     .intent
                     .as_ref()
@@ -2578,10 +2990,8 @@ impl RegistryHandle {
             // node quietly given a different clock than the one it was started with. `None` — an
             // intent written before the field existed — falls back to the type, which is the only
             // thing a journal that never recorded a bound can honestly say.
-            bound_secs: crate::root::blocked_bound_secs(
-                node.intent.as_ref().and_then(|i| i.timeout_secs),
-                agent_type.timeout.0.as_secs(),
-            ),
+            bound_secs: resumed_bound_secs(node, agent_type.timeout.0.as_secs()),
+            lane_release: crate::run::LaneRelease::Installed,
             // The account the session was recorded under, never a re-resolved one.
             profile: node.profile.clone(),
         };
@@ -2647,7 +3057,7 @@ impl RegistryHandle {
         let parent_decided = matches!(
             parent.reap_state,
             ReapState::Orphaned | ReapState::ReapedIdle
-        ) || parent.state.is_exited();
+        ) || parent.state.is_terminal();
         if !parent_decided {
             return Err(RpcError::refused(
                 "agent_id",
@@ -2672,7 +3082,7 @@ impl RegistryHandle {
         env: &crate::run::Env,
         prompt: &str,
         repo: PathBuf,
-        session: String,
+        session: Option<String>,
     ) -> Result<(AgentId, NodeState), RpcError> {
         // **§7.5's immutable parent link, read back.** The intent is the only record that names it:
         // a node's child names its caller, and a contracted node the operator asked for directly
@@ -2702,7 +3112,20 @@ impl RegistryHandle {
             Some(parent_id) => Some(self.decided_parent(node, parent_id)?),
             None => None,
         };
-        let Some(workspace) = node.launch_workspace.clone() else {
+        // A node starting again has no session record to have carried its tree; the worktree marion
+        // cut for it is that tree, where it still stands.
+        let started_again_in = || {
+            let worktree = env.project_dir.agent(&node.agent_id).worktree();
+            worktree
+                .is_dir()
+                .then(|| listed_workspace(node, env, &worktree))
+                .flatten()
+        };
+        let workspace = match &session {
+            Some(_) => node.launch_workspace.clone(),
+            None => node.launch_workspace.clone().or_else(started_again_in),
+        };
+        let Some(workspace) = workspace else {
             return Err(RpcError::refused(
                 "agent_id",
                 format!(
@@ -2735,7 +3158,7 @@ impl RegistryHandle {
                 parent
                     .intent
                     .as_ref()
-                    .map(|i| recorded_type(Some(&env.project_dir), &repo, i))
+                    .map(|i| recorded_type(Some(&env.project_dir), &repo, i, headless_at(parent)))
                     .transpose()?
                     .ok_or_else(spawn_refused_before_the_node_existed)
             })
@@ -2743,7 +3166,7 @@ impl RegistryHandle {
         let agent_type = node
             .intent
             .as_ref()
-            .map(|i| recorded_type(Some(&env.project_dir), &repo, i))
+            .map(|i| recorded_type(Some(&env.project_dir), &repo, i, headless_at(node)))
             .transpose()?
             .ok_or_else(spawn_refused_before_the_node_existed)?;
         // **The task this run is still under**, from the node's own intent (§9: one contract per
@@ -2757,8 +3180,8 @@ impl RegistryHandle {
                 RpcError::refused(
                     "agent_id",
                     format!(
-                        "`{}` is a child with no task on its intent, so §9's contract for its \
-                         second life would name nothing. Refused by name.",
+                        "`{}` is a child whose spawn record names no task, so a resumed run \
+                         would have no task contract to report against. It cannot be resumed.",
                         node.agent_id.0
                     ),
                     "§9",
@@ -2787,9 +3210,14 @@ impl RegistryHandle {
             .intent
             .as_ref()
             .and_then(|i| i.review_of.as_ref())
-            .map(|target| self.reviewed(env, target).map(|r| r.review))
+            .map(|target| {
+                self.reviewed(env, &repo, target, &super::ReadScope::Everything)
+                    .map(|r| r.review)
+            })
             .transpose()?;
         let req = crate::run::SpawnRequest {
+            // The schema its spawn journaled, never its agent dir's copy, which it may write.
+            report_schema: resumed_report_schema(node)?,
             // A second life runs under the budget its first was spawned with.
             budget: node.intent.as_ref().and_then(|i| i.budget),
             review,
@@ -2805,7 +3233,8 @@ impl RegistryHandle {
                 .map(|i| i.verification.clone())
                 .unwrap_or_default(),
             writable_scope: vec![],
-            timeout_secs: agent_type.timeout.0.as_secs(),
+            // The bound its first life was launched under, as the root arm's: never the type's.
+            timeout_secs: resumed_bound_secs(node, agent_type.timeout.0.as_secs()),
             // An endpoint child re-resolves its journaled provider (and re-reads its key).
             model: crate::endpoint::resume_model(
                 node.model.as_deref(),
@@ -2822,7 +3251,7 @@ impl RegistryHandle {
                 agent_id: node.agent_id.clone(),
                 session,
                 workspace,
-                usage: node.usage,
+                usage: node.on_record().usage,
                 trust: node
                     .intent
                     .as_ref()
@@ -2839,7 +3268,16 @@ impl RegistryHandle {
                 .intent
                 .as_ref()
                 .and_then(|i| i.workflow.clone())
-                .map(|seat| crate::run::StepLaunch { seat, base: None }),
+                .map(|seat| crate::run::StepLaunch {
+                    seat,
+                    base: None,
+                    task: None,
+                }),
+            // A resumed member stays in its run, and its contract keeps the base it was cut from;
+            // its recorded tree is where it resumes, so no commit is cut again.
+            run: node.intent.as_ref().and_then(|i| i.run.clone()),
+            base: None,
+            base_ref: node.intent.as_ref().and_then(|i| i.base.clone()),
         };
         // A resumed child answers the operator's `node/resume`, not a parent's `spawn`.
         self.launch_child(
@@ -2852,5 +3290,209 @@ impl RegistryHandle {
             decision,
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod report_schema_tests {
+    use marion_core::proto::params::AgentSpawnParams;
+    use serde_json::json;
+
+    fn params(caller: bool, isolation: Option<super::Isolation>) -> AgentSpawnParams {
+        let mut v = json!({"agent_type": "codex-impl", "prompt": "plan"});
+        if caller {
+            v["caller"] = json!({"agent_id": "a", "node_token": "t"});
+        }
+        if let Some(i) = isolation {
+            v["isolation"] = json!(i.as_wire());
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// **A typed report is checked at the spawn**: a node's child and the operator's contracted
+    /// node may ask for one; a root, which has no contract, and a keyword marion does not check
+    /// are refused by name before anything starts.
+    #[test]
+    fn a_report_schema_is_checked_at_the_spawn_and_refused_on_a_root() {
+        let schema = json!({"type": "object", "required": ["tasks"]});
+        for (caller, isolation) in [(true, None), (false, Some(super::Isolation::Worktree))] {
+            let mut p = params(caller, isolation);
+            p.report_schema = Some(schema.clone());
+            let got = super::spawn_report_schema(&p).unwrap().unwrap();
+            assert_eq!(got.as_value(), &schema);
+        }
+        let mut root = params(false, None);
+        root.report_schema = Some(schema);
+        let e = super::spawn_report_schema(&root).unwrap_err();
+        assert_eq!(
+            e.data.as_ref().unwrap().subject.as_deref(),
+            Some("report_schema")
+        );
+        assert!(e.message.contains("no contract"), "{}", e.message);
+
+        let mut unchecked = params(true, None);
+        unchecked.report_schema = Some(json!({"type": "string", "pattern": "^a"}));
+        let e = super::spawn_report_schema(&unchecked).unwrap_err();
+        assert!(e.message.contains("`pattern`"), "{}", e.message);
+        assert!(
+            super::spawn_report_schema(&params(true, None))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod gate_refusal_tests {
+    use marion_core::agent_type::SpawnGateError;
+
+    /// **A delegation refusal is in plain words**: the model reading it is told the bound and the
+    /// value that broke it, never a section number of marion's own design notes.
+    #[test]
+    fn a_delegation_refusal_names_no_section_number() {
+        for e in [
+            SpawnGateError::DepthExceeded {
+                child_depth: 4,
+                max_depth: 3,
+            },
+            SpawnGateError::TooManyChildren { live: 2, max: 2 },
+        ] {
+            let rpc = super::gate_refusal(e);
+            assert!(!rpc.message.contains('§'), "{}", rpc.message);
+            let spawn = crate::spawn::SpawnError::Gate(e).to_string();
+            assert!(!spawn.contains('§'), "{spawn}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod resume_bound_tests {
+    use marion_core::contract::AgentId;
+    use marion_core::encoding::SystemTime;
+    use marion_core::journal::{JournalRecord, RecordKind, SpawnIntent, WriterId, encode};
+
+    /// A child journaled with `timeout_secs`, as its spawn resolved it.
+    fn child(timeout_secs: Option<u64>) -> marion_core::registry::ReplayedNode {
+        child_with(timeout_secs, None)
+    }
+
+    /// [`child`], journaled with a spawn's `report_schema`.
+    fn child_with(
+        timeout_secs: Option<u64>,
+        report_schema: Option<serde_json::Value>,
+    ) -> marion_core::registry::ReplayedNode {
+        let line = encode(&JournalRecord {
+            writer: WriterId("w".into()),
+            seq: 0,
+            ts: SystemTime::from_unix_millis(1_000),
+            mono_ns: 0,
+            provenance: marion_core::ir::Provenance::marion(),
+            src_seq: None,
+            kind: RecordKind::SpawnIntent(SpawnIntent {
+                budget: None,
+                agent_id: AgentId("c".into()),
+                parent_id: Some(AgentId("r".into())),
+                agent_type: "codex-impl".into(),
+                harness: marion_core::harness::Harness::Codex,
+                depth: 1,
+                task_id: None,
+                timeout_secs,
+                verification: vec![],
+                race: None,
+                review_of: None,
+                workflow: None,
+                run: None,
+                base: None,
+                report_schema: report_schema.map(Box::new),
+                trust: Default::default(),
+            }),
+        })
+        .unwrap();
+        marion_core::registry::replay(&line)
+            .get(&AgentId("c".into()))
+            .cloned()
+            .expect("the child replays")
+    }
+
+    /// **A relaunch with no session starts from the kept task, root or child alike**: the task the
+    /// node was given and then the message; with a session, the message alone; with no task kept,
+    /// a refusal that says what to do instead.
+    #[test]
+    fn a_relaunch_without_a_session_starts_from_the_kept_task() {
+        let dir = marion_testsupport::scratch("relaunch-prompt");
+        let project = marion_core::paths::ProjectDir::from_hash(&dir, "p");
+        let id = AgentId("root".into());
+        let e = super::relaunch_prompt(&project, &id, None, "carry on").unwrap_err();
+        assert!(e.message.contains("marion run"), "{}", e.message);
+        crate::node_detail::persist_prompt(&project, &id, "list the limiter files");
+        assert_eq!(
+            super::relaunch_prompt(&project, &id, None, "carry on").unwrap(),
+            "list the limiter files\n\ncarry on"
+        );
+        assert_eq!(
+            super::relaunch_prompt(&project, &id, Some("s1"), "carry on").unwrap(),
+            "carry on"
+        );
+    }
+
+    /// **A resumed child is held to the schema it was spawned with, read off the journal**, never
+    /// the copy in its agent dir: a node that rewrote `report-schema.json` to accept anything still
+    /// ends `Unreported` on a report that does not match, in its first life (the spawn's schema)
+    /// and its second (the journal's). A journaled schema this build cannot check is refused by
+    /// name rather than dropped, which would let any report through.
+    #[test]
+    fn a_resumed_child_keeps_its_journaled_report_schema_whatever_its_agent_dir_says() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"tasks": {"type": "array", "items": {"type": "string"}}},
+            "required": ["tasks"]
+        });
+        let node = child_with(Some(60), Some(schema.clone()));
+        let dir = marion_testsupport::scratch("resume-report-schema");
+        let project = marion_core::paths::ProjectDir::from_hash(&dir, "p");
+        let agent_dir = project.agent(&node.agent_id);
+        std::fs::create_dir_all(agent_dir.path()).unwrap();
+        std::fs::write(agent_dir.report_schema(), "{}").unwrap();
+
+        let held = super::resumed_report_schema(&node)
+            .unwrap()
+            .expect("the journal's schema comes back");
+        assert_eq!(held.as_value(), &schema);
+        let mut stream = marion_harness::StreamOutcome {
+            narrative: Some("done".into()),
+            ..Default::default()
+        };
+        stream.note_report(&serde_json::json!({"narrative": "done", "data": {"tasks": "a"}}));
+        let out = crate::spawn::ChildOutcome::from_stream(
+            stream,
+            Default::default(),
+            String::new(),
+            Some(&held),
+        );
+        assert_eq!(
+            (out.narrative, out.data),
+            (None, None),
+            "a report that does not match is no report"
+        );
+
+        assert!(
+            super::resumed_report_schema(&child(None))
+                .unwrap()
+                .is_none()
+        );
+        let e = super::resumed_report_schema(&child_with(
+            None,
+            Some(serde_json::json!({"type": "string", "pattern": "^a"})),
+        ))
+        .unwrap_err();
+        assert!(e.message.contains("`pattern`"), "{}", e.message);
+    }
+
+    /// **A resumed child keeps the bound it was launched under**, never its type's longer one
+    /// (live: a child spawned with 400 s came back under 900 s after a supervisor `kill -9`).
+    #[test]
+    fn a_resumed_node_keeps_its_own_bound_and_falls_back_to_its_type_only_unrecorded() {
+        assert_eq!(super::resumed_bound_secs(&child(Some(400)), 900), 400);
+        assert_eq!(super::resumed_bound_secs(&child(None), 900), 900);
     }
 }

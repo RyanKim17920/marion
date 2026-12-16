@@ -15,7 +15,7 @@
 //!
 //! The first case drives a REAL `codex` and skips loudly by name on a runner that declared it has
 //! no harness binaries ([`marion_testsupport::harness_available`]); the other two need no binary
-//! and never skip — the third is refused at `compile`, which runs before the `--version` probe.
+//! and never skip — the third is refused at `compile`, which runs before any process.
 
 use std::path::PathBuf;
 
@@ -94,7 +94,11 @@ fn trust_store_home() -> PathBuf {
         let data = scratch("user-types-trust-data");
         // SAFETY: inside the `OnceLock` every test enters before touching the environment, so no
         // other thread of this binary reads it concurrently.
-        unsafe { std::env::set_var("XDG_DATA_HOME", data.to_path_buf()) };
+        // An exported `MARION_STATE_DIR` would hold the store instead (`trust::store_path_from`).
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", data.to_path_buf());
+            std::env::remove_var("MARION_STATE_DIR");
+        }
         data
     })
     .to_path_buf()
@@ -102,6 +106,7 @@ fn trust_store_home() -> PathBuf {
 
 fn request(repo: &std::path::Path) -> SpawnRequest {
     SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: "reviewer".into(),
@@ -120,6 +125,9 @@ fn request(repo: &std::path::Path) -> SpawnRequest {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 
@@ -209,8 +217,9 @@ fn a_user_defined_reviewer_runs_on_codex_and_is_journaled_under_its_own_name() {
     assert_eq!(
         contract.instructions.value,
         format!(
-            "{prefixed}\n\n{}",
-            marion_supervisor::bridge::REPORT_INSTRUCTION
+            "{prefixed}\n\n{} {}",
+            marion_supervisor::bridge::REPORT_INSTRUCTION,
+            marion_supervisor::bridge::WORKTREE_COMMIT_INSTRUCTION
         ),
         "and the contract records that prompt, with marion's report instruction last, not the \
          request's"
@@ -245,21 +254,30 @@ fn a_reviewer_whose_file_is_gone_is_an_unknown_type_and_nothing_is_journaled() {
     );
 }
 
-/// **A row that promises a tool its harness cannot provide is refused by name, and the name
-/// survives to every reader.** codex has no `read` tool
-/// (`CodexAdapter::compile` refuses `tools = ["read"]` with a typed `UnsupportedTool`), and a
-/// spawn on such a row must fail *before any process exists* with a sentence that names the tool
-/// and the harness — in the error the parent's `spawn` reads, and in the journal's `SpawnAborted`
-/// beside the intent. Before this, the journal carried only the generic "marion left the spawn
-/// path" reason, and the supervisor's `agent/spawn` answer carried nothing at all.
+/// **A row that promises a tool its harness cannot provide is refused by name, before any intent
+/// is journaled.** goose has no `read` tool: its row maps none, and its read-only switch is its tool
+/// list, so a read-only launch cannot answer `read` either (asserted below off the row, so this
+/// stays a pair that is genuinely unmappable). The table is checked with the rule the launch maps
+/// tools by, so the spawn fails when the file is read, with a sentence that names the tool, the
+/// harness and the file — the same refusal `marion workflow check` and `marion trust allow` give
+/// before a run starts — and nothing reaches the journal. Before that check, the refusal came at
+/// `compile`, after `marion trust allow`, `workflow check` and `list` had all said ready.
 #[test]
-fn a_row_granting_a_tool_codex_lacks_is_refused_by_name_before_any_process() {
+fn a_row_granting_a_tool_its_harness_lacks_is_refused_by_name_before_any_process() {
+    let row = marion_harness::adapter::harness_spec(Harness::Goose);
+    assert!(
+        !row.tool_names
+            .iter()
+            .any(|(verb, _)| *verb == marion_core::agent_type::TOOL_READ)
+            && !row.read_only.satisfies_read(),
+        "goose answers `read` now: pick another unmappable pair"
+    );
     trust_store_home();
     let root = scratch("user-types-no-read-tool");
     let repo = repo_with_reviewer(&root);
     std::fs::write(
         repo.join(AGENT_TYPES_FILE),
-        "[[agent]]\nname = \"reviewer\"\nharness = \"codex\"\ndescription = \"r\"\n\
+        "[[agent]]\nname = \"reviewer\"\nharness = \"goose\"\nmodel = \"m\"\ndescription = \"r\"\n\
          tools = [\"read\"]\n",
     )
     .unwrap();
@@ -269,36 +287,21 @@ fn a_row_granting_a_tool_codex_lacks_is_refused_by_name_before_any_process() {
 
     let err = run_spawn(
         &env,
-        &request(&repo),
+        &SpawnRequest {
+            timeout_secs: 5,
+            ..request(&repo)
+        },
         &TaskId("no-read".into()),
         &root_caller(),
     )
-    .expect_err("codex has no `read` tool, so the launch is refused");
+    .expect_err("goose has no `read` tool, so the table is refused");
     let msg = err.to_string();
     assert!(
-        msg.contains("`read`") && msg.contains("codex"),
-        "the refusal names the tool and the harness: {msg}"
+        matches!(err, SpawnError::AgentTypesFile { .. })
+            && msg.contains("`read`")
+            && msg.contains("goose")
+            && msg.contains(AGENT_TYPES_FILE),
+        "the refusal names the tool, the harness and the file: {msg}"
     );
-
-    let bytes = std::fs::read(env.project_dir.journal()).expect("the intent was journaled");
-    let replay = marion_core::registry::replay(&bytes);
-    let nodes = replay.nodes();
-    assert_eq!(nodes.len(), 1, "one node, the refused one: {nodes:?}");
-    let node = &nodes[0];
-    assert_eq!(
-        node.intent.as_ref().map(|i| i.agent_type.as_str()),
-        Some("reviewer")
-    );
-    assert!(
-        !node.spawn_confirmed && node.pid.is_none(),
-        "nothing was journaled as Spawned: {node:?}"
-    );
-    let reason = node
-        .spawn_aborted
-        .as_deref()
-        .expect("the intent is resolved by a SpawnAborted beside it");
-    assert!(
-        reason.contains("`read`") && reason.contains("codex"),
-        "the journal's refusal carries the adapter's own sentence: {reason}"
-    );
+    assert!(journaled_intents(&env.project_dir).is_empty());
 }

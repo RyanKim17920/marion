@@ -29,6 +29,7 @@ use common::canned::canned_env;
 
 fn request(repo: &Path, agent_type: &str) -> SpawnRequest {
     SpawnRequest {
+        report_schema: None,
         race: None,
         review: None,
         agent_type: agent_type.into(),
@@ -46,6 +47,9 @@ fn request(repo: &Path, agent_type: &str) -> SpawnRequest {
         budget: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 

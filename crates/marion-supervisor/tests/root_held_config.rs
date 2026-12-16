@@ -14,7 +14,11 @@ fn a_resumed_root_holds_back_and_names_the_config_it_planted() {
     let root = marion_testsupport::scratch("root-held-config");
     let data = root.join("data");
     // SAFETY: the one test in this binary, before it starts any thread or process.
-    unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+    // An exported `MARION_STATE_DIR` would hold the store instead (`trust::store_path_from`).
+    unsafe {
+        std::env::set_var("XDG_DATA_HOME", &data);
+        std::env::remove_var("MARION_STATE_DIR");
+    }
     let repo = marion_testsupport::fixture_repo(&root);
     let store = data.join("marion/trusted.toml");
     marion_supervisor::trust::run(
@@ -48,6 +52,9 @@ fn a_resumed_root_holds_back_and_names_the_config_it_planted() {
         pane: false,
         resume,
         bound_secs: marion_core::agent_type::DEFAULT_TIMEOUT_SECS,
+        lane_release: marion_supervisor::run::LaneRelease::Stated(
+            marion_harness::spec::Release::Unread,
+        ),
         profile: None,
     };
     let first = prepare(&spec(None)).expect("the root compiles");
@@ -70,7 +77,7 @@ fn a_resumed_root_holds_back_and_names_the_config_it_planted() {
         .trust;
     let resumed = prepare(&spec(Some(RootResume {
         agent_id: first.agent_id.clone(),
-        session: "s1".into(),
+        session: Some("s1".into()),
         usage: None,
         trust,
     })))

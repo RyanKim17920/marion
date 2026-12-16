@@ -79,8 +79,11 @@ fn script() -> Script {
 
 fn race_params(caller: SpawnCaller) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         review_of: None,
+        run: None,
+        base: None,
         notify_parent: false,
         agent_type: String::new(),
         prompt: "Create the file the task needs at the repository root, then report.".into(),
@@ -99,7 +102,7 @@ fn race_params(caller: SpawnCaller) -> AgentSpawnParams {
         profile: None,
         candidates: MODELS.iter().map(|m| format!("claude:{m}")).collect(),
         race: None,
-        budget_tokens: None,
+        budget_usd: None,
     }
 }
 

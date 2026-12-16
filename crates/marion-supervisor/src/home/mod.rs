@@ -557,6 +557,30 @@ impl Home {
         Effect::None
     }
 
+    /// What the screen says on its way out, once the terminal is the shell's again: how many agents
+    /// are still running, which quitting does not stop, and how to come back to them. `None` when
+    /// none is, so a quit over an idle forest stays silent.
+    pub fn quit_line(&self) -> Option<String> {
+        let n = crate::tree::running(&self.watch.nodes);
+        let agents = if n == 1 { "agent" } else { "agents" };
+        (n > 0).then(|| format!("marion: {n} {agents} still running; `marion` opens them again"))
+    }
+
+    /// The agent the preview shows, while the agents page is up: what the session reads
+    /// `node/get` for. A key that leaves it as it was has nothing new to read.
+    pub fn previewed(&self) -> Option<&AgentId> {
+        if self.page != Page::Agents {
+            return None;
+        }
+        self.selected().map(|n| &n.agent_id)
+    }
+
+    /// The previewed agent is still running, so its output moves with the clock: what a tick reads
+    /// again. One that has ended changes only with the forest.
+    pub fn previewed_running(&self) -> bool {
+        self.previewed().is_some() && self.selected().is_some_and(|n| !n.state.is_terminal())
+    }
+
     pub fn selected_detail(&self) -> Option<&NodeDetail> {
         let sel = self.selected()?;
         match &self.watch.detail {
@@ -565,15 +589,11 @@ impl Home {
         }
     }
 
-    /// Whether anything the page shows moves with time — a running node's time and spinner, a
-    /// harness still being checked — and so needs a clock. `false` is the idle screen, which sleeps
-    /// until something happens.
+    /// Whether anything the page shows moves with time — a running node's time — and so needs a
+    /// clock. `false` is the idle screen, which sleeps until something happens. A probe still out
+    /// on Setup is not a clock's business: its glyph is still, and its answer wakes the screen.
     pub fn animating(&self) -> bool {
-        match self.page {
-            Page::Agents => self.watch.nodes.iter().any(|n| !n.state.is_exited()),
-            Page::Setup => self.checking || self.setup.profiles.iter().any(|p| p.login.is_none()),
-            Page::Help => false,
-        }
+        self.page == Page::Agents && self.watch.nodes.iter().any(|n| !n.state.is_terminal())
     }
 
     // ------------------------------------------------------------------ the forest
@@ -722,13 +742,16 @@ impl Home {
         if key == Key::Char('y') {
             return effect;
         }
-        match effect {
-            Effect::Logout(_) => self.notice = Some("key kept".into()),
-            Effect::ProfileRemove { .. } => self.notice = Some("login kept".into()),
-            Effect::RepoTrust(_) => self.notice = Some("not trusted".into()),
-            Effect::Command(_) => self.notice = Some("not run".into()),
-            _ => self.notice = Some("not cancelled".into()),
-        }
+        // Each says what was declined: a kill declined leaves its cancel waiting out the grace.
+        let kept = match effect {
+            Effect::Logout(_) => "key kept",
+            Effect::ProfileRemove { .. } => "login kept",
+            Effect::RepoTrust(_) => "not trusted",
+            Effect::Kill(_) => "not killed; its cancel still waits out the grace",
+            Effect::Cancel(_) => "not cancelled",
+            _ => "not run",
+        };
+        self.notice = Some(kept.into());
         Effect::None
     }
 
@@ -1066,10 +1089,10 @@ impl Home {
             Key::Esc if self.watch.full => self.watch.full = false,
             Key::Char('x') => match self.selected() {
                 // A second `x` on a node whose cancel is still waiting out its grace kills it now.
-                Some(n) if !n.state.is_exited() && n.cancel.is_some() => {
+                Some(n) if !n.state.is_terminal() && n.cancel.is_some() => {
                     self.mode = Mode::Confirm(Effect::Kill(n.agent_id.clone()))
                 }
-                Some(n) if !n.state.is_exited() => {
+                Some(n) if !n.state.is_terminal() => {
                     self.mode = Mode::Confirm(Effect::Cancel(n.agent_id.clone()))
                 }
                 Some(_) => self.notice = Some("already ended".into()),
@@ -1117,6 +1140,10 @@ impl Home {
         };
         if let Some((_, why)) = OFF_LINE.iter().find(|(off, _)| off == name) {
             return Err(why.to_string());
+        }
+        // `marion <harness>` takes the terminal as the other commands do, and no agent id.
+        if crate::verbs::native_commands().contains(&name.as_str()) {
+            return Ok(words);
         }
         let Some(spec) = crate::verbs::spec(name) else {
             return Err(format!("no command named `{name}`; tab completes one"));
@@ -1168,13 +1195,13 @@ impl Home {
         let found = completions(word);
         match found.as_slice() {
             [] => self.notice = Some(format!("no command starts `{word}`")),
-            [one] => *text = format!("{} ", one.name),
+            [one] => *text = format!("{} ", one.0),
             [first, rest @ ..] => {
                 // Command words are ASCII: a byte count is a char boundary.
-                let common = rest.iter().fold(first.name, |common, s| {
+                let common = rest.iter().fold(first.0, |common, s| {
                     let agree = common
                         .bytes()
-                        .zip(s.name.bytes())
+                        .zip(s.0.bytes())
                         .take_while(|(a, b)| a == b)
                         .count();
                     &common[..agree]
@@ -1433,13 +1460,20 @@ pub const OFF_LINE: &[(&str, &str)] = &[(
     "marion mcp serves an MCP client over stdio; the client's own config runs it",
 )];
 
-/// The commands the `:` line completes `prefix` to: every command `marion --help` lists that
-/// starts with it, in that order, less [`OFF_LINE`].
-pub fn completions(prefix: &str) -> Vec<&'static crate::verbs::Spec> {
-    crate::verbs::SPECS
+/// The commands the `:` line completes `prefix` to, each with what it does: every command
+/// `marion --help` lists that starts with it, in that order, less [`OFF_LINE`], then the
+/// `marion <harness>` ones.
+pub fn completions(prefix: &str) -> Vec<(&'static str, &'static str)> {
+    let commands = crate::verbs::SPECS
         .iter()
-        .filter(|s| s.summary.is_some() && s.name.starts_with(prefix))
         .filter(|s| !OFF_LINE.iter().any(|(off, _)| *off == s.name))
+        .filter_map(|s| Some((s.name, s.summary?)));
+    let native = crate::verbs::native_commands()
+        .into_iter()
+        .map(|n| (n, crate::verbs::NATIVE_SUMMARY));
+    commands
+        .chain(native)
+        .filter(|(name, _)| name.starts_with(prefix))
         .collect()
 }
 

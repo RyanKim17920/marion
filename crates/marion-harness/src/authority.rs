@@ -16,15 +16,22 @@
 //! * **writable scope** — a child's scope ceiling stays inside its parent's ([`permits_scope`] does
 //!   the same for a spawn's requested scope against what its caller was granted).
 //!
-//! A node's authority is read from its resolved agent type and its row; a root's is the type the
-//! operator launched. The operator, and only the operator, can widen it deliberately for a tree
+//! **A node's authority is what its launch enforces, never what its type declares**
+//! ([`Authority::launched`]): its type as launched (on its headless lane), its row's measured
+//! hold on declared tools ([`crate::spec::ToolHold`]), and whether the launch holds it read-only
+//! ([`Hold`]) behind a switch that refuses a write. A type declaring only `read` on a row that
+//! grants writing without a declaration (codex, opencode) is read-only because marion launches it
+//! behind that row's switch — and is refused at check time where the row has none. The launch
+//! records the authority in the node's agent directory, and the node's own spawns are judged by
+//! that record. The operator, and only the operator, can widen it deliberately for a tree
 //! (user-level config or `marion run --allow-wider-children`), and then every widened delegation
 //! is journaled.
 
 use marion_core::agent_type::AgentType;
 use marion_core::contract::Glob;
 
-use crate::adapter::{runs_commands, writes_files};
+use serde::{Deserialize, Serialize};
+
 use crate::containment::{self, Containment};
 
 /// **A launch flag that puts a harness session in a read-only mode**, as a row states it: any of
@@ -80,8 +87,104 @@ impl Axis {
     }
 }
 
-/// What a node may do, read off its agent type and row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// **Why a launch holds a node to reading, or that it does not** — decided once, by the launch
+/// path ([`Hold::of`], and the supervisor's `run::read_only_launch` that refuses where a row has no
+/// switch), and recorded with the node's authority so its own spawns are judged by what it ran
+/// under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Hold {
+    /// Launched with its type's tools.
+    Typed,
+    /// Its type may only read ([`AgentType::reads_only`]): launched read-only on every row, and
+    /// still a planner that delegates where its type is one.
+    TypeReadsOnly,
+    /// Its spawn asked for read-only: a reviewer, a workflow's read-only step, a `read_only`
+    /// spawn. It delegates nothing that writes, whatever its type.
+    Asked,
+    /// The operator started the session in its harness's own read-only mode
+    /// ([`session_read_only`]): the harness holds it, and it delegates nothing that writes.
+    OperatorSession,
+}
+
+impl Hold {
+    /// **How a launch of `t` is held**: asked for read-only (`asked`), or a type that may only
+    /// read, or neither. One function for a root, a child, and the checks that judge a type
+    /// before either launches, so the three cannot disagree.
+    pub fn of(t: &AgentType, asked: bool) -> Hold {
+        if asked {
+            Hold::Asked
+        } else if t.reads_only() {
+            Hold::TypeReadsOnly
+        } else {
+            Hold::Typed
+        }
+    }
+
+    /// Whether marion launches the node read-only: its row's switch applied, its writing tools
+    /// dropped, its writable scope empty.
+    pub fn is_read_only(self) -> bool {
+        self != Hold::Typed
+    }
+}
+
+/// **What a node can do, as its launch enforces it**: write files, run commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Acts {
+    pub write: bool,
+    pub shell: bool,
+}
+
+impl Acts {
+    /// Neither.
+    pub const NOTHING: Acts = Acts {
+        write: false,
+        shell: false,
+    };
+
+    /// Whether it does either.
+    pub fn any(self) -> bool {
+        self.write || self.shell
+    }
+}
+
+/// **What a node of `t` launched under `hold` can do** — the one reading of a launch's
+/// enforcement every question asks: the delegation rule, containment, §6.6's occupancy, the ACP
+/// client's answers.
+///
+/// * A read-only launch on a row whose switch refuses a write ([`ReadOnly::blocks_writes`]), or a
+///   session in the harness's own read-only mode, does neither.
+/// * Otherwise the launch's tools decide — its type's, or `read` alone where it is read-only on a
+///   row with no switch (a reviewer, recorded as unguarded) — unless its harness grants tools it
+///   did not declare ([`ToolHold::grants_undeclared`]): then it does both, as codex and
+///   `opencode run` do whatever `tools` says, and an `opencode acp` node declaring nothing does.
+///
+/// [`ReadOnly::blocks_writes`]: crate::spec::ReadOnly::blocks_writes
+/// [`ToolHold::grants_undeclared`]: crate::spec::ToolHold::grants_undeclared
+pub fn acts(t: &AgentType, hold: Hold) -> Acts {
+    let switch = crate::adapter::read_only_rule(t.harness, t.acp_agent.as_deref());
+    if hold == Hold::OperatorSession || (hold.is_read_only() && switch.blocks_writes()) {
+        return Acts::NOTHING;
+    }
+    let tool_hold = crate::adapter::tool_hold(t.harness, t.acp_agent.as_deref());
+    if hold.is_read_only() {
+        // Launched with `read` alone and no switch behind it: what the row grants beyond that.
+        let everything = tool_hold.grants_undeclared(&[marion_core::agent_type::TOOL_READ.into()]);
+        return Acts {
+            write: everything,
+            shell: everything,
+        };
+    }
+    let everything = tool_hold.grants_undeclared(&t.tools);
+    Acts {
+        write: t.writes_files(everything),
+        shell: t.runs_commands(everything),
+    }
+}
+
+/// What a node may do, read off its agent type, its row and how its launch holds it
+/// ([`Authority::launched`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authority {
     pub write: bool,
     pub shell: bool,
@@ -97,43 +200,33 @@ pub struct Authority {
 }
 
 impl Authority {
-    /// The authority a node of type `t` holds.
-    pub fn of(t: &AgentType) -> Authority {
+    /// **The authority a node of type `t` holds, launched under `hold` on `host`** — the one
+    /// function every node's authority comes from: a root's and a child's, written into its agent
+    /// directory at launch and read back when it spawns, and a child's judged before it exists.
+    /// `t` is the type as launched — on its headless lane — so the row read is the row that runs.
+    pub fn launched(t: &AgentType, host: containment::Host, hold: Hold) -> Authority {
+        let acts = acts(t, hold);
+        let read_only = !acts.any();
         Authority {
-            write: writes_files(t),
-            shell: runs_commands(t),
-            containment: containment::of(t),
-            sandboxed: containment::sandboxed(t),
+            write: acts.write,
+            shell: acts.shell,
+            containment: containment::on(t, host, acts),
+            // A read-only node's limit is the read-only axis: a sandbox it runs in bounds nothing
+            // it may do.
+            sandboxed: !read_only && containment::sandboxed_on(t, host, acts),
             approval_mode: t.approval_mode.clone(),
             scope_ceiling: t.scope_ceiling.clone(),
-            delegates_writes: t.delegates_writes,
+            // A planner delegates writes only as its type launches it: one asked to be read-only,
+            // or in a read-only session, delegates nothing that writes.
+            delegates_writes: t.delegates_writes
+                && matches!(hold, Hold::Typed | Hold::TypeReadsOnly),
         }
     }
 
-    /// The authority a node of type `t` holds on `host`: its containment and whether it is
-    /// sandboxed count marion's own sandbox where it applies ([`containment::on`]).
-    pub fn on(t: &AgentType, host: containment::Host) -> Authority {
-        Authority {
-            containment: containment::on(t, host),
-            sandboxed: containment::sandboxed_on(t, host),
-            ..Authority::of(t)
-        }
-    }
-
-    /// This authority for a node marion knows to be read-only whatever its type grants — a session
-    /// the operator started in a read-only mode (claude's `plan`, codex's `read-only` sandbox), or
-    /// a reviewer: it writes and runs nothing, delegates nothing that does, and is contained as a
-    /// read-only node is.
-    pub fn in_read_only_session(self) -> Authority {
-        Authority {
-            write: false,
-            shell: false,
-            containment: Containment::ReadOnly,
-            delegates_writes: false,
-            // Its limit is the read-only axis: a sandbox it runs in bounds nothing it may do.
-            sandboxed: false,
-            ..self
-        }
+    /// The authority a node of type `t` holds when launched as its type launches it, with no
+    /// sandbox of marion's: [`Self::launched`] for the questions asked of a type alone.
+    pub fn of(t: &AgentType) -> Authority {
+        Authority::launched(t, containment::Host::NONE, Hold::of(t, false))
     }
 
     fn read_only(&self) -> bool {
@@ -162,21 +255,19 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// **Whether a node of type `parent` may start a child of type `child`**: `Ok` when the child
-/// holds no more than the parent on every axis, else a [`Refusal`] naming each axis it exceeds.
-/// Pure: the types and their rows decide it, nothing else.
+/// **Whether a node of type `parent` may start a child of type `child`**, each launched as its
+/// type launches it: `Ok` when the child holds no more than the parent on every axis, else a
+/// [`Refusal`] naming each axis it exceeds. Pure: the types and their rows decide it.
 pub fn permits(parent: &AgentType, child: &AgentType) -> Result<(), Refusal> {
-    permits_from(&Authority::of(parent), &parent.name, child)
+    permits_between(
+        &Authority::of(parent),
+        &parent.name,
+        &Authority::of(child),
+        &child.name,
+    )
 }
 
-/// [`permits`] over a parent's [`Authority`] as it stands — its type's, or less where the
-/// operator started its session in a read-only mode ([`Authority::in_read_only_session`]).
-pub fn permits_from(p: &Authority, parent: &str, child: &AgentType) -> Result<(), Refusal> {
-    permits_between(p, parent, &Authority::of(child), &child.name)
-}
-
-/// [`permits`] over two authorities as they stand — a child's is less than its type's where it
-/// is a reviewer, which marion runs read-only whatever its type.
+/// [`permits`] over two authorities as their launches hold them ([`Authority::launched`]).
 pub fn permits_between(
     p: &Authority,
     parent: &str,
@@ -278,9 +369,9 @@ mod tests {
         let on = |auth, os_sandbox| {
             let host = crate::containment::Host { auth, os_sandbox };
             permits_between(
-                &Authority::on(&codex, host),
+                &Authority::launched(&codex, host, Hold::Typed),
                 &codex.name,
-                &Authority::on(&claude, host),
+                &Authority::launched(&claude, host, Hold::Typed),
                 &claude.name,
             )
         };
@@ -422,14 +513,20 @@ mod tests {
         ));
 
         // Such a session is a read-only non-delegator, even on claude's implementer type.
-        let planning = Authority::of(&builtin("claude").unwrap()).in_read_only_session();
-        let r = permits_from(&planning, "claude", &builtin("codex").unwrap()).unwrap_err();
+        let planning = Authority::launched(
+            &builtin("claude").unwrap(),
+            crate::containment::Host::NONE,
+            Hold::OperatorSession,
+        );
+        let child = |n: &str| Authority::of(&builtin(n).unwrap());
+        let r = permits_between(&planning, "claude", &child("codex"), "codex").unwrap_err();
         assert_eq!(r.axes, vec![Axis::ReadOnly]);
         assert!(
-            permits_from(
+            permits_between(
                 &planning,
                 "claude",
-                &builtin("claude-orchestrator").unwrap()
+                &child("claude-orchestrator"),
+                "claude-orchestrator"
             )
             .is_ok()
         );
@@ -444,5 +541,191 @@ mod tests {
         assert!(permits_scope(&g(&["src/**"]), &g(&["docs/**"])).is_err());
         assert!(permits_scope(&g(&["src/**"]), &g(&["src/../etc/**"])).is_err());
         assert!(permits_scope(&g(&["src/*.rs"]), &g(&["src/*.rs"])).is_ok());
+    }
+
+    /// Every row a built-in runs on, ACP agents apart, as a bare type there declaring `tools`.
+    fn on_every_row(tools: &[&str]) -> Vec<AgentType> {
+        let mut out: Vec<AgentType> = Vec::new();
+        for name in builtin_names() {
+            let b = builtin(name).unwrap();
+            if out
+                .iter()
+                .any(|t| t.harness == b.harness && t.acp_agent == b.acp_agent)
+            {
+                continue;
+            }
+            out.push(AgentType {
+                name: format!("{name}-{}", tools.join("+")),
+                tools: tools.iter().map(|t| t.to_string()).collect(),
+                acp_agent: b.acp_agent.clone(),
+                ..AgentType::defaults(name, "d", b.harness)
+            });
+        }
+        out
+    }
+
+    /// **A type declaring only `read` is read-only exactly where its row's switch refuses a
+    /// write** — codex's read-only sandbox, opencode's permission block on either lane, a verified
+    /// tools axis — and a node asked to be read-only, or in the operator's read-only session, is
+    /// read-only there too. Was: codex and both opencode lanes counted such a type as writing and
+    /// running commands, because their rows grant both without a declaration, so a read-only node
+    /// there could start any writer.
+    #[test]
+    fn a_read_only_launch_does_nothing_where_its_rows_switch_refuses_a_write() {
+        let mut held = 0;
+        for t in on_every_row(&["read"]) {
+            let switch = crate::adapter::read_only_rule(t.harness, t.acp_agent.as_deref());
+            for hold in [Hold::of(&t, false), Hold::Asked] {
+                assert!(hold.is_read_only(), "{}", t.name);
+                let a = acts(&t, hold);
+                if switch.blocks_writes() {
+                    assert_eq!(a, Acts::NOTHING, "{} {hold:?}", t.name);
+                    held += 1;
+                }
+            }
+            assert_eq!(acts(&t, Hold::OperatorSession), Acts::NOTHING, "{}", t.name);
+        }
+        assert!(held > 10, "the rows with a switch were judged");
+        let codex = &on_every_row(&["read"])
+            .into_iter()
+            .find(|t| t.harness == marion_core::harness::Harness::Codex)
+            .unwrap();
+        let a = Authority::of(codex);
+        assert!(!a.write && !a.shell, "{a:?}");
+        assert!(
+            !a.sandboxed,
+            "a read-only node's limit is the read-only axis"
+        );
+    }
+
+    /// **A row's hold on declared tools decides what a typed launch does**: claude offers what is
+    /// declared, `opencode acp` denies the undeclared (and offers everything to a type declaring
+    /// nothing), and codex and `opencode run` grant everything whatever is declared.
+    #[test]
+    fn a_rows_hold_on_declared_tools_decides_what_a_typed_launch_does() {
+        use crate::spec::ToolHold;
+        use marion_core::harness::Harness;
+        let ty = |h: Harness, acp: Option<&str>, tools: &[&str]| AgentType {
+            tools: tools.iter().map(|t| t.to_string()).collect(),
+            acp_agent: acp.map(str::to_string),
+            ..AgentType::defaults("t", "d", h)
+        };
+        let typed = |t: &AgentType| acts(t, Hold::Typed);
+        let edit = ["read", "edit"];
+        assert_eq!(
+            crate::adapter::tool_hold(Harness::Acp, Some("opencode")),
+            ToolHold::GatedWhenDeclared
+        );
+        let gated = ty(Harness::Acp, Some("opencode"), &edit);
+        assert_eq!(
+            typed(&gated),
+            Acts {
+                write: true,
+                shell: false
+            }
+        );
+        assert_eq!(
+            typed(&ty(Harness::Acp, Some("opencode"), &[])),
+            Acts {
+                write: true,
+                shell: true
+            }
+        );
+        for (h, acp) in [
+            (Harness::OpenCode, None),
+            (Harness::Codex, None),
+            (Harness::Acp, Some("zed --acp")),
+        ] {
+            assert_eq!(
+                crate::adapter::tool_hold(h, acp),
+                ToolHold::Everything,
+                "{h}"
+            );
+            assert_eq!(
+                typed(&ty(h, acp, &edit)),
+                Acts {
+                    write: true,
+                    shell: true
+                },
+                "{h}"
+            );
+        }
+        assert_eq!(
+            typed(&ty(Harness::ClaudeCode, None, &edit)),
+            Acts {
+                write: true,
+                shell: false
+            }
+        );
+        // A reviewer on a row with no switch is held to `read` alone, which there grants all.
+        let cline = ty(Harness::Cline, None, &["read"]);
+        assert!(!crate::adapter::read_only_rule(Harness::Cline, None).blocks_writes());
+        assert_eq!(
+            acts(&cline, Hold::Asked),
+            Acts {
+                write: true,
+                shell: true
+            }
+        );
+    }
+
+    /// **The property: for any parent and child, on any row, with any tools, held any way, a
+    /// child the rule permits never does more than its parent** — writes only where the parent
+    /// writes, runs commands only where it does, is no less contained than a sandboxed parent —
+    /// unless the parent is a planner that delegates; and every authority is the one its launch
+    /// enforces ([`acts`]). Only the operator's opt-in, which the supervisor applies to a refusal,
+    /// lets a wider child through.
+    #[test]
+    fn a_permitted_child_never_does_more_than_its_parent() {
+        let verbs = ["read", "write", "edit", "bash"];
+        let mut nodes = Vec::new();
+        let hosts = [
+            crate::containment::Host::NONE,
+            crate::containment::Host {
+                auth: crate::Auth::Canned,
+                os_sandbox: true,
+            },
+        ];
+        for mask in 0..16u8 {
+            let tools: Vec<&str> = (0..4)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| verbs[i])
+                .collect();
+            for t in on_every_row(&tools) {
+                for hold in [Hold::of(&t, false), Hold::Asked, Hold::OperatorSession] {
+                    for host in hosts {
+                        let a = Authority::launched(&t, host, hold);
+                        assert_eq!(
+                            (a.write, a.shell),
+                            (acts(&t, hold).write, acts(&t, hold).shell),
+                            "{} {hold:?}",
+                            t.name
+                        );
+                        nodes.push((host, a, t.name.clone()));
+                    }
+                }
+            }
+        }
+        assert!(nodes.len() > 1000, "{}", nodes.len());
+        let mut permitted = 0usize;
+        for (ph, p, pn) in &nodes {
+            for (ch, c, cn) in &nodes {
+                if ph != ch {
+                    continue;
+                }
+                if permits_between(p, pn, c, cn).is_err() {
+                    continue;
+                }
+                permitted += 1;
+                assert!(!p.delegates_writes, "no generated type delegates");
+                assert!(!c.write || p.write, "{pn} {p:?} -> {cn} {c:?}");
+                assert!(!c.shell || p.shell, "{pn} {p:?} -> {cn} {c:?}");
+                assert!(
+                    !p.sandboxed || c.containment >= p.containment,
+                    "{pn} {p:?} -> {cn} {c:?}"
+                );
+            }
+        }
+        assert!(permitted > 0);
     }
 }

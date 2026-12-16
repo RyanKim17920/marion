@@ -15,7 +15,7 @@ use marion_core::node::NodeState;
 use marion_core::proto::model::NodeSummary;
 use marion_core::search::{Query, State};
 use marion_supervisor::search::digest::{PROMPT_CAP, Run};
-use marion_supervisor::search::open::{Kind, read_agent_file};
+use marion_supervisor::search::open::{Kind, read_kept_file};
 use marion_supervisor::search::{self, Found, Hit, Matcher, Options, Project};
 use marion_supervisor::{socket, tree};
 
@@ -205,7 +205,7 @@ fn hello_every_live(state: &Path, projects: &[Project], current: &Project) -> Re
 /// A live node's state as `state:` spells it; `None` once it has ended.
 fn live_state(state: NodeState) -> Option<State> {
     match state {
-        NodeState::Exited(_) => None,
+        NodeState::Exited(_) | NodeState::LaunchFailed => None,
         NodeState::Idle | NodeState::Blocked(_) => Some(State::Waiting),
         NodeState::Spawning | NodeState::Ready | NodeState::Running => Some(State::Running),
     }
@@ -232,12 +232,8 @@ fn live_rows(
             run.started = n.started_at;
             run.tokens = n.tokens;
             if n.parent_id.is_none()
-                && let Ok(bytes) = read_agent_file(
-                    project.dir.path(),
-                    &n.agent_id.0,
-                    &["prompt.txt"],
-                    Kind::Prompt,
-                )
+                && marion_core::ids::is_uuid_v7(&n.agent_id.0)
+                && let Ok(bytes) = read_kept_file(&project.dir.prompt(&n.agent_id), Kind::Prompt)
             {
                 let mut prompt = scrub.clean(&String::from_utf8_lossy(&bytes));
                 let mut at = prompt.len().min(PROMPT_CAP);
@@ -272,23 +268,29 @@ fn print_rows(rows: &[Row], projects: &[Project], all: bool, json: bool, now: u6
     }
 }
 
-/// `state:`'s word for a row: its live state, else how it ended, `landed` for an `ok` that landed.
-fn state_word(row: &Row) -> &'static str {
+/// A row's state: its live state, else how it ended, `Landed` for an `ok` that landed. `None` for
+/// a run that neither runs nor recorded how it ended.
+fn row_state(row: &Row) -> Option<State> {
     let run = &row.found.hit.run;
     match row.live {
-        Some(s) => s.word(),
-        None if run.landed => State::Landed.word(),
-        None => run.status.map_or("unknown", |s| State::of_exit(s).word()),
+        Some(s) => Some(s),
+        None if run.landed => Some(State::Landed),
+        None => run.status.map(State::of_exit),
     }
 }
 
-fn glyph(word: &str) -> char {
-    match word {
-        "ok" | "landed" => '✓',
-        "running" | "waiting" => '●',
-        "cancelled" => '⊘',
-        "unknown" => '·',
-        _ => '✗',
+/// `state:`'s word for a row's state, `unknown` for none.
+fn state_word(state: Option<State>) -> &'static str {
+    state.map_or("unknown", State::word)
+}
+
+fn glyph(state: Option<State>) -> char {
+    match state {
+        Some(State::Ok | State::Landed) => '✓',
+        Some(State::Running | State::Waiting) => '●',
+        Some(State::Cancelled) => '⊘',
+        None => '·',
+        Some(State::Failed | State::Killed | State::TimedOut | State::Unreported) => '✗',
     }
 }
 
@@ -297,7 +299,7 @@ fn glyph(word: &str) -> char {
 fn text_row(row: &Row, project: &Project, name: Option<&str>, now: u64) -> String {
     let hit: &Hit = &row.found.hit;
     let run = &hit.run;
-    let word = state_word(row);
+    let state = row_state(row);
     let when = run.ended.or(run.started).unwrap_or(run.at);
     let age = ago(now.saturating_sub(unix_ms(when)) / 1000);
     let mut line = String::new();
@@ -308,8 +310,8 @@ fn text_row(row: &Row, project: &Project, name: Option<&str>, now: u64) -> Strin
     line.push_str(&format!(
         "{:<4}  {} {:<9} {:>4}  {:<30}",
         marion_supervisor::node_label::short_id(&run.agent_id.0),
-        glyph(word),
-        word,
+        glyph(state),
+        state_word(state),
         age,
         title(&run.prompt),
     ));
@@ -339,7 +341,7 @@ fn json_row(row: &Row, project: &Project, name: &str) -> serde_json::Value {
         "agent_type": run.agent_type,
         "harness": run.harness,
         "model": run.model,
-        "state": state_word(row),
+        "state": state_word(row_state(row)),
         "started": run.started,
         "ended": run.ended,
         "tokens": run.tokens,
@@ -565,5 +567,15 @@ mod tests {
         assert_eq!(live_state(NodeState::Running), Some(State::Running));
         assert_eq!(live_state(NodeState::Idle), Some(State::Waiting));
         assert_eq!(live_state(NodeState::Exited(ExitStatus::Ok)), None);
+    }
+
+    #[test]
+    fn each_state_has_its_glyph_and_no_state_is_unknown() {
+        assert_eq!(glyph(Some(State::Landed)), '✓');
+        assert_eq!(glyph(Some(State::Waiting)), '●');
+        assert_eq!(glyph(Some(State::Cancelled)), '⊘');
+        assert_eq!(glyph(Some(State::TimedOut)), '✗');
+        assert_eq!((glyph(None), state_word(None)), ('·', "unknown"));
+        assert_eq!(state_word(Some(State::TimedOut)), "timedout");
     }
 }

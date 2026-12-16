@@ -1,0 +1,3 @@
+requests: 6
+tools: ['edit', 'glob', 'grep', 'question', 'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch', 'write', 'execute']
+tools: ['edit', 'glob', 'grep', 'read', 'shell', 'skill', 'webfetch', 'websearch', 'write', 'execute']

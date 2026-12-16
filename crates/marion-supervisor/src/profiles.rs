@@ -313,6 +313,16 @@ pub fn display_name(harness: Harness) -> &'static str {
     harness_spec(harness).program.unwrap_or(harness.as_str())
 }
 
+/// **The harness whose profiles a node of `t` runs on**
+/// ([`marion_harness::HarnessAdapter::profile_harness`]): the type's own, or for an ACP agent the
+/// row of the binary it runs, so a headless opencode 2.x node on `opencode acp` runs on an
+/// `opencode` profile as its `opencode run` lane does. The type's harness where no adapter builds,
+/// whose launch refuses it in its own words.
+pub fn harness_of(t: &marion_core::agent_type::AgentType) -> Harness {
+    marion_harness::adapter_for_type(t.harness, t.acp_agent.as_deref())
+        .map_or(t.harness, |a| a.profile_harness())
+}
+
 /// The row's carrier, or the refusal a profile on a carrier-less harness gets.
 pub fn carrier(harness: Harness) -> Result<&'static ProfileCarrier, ProfileError> {
     harness_spec(harness)
@@ -832,7 +842,7 @@ pub fn check_child_profile(
             "a spawn with a `caller` must not state `profile`: which login a node runs on is the \
              operator's choice, made on the agent type's `profile` or in profiles.toml, and a node \
              that could choose its children's account could move work to another account when its \
-             own hit a usage limit. Refused rather than dropped (§11 item 23).",
+             own hit a usage limit. Drop `profile` from this spawn.",
             "profiles, §11 item 23",
         ));
     }
@@ -1164,6 +1174,43 @@ mod tests {
             ))
             .is_empty()
         );
+    }
+
+    /// **An opencode type runs on its `opencode` profile on both headless lanes.** On 2.x the type
+    /// is rebound to `opencode acp` under the protocol's name, and its profile is still resolved
+    /// for the binary that runs it, so a named `opencode` profile is found rather than refused for
+    /// a harness with no carrier or a profile of another harness. An ACP agent with no built-in
+    /// twin keeps the protocol's name, and its profile is refused as on any carrier-less harness.
+    #[test]
+    fn an_opencode_type_resolves_its_opencode_profile_on_either_lane() {
+        let dir = marion_testsupport::scratch("profiles-acp-lane");
+        let oc = dir.join("oc-work");
+        std::fs::create_dir_all(&oc).unwrap();
+        let file = ProfilesFile {
+            default: BTreeMap::new(),
+            profile: vec![entry("oc-work", "opencode", &oc.to_string_lossy())],
+        };
+        let opencode = marion_core::agent_type::builtin("opencode").unwrap();
+        for release in ["1.18.33", "2.3.0"] {
+            let ty = crate::run::on_lane_at(
+                opencode.clone(),
+                &marion_harness::spec::Release::Known(release.into()),
+            );
+            assert_eq!(harness_of(&ty), Harness::OpenCode, "{release}");
+            let chain = resolve(&file, harness_of(&ty), Some("oc-work"), &[]).unwrap();
+            assert_eq!(chain.len(), 1, "{release}");
+            assert_eq!(chain[0].harness, Harness::OpenCode);
+        }
+        let generic = marion_core::agent_type::AgentType {
+            harness: Harness::Acp,
+            acp_agent: Some("zed --acp".into()),
+            ..opencode
+        };
+        assert_eq!(harness_of(&generic), Harness::Acp);
+        assert!(matches!(
+            resolve(&file, harness_of(&generic), Some("oc-work"), &[]),
+            Err(ProfileError::NoCarrier { .. })
+        ));
     }
 
     #[test]

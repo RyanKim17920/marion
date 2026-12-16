@@ -125,6 +125,15 @@ pub const TOOL_WRITE: &str = "write";
 /// field-name-lies class this codebase refuses elsewhere (`working_tree_delta`, `scope_enforced`).
 /// So `CodexAdapter::tool_name` grows no arm and the declaration aborts the launch by name.
 ///
+/// **Except on a read-only launch**, where the row's switch (`sandbox_mode = "read-only"`, s38)
+/// refuses every write the shell would make: there reading is all a codex node can do, so `read`
+/// is that switch and the launch compiles (`ReadOnly::satisfies_read`). A type whose tools are
+/// `read` alone is always launched read-only (`AgentType::reads_only`), on every harness.
+///
+/// **And beside `write`, `edit` or `bash`**, whose `workspace-write` sandbox is a shell that
+/// reads: there `read` claims nothing the node lacks, so the row says that grant is its read
+/// (`HarnessSpec::read_granted_by`) and a coder declaring all four launches on codex as anywhere.
+///
 /// **Why refusal and not a recorded `Unavailable { harness, verb }` in the compiled spec.** That
 /// third option is accept-and-ignore wearing a better name *in this codebase*, because nothing
 /// would read it: `marion doctor` does not exist, and §3.1's `tools:` is an allowlist whose whole
@@ -255,8 +264,8 @@ pub struct AgentType {
     /// Ceiling only. `spawn` may narrow it and never widen it (§5.4).
     pub scope_ceiling: Vec<Glob>,
     pub timeout: Duration,
-    /// The token budget every node of this type is spawned under (`.marion/agents.toml`'s
-    /// `budget = { tokens = …, tree_tokens = …, warn_pct = … }`, [`crate::budget`]). `None` — every
+    /// The dollar budget every node of this type is spawned under (`.marion/agents.toml`'s
+    /// `budget = { usd = …, tree_usd = …, warn_pct = … }`, [`crate::budget`]). `None` — every
     /// built-in — is no budget of its own; a `spawn` may still state a tree limit, and an
     /// ancestor's tree budget still narrows it.
     pub budget: Option<crate::budget::Budget>,
@@ -302,6 +311,16 @@ pub struct AgentType {
 }
 
 impl AgentType {
+    /// **A type that may only read**: it declares tools, and every one of them is [`TOOL_READ`].
+    /// Such a type is launched read-only on every harness — its row's read-only switch applied,
+    /// or the launch refused where the row has none that refuses a write — because on a harness
+    /// that grants writing without a declaration (codex, opencode) its tool list alone would not
+    /// hold it to reading. A type that declares no tools at all is not one: that is codex-impl's
+    /// shape, which writes freely.
+    pub fn reads_only(&self) -> bool {
+        !self.tools.is_empty() && self.tools.iter().all(|t| t == TOOL_READ)
+    }
+
     /// **Does a node of this type have write tools?** — §6.6's *"at most one node with write tools
     /// per cwd"*, made a question the code can ask.
     ///
@@ -310,8 +329,9 @@ impl AgentType {
     /// `tools:` is a *grant list* — what marion must positively enable that the harness would not
     /// do on its own — so it answers "did the operator ask for write?" and not "can this node
     /// write?". On codex and opencode those come apart completely:
-    /// the harness row's `writes_without_grant` carries the measurement (passed in as
-    /// `writes_without_grant`, since the rows live in `marion-harness`), and the short form is
+    /// whether the launch offers tools the type did not declare is the row's measurement (passed in
+    /// as `grants_undeclared`, since the rows live in `marion-harness`, and read there by
+    /// `marion_harness::authority::acts` from what the launch enforces), and the short form is
     /// that `codex-impl` — marion's own canonical implementer, the type every worked example
     /// spawns, the one that applies patches — declares **no tools at all** and writes freely under
     /// `sandbox_mode = "workspace-write"`. A `tools:`-only predicate therefore said "does not
@@ -328,8 +348,8 @@ impl AgentType {
     /// Every verb but [`TOOL_READ`] writes: [`TOOL_WRITE`] and [`TOOL_EDIT`] change files, and a
     /// shell ([`TOOL_BASH`]) can change anything its redirections reach. A verb added later lands
     /// on one side of this predicate or the other, here, rather than in a `contains` at a call site.
-    pub fn writes_files(&self, writes_without_grant: bool) -> bool {
-        writes_without_grant || self.tools.iter().any(|t| t != TOOL_READ)
+    pub fn writes_files(&self, grants_undeclared: bool) -> bool {
+        grants_undeclared || self.tools.iter().any(|t| t != TOOL_READ)
     }
 
     /// **Can a node of this type run a command** — its tests, its build — in its workspace?
@@ -338,8 +358,8 @@ impl AgentType {
     /// without a declaration offer their shell with it (codex's `exec_command` under every sandbox
     /// mode and opencode's `bash`, s14; cline's `run_commands`, S27; an ACP agent's own tools,
     /// S21), and every other harness offers one only when [`TOOL_BASH`] is declared.
-    pub fn runs_commands(&self, writes_without_grant: bool) -> bool {
-        writes_without_grant || self.tools.iter().any(|t| t == TOOL_BASH)
+    pub fn runs_commands(&self, grants_undeclared: bool) -> bool {
+        grants_undeclared || self.tools.iter().any(|t| t == TOOL_BASH)
     }
 
     /// The model a spawn of this type runs on when the request names none.
@@ -850,7 +870,8 @@ pub enum AgentTypesError {
     #[error("{0}")]
     Syntax(String),
     #[error(
-        "agent type name {0:?} is not a name: §3.1 names match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$"
+        "agent type name {0:?} is not a name: a name is 1 to 64 letters, digits, `_` or `-`, \
+         starting with a letter or digit"
     )]
     InvalidName(String),
     #[error(
@@ -1831,24 +1852,25 @@ prompt_prefix = "You are a code reviewer. Do not modify files.\n\n"
         }
     }
 
-    /// **A row states its type's token budget**, and a key the budget does not have — a price —
-    /// is refused rather than ignored.
+    /// **A row states its type's dollar budget**, and a key the budget does not have — a token
+    /// count — is refused rather than ignored.
     #[test]
-    fn a_row_states_a_token_budget_and_nothing_but_tokens() {
+    fn a_row_states_a_dollar_budget_and_nothing_but_dollars() {
         let types = AgentTypes::parse(
             "[[agent]]\nname = \"capped\"\nharness = \"codex\"\ndescription = \"x\"\n\
-             budget = { tokens = 50000, tree_tokens = 200000, warn_pct = 90 }\n",
+             budget = { usd = 2.5, tree_usd = 20, warn_pct = 90 }\n",
         )
         .expect("a budgeted row parses");
         let b = types.resolve("capped").unwrap().budget.unwrap();
+        let usd = crate::price::Usd::from_micros;
         assert_eq!(
-            (b.tokens, b.tree_tokens, b.warn_pct),
-            (Some(50_000), Some(200_000), 90)
+            (b.usd, b.tree_usd, b.warn_pct),
+            (Some(usd(2_500_000)), Some(usd(20_000_000)), 90)
         );
         assert!(
             AgentTypes::parse(
-                "[[agent]]\nname = \"priced\"\nharness = \"codex\"\ndescription = \"x\"\n\
-                 budget = { usd = 5 }\n",
+                "[[agent]]\nname = \"counted\"\nharness = \"codex\"\ndescription = \"x\"\n\
+                 budget = { tokens = 50000 }\n",
             )
             .is_err()
         );
@@ -2065,5 +2087,19 @@ prompt_prefix = "You are a code reviewer. Do not modify files.\n\n"
         let e = AgentTypes::parse(&text).expect_err("tag characters in the prefix");
         assert!(e.to_string().contains("agent[0].prompt_prefix"), "{e}");
         assert!(e.to_string().contains("\\u{e0069}"), "{e}");
+    }
+
+    /// **A type that may only read** declares tools, every one of them `read`; a type with none is
+    /// codex-impl's writing shape, and any other verb writes.
+    #[test]
+    fn a_type_reads_only_when_every_tool_it_declares_is_read() {
+        let with = |tools: &[&str]| AgentType {
+            tools: tools.iter().map(|t| t.to_string()).collect(),
+            ..builtin("claude").unwrap()
+        };
+        assert!(with(&[TOOL_READ]).reads_only());
+        assert!(!with(&[]).reads_only());
+        assert!(!with(&[TOOL_READ, TOOL_BASH]).reads_only());
+        assert!(!with(&[TOOL_EDIT]).reads_only());
     }
 }

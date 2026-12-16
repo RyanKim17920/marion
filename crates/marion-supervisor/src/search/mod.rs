@@ -6,7 +6,7 @@
 //! nothing resident between searches: idle costs nothing.
 //!
 //! The digest is a **projection**, never a source of truth. Everything in it is already in the
-//! project's journal, contracts, `prompt.txt` and `root-change.json`, masked by the scrubber every
+//! project's journal, contracts, kept tasks and `root-change.json`, masked by the scrubber every
 //! report passes through, so it widens nobody's access. It lives under `<state>/private/`, `0700`
 //! with `0600` files, which the OS sandbox denies a node outright once it ships.
 //!

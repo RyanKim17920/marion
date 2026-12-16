@@ -103,6 +103,15 @@ pub struct HarnessSpec {
     /// Answering does not imply compiling: on codex and opencode a declared `write` names a tool
     /// the harness already grants unconditionally, and the row's argv carries nothing for it.
     pub tool_names: &'static [(&'static str, &'static str)],
+    /// **The verbs whose grant on this harness already reads**, for a row whose [`Self::tool_names`]
+    /// maps no `read` of its own: a writable launch that declares `read` beside one of these is
+    /// satisfied by that grant, and argv carries nothing more for it (codex's `workspace-write`
+    /// sandbox, whose shell is how it reads; goose's developer extension, granted as one unit with
+    /// `shell` and `tree` in it). `read` alone is still refused, so no reader takes such a node for
+    /// read-only — and a type whose tools are `read` alone is launched read-only anyway
+    /// ([`ReadOnly::satisfies_read`]). Empty on every row that maps `read` or measured no such
+    /// grant.
+    pub read_granted_by: &'static [&'static str],
     /// How this harness's model spells one of marion's own tools.
     pub spelling: Spelling,
     /// Which channel the MCP declaration travels on, under each auth mode.
@@ -221,6 +230,9 @@ pub struct HarnessSpec {
     pub model: ModelForm,
     /// Whether the first turn waits on the bridge's readiness marker (§6.1 step 8).
     pub readiness: Readiness,
+    /// **What drives a headless node of this row**: the row's own headless argv, or, from a
+    /// release on, an ACP agent running the same binary ([`HeadlessLane`]).
+    pub headless_lane: HeadlessLane,
     /// What the harness's software claims before any surface clips it
     /// ([`crate::caps::advertised`]): every `true` names its measurement in the row.
     pub advertised: Advertised,
@@ -565,6 +577,26 @@ pub enum TurnDelivery {
 }
 
 impl HarnessSpec {
+    /// **Whether a launch of this row depends on its program's release**: some shape renders an
+    /// [`Arg::FromRelease`]. Only then is the release asked for before compiling
+    /// ([`crate::adapter::Extras::release`]).
+    pub fn reads_release(&self) -> bool {
+        std::iter::once(self.argv)
+            .chain(self.pane)
+            .any(release_scoped)
+    }
+
+    /// **Whether a process of this row may start at `release`** — the gate every real launch
+    /// passes before its process exists, and only there: [`Refusal::UnreadRelease`] where a shape
+    /// of the row reads the release and it is [`Release::Unread`]. A compile no process runs from
+    /// (doctor's launch-free steps, a command shown, a test's) needs no binary and is not asked.
+    pub fn launchable_at(&self, release: &Release) -> Result<(), Refusal> {
+        match release {
+            Release::Unread if self.reads_release() => Err(Refusal::UnreadRelease),
+            _ => Ok(()),
+        }
+    }
+
     /// **The row's own refusal of `auth`** where it has no recipe for that mode
     /// ([`Need::NoRecipe`]) — agy's canned route, say — and `None` where it can launch under it.
     /// Asked of the row, so a test or a caller that must step over a mode never names a harness.
@@ -597,6 +629,20 @@ impl TurnDelivery {
             | TurnDelivery::McpChannel { note }
             | TurnDelivery::TerminalPaste { note, .. }
             | TurnDelivery::None { note } => note,
+        }
+    }
+
+    /// **Whether a node taking turns this way can be asked for a report it still owes**: a typed
+    /// turn and a relaunch of the session both carry one more turn; every other strategy has no
+    /// headless way to, so its node ends with the report missing.
+    pub const fn owed_report(self) -> OwedReport {
+        match self {
+            TurnDelivery::TypedTurn { .. } | TurnDelivery::Continuation { .. } => {
+                OwedReport::AskOnce
+            }
+            TurnDelivery::McpChannel { .. }
+            | TurnDelivery::TerminalPaste { .. }
+            | TurnDelivery::None { .. } => OwedReport::EndMissing,
         }
     }
 
@@ -658,6 +704,19 @@ pub enum MidTurn {
     /// loses a response on this agent (codex-acp never answers the first prompt; copilot's ACP
     /// supersedes it with an empty `end_turn`), or it was never measured.
     Queue,
+}
+
+/// **What marion does when a node's turn ends and the node still owes its report** — read off the
+/// row's [`TurnDelivery`] ([`TurnDelivery::owed_report`]), so no lane names a harness to decide it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwedReport {
+    /// The harness can take another turn, so marion asks once for the report, as the node's next
+    /// turn, and the node ends only after that turn (§7.6's grace turn). Asking costs one turn,
+    /// and ending first would lose a report the node was about to make.
+    AskOnce,
+    /// The harness cannot take another turn: the node ends at once and its contract states the
+    /// report missing.
+    EndMissing,
 }
 
 /// How marion tells an interactive node is waiting for input. One measured variant.
@@ -1116,9 +1175,18 @@ pub enum ReadOnly {
         value: &'static str,
         note: &'static str,
     },
-    /// A launch-wide environment variable — opencode's `OPENCODE_PERMISSION`.
+    /// A launch-wide environment variable, for a row file's harness that reads one.
     EnvVar {
         key: &'static str,
+        value: &'static str,
+        note: &'static str,
+    },
+    /// A JSON object merged under `key` in the configuration document the row's own code renders
+    /// for every read-only launch, on each route it declares through (a file it writes, an inline
+    /// variable) — opencode's `permission` block, which every listed major reads.
+    DeclarationKey {
+        key: &'static str,
+        /// The object, as JSON text.
         value: &'static str,
         note: &'static str,
     },
@@ -1134,6 +1202,7 @@ impl ReadOnly {
             ReadOnly::ToolsAxis { note, .. }
             | ReadOnly::Pair { note, .. }
             | ReadOnly::EnvVar { note, .. }
+            | ReadOnly::DeclarationKey { note, .. }
             | ReadOnly::ScopeOnly { note } => note,
         }
     }
@@ -1145,9 +1214,24 @@ impl ReadOnly {
     pub const fn blocks_writes(self) -> bool {
         match self {
             ReadOnly::ToolsAxis { verified, .. } => verified,
-            ReadOnly::Pair { .. } | ReadOnly::EnvVar { .. } => true,
+            ReadOnly::Pair { .. } | ReadOnly::EnvVar { .. } | ReadOnly::DeclarationKey { .. } => {
+                true
+            }
             ReadOnly::ScopeOnly { .. } => false,
         }
+    }
+
+    /// **Whether this switch is itself a read-only launch's `read`**: a switch that refuses every
+    /// write for the whole process (a sandbox pair, a permission variable) leaves the harness's
+    /// every tool a reading one, so a read-only launch on a row whose tool list names no read tool
+    /// of its own is not refused for declaring `read` — codex, whose reading is its shell, under
+    /// `sandbox_mode = "read-only"` (s38). A tools-axis switch is not: there the tool list is the
+    /// switch, and its row must map `read` itself.
+    pub const fn satisfies_read(self) -> bool {
+        matches!(
+            self,
+            ReadOnly::Pair { .. } | ReadOnly::EnvVar { .. } | ReadOnly::DeclarationKey { .. }
+        )
     }
 
     /// The shape's stable name, for the contract's record and the sweep that pins each row's.
@@ -1156,7 +1240,80 @@ impl ReadOnly {
             ReadOnly::ToolsAxis { .. } => "tools-axis",
             ReadOnly::Pair { .. } => "pair",
             ReadOnly::EnvVar { .. } => "env-var",
+            ReadOnly::DeclarationKey { .. } => "declaration-key",
             ReadOnly::ScopeOnly { .. } => "scope-only",
+        }
+    }
+}
+
+/// **How a binary's own configuration document holds a node to the tools its type declares**: for
+/// each of marion's verbs, the keys of the document's permission block (`block`) its tools fall
+/// under. A launch that declares `tools` denies every key an undeclared verb's tools fall under
+/// and no declared verb's do ([`Self::denials`]); a launch that declares none is the harness's
+/// default, never narrowed.
+///
+/// Where the protocol a launch speaks has no availability axis of its own (ACP), this is what lets
+/// the launch accept a `tools` list at all: the agent's recipe writes the binary's own document,
+/// and the denial is the binary refusing the call rather than marion recording it afterwards.
+/// One key may serve two verbs (opencode's `edit` covers its `write` and `edit` tools), so a
+/// declaration of either keeps both, as one native tool answering two verbs does elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolGate {
+    /// The document's key the denials are merged under.
+    pub block: &'static str,
+    /// `(verb, key)`: a verb may list several keys, and a key may serve several verbs.
+    pub keys: &'static [(&'static str, &'static str)],
+    /// What each denial was measured to take away, on which releases.
+    pub note: &'static str,
+}
+
+impl ToolGate {
+    /// The keys `declared` leaves out, in table order, each once: empty for an empty declaration.
+    pub fn denials(&self, declared: &[String]) -> Vec<&'static str> {
+        if declared.is_empty() {
+            return Vec::new();
+        }
+        let kept = |key: &str| {
+            self.keys
+                .iter()
+                .any(|(verb, k)| *k == key && declared.iter().any(|d| d == verb))
+        };
+        let mut out: Vec<&'static str> = Vec::new();
+        for (_, key) in self.keys {
+            if !kept(key) && !out.contains(key) {
+                out.push(key);
+            }
+        }
+        out
+    }
+}
+
+/// **How a launch holds a node to the `tools` its type declares**: what a node can really do with
+/// a declaration, which is what its authority is read from ([`crate::authority`]). One of three
+/// shapes, read off the row ([`HarnessSpec::writes_without_grant`]) and, on the ACP adapter, the
+/// bound agent's recipe ([`crate::acp::Binding::tool_gate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolHold {
+    /// The declaration is the grant: a tool not declared is not offered — claude's `--tools`,
+    /// copilot's `--available-tools`, and every row whose harness grants nothing undeclared.
+    Declared,
+    /// The binary's own permission document denies every undeclared verb's tools when the type
+    /// declares any ([`ToolGate`]); a type declaring none gets the harness's whole tool set —
+    /// `opencode acp`.
+    GatedWhenDeclared,
+    /// The harness grants its whole tool set whatever is declared — codex under its sandbox,
+    /// `opencode run`, cline, an ACP agent with no recipe. Only a read-only launch's switch
+    /// ([`ReadOnly`]) narrows it.
+    Everything,
+}
+
+impl ToolHold {
+    /// Whether a node declaring `tools` is offered tools it did not declare.
+    pub fn grants_undeclared(self, tools: &[String]) -> bool {
+        match self {
+            ToolHold::Declared => false,
+            ToolHold::GatedWhenDeclared => tools.is_empty(),
+            ToolHold::Everything => true,
         }
     }
 }
@@ -1387,6 +1544,15 @@ pub enum Arg {
     /// MCP server(s) found`, which no one is there to answer. marion's own server is the
     /// `--mcp-config` beside it either way.
     UnlessRepoMcpApproved(&'static str),
+    /// A literal token on a launch of a release **at or after** the floor ([`Fields::release`]),
+    /// and nothing otherwise, nor at [`Release::Unread`]. An unread release renders but never
+    /// launches ([`HarnessSpec::launchable_at`], [`release_gate`]): whether the token is owed is
+    /// exactly what nobody read, and opencode 2.x run without its flag attaches to the operator's
+    /// service. For a flag a major
+    /// release added and an earlier one refuses as an unknown argument: opencode 2.x's
+    /// `--standalone`, which 1.x's strict parser rejects. A behaviour every listed release shares
+    /// is spelled once, without this.
+    FromRelease(&'static str, (u64, u64, u64)),
 }
 
 /// How a harness names a session to resume on argv, as `<harness> --help` spells it.
@@ -1398,6 +1564,23 @@ pub enum Resume {
     FlagEq(&'static str),
     /// `<word> <id>` as a subcommand after the row's own — codex `exec resume [SESSION_ID]`.
     Subcommand(&'static str),
+    /// `<flag> <id>`, for a harness that writes a session to its store **only once the model has
+    /// replied**: until then the id it named is no session at all. pi 0.80.2 names its session on
+    /// the `get_state` handshake, but a `--session <id>` of a node that never replied exits 1 "No
+    /// session found matching '<id>'" (s34 `pi-resume-unknown`). marion journals such a session
+    /// only once a turn has ended, and a node lost before that starts again rather than resumes.
+    FlagOnceReplied(&'static str),
+}
+
+impl Resume {
+    /// Whether the harness's session exists only once the model has replied
+    /// ([`Self::FlagOnceReplied`]).
+    pub fn written_once_replied(self) -> bool {
+        match self {
+            Resume::FlagOnceReplied(_) => true,
+            Resume::Flag(_) | Resume::FlagEq(_) | Resume::Subcommand(_) => false,
+        }
+    }
 }
 
 /// Where an environment value comes from.
@@ -1458,6 +1641,66 @@ pub struct Axes {
     pub mode: Option<String>,
 }
 
+/// **The release a launch is compiled against**: what its program's `--version` answered, or that
+/// nobody read it. Explicit rather than an `Option` because the two cases are owed different
+/// things: a compile renders either (an [`Arg::FromRelease`] token only at a known release at or
+/// past its floor), and a real launch of a row that reads the release refuses
+/// [`Release::Unread`] before its process exists ([`HarnessSpec::launchable_at`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Release {
+    /// The release the program's `--version` answered.
+    Known(String),
+    /// Not read: the probe did not answer, or nothing launches from this compile (a doctor step,
+    /// a command shown, a test) and nobody asked.
+    #[default]
+    Unread,
+}
+
+impl Release {
+    /// The release read, where one was.
+    pub fn known(&self) -> Option<&str> {
+        match self {
+            Release::Known(r) => Some(r),
+            Release::Unread => None,
+        }
+    }
+}
+
+/// **Which lane drives a headless node of a row**, as data keyed on the release the row's program
+/// answers ([`Release`]), so a release whose own headless subcommand cannot carry marion's contract
+/// is driven another way under the same name, and every earlier one keeps the row's argv.
+///
+/// Only a headless node moves: a pane is the row's TUI on every release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessLane {
+    /// The row's own headless argv, on every release.
+    Own,
+    /// **From `floor` on, the ACP refinement row `agent` drives the node** (`crate::acp::AGENTS`;
+    /// a row whose release is this row's, so the version gate, the update switch and the boot are
+    /// this row's by construction, and only the transport differs). An unread release keeps the
+    /// row's own lane, whose launch then refuses it ([`Refusal::UnreadRelease`]) where the argv
+    /// reads one.
+    AcpFrom {
+        agent: &'static str,
+        floor: (u64, u64, u64),
+        note: &'static str,
+    },
+}
+
+impl HeadlessLane {
+    /// The ACP agent that drives a headless node at `release`, or `None` where the row's own argv
+    /// does.
+    pub fn acp_agent_at(self, release: &Release) -> Option<&'static str> {
+        match self {
+            HeadlessLane::Own => None,
+            HeadlessLane::AcpFrom { agent, floor, .. } => release
+                .known()
+                .is_some_and(|r| crate::caps::at_least(r, floor))
+                .then_some(agent),
+        }
+    }
+}
+
 /// Everything a row reads. Built by the adapter's `fields` hook — seeded neutrally from the
 /// launch, then adjusted by whatever that harness has measured.
 ///
@@ -1478,6 +1721,9 @@ pub struct Fields {
     pub key_header: Option<KeyHeader>,
     /// The program, where the row's is `None`.
     pub program: Option<String>,
+    /// **The release of the program this launch runs** ([`crate::adapter::Extras::release`]).
+    /// What [`Arg::FromRelease`] reads.
+    pub release: Release,
     pub prompt: String,
     pub model: Option<String>,
     /// The ACP session mode the driver sets ([`Invocation::session_mode`]); never on argv.
@@ -1498,6 +1744,10 @@ pub struct Fields {
     /// The profile directory this launch selected, if any — carried onto the row's
     /// [`HarnessSpec::profile`] variable by [`render`].
     pub profile_dir: Option<PathBuf>,
+    /// **The carrier [`Self::profile_dir`] rides where the row states none of its own**: an ACP
+    /// agent's, which is the row of the binary it runs
+    /// ([`crate::adapter::HarnessAdapter::profile_harness`]). `None` everywhere else.
+    pub profile_carrier: Option<crate::profile::ProfileCarrier>,
     /// Environment the hook derived that no row names — appended after the row's own. ACP's
     /// per-agent canned recipe is the one user.
     pub extra_env: Vec<(String, String)>,
@@ -1544,6 +1794,7 @@ impl std::fmt::Debug for Fields {
             wire,
             key_header,
             program,
+            release,
             prompt,
             model,
             session_mode,
@@ -1559,6 +1810,7 @@ impl std::fmt::Debug for Fields {
             agent_args,
             resume,
             profile_dir,
+            profile_carrier,
             extra_env,
             read_only,
             writes,
@@ -1593,6 +1845,7 @@ impl std::fmt::Debug for Fields {
             .field("wire", wire)
             .field("key_header", key_header)
             .field("program", program)
+            .field("release", release)
             .field("prompt", prompt)
             .field("model", model)
             .field("session_mode", session_mode)
@@ -1608,6 +1861,7 @@ impl std::fmt::Debug for Fields {
             .field("agent_args", &format!("<{} args>", agent_args.len()))
             .field("resume", resume)
             .field("profile_dir", profile_dir)
+            .field("profile_carrier", profile_carrier)
             .field("extra_env", &Names(extra_env))
             .field("read_only", read_only)
             .field("writes", writes)
@@ -1752,6 +2006,11 @@ pub enum Refusal {
     /// A live launch in an untrusted repository that rejects the tree's `.mcp.json` servers by
     /// name ([`Field::UntrustedSettings`]), where that file does not read as an object of servers.
     UnreadableRepoMcp,
+    /// A process whose argv depends on the installed release ([`Arg::FromRelease`]) about to start
+    /// at [`Release::Unread`]: its `--version` did not answer. Run without the token, it would run
+    /// a release marion never read as if it were one without the flag. Raised by the launch gate
+    /// ([`HarnessSpec::launchable_at`], [`release_gate`]), never by a render.
+    UnreadRelease,
 }
 
 /// The items a list [`Field`] contributes to a shape's argv.
@@ -1819,7 +2078,9 @@ fn arg_resume(spec: &HarnessSpec, f: &Fields) -> Vec<String> {
         return Vec::new();
     };
     match how {
-        Resume::Flag(flag) | Resume::Subcommand(flag) => vec![flag.to_string(), id],
+        Resume::Flag(flag) | Resume::FlagOnceReplied(flag) | Resume::Subcommand(flag) => {
+            vec![flag.to_string(), id]
+        }
         Resume::FlagEq(flag) => vec![format!("{flag}={id}")],
     }
 }
@@ -1877,6 +2138,14 @@ fn render_arg(arg: Arg, spec: &HarnessSpec, f: &Fields) -> Vec<String> {
             _ => Vec::new(),
         },
         Arg::Resume => arg_resume(spec, f),
+        Arg::FromRelease(s, floor) => match f
+            .release
+            .known()
+            .is_some_and(|r| crate::caps::at_least(r, floor))
+        {
+            true => vec![s.to_string()],
+            false => Vec::new(),
+        },
     }
 }
 
@@ -1974,6 +2243,27 @@ fn prompt_refusal(spec: &HarnessSpec, argv: &[Arg], prompt: &str) -> Option<Refu
     (first == '-' && !guarded).then_some(Refusal::FlagLikePrompt)
 }
 
+/// Whether `argv` renders a token only some releases take ([`Arg::FromRelease`]).
+fn release_scoped(argv: &[Arg]) -> bool {
+    argv.iter().any(|a| matches!(a, Arg::FromRelease(..)))
+}
+
+/// **The launch gate for one command line**: [`Refusal::UnreadRelease`] where `argv` depends on
+/// the release and `release` is [`Release::Unread`]. For a row's auxiliary process (a session
+/// listing) what [`HarnessSpec::launchable_at`] is for its launch: asked before that process runs.
+pub fn release_gate(argv: &[Arg], release: &Release) -> Result<(), Refusal> {
+    match release {
+        Release::Unread if release_scoped(argv) => Err(Refusal::UnreadRelease),
+        _ => Ok(()),
+    }
+}
+
+/// A row's auxiliary command line (a session listing, say) rendered as a launch's is. A process
+/// started from it passes [`release_gate`] first.
+pub fn render_argv(spec: &HarnessSpec, argv: &[Arg], f: &Fields) -> Vec<String> {
+    argv.iter().flat_map(|a| render_arg(*a, spec, f)).collect()
+}
+
 /// argv + env for one shape of one row, or the [`Refusal`] the row states.
 pub fn render(spec: &HarnessSpec, shape: Shape, f: &Fields) -> Result<Invocation, Refusal> {
     let argv = match shape {
@@ -2041,7 +2331,8 @@ pub fn render(spec: &HarnessSpec, shape: Shape, f: &Fields) -> Result<Invocation
         env.push((key.to_string(), value.to_string()));
     }
     env.extend(f.extra_env.iter().cloned());
-    let env_remove = crate::profile::apply(spec.profile.as_ref(), f, &mut env);
+    let carrier = spec.profile.as_ref().or(f.profile_carrier.as_ref());
+    let env_remove = crate::profile::apply(carrier, f, &mut env);
     Ok(Invocation {
         sandbox: None,
         program,
@@ -2699,6 +2990,41 @@ mod tests {
         );
     }
 
+    /// **A node is asked for an owed report only where its row can carry one more turn**: a typed
+    /// turn, or a relaunch under a resume the row measured. Every other strategy ends the node
+    /// with the report missing. Read off the strategy, so every row answers without being named.
+    #[test]
+    fn an_owed_report_is_asked_for_only_where_the_row_takes_another_turn() {
+        let ask = [
+            TurnDelivery::TypedTurn {
+                mid_turn: MidTurn::Fold,
+                note: "",
+            },
+            TurnDelivery::TypedTurn {
+                mid_turn: MidTurn::Queue,
+                note: "",
+            },
+            TurnDelivery::Continuation { note: "" },
+        ];
+        let end = [
+            TurnDelivery::McpChannel { note: "" },
+            TurnDelivery::bracketed_paste(BootSignal::FirstDraw, ""),
+            TurnDelivery::None { note: "" },
+        ];
+        for d in ask {
+            assert_eq!(d.owed_report(), OwedReport::AskOnce, "{d:?}");
+        }
+        for d in end {
+            assert_eq!(d.owed_report(), OwedReport::EndMissing, "{d:?}");
+        }
+        for h in marion_core::Harness::ALL {
+            let row = crate::adapter::harness_spec(h);
+            if let TurnDelivery::Continuation { .. } = delivery_for(row, NodeShape::Headless) {
+                assert!(row.resume.is_some(), "{h:?}: a relaunch needs a resume");
+            }
+        }
+    }
+
     /// **What a steer's acknowledgement promises is the row's own strategy.** A live run was told
     /// its message "reaches codex at its next tool round or turn" while its `exec` row took one
     /// only between runs, and it arrived a whole generation later. Only a folding typed row may
@@ -2775,6 +3101,57 @@ mod tests {
     /// `--` where the row's parser ends its options there (codex, claude, opencode, measured on
     /// their binaries), and refused otherwise — a parser with no `--` (pi 0.80.2 files `--` as an
     /// unknown flag), a row that does not say, or a prompt carried as a flag's value.
+    /// **An unread release renders, and only a launch of a row that reads one refuses it.** A
+    /// compile no process runs from (doctor's launch-free steps, a command shown, a test) needs no
+    /// binary: every row renders at [`Release::Unread`], leaving out each release-scoped token.
+    /// The launch gate refuses `Unread` exactly where a shape's argv carries such a token, admits
+    /// every row at a known release, and admits a row that reads no release at either.
+    #[test]
+    fn an_unread_release_renders_and_refuses_only_the_launch_of_a_row_that_reads_one() {
+        let mut reading = 0;
+        for h in Harness::ALL {
+            let row = crate::adapter::harness_spec(h);
+            let fields = Fields {
+                prompt: "do the task".into(),
+                program: Some("stand-in".into()),
+                model: Some("m/m".into()),
+                ..Fields::default()
+            };
+            for (shape, argv) in [(Shape::Headless, Some(row.argv)), (Shape::Pane, row.pane)] {
+                let Some(argv) = argv else { continue };
+                if let Ok(inv) = render(row, shape, &fields) {
+                    for a in argv {
+                        if let Arg::FromRelease(token, _) = a {
+                            assert!(!inv.args.iter().any(|t| t == token), "{h}: {:?}", inv.args);
+                        }
+                    }
+                }
+                assert_eq!(
+                    release_gate(argv, &Release::Unread).is_err(),
+                    release_scoped(argv),
+                    "{h} {shape:?}"
+                );
+            }
+            let known = Release::Known("999.0.0".into());
+            assert_eq!(row.launchable_at(&known), Ok(()), "{h}");
+            match row.reads_release() {
+                true => {
+                    reading += 1;
+                    assert_eq!(
+                        row.launchable_at(&Release::Unread),
+                        Err(Refusal::UnreadRelease),
+                        "{h}"
+                    );
+                }
+                false => assert_eq!(row.launchable_at(&Release::Unread), Ok(()), "{h}"),
+            }
+        }
+        assert!(
+            reading > 0,
+            "some row reads its release, or this proves nothing"
+        );
+    }
+
     #[test]
     fn a_prompt_beginning_with_a_dash_is_never_a_flag() {
         let claude = crate::adapter::harness_spec(Harness::ClaudeCode);

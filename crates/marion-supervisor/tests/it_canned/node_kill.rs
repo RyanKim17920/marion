@@ -159,9 +159,12 @@ impl Bed {
 
     fn spawn_root(&self, marker: &str) -> AgentId {
         self.spawn(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "codex".into(),
             prompt: format!("{marker}: hold until the gate opens"),
@@ -186,9 +189,12 @@ impl Bed {
     fn spawn_child(&self, parent: &AgentId, marker: &str) -> AgentId {
         let token = common::node_token_of(&common::declaration_of(&self.state, parent));
         self.spawn(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: "codex-impl".into(),
             prompt: format!("{marker}: hold until the gate opens"),
@@ -371,7 +377,10 @@ fn a_running_root_killed_over_the_socket_ends_cancelled_and_stays_cancelled() {
         ExitStatus::Cancelled,
         "the stream closes as the kill"
     );
-    assert!(description.contains("kill"), "{description}");
+    assert!(
+        description.contains("on a cancel by the operator"),
+        "{description}"
+    );
     // Its search line is written before the bookend, once, saying what the journal says.
     let lines = bed.search_lines_of(&victim);
     assert_eq!(lines.len(), 1, "{lines:?}");

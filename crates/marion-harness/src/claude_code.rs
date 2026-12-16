@@ -92,6 +92,18 @@ pub fn mcp_config_document(b: &BridgeEnv) -> String {
 /// every `meta` key must be identifier-shaped, since each becomes a tag attribute. The flag's
 /// value names marion's server as every declaration does (the sweep pins it against
 /// [`crate::spec::MCP_ALIAS`]).
+///
+/// **2.1.325 prints `server:marion · no MCP server configured with that name` under its channels
+/// notice, and that line is display only.** Read from the 2.1.325 binary (no session started):
+/// the notice lists a `server:` entry as unmatched when its name is missing from the servers of
+/// the `enterprise`, `managed`, `user`, `project` and `local` scopes, and an `--mcp-config` server
+/// is in none of them. The gate that registers the channel handler checks the server's
+/// `claude/channel` capability, the protocol era, a first-party login, org policy and that the
+/// name is on this session's development-channels list, never those scopes. Silencing the line
+/// would mean writing marion's server into the operator's `~/.claude.json` or a repository's
+/// `.mcp.json`, which marion does not do. The startup dialog is the flag's own, every launch.
+/// Unconfirmed on 2.1.325: that a push still arrives as a turn (`claude --debug` logs `Channel
+/// notifications registered` for `marion`).
 pub const CHANNEL: ChannelPush = ChannelPush {
     method: "notifications/claude/channel",
     capability: "claude/channel",
@@ -258,6 +270,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "Edit"),
         (agent_type::TOOL_BASH, "Bash"),
     ],
+    read_granted_by: &[],
     spelling: Spelling::Fixed(ToolSpelling::McpDoubleUnderscore),
     // `--mcp-config` names a document in both auth modes: live mode drops three env vars and
     // changes nothing about where the declaration lives.
@@ -539,7 +552,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         prompt: "this harness's prompt is written after launch as a user frame, never compiled \
                  into argv: 2.1.220 does not hold turn one for an --mcp-config server, so an argv \
                  prompt takes that turn with tools: [] and the run exits 0 having called nothing. \
-                 Leave LaunchSpec.prompt empty and write the frame after §6.1 step 8's readiness \
+                 Leave LaunchSpec.prompt empty and write the frame after the bridge readiness \
                  gate",
         marker: "a headless node's prompt is written after launch, so the bridge readiness marker \
                  is required: without it the first turn goes out with tools: [] and nothing \
@@ -548,6 +561,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // S9 measured a real `can_use_tool` round-trip: a permission request from a headless
     // `claude -p` reaches marion and is answered (§9's M1 criterion-7 ledger, item 14).
     // S1 and S11 measured the interrupt protocol, S11 byte-for-byte over a real pty.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities {
             interrupt: true,
@@ -708,6 +722,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: Some("/error_status"),
             kind: Some("/error"),
+            attempt: None,
             words: &[],
         },
         // qwen 0.24.7 (`qwen-0.24.7/p-errors-401.jsonl`) moved the provider error to an
@@ -721,6 +736,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/result", "/error/message"],
         },
         ErrorRule {
@@ -734,6 +750,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/result"],
         },
         // A usage window that refused the request (`status: rejected`, its `resetsAt` beside it),
@@ -751,6 +768,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: Some("/rate_limit_info/rateLimitType"),
+            attempt: None,
             words: &["/rate_limit_info/status"],
         },
         ErrorRule {
@@ -761,6 +779,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: Some("/error"),
+            attempt: None,
             words: &["/message/content"],
         },
     ],

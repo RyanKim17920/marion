@@ -218,8 +218,15 @@ pub struct EventSink {
         Option<&'static marion_harness::grammar::ModelName>,
         RefCell<Option<String>>,
     ),
+    /// The model the launch asked for, as its compiled invocation carries it — what the run's
+    /// spend is priced at where the stream names no model ([`Self::asked_for`]).
+    asked: RefCell<Option<String>>,
     /// Where the run's figure is published as it moves ([`Self::publishing_to`]).
     publish: Option<(AgentId, std::sync::Arc<crate::spending::Spending>)>,
+    /// Where the run's figure so far is journaled at each usage unit ([`Self::journaling_to`]),
+    /// and the last figure journaled there, so an unmoved one is not written again.
+    checkpoint: Option<(marion_core::paths::ProjectDir, AgentId)>,
+    checkpointed: RefCell<Option<TokenUsage>>,
 }
 
 impl EventSink {
@@ -268,7 +275,10 @@ impl EventSink {
             scrub: RefCell::new(Vec::new()),
             usage: RefCell::new(usage),
             model: (model_rule, RefCell::new(None)),
+            asked: RefCell::new(None),
             publish: None,
+            checkpoint: None,
+            checkpointed: RefCell::new(None),
         }
     }
 
@@ -307,6 +317,12 @@ impl EventSink {
         *usage = usage.take().map(|m| m.resumed_from(prior));
     }
 
+    /// The launch asked for `model` (its compiled invocation's): the run's spend is priced at it
+    /// where the stream names none ([`Self::spent`]).
+    pub fn asked_for(&self, model: Option<&str>) {
+        *self.asked.borrow_mut() = model.map(str::to_string);
+    }
+
     /// Publish the run's figure to `spending` each time a frame moves it, under `agent_id` — the
     /// live half of the one path from a usage frame to a figure (see [`crate::spending`]). `None`
     /// for an owner that keeps no live figures.
@@ -319,6 +335,47 @@ impl EventSink {
         self
     }
 
+    /// Journal the run's figure so far to `project`'s journal under `agent_id`
+    /// ([`marion_core::journal::UsageExtent::SoFar`]) each time a usage unit moves it — a turn's or
+    /// a step's total, never a request still in flight — so a supervisor killed mid-run leaves its
+    /// node's spend on the record. One record per unit, through the journal's batched writer: no
+    /// timer, no fsync of its own. The run's closing record is still [`crate::journal::record_usage`]'s.
+    pub fn journaling_to(
+        mut self,
+        project: &marion_core::paths::ProjectDir,
+        agent_id: &AgentId,
+    ) -> Self {
+        self.checkpoint = Some((project.clone(), agent_id.clone()));
+        self
+    }
+
+    /// The figure so far, journaled where [`Self::journaling_to`] said, if a usage unit just moved
+    /// it to a figure not yet journaled.
+    fn checkpoint(&self) {
+        let Some((project, id)) = &self.checkpoint else {
+            return;
+        };
+        if self
+            .usage
+            .borrow()
+            .as_ref()
+            .is_none_or(UsageMeter::mid_turn)
+        {
+            return;
+        }
+        let spent = self.spent();
+        if spent.usage.is_none() || *self.checkpointed.borrow() == spent.usage {
+            return;
+        }
+        *self.checkpointed.borrow_mut() = spent.usage;
+        crate::journal::record_usage_as(
+            project,
+            id,
+            spent,
+            marion_core::journal::UsageExtent::SoFar,
+        );
+    }
+
     /// The process this sink was recording has ended: what it spent is settled, and the next
     /// frame is the next generation's (a continuation). See [`UsageMeter`].
     pub fn end_generation(&self) {
@@ -328,7 +385,8 @@ impl EventSink {
     }
 
     /// Everything the recorded stream says this run spent so far, across its generations, and each
-    /// turn's spend. A `None` usage when it stated nothing, which is not zero.
+    /// turn's spend, and the model it is priced at: the one the stream named, else the one the
+    /// launch asked for. A `None` usage when it stated nothing, which is not zero.
     pub fn spent(&self) -> crate::spending::Spent {
         self.usage
             .borrow()
@@ -336,6 +394,7 @@ impl EventSink {
             .map(|m| crate::spending::Spent {
                 usage: m.usage(),
                 turns: m.turns(),
+                model: self.model().or_else(|| self.asked.borrow().clone()),
             })
             .unwrap_or_default()
     }
@@ -425,6 +484,9 @@ impl EventSink {
         if let (true, Some((id, spending))) = (moved, &self.publish) {
             spending.publish(id, self.spent());
         }
+        if moved {
+            self.checkpoint();
+        }
         let mut d = match ev {
             StreamEvent::Frame(json) if self.is_own_initialize_reply(json) => {
                 let bytes = serde_json::to_vec(json).map(|v| v.len()).unwrap_or(0);
@@ -432,9 +494,9 @@ impl EventSink {
                     Payload::Withheld {
                         key: frame_key(json).to_string(),
                         bytes,
-                        reason: "§5.2: a launcher that sends `initialize` MUST NOT journal the \
-                                 reply verbatim — it is the session catalogue (S9: ~30 kB of \
-                                 commands, model prices, account.tokenSource and the CLI's pid)"
+                        reason: "the harness's reply to marion's `initialize` is its session \
+                                 catalogue (about 30 kB of commands, model prices, the login's \
+                                 token source and the CLI's pid), so it is not journaled verbatim"
                             .into(),
                     },
                     Source::Protocol,
@@ -2136,7 +2198,7 @@ mod tests {
             Payload::Withheld { key, bytes, reason } => {
                 assert_eq!(key, "control_response");
                 assert!(*bytes > 30_000, "{bytes}");
-                assert!(reason.contains("5.2"), "{reason}");
+                assert!(reason.contains("session catalogue"), "{reason}");
             }
             other => panic!("a withheld frame must still be an event, not a hole: {other:?}"),
         }
@@ -2228,6 +2290,61 @@ mod tests {
         );
     }
 
+    /// **A run's spend is on the journal as it goes, so a supervisor killed mid-run keeps it**: each
+    /// usage unit journals the run's figure so far, a journal rebuilt with no closing record still
+    /// counts the latest of them, and the closing record replaces them rather than adding to them.
+    /// A unit that does not move the figure journals nothing more.
+    ///
+    /// Mutations: journal the so-far records as whole ones and the rebuilt figure doubles; never
+    /// journal them and the killed run reads as no claim.
+    #[test]
+    fn a_runs_figure_so_far_survives_a_lost_supervisor_and_is_counted_once() {
+        let dir = scratch("events-usage-so-far");
+        let project = marion_core::paths::ProjectDir::new(&dir.join("state"), Path::new("/repo"));
+        std::fs::create_dir_all(project.journal().parent().unwrap()).unwrap();
+        let result = |input: u64, output: u64| {
+            format!(
+                "{{\"type\":\"complete\",\"input_tokens\":{input},\
+                 \"output_tokens\":{output}}}"
+            )
+        };
+        let s = EventSink::new(
+            EventWriter::open_path(&dir.join("goose.jsonl"), &node()).unwrap(),
+            Harness::Goose,
+            "unused".into(),
+        )
+        .journaling_to(&project, &node());
+        let rebuilt = || {
+            crate::registry::Registry::boot_path(&project.journal())
+                .unwrap()
+                .tree()
+                .get(&node())
+                .cloned()
+                .expect("the node's records replay")
+        };
+        s.record_line(&result(100, 20));
+        s.record_line(&result(100, 20));
+        s.end_generation();
+        s.record_line(&result(30, 2));
+        let journal = std::fs::read_to_string(project.journal()).unwrap();
+        assert_eq!(journal.matches("\"so_far\"").count(), 2, "{journal}");
+
+        // The supervisor is gone: no closing record, and the run's figure is still there, once.
+        let lost = rebuilt();
+        assert_eq!(lost.usage, None, "no run has ended");
+        let kept = lost.on_record().usage.expect("the figure so far is kept");
+        assert_eq!((kept.input, kept.output), (130, 22));
+        assert!(lost.on_record().cost.usd > marion_core::price::Usd::ZERO);
+
+        // The run ends after all: its whole figure replaces the figures so far.
+        crate::journal::record_usage(&project, &node(), s.spent());
+        let ended = rebuilt();
+        assert_eq!(ended.so_far, None);
+        let whole = ended.on_record().usage.unwrap();
+        assert_eq!((whole.input, whole.output), (130, 22), "not doubled");
+        assert_eq!(ended.usage, Some(whole));
+    }
+
     /// **The model a node ran is the one its stream names**, the latest naming winning, and a row
     /// that reads no model names none.
     #[test]
@@ -2255,7 +2372,170 @@ mod tests {
             "unused".into(),
         );
         codex.record_line(r#"{"type":"thread.started","model":"gpt"}"#);
-        assert_eq!(codex.model(), None, "codex's row reads no model");
+        assert_eq!(codex.model(), None, "only the measured frame names it");
+
+        let opencode = EventSink::new(
+            EventWriter::open_path(&dir.join("opencode.jsonl"), &node()).unwrap(),
+            Harness::OpenCode,
+            "unused".into(),
+        );
+        opencode.record_line(r#"{"type":"step_start","model":"gpt"}"#);
+        assert_eq!(opencode.model(), None, "opencode's row reads no model");
+    }
+
+    /// The frames a node wrote, as a committed capture holds them: a conformance transcript's
+    /// `s2c` messages, or each line of a raw stream. `swap` stands a listed model in for a canned
+    /// one, so the frames priced are the measured frames with only the name changed.
+    fn recorded_frames(fixture: &str, swap: Option<(&str, &str)>) -> Vec<serde_json::Value> {
+        let path = format!(
+            "{}/../../tests/fixtures/{fixture}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        if let Some((from, to)) = swap {
+            text = text.replace(from, to);
+        }
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| match v.get("dir") {
+                Some(dir) if dir == "s2c" => Some(v["msg"].clone()),
+                Some(_) => None,
+                None => Some(v),
+            })
+            .filter(serde_json::Value::is_object)
+            .collect()
+    }
+
+    /// **Each harness's recorded stream names the model its spend is priced at**, read by the
+    /// row's data alone, so a child on the harness's default model is priced at its listed rate
+    /// rather than the fallback. The precedence is the sink's: a model the stream names wins over
+    /// the one the launch asked for, and the launch's stands only where the stream names none
+    /// (opencode's `run --format json`, which never does).
+    #[test]
+    fn a_recorded_stream_names_the_model_its_usage_is_priced_at() {
+        use marion_core::price::{Basis, PriceTable};
+        let dir = scratch("events-priced");
+        // (harness, capture, canned name -> listed name, the model the stream names)
+        type Case = (
+            Harness,
+            &'static str,
+            Option<(&'static str, &'static str)>,
+            Option<&'static str>,
+        );
+        let cases: &[Case] = &[
+            (
+                Harness::ClaudeCode,
+                "conformance/claude-code-2.1.308/p-activity.jsonl",
+                None,
+                Some("claude-opus-5-5"),
+            ),
+            (
+                Harness::Codex,
+                "conformance/codex-0.163.0/p-activity.jsonl",
+                None,
+                Some("gpt-6.1-sol"),
+            ),
+            (
+                Harness::Copilot,
+                "conformance/copilot-1.0.89/p-activity.jsonl",
+                Some(("marion-canned", "claude-haiku-4-5")),
+                Some("claude-haiku-4-5"),
+            ),
+            (
+                Harness::Pi,
+                "conformance/pi-0.99.1/p-activity.jsonl",
+                Some(("marion-canned", "claude-haiku-4-5")),
+                Some("claude-haiku-4-5"),
+            ),
+            (
+                Harness::Qwen,
+                "conformance/qwen-0.24.7/p-activity.jsonl",
+                Some(("marion-canned", "gemini-2.5-flash")),
+                Some("gemini-2.5-flash"),
+            ),
+            (
+                Harness::Goose,
+                "conformance/goose-1.55.0/p-activity.jsonl",
+                Some(("marion-canned", "gpt-5-mini")),
+                Some("gpt-5-mini"),
+            ),
+            (
+                Harness::Cline,
+                "conformance/cline-3.0.66/p-activity.jsonl",
+                Some(("marion-canned", "anthropic/claude-fable-5.1")),
+                Some("anthropic/claude-fable-5.1"),
+            ),
+            // ACP, read once for every agent: two real sessions on their operators' defaults…
+            (
+                Harness::Acp,
+                "s22/claude-agent-acp-session.jsonl",
+                None,
+                Some("opus[1m]"),
+            ),
+            (
+                Harness::Acp,
+                "s22/codex-acp-session.jsonl",
+                None,
+                Some("gpt-5.6-sol"),
+            ),
+            // …and opencode's, whose canned default is swapped for a listed one.
+            (
+                Harness::Acp,
+                "conformance/acp-opencode-1.19.3/p-activity.jsonl",
+                Some(("marion/default", "anthropic/claude-sonnet-4-5")),
+                Some("anthropic/claude-sonnet-4-5"),
+            ),
+            (
+                Harness::OpenCode,
+                "conformance/opencode-1.19.3/p-activity.jsonl",
+                None,
+                None,
+            ),
+        ];
+        for (i, (h, fixture, swap, named)) in cases.iter().enumerate() {
+            let asked = "claude-sonnet-4-5";
+            let s = EventSink::new(
+                EventWriter::open_path(&dir.join(format!("{i}.jsonl")), &node()).unwrap(),
+                *h,
+                "unused".into(),
+            );
+            s.asked_for(Some(asked));
+            for frame in recorded_frames(fixture, *swap) {
+                s.record(StreamEvent::Frame(&frame));
+            }
+            assert_eq!(
+                s.model().as_deref(),
+                *named,
+                "{h}: the model its stream names"
+            );
+            let spent = s.spent();
+            let (model, usage) = match spent.usage {
+                Some(u) => (spent.model, u),
+                // copilot's stream states no token count (its row reads none), so its sink meters
+                // nothing: the model it names prices a sample instead.
+                None if *h == Harness::Copilot => (
+                    s.model(),
+                    marion_core::contract::TokenUsage {
+                        input: 1_000,
+                        output: 100,
+                        ..Default::default()
+                    },
+                ),
+                None => panic!("{h}: {fixture} spent tokens"),
+            };
+            let priced_at = named.unwrap_or(asked);
+            assert_eq!(model.as_deref(), Some(priced_at), "{h}");
+            let (rate, basis) = PriceTable::builtin().rate(Some(priced_at));
+            assert_eq!(basis, Basis::Listed, "{h}: {priced_at} has a row");
+            assert_eq!(
+                marion_core::price::cost(model.as_deref(), Some(&usage)),
+                marion_core::price::Cost {
+                    usd: rate.price(&usage),
+                    basis: Some(Basis::Listed),
+                },
+                "{h}"
+            );
+        }
     }
 
     /// A capture read after the process died is not a live observation, and §4.1 has an axis that

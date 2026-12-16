@@ -1,4 +1,4 @@
-//! **Token budgets, acted on** ([`crate::budget`]): each node is registered with the budget its
+//! **Dollar budgets, acted on** ([`crate::budget`]): each node is registered with the budget its
 //! intent recorded when its process starts, and each line its spend crosses is journaled and
 //! acted on — the warn line tells the owner once, the limit cancels the owner and everything below
 //! it the way `node/cancel` does, keeping the work each committed.
@@ -32,20 +32,31 @@ impl RegistryHandle {
                 }
             });
         if let Err(e) = spawned {
-            eprintln!("marion: no thread to enforce token budgets, so none will be: {e}");
+            eprintln!("marion: no thread to enforce budgets, so none will be: {e}");
         }
     }
 
     /// `agent_id`'s process started: count its spend against the budget its intent recorded, under
-    /// its parent, on top of what the journal recorded for its earlier runs.
+    /// its parent — or, for a run's member the operator spawned, under its run, which stands to it
+    /// as a parent does ([`marion_core::runs`]) — on top of what the journal recorded for its
+    /// earlier runs.
     pub(super) fn register_budget(&self, agent_id: &AgentId) {
         self.live.refresh();
+        // A run this process drives publishes its whole figure on top of what is recorded, so its
+        // own figure so far is left out; any other node's run is counted as far as the journal has
+        // it (a run whose supervisor was killed, a member read back at boot).
+        let driven = super::lock(&self.nodes)
+            .get(agent_id)
+            .is_some_and(|n| n.running());
         let facts = self.live.read(|r| {
             r.tree().get(agent_id).map(|n| {
+                let run = n.intent.as_ref().and_then(|i| i.run.as_ref());
                 (
-                    n.parent_id().cloned(),
+                    n.parent_id()
+                        .cloned()
+                        .or_else(|| run.map(marion_core::runs::RunId::budget_key)),
                     n.intent.as_ref().and_then(|i| i.budget),
-                    n.usage.map_or(0, |u| u.total()),
+                    if driven { n.cost } else { n.on_record().cost },
                 )
             })
         });
@@ -56,14 +67,16 @@ impl RegistryHandle {
     }
 
     /// **A new child's budget**: its type's, with the tree limit its spawn asked for, narrowed to
-    /// what the nearest tree budget at or above `parent` has left. An agent type the tree cannot
-    /// resolve has no budget here; the spawn itself refuses it.
+    /// what the nearest tree budget at or above `parent` has left — or, for a node the operator
+    /// spawns into `run`, what the run has left, as a parent's would be. An agent type the tree
+    /// cannot resolve has no budget here; the spawn itself refuses it.
     pub(super) fn child_budget(
         &self,
         repo: &std::path::Path,
         agent_type: &str,
-        asked: Option<u64>,
+        asked: Option<marion_core::price::Usd>,
         parent: Option<&AgentId>,
+        run: Option<&marion_core::runs::RunId>,
     ) -> Option<marion_core::budget::Budget> {
         let typed = match parent {
             // The table the parent's tree started with, as the spawn itself resolves the type —
@@ -88,8 +101,12 @@ impl RegistryHandle {
                 .and_then(|t| t.resolve(agent_type))
                 .and_then(|t| t.budget),
         };
-        // The operator's own node has no tree above it to clamp to.
-        let above = parent.and_then(|p| self.budgets.remaining_tree(p));
+        // The operator's own node has no tree above it to clamp to, but its run's; a parent's
+        // remainder already counts the run above it.
+        let above = match parent {
+            Some(p) => self.budgets.remaining_tree(p),
+            None => run.and_then(|r| self.budgets.remaining_tree(&r.budget_key())),
+        };
         marion_core::budget::resolve(typed, asked, above)
     }
 
@@ -151,14 +168,21 @@ impl RegistryHandle {
         }
     }
 
-    /// One line crossed: journal it, then warn the owner or cancel its subtree.
+    /// One line crossed: journal it, then warn the owner or cancel its subtree. A run's line is
+    /// the run's to act on ([`Self::run_budget_crossed`]); a run is no node, so nothing is
+    /// journaled about one as if it were.
     pub(super) fn budget_crossed(&self, c: Crossing) {
+        if let Some(run_id) = marion_core::runs::RunId::of_budget_key(&c.owner) {
+            self.run_budget_crossed(&run_id, &c);
+            return;
+        }
         let record = RecordKind::BudgetCrossed(BudgetCrossed {
             agent_id: c.owner.clone(),
             scope: c.scope,
             level: c.level,
             spent: c.spent,
             limit: c.limit,
+            basis: c.basis,
         });
         if let Err(e) = self.journal_append(record) {
             eprintln!(
@@ -175,6 +199,8 @@ impl RegistryHandle {
                     scope: c.scope,
                     spent: c.spent,
                     limit: c.limit,
+                    basis: c.basis,
+                    priced: self.priced_of(&c.owner, c.scope),
                 };
                 if let Err(e) = self.cancel_tree(&c.owner, by) {
                     eprintln!(
@@ -190,6 +216,44 @@ impl RegistryHandle {
         }
     }
 
+    /// **What a budget's spend was priced as**, for its stop to say: each model the spending nodes
+    /// (the owner, and for a tree budget every node below it) were priced at — the run's own,
+    /// else the one its launch asked for — and whether any ran on the operator's own login, where
+    /// the figure is an API-equivalent estimate rather than a bill. An endpoint node pays per
+    /// token, so it is not one.
+    fn priced_of(
+        &self,
+        owner: &AgentId,
+        scope: marion_core::budget::BudgetScope,
+    ) -> marion_core::price::Priced {
+        let login = self
+            .spawn_env
+            .as_ref()
+            .is_some_and(|e| e.auth == marion_harness::Auth::Inherited);
+        let nodes: Vec<(AgentId, Option<String>, bool)> = self.live.read(|r| {
+            let tree = r.tree();
+            let mut out = Vec::new();
+            let mut todo = vec![owner.clone()];
+            while let Some(id) = todo.pop() {
+                let Some(n) = tree.get(&id) else { continue };
+                if scope == marion_core::budget::BudgetScope::Tree {
+                    todo.extend(tree.children(&id).iter().map(|c| c.agent_id.clone()));
+                }
+                out.push((id, n.model.clone(), n.provider.is_some()));
+            }
+            out
+        });
+        let mut priced = marion_core::price::Priced::default();
+        for (id, launched, endpoint) in nodes {
+            let run = self.spending.get(&id).and_then(|s| s.model);
+            priced.models.extend(run.or(launched));
+            priced.subscription |= login && !endpoint;
+        }
+        priced.models.sort();
+        priced.models.dedup();
+        priced
+    }
+
     /// The warn line: marion's words for the owner's next turn, where its row takes one from the
     /// inbox. A row that cannot take a turn is warned by the journal record alone.
     fn warn_of_budget(&self, c: &Crossing) {
@@ -203,7 +267,7 @@ impl RegistryHandle {
         if announcement_route(delivery) != AnnouncementRoute::Inbox {
             return;
         }
-        let text = crate::inbox::budget_warning_text(c.scope, c.spent, c.limit);
+        let text = crate::inbox::budget_warning_text(c.scope, c.spent, c.limit, c.basis);
         let source = Source::BudgetWarning {
             scope: c.scope,
             spent: c.spent,
@@ -254,6 +318,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             }),
         )
         .unwrap();
@@ -311,25 +378,39 @@ mod tests {
         ));
         let h = RegistryHandle::new(live);
         let root = AgentId("root".into());
+        let usd = marion_core::price::Usd::from_micros;
         let tree = Budget {
-            tree_tokens: Some(1_000),
+            tree_usd: Some(usd(1_000)),
             ..Budget::default()
         };
-        h.budgets.register(&root, None, Some(tree), 0);
-        h.budgets.observe(&root, 700);
+        h.budgets
+            .register(&root, None, Some(tree), Default::default());
+        h.budgets.observe(
+            &root,
+            marion_core::price::Cost {
+                usd: usd(700),
+                basis: Some(marion_core::price::Basis::Listed),
+            },
+        );
         let b = h
-            .child_budget(&dir, "codex", Some(5_000), Some(&root))
+            .child_budget(&dir, "codex", Some(usd(5_000)), Some(&root), None)
             .unwrap();
-        assert_eq!(b.tree_tokens, Some(300), "5000 asked, 300 left above");
+        assert_eq!(b.tree_usd, Some(usd(300)), "5000 asked, 300 left above");
         assert_eq!(
-            h.child_budget(&dir, "codex", None, Some(&root))
+            h.child_budget(&dir, "codex", None, Some(&root), None)
                 .unwrap()
-                .tree_tokens,
-            Some(300),
+                .tree_usd,
+            Some(usd(300)),
             "an unasked child inherits the remainder"
         );
         assert_eq!(
-            h.child_budget(&dir, "codex", None, Some(&AgentId("elsewhere".into()))),
+            h.child_budget(
+                &dir,
+                "codex",
+                None,
+                Some(&AgentId("elsewhere".into())),
+                None
+            ),
             None
         );
     }

@@ -36,6 +36,10 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$rows" ] || usage
 
+# cargo runs the test from the crate's directory, so a relative path is made absolute here, against
+# the directory this was invoked from; the test refuses a relative baseline rather than read none.
+case $out in ''|/*) ;; *) out=$PWD/$out ;; esac
+case $baseline in ''|/*) ;; *) baseline=$PWD/$baseline ;; esac
 cd "$here" || exit 1
 out=${out:-$here/tests/fixtures/conformance}
 MARION_CONFORMANCE=$rows \

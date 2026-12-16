@@ -59,6 +59,35 @@ fn codexs_exec_row_reads_its_usage_from_its_own_capture() {
     );
 }
 
+/// **Two threads' running totals on one stream are two sessions, added.** codex 0.169.0 started a
+/// second thread mid-turn and reported both threads' totals interleaved: the main thread ended at
+/// 289,262 input of which 251,648 cached, 640 output of which 36 reasoning; the second at 97,810
+/// input of which 84,864 cached, 85 output. The figure never falls on the way there.
+#[test]
+fn codexs_app_server_row_adds_each_threads_latest_total() {
+    let frames = json_frames(fixture!("codex-0.169.0/subthread-usage.jsonl"));
+    let rule = marion_harness::codex::APP_STREAM
+        .usage
+        .as_ref()
+        .expect("the app-server row reads usage");
+    let mut meter = marion_harness::grammar::UsageMeter::new(rule);
+    let mut last = 0;
+    for frame in &frames {
+        meter.observe(frame);
+        let now = meter.usage().map_or(0, |u| u.total());
+        assert!(now >= last, "the figure fell from {last} to {now}");
+        last = now;
+    }
+    assert_eq!(
+        meter.usage(),
+        Some(reasoning(
+            tokens(37_614 + 12_946, 640 + 85, 251_648 + 84_864, 0),
+            36
+        ))
+    );
+    assert_eq!(last, 289_902 + 97_895);
+}
+
 #[test]
 fn each_harness_reads_its_usage_from_the_stream_it_was_measured_emitting() {
     let p4 = marion_testsupport::app_server_capture("p4-items.jsonl");

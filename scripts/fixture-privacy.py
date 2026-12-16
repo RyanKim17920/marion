@@ -30,6 +30,9 @@ local by design: a committed list of the operator's names would be the leak it g
 replayed at recorded byte offsets, so a scrub must not move a single byte.
 """
 
+# Postponed annotations keep `Path | None` legal on macOS's system Python 3.9.
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -65,10 +68,17 @@ BUILTINS = {
     # Code's bundled `claude-api` skill names it in its description. An operator's MCP server of the
     # same name is not what those captures carry.
     "computer-use",
+    # marion's own term for itself (its crate, its socket, the `"supervisor"` keys its captures
+    # write): an operator's skill of that name cannot be told apart from it in a marion capture.
+    "supervisor",
 }
 # Names that are also ordinary words or harness built-ins, so a match in prose proves nothing.
+# Reviewed: an entry is added only for a dictionary word or a harness's own name that a committed
+# fixture uses as such, with the finding that showed it. An installed name listed here still
+# matches as an exact quoted string (`"correct"`), the shape it takes in a skill or tool list.
 COMMON = BUILTINS | {
     "handoff", "incident", "synced", "design-sync", "codex-cli", "browser", "context-management",
+    "correct", "orchestrate",
 }
 
 

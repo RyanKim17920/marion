@@ -21,9 +21,12 @@ use ratatui::style::{Color, Modifier, Style};
 pub const ACCENT_RGB: Color = Color::Rgb(193, 95, 60);
 /// The accent's nearest 256-colour cube entry, for terminals that do not advertise truecolour.
 pub const ACCENT_256: Color = Color::Indexed(173);
-
-/// Braille spinner frames, the ones cargo and most CLIs use. Text glyphs, one column, never emoji.
-pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// The grey that says "marion has not measured this": an unknown state, an absent capability. One
+/// explicit mid grey and no `DIM`, the darkest that clears 4.5:1 against `#1e1e1e` (see
+/// [`crate::tree::greyed`]).
+pub const GREY_RGB: Color = Color::Rgb(0x8a, 0x8a, 0x8a);
+/// The same grey on the 256-colour grey ramp: entry 245 is exactly `#8a8a8a`.
+pub const GREY_256: Color = Color::Indexed(245);
 
 /// Which accent the terminal can show, and whether to show colour at all. Everything else in the
 /// palette is the same either way.
@@ -91,6 +94,11 @@ impl Theme {
         }
     }
 
+    /// The unmeasured grey, as this terminal can show it.
+    pub fn grey(self) -> Color {
+        if self.truecolor { GREY_RGB } else { GREY_256 }
+    }
+
     /// The accent foreground: where you are.
     pub fn accent(self) -> Style {
         Style::default().fg(self.accent_color())
@@ -151,14 +159,15 @@ pub enum Ready {
 }
 
 impl Ready {
-    /// One column, distinct per kind. [`Ready::Checking`] is a spinner frame, see [`spinner`].
-    pub fn glyph(self, frame: usize) -> &'static str {
+    /// One column, distinct per kind, and still: nothing on the home screen animates, so a screen
+    /// waiting on a probe keeps no clock.
+    pub fn glyph(self) -> &'static str {
         match self {
             Ready::Ready => "●",
             Ready::Attention => "◐",
             Ready::Broken => "✗",
             Ready::Absent => "○",
-            Ready::Checking => spinner(frame),
+            Ready::Checking => "◌",
         }
     }
 
@@ -183,11 +192,6 @@ impl Ready {
     }
 }
 
-/// The spinner frame for animation tick `frame`.
-pub fn spinner(frame: usize) -> &'static str {
-    SPINNER[frame % SPINNER.len()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +205,22 @@ mod tests {
         assert!(!Theme::from_colorterm(None).truecolor);
         assert_eq!(Theme::TRUECOLOR.accent_color(), ACCENT_RGB);
         assert_eq!(Theme::INDEXED.accent_color(), ACCENT_256);
+        assert_eq!(Theme::TRUECOLOR.grey(), GREY_RGB);
+        assert_eq!(Theme::INDEXED.grey(), GREY_256);
+    }
+
+    /// The grey's 256-colour entry is the same grey, not merely a near one: the ramp's entry
+    /// `232 + n` is `8 + 10n` on each channel.
+    #[test]
+    fn the_greys_fallback_is_the_same_grey_on_the_ramp() {
+        let (Color::Rgb(r, g, b), Color::Indexed(i)) = (GREY_RGB, GREY_256) else {
+            panic!("{GREY_RGB:?} {GREY_256:?}")
+        };
+        let level = 8 + 10 * (u16::from(i) - 232);
+        assert_eq!(
+            (u16::from(r), u16::from(g), u16::from(b)),
+            (level, level, level)
+        );
     }
 
     /// Every readiness kind is told apart by its glyph alone, and every status colour is one the
@@ -208,8 +228,12 @@ mod tests {
     #[test]
     fn readiness_glyphs_are_distinct_and_colours_are_ansi_16() {
         let kinds = [Ready::Ready, Ready::Attention, Ready::Broken, Ready::Absent];
-        let glyphs: std::collections::BTreeSet<_> = kinds.iter().map(|k| k.glyph(0)).collect();
+        let mut glyphs: std::collections::BTreeSet<_> = kinds.iter().map(|k| k.glyph()).collect();
         assert_eq!(glyphs.len(), kinds.len());
+        assert!(
+            glyphs.insert(Ready::Checking.glyph()),
+            "checking has a glyph of its own"
+        );
         for k in kinds {
             assert!(
                 !matches!(
@@ -219,7 +243,6 @@ mod tests {
                 "{k:?} is not an ANSI-16 colour"
             );
         }
-        assert_ne!(Ready::Checking.glyph(0), Ready::Checking.glyph(1));
     }
 
     /// The accent's truecolour value clears 3:1 against both a white and a near-black ground.

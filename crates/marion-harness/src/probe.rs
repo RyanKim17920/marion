@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::spec::{Arg, Field, HarnessSpec, LiveDeclaration, UpdatePolicy};
+use crate::spec::{Arg, Field, HarnessSpec, LiveDeclaration, Resume, UpdatePolicy};
 
 /// The file name of a [`UpdatePolicy::Document`] probe's settings document, inside its private
 /// directory.
@@ -204,9 +204,30 @@ pub fn version_probe(
     spec: &HarnessSpec,
     program: impl AsRef<OsStr>,
 ) -> Result<VersionProbe, ProbeError> {
+    switched_probe(spec, program, &["--version"])
+}
+
+/// `<program> <command…> --help` under `spec`'s no-self-update switch: the help of the command a
+/// [`FlagSurface`] names, read the same switched way as `--version` and for the same reason. The
+/// switch's arguments come after `--help`, as they come after `--version`.
+pub fn help_probe(
+    spec: &HarnessSpec,
+    program: impl AsRef<OsStr>,
+    command: &[&str],
+) -> Result<VersionProbe, ProbeError> {
+    let args: Vec<&str> = command.iter().copied().chain(["--help"]).collect();
+    switched_probe(spec, program, &args)
+}
+
+/// `<program> <args…>`, then `spec`'s no-self-update switch, with no login of the operator's.
+fn switched_probe(
+    spec: &HarnessSpec,
+    program: impl AsRef<OsStr>,
+    args: &[&str],
+) -> Result<VersionProbe, ProbeError> {
     let switch = ProbeSwitch::for_row(spec)?;
     let mut command = Command::new(program);
-    command.arg("--version");
+    command.args(args);
     // A version needs no login: no credential of the operator's reaches the probe.
     let filter = crate::env_filter::InheritFilter {
         login: spec.login_env,
@@ -245,6 +266,129 @@ pub fn version_probe(
         command,
         _document: document,
     })
+}
+
+/// **One command a row's launches run under, and every literal flag they may render on it**: the
+/// words the argv opens with (`run`, `exec`, none) and the flags after them, from the row's own
+/// [`Arg`] data. A probe reads `<program> <command…> --help` and looks for each flag there, so a
+/// release that removed or renamed one is caught without a model turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagSurface {
+    pub command: Vec<&'static str>,
+    pub flags: Vec<&'static str>,
+}
+
+/// **Every [`FlagSurface`] of `spec`** a launch of `release` renders: its headless argv's and its
+/// pane's, one per distinct command, flags in argv order and each once. A shape that renders no
+/// literal flag adds none, and an [`Arg::FromRelease`] flag counts only where `release` is at or
+/// after its floor — the same rule its launch is rendered by, so a release is never asked about a
+/// flag its launches leave out.
+///
+/// The command is the run of bare literal words before anything else a fresh launch renders,
+/// what [`Resume::Subcommand`] calls the row's own subcommand. A resume renders nothing on a fresh
+/// launch and a refusal never renders, so both are passed over. `Err` where an argv opens with a
+/// word only some launches render (a conditional literal that is not a flag): the row does not
+/// say then whose help lists the flags after it.
+pub fn flag_surfaces(
+    spec: &HarnessSpec,
+    release: Option<&str>,
+) -> Result<Vec<FlagSurface>, String> {
+    let mut out: Vec<FlagSurface> = Vec::new();
+    for argv in std::iter::once(spec.argv).chain(spec.pane) {
+        let mut command = Vec::new();
+        for arg in argv {
+            match *arg {
+                Arg::RefuseUntrusted | Arg::RefuseUntrustedAnyAuth | Arg::Resume => {}
+                Arg::Lit(word) if !word.starts_with('-') => command.push(word),
+                Arg::CannedLit(word)
+                | Arg::Untrusted(word)
+                | Arg::Disowned(word)
+                | Arg::Trusted(word)
+                | Arg::UnlessRepoMcpApproved(word)
+                | Arg::FromRelease(word, _)
+                    if !word.starts_with('-') =>
+                {
+                    return Err(format!(
+                        "the argv opens with `{word}`, which only some launches render, so which \
+                         command's help lists the flags after it is not stated"
+                    ));
+                }
+                _ => break,
+            }
+        }
+        let i = match out.iter().position(|s| s.command == command) {
+            Some(i) => i,
+            None => {
+                out.push(FlagSurface {
+                    command,
+                    flags: Vec::new(),
+                });
+                out.len() - 1
+            }
+        };
+        let rendered = |a: &&Arg| match **a {
+            Arg::FromRelease(_, floor) => release.is_some_and(|r| crate::caps::at_least(r, floor)),
+            _ => true,
+        };
+        for flag in argv
+            .iter()
+            .filter(rendered)
+            .filter_map(|a| flag_of(a, spec.resume))
+        {
+            if !out[i].flags.contains(&flag) {
+                out[i].flags.push(flag);
+            }
+        }
+    }
+    out.retain(|s| !s.flags.is_empty());
+    Ok(out)
+}
+
+/// The flag `arg` renders, if it renders one: its name up to any `=`. Every variant is named, so a
+/// new one is a decision here rather than a silent miss.
+fn flag_of(arg: &Arg, resume: Option<Resume>) -> Option<&'static str> {
+    let token = match *arg {
+        Arg::Lit(t)
+        | Arg::CannedLit(t)
+        | Arg::Untrusted(t)
+        | Arg::Disowned(t)
+        | Arg::Trusted(t)
+        | Arg::UnlessRepoMcpApproved(t)
+        | Arg::FromRelease(t, _) => t,
+        Arg::Flag(f, _)
+        | Arg::FlagEq(f, _)
+        | Arg::Pair(f, _, _)
+        | Arg::Each(f, _)
+        | Arg::EachEq(f, _)
+        | Arg::Joined(f, _)
+        | Arg::Allowlist(f, _)
+        | Arg::Isolation(f, _) => f,
+        Arg::Resume => match resume? {
+            Resume::Flag(f) | Resume::FlagEq(f) | Resume::FlagOnceReplied(f) => f,
+            Resume::Subcommand(_) => return None,
+        },
+        Arg::Pos(_)
+        | Arg::PosIfNonEmpty(_)
+        | Arg::Items(_)
+        | Arg::RefuseUntrusted
+        | Arg::RefuseUntrustedAnyAuth => return None,
+    };
+    let name = token.split('=').next().unwrap_or(token);
+    (name.len() > 1 && name.starts_with('-') && name != "--").then_some(name)
+}
+
+/// **The flags of `flags` that `help` never names**, in order. A flag is named where it stands as
+/// a whole word: not inside a longer flag (`--tools` in `--tools-file`, `-c` in `--config`), and
+/// followed by anything but a name character (`--resume[=value]`, `-m, --model <MODEL>`).
+pub fn absent_flags<'f>(help: &str, flags: &[&'f str]) -> Vec<&'f str> {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let named = |flag: &str| {
+        help.match_indices(flag).any(|(i, _)| {
+            !help[..i].chars().next_back().is_some_and(name)
+                && !help[i + flag.len()..].chars().next().is_some_and(name)
+        })
+    };
+    flags.iter().copied().filter(|f| !named(f)).collect()
 }
 
 /// A directory only this user can enter (0700), created fresh under the system temp dir and
@@ -304,6 +448,38 @@ pub fn release_of(token: &str) -> &str {
     }
 }
 
+/// **The release a `--version` output names**: its first `major.minor.patch` token, or `None`.
+///
+/// The one reading every version gate makes (the doctor, the conformance battery's P-version and
+/// the test suite's gate), so a shape one of them reads cannot be one another calls unreadable.
+/// The binaries do not agree on a shape, so this scans rather than taking a line whole:
+///
+/// | prints                                          | reads        |
+/// |-------------------------------------------------|--------------|
+/// | `0.147.0`, ` 1.49.0` (bare, goose's leading space) | the token |
+/// | `codex-cli 0.147.0` (name first)                | `0.147.0`    |
+/// | `2.1.223 (Claude Code)` (name after, in parentheses) | `2.1.223` |
+/// | `opencode v2.2.6` (a `v` prefix)                | `2.2.6`      |
+/// | `GitHub Copilot CLI 1.0.83.` then a second line | `1.0.83`     |
+/// | `2026.10.16-e3cb207` (a trailing commit id)     | `2026.10.16` |
+/// | `1.2.3-beta.1` (a pre-release)                  | nothing      |
+///
+/// One `v` and one trailing full stop are stripped from a token before its shape is judged: a
+/// single stop, so a truncated `1.2.` stays the truncation it is. A pre-release is not the
+/// release it precedes and is not read ([`release_of`]). Exactly three numeric parts, because the
+/// callers compare the result numerically and a token they cannot parse must never reach them.
+pub fn version_in(out: &str) -> Option<&str> {
+    let numeric = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    out.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
+        .map(|t| t.strip_prefix('v').unwrap_or(t))
+        .map(|t| t.strip_suffix('.').unwrap_or(t))
+        .map(release_of)
+        .find(|t| {
+            let parts: Vec<&str> = t.split('.').collect();
+            parts.len() == 3 && parts.iter().all(|p| numeric(p))
+        })
+}
+
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -337,6 +513,52 @@ mod tests {
             "codex-cli",
         ] {
             assert_eq!(release_of(kept), kept, "{kept}");
+        }
+    }
+
+    /// Every `--version` shape a harness in the rows prints, measured, reads as its release.
+    #[test]
+    fn a_version_is_read_out_of_every_measured_shape() {
+        for (raw, want) in [
+            ("0.147.0\n", "0.147.0"),
+            (" 1.49.0\n", "1.49.0"),
+            ("codex-cli 0.147.0\n", "0.147.0"),
+            ("2.1.223 (Claude Code)\n", "2.1.223"),
+            ("opencode v2.2.6\n", "2.2.6"),
+            ("v1.17.3", "1.17.3"),
+            (
+                "GitHub Copilot CLI 1.0.83.\nRun 'copilot update' to check for updates.\n",
+                "1.0.83",
+            ),
+            ("2026.10.16-e3cb207\n", "2026.10.16"),
+            ("tool (v0.3.1)\n", "0.3.1"),
+        ] {
+            assert_eq!(version_in(raw), Some(want), "{raw:?}");
+        }
+    }
+
+    /// Output naming no release is not read as one: a stub, a truncation, a pre-release.
+    #[test]
+    fn output_with_no_release_in_it_reads_as_none() {
+        for raw in [
+            "",
+            "\n",
+            "stub\n",
+            "usage: codex [options]\n",
+            "version unknown\n",
+            "v\n",
+            "1.\n",
+            "1.2.\n",
+            "0.146",
+            "1.2.3.4",
+            "abc.def.ghi",
+            "1.2.x",
+            "vv1.2.3",
+            "1.2.3-beta.1\n",
+            "v1.2.3-rc.2\n",
+            "0.0.0-20261016",
+        ] {
+            assert_eq!(version_in(raw), None, "{raw:?}");
         }
     }
     use crate::adapter::harness_spec;
@@ -414,6 +636,170 @@ mod tests {
                 format!("{key}={value}"),
             ]
         );
+    }
+
+    /// `codex exec --help` as measured on 0.147.0 (`tests/fixtures/s29/`), verbatim.
+    const EXEC_HELP: &str = include_str!("../../../tests/fixtures/s29/codex-exec.help.txt");
+    /// The same help trimmed, with `--json` renamed `--jsonl` and `--skip-git-repo-check` gone.
+    const EXEC_HELP_FLAG_GONE: &str =
+        include_str!("../tests/fixtures/help/codex-exec-flag-gone.help.txt");
+
+    /// The exec row's surface is its own subcommand and every flag its argv renders, and the help
+    /// that release printed names every one of them.
+    #[test]
+    fn a_rows_flags_are_read_off_its_argv_and_found_in_its_measured_help() {
+        let surfaces = flag_surfaces(&crate::codex::EXEC, None).unwrap();
+        let exec = surfaces
+            .iter()
+            .find(|s| s.command == ["exec"])
+            .expect("the exec argv opens with its subcommand");
+        assert_eq!(
+            exec.flags,
+            [
+                "-C",
+                "--json",
+                "--skip-git-repo-check",
+                "-c",
+                "-m",
+                "--output-schema",
+                "--output-last-message"
+            ]
+        );
+        assert_eq!(absent_flags(EXEC_HELP, &exec.flags), Vec::<&str>::new());
+        // The pane is the bare TUI: its flags are the top-level command's.
+        assert!(
+            surfaces.iter().any(|s| s.command.is_empty()),
+            "{surfaces:?}"
+        );
+    }
+
+    /// A renamed flag and a removed one are both absent; the rest are still found.
+    #[test]
+    fn a_flag_the_help_no_longer_names_is_absent() {
+        let exec = &flag_surfaces(&crate::codex::EXEC, None).unwrap()[0];
+        assert_eq!(
+            absent_flags(EXEC_HELP_FLAG_GONE, &exec.flags),
+            ["--json", "--skip-git-repo-check"]
+        );
+    }
+
+    /// A flag is named only as a whole word.
+    #[test]
+    fn a_flag_is_named_only_on_a_word_boundary() {
+        let help = "  -c, --config <key=value>\n  --tools-file <f>\n  --no-approve\n  \
+                    -r, --resume[=value]\n  --model=<m>\n";
+        assert_eq!(
+            absent_flags(
+                help,
+                &["--tools", "--approve", "-r", "--resume", "--model", "--x"]
+            ),
+            ["--tools", "--approve", "--x"]
+        );
+        assert_eq!(absent_flags(help, &["-c", "--config"]), Vec::<&str>::new());
+        assert_eq!(absent_flags("--config only", &["-c"]), ["-c"]);
+        assert_eq!(absent_flags("", &["-p"]), ["-p"]);
+    }
+
+    /// Every built-in row's surfaces are read off its data: bare command words, flags that are
+    /// flags, each listed once, and a resume flag where the row resumes by one.
+    #[test]
+    fn every_rows_surfaces_are_commands_and_flags() {
+        for h in Harness::ALL {
+            let spec = harness_spec(h);
+            let surfaces = flag_surfaces(spec, None).unwrap_or_else(|e| panic!("{h}: {e}"));
+            for s in &surfaces {
+                assert!(s.command.iter().all(|w| !w.starts_with('-')), "{h}: {s:?}");
+                assert!(
+                    s.flags
+                        .iter()
+                        .all(|f| f.starts_with('-') && *f != "--" && !f.contains([' ', '='])),
+                    "{h}: {s:?}"
+                );
+                for (i, f) in s.flags.iter().enumerate() {
+                    assert!(!s.flags[..i].contains(f), "{h}: {f} twice");
+                }
+            }
+            if let Some(Resume::Flag(f) | Resume::FlagEq(f) | Resume::FlagOnceReplied(f)) =
+                spec.resume
+                && spec.argv.contains(&Arg::Resume)
+            {
+                assert!(
+                    surfaces.iter().any(|s| s.flags.contains(&f)),
+                    "{h}: resumes by {f}"
+                );
+            }
+        }
+    }
+
+    /// A refusal and a resume are passed over on the way to the command; a word only some
+    /// launches render leaves the command unknown.
+    #[test]
+    fn the_command_is_the_leading_bare_words_a_fresh_launch_renders() {
+        let row = |argv: &'static [Arg]| HarnessSpec {
+            argv,
+            pane: None,
+            resume: Some(Resume::Subcommand("resume")),
+            ..crate::codex::EXEC
+        };
+        let s = flag_surfaces(
+            &row(&[
+                Arg::RefuseUntrusted,
+                Arg::Lit("run"),
+                Arg::Resume,
+                Arg::Lit("--x"),
+                Arg::Lit("value"),
+                Arg::Pos(Field::Prompt),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            s,
+            [FlagSurface {
+                command: vec!["run"],
+                flags: vec!["--x"],
+            }]
+        );
+        assert!(flag_surfaces(&row(&[Arg::CannedLit("sub"), Arg::Lit("--x")]), None).is_err());
+        assert_eq!(
+            flag_surfaces(&row(&[Arg::Lit("run"), Arg::Pos(Field::Prompt)]), None).unwrap(),
+            [],
+            "nothing to look for"
+        );
+    }
+
+    /// **A flag only some releases take is asked of those releases alone**: below its floor, and
+    /// where the release is unknown, it is no flag of the surface — as no launch renders it.
+    #[test]
+    fn a_release_scoped_flag_is_a_surface_flag_only_from_its_floor() {
+        let row = HarnessSpec {
+            argv: &[
+                Arg::Lit("run"),
+                Arg::FromRelease("--new", (2, 0, 0)),
+                Arg::Lit("--old"),
+            ],
+            pane: None,
+            ..crate::codex::EXEC
+        };
+        let flags = |release| flag_surfaces(&row, release).unwrap()[0].flags.clone();
+        assert_eq!(flags(None), ["--old"]);
+        assert_eq!(flags(Some("1.19.5")), ["--old"]);
+        assert_eq!(flags(Some("unknown")), ["--old"]);
+        assert_eq!(flags(Some("2.0.0")), ["--new", "--old"]);
+        assert_eq!(flags(Some("2.2.6")), ["--new", "--old"]);
+    }
+
+    /// The help probe asks the surface's command for its help, then carries the switch.
+    #[test]
+    fn a_help_probe_names_the_command_then_help_then_the_switch() {
+        let spec = harness_spec(Harness::Codex);
+        let UpdatePolicy::Pair { key, value, .. } = spec.updates else {
+            panic!("codex's policy is a pair");
+        };
+        let p = help_probe(spec, "/bin/codex", &["app-server"]).unwrap();
+        let a = args(&p.command);
+        assert_eq!(a[..2], ["app-server", "--help"]);
+        assert!(a.contains(&format!("{key}={value}")), "{a:?}");
     }
 
     /// A document row's probe names a private 0600 file in a 0700 directory, through the channel

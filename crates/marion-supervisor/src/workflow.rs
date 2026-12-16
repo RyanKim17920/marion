@@ -24,7 +24,8 @@ pub struct Spec {
     pub workflow: Workflow,
     pub inputs: BTreeMap<String, String>,
     pub repo: PathBuf,
-    pub path: PathBuf,
+    /// `None` for a workflow built into marion, which has no file.
+    pub path: Option<PathBuf>,
     pub digest: String,
 }
 
@@ -35,6 +36,15 @@ pub fn write_spec(project: &ProjectDir, id: &WorkflowId, spec: &Spec) -> std::io
     let mut bytes = serde_json::to_vec_pretty(spec).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
     crate::private_fs::write_atomic(&dir.spec(), &bytes)
+}
+
+impl Spec {
+    /// **The operator's task**: the value of the first input the workflow declares, which a
+    /// step's prompt wraps in its role's words. `None` for a workflow that declares none.
+    pub fn task(&self) -> Option<&str> {
+        let first = self.workflow.inputs.first()?;
+        self.inputs.get(first).map(String::as_str)
+    }
 }
 
 pub fn read_spec(project: &ProjectDir, id: &WorkflowId) -> Option<Spec> {
@@ -124,7 +134,7 @@ fn contract_of(project: &ProjectDir, node: &ReplayedNode) -> Option<TaskContract
 /// Whether a step node is over: it ended, marion lost it, or its launch was aborted before a
 /// process existed.
 fn ended(node: &ReplayedNode) -> bool {
-    node.state.is_exited()
+    node.state.is_terminal()
         || node.reap_state == marion_core::node::ReapState::Orphaned
         || (node.spawn_aborted.is_some() && !node.spawn_confirmed)
 }
@@ -410,24 +420,45 @@ impl RunValues<'_> {
         (state, earned, acts)
     }
 
-    /// **What the run has committed of its token budget**, or `step`'s part of it: what each node
-    /// that ended spent, and for each node still running the whole allowance it was given (or its
-    /// spend so far, if more, or with none).
-    pub fn committed(&self, step: Option<usize>) -> u64 {
+    /// **What the run has committed of its budget**, or `step`'s part of it: what each node that
+    /// ended spent, and for each node still running the whole allowance it was given (or its spend
+    /// so far, if more, or with none).
+    pub fn committed(&self, step: Option<usize>) -> marion_core::price::Usd {
         self.run
             .nodes
             .iter()
             .filter(|(seat, _)| step.is_none_or(|s| usize::from(seat.step) == s))
             .filter_map(|(_, id)| self.node(id))
             .map(|n| {
-                let spent = n.usage.map_or(0, |u| u.total());
-                let held = n.intent.as_ref().and_then(|i| i.budget?.tree_tokens);
+                // A step node marion lost counts what the journal holds of its run.
+                let spent = n.on_record().cost.usd;
+                let held = n.intent.as_ref().and_then(|i| i.budget?.tree_usd);
                 match held {
                     Some(held) if !ended(n) => held.max(spent),
                     _ => spent,
                 }
             })
-            .fold(0, u64::saturating_add)
+            .fold(
+                marion_core::price::Usd::ZERO,
+                marion_core::price::Usd::saturating_add,
+            )
+    }
+
+    /// **Why step `step` did not pass**, in the words of its first node that did not succeed: its
+    /// contract's exit, else why its launch was abandoned, else its process's exit, else that it
+    /// was lost. `None` where every node succeeded.
+    pub fn failure_note(&self, step: usize) -> Option<String> {
+        let node = self
+            .step_nodes(step)
+            .into_iter()
+            .find(|n| !succeeded(self.project, n))?;
+        let why = contract_of(self.project, node)
+            .and_then(|c| c.completion)
+            .map(|c| c.exit.description)
+            .or_else(|| node.spawn_aborted.clone())
+            .or_else(|| node.exit.as_ref().map(|e| e.description.clone()))
+            .unwrap_or_else(|| "it ended with no record of why".into());
+        Some(format!("{}: {why}", node.agent_id.0))
     }
 
     /// **The commit a step builds on**: the work of the latest earlier step that left a branch and
@@ -536,6 +567,67 @@ pub fn result(
     races: &[ReplayedRace],
     outcome: marion_core::workflow::Outcome,
 ) -> WorkflowResult {
+    WorkflowResult {
+        wf_id: id.clone(),
+        name: spec.workflow.name.clone(),
+        outcome,
+        steps: step_rows(project, spec, run, nodes, races),
+    }
+}
+
+/// **Every step of a run as the scoreboard reads it**: the closed run's written scoreboard; for
+/// one still open, the same rows [`result`] would build from its spec and journal so far; and,
+/// where the spec is gone too, what the journal alone records of each step — its id, verdict,
+/// note and nodes, with its kind unknown (`?`). What `marion workflow status` prints a run's
+/// steps from, so it shows every step `workflow run` does, run or not.
+pub fn recorded_steps(
+    project: &ProjectDir,
+    run: &ReplayedWorkflow,
+    nodes: &[ReplayedNode],
+    races: &[ReplayedRace],
+) -> Vec<StepRow> {
+    if let Some(result) = read_result(project, &run.wf_id) {
+        return result.steps;
+    }
+    if let Some(spec) = read_spec(project, &run.wf_id) {
+        return step_rows(project, &spec, run, nodes, races);
+    }
+    let ids = run
+        .opened
+        .as_ref()
+        .map_or(&[][..], |o| o.step_ids.as_slice());
+    let decided = run.decided.iter().map(|d| usize::from(d.step) + 1).max();
+    let count = ids.len().max(decided.unwrap_or(0));
+    (0..count)
+        .map(|i| {
+            let s = u8::try_from(i).unwrap_or(u8::MAX);
+            let decision = run.decision(s);
+            StepRow {
+                id: ids.get(i).cloned().unwrap_or_else(|| "?".into()),
+                kind: "?".into(),
+                verdict: decision.map(|d| d.verdict),
+                nodes: run
+                    .nodes
+                    .iter()
+                    .filter(|(seat, _)| seat.step == s)
+                    .map(|(_, a)| a.clone())
+                    .collect(),
+                branch: None,
+                note: decision.and_then(|d| d.note.clone()),
+                work: None,
+            }
+        })
+        .collect()
+}
+
+/// [`result`]'s rows: one per step of `spec`, read off the run's journal so far.
+fn step_rows(
+    project: &ProjectDir,
+    spec: &Spec,
+    run: &ReplayedWorkflow,
+    nodes: &[ReplayedNode],
+    races: &[ReplayedRace],
+) -> Vec<StepRow> {
     let values = RunValues {
         spec,
         project,
@@ -543,8 +635,7 @@ pub fn result(
         nodes,
         races,
     };
-    let steps = spec
-        .workflow
+    spec.workflow
         .steps
         .iter()
         .enumerate()
@@ -575,13 +666,7 @@ pub fn result(
                 }),
             }
         })
-        .collect();
-    WorkflowResult {
-        wf_id: id.clone(),
-        name: spec.workflow.name.clone(),
-        outcome,
-        steps,
-    }
+        .collect()
 }
 
 #[cfg(test)]
@@ -629,14 +714,14 @@ pub(crate) mod tests {
                 requester: id(marion_core::workflow::OPERATOR),
                 base: Some("base0".into()),
                 deadline: None,
-                budget_tokens: workflow.budget.tokens,
+                budget_usd: workflow.budget.usd,
                 step_ids: workflow.steps.iter().map(|s| s.id.clone()).collect(),
             };
             let spec = Spec {
                 workflow,
                 inputs: BTreeMap::new(),
                 repo: dir.join("repo"),
-                path: dir.join("w.toml"),
+                path: Some(dir.join("w.toml")),
                 digest: "ab".into(),
             };
             Fx {
@@ -650,15 +735,9 @@ pub(crate) mod tests {
             }
         }
 
-        /// A node in `step`'s seat `(round, part)`, its task `t-<agent>`, holding `tree_tokens`.
-        pub fn seat(
-            &mut self,
-            agent: &str,
-            step: u8,
-            round: u8,
-            part: u8,
-            tree_tokens: Option<u64>,
-        ) {
+        /// A node in `step`'s seat `(round, part)`, its task `t-<agent>`, holding `tree_usd`
+        /// millionths of a dollar.
+        pub fn seat(&mut self, agent: &str, step: u8, round: u8, part: u8, tree_usd: Option<u64>) {
             self.records.push(RecordKind::SpawnIntent(SpawnIntent {
                 agent_id: id(agent),
                 parent_id: None,
@@ -670,8 +749,8 @@ pub(crate) mod tests {
                 verification: vec![],
                 review_of: None,
                 race: None,
-                budget: tree_tokens.map(|t| marion_core::budget::Budget {
-                    tree_tokens: Some(t),
+                budget: tree_usd.map(|t| marion_core::budget::Budget {
+                    tree_usd: Some(marion_core::price::Usd::from_micros(t)),
                     ..Default::default()
                 }),
                 workflow: Some(WorkflowSeat {
@@ -681,6 +760,9 @@ pub(crate) mod tests {
                     part,
                 }),
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             }));
         }
 
@@ -700,12 +782,16 @@ pub(crate) mod tests {
             }));
         }
 
-        pub fn usage(&mut self, agent: &str, output: u64) {
+        /// A run of `agent` that cost `micros` millionths of a dollar: as many input tokens on
+        /// Haiku 4.5, whose input is a dollar a million.
+        pub fn usage(&mut self, agent: &str, micros: u64) {
             self.records.push(RecordKind::UsageRecorded(UsageRecorded {
+                extent: Default::default(),
+                model: Some("claude-haiku-4-5".into()),
                 agent_id: id(agent),
                 usage: TokenUsage {
-                    input: 0,
-                    output,
+                    input: micros,
+                    output: 0,
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: None,
@@ -876,6 +962,84 @@ prompt = "impl"
         )
     }
 
+    /// **Every step of the recipe is a row, decided or not**, from the best record there is: the
+    /// spec and journal while the run is open, its written scoreboard once it closed, and the
+    /// journal alone (kind unknown) where the spec is gone. `workflow status` printed only the
+    /// steps that ran a node, so a skipped step and a land step were missing from it.
+    #[test]
+    fn a_runs_recorded_steps_are_every_step_of_its_recipe() {
+        let mut fx = Fx::new("wf-recorded", &with_review(1));
+        fx.node("p1", 0);
+        fx.passed("p1");
+        fx.decide(0, StepVerdict::Succeeded);
+        fx.decide(1, StepVerdict::Skipped);
+        let r = fx.replay();
+        let run = r.workflow(&fx.wf).unwrap().clone();
+        let words = |rows: &[StepRow]| -> Vec<(String, String, Option<StepVerdict>)> {
+            rows.iter()
+                .map(|s| (s.id.clone(), s.kind.clone(), s.verdict))
+                .collect()
+        };
+        let want = |kind: &str| {
+            vec![
+                (
+                    "plan".to_string(),
+                    kind.replace('*', "agent"),
+                    Some(StepVerdict::Succeeded),
+                ),
+                (
+                    "impl".to_string(),
+                    kind.replace('*', "agent"),
+                    Some(StepVerdict::Skipped),
+                ),
+                ("gate".to_string(), kind.replace('*', "review"), None),
+            ]
+        };
+        // No spec on disk and no result: the journal alone.
+        let journal_only = recorded_steps(&fx.project, &run, r.nodes(), &fx.races);
+        assert_eq!(words(&journal_only), want("?"));
+        assert_eq!(journal_only[0].nodes, vec![id("p1")]);
+        // The spec the run was opened with: the rows `result` builds.
+        write_spec(&fx.project, &fx.wf, &fx.spec).unwrap();
+        let open = recorded_steps(&fx.project, &run, r.nodes(), &fx.races);
+        assert_eq!(words(&open), want("*"));
+        // Closed: its written scoreboard, exactly as `workflow run` printed it.
+        let mut closed = result(
+            &fx.project,
+            &fx.spec,
+            &fx.wf,
+            &run,
+            r.nodes(),
+            &fx.races,
+            marion_core::workflow::Outcome::Succeeded,
+        );
+        closed.steps[2].note = Some("written".into());
+        write_result(&fx.project, &closed).unwrap();
+        assert_eq!(
+            recorded_steps(&fx.project, &run, r.nodes(), &fx.races),
+            closed.steps
+        );
+    }
+
+    /// **A run's task is its first declared input's value**: what each step's branch is named
+    /// from, whatever role words its prompt wraps round it. None where the workflow declares none.
+    #[test]
+    fn a_runs_task_is_its_first_declared_input() {
+        let mut fx = Fx::new(
+            "wf-task",
+            "schema = 1\nname = \"t\"\ninputs = [\"task\", \"area\"]\n[[step]]\nid = \"a\"\n\
+             kind = \"agent\"\non = \"codex\"\nprompt = \"You are the coder: {input.task}\"\n",
+        );
+        assert_eq!(fx.spec.task(), None, "no value given yet");
+        fx.spec.inputs.insert("area".into(), "db".into());
+        fx.spec
+            .inputs
+            .insert("task".into(), "add rate limiting".into());
+        assert_eq!(fx.spec.task(), Some("add rate limiting"));
+        fx.spec.workflow.inputs.clear();
+        assert_eq!(fx.spec.task(), None);
+    }
+
     /// **A drive asked for while one runs is never lost**: the second asker is turned away, the
     /// running drive is told to step again once, and a closed run is no one's to drive.
     #[test]
@@ -920,6 +1084,34 @@ prompt = "impl"
             "Decided(Skipped)",
             "the journal's decision wins"
         );
+    }
+
+    /// **A failed step says why, in its failed node's own record**: a launch marion abandoned
+    /// gives its reason, and a node whose contract failed gives its contract's exit. A step whose
+    /// nodes all passed has nothing to say.
+    #[test]
+    fn a_failed_step_is_noted_with_its_failed_nodes_recorded_reason() {
+        let mut fx = Fx::new("wf-note", PLAN_IMPL);
+        fx.node("p", 0);
+        let why = "compiling the child's launch: codex: no mapping for marion tool `read`";
+        fx.records.push(RecordKind::SpawnAborted(
+            marion_core::journal::SpawnAborted {
+                agent_id: id("p"),
+                reason: why.into(),
+            },
+        ));
+        assert_eq!(fx.observed(0), "earned Failed");
+        assert_eq!(fx.read(|v| v.failure_note(0)), Some(format!("p: {why}")));
+
+        fx.contract("p", ExitStatus::Failed, None, None);
+        let note = fx.read(|v| v.failure_note(0)).unwrap();
+        assert!(
+            note.starts_with("p: ") && note != format!("p: {why}"),
+            "{note}"
+        );
+
+        fx.contract("p", ExitStatus::Ok, None, None);
+        assert_eq!(fx.read(|v| v.failure_note(0)), None);
     }
 
     /// **A parallel step waits for every node it starts**, and passes only if each passed.
@@ -1158,17 +1350,24 @@ verify = ["true"]
         fx.usage("i", 200);
         fx.seat("free", 1, 0, 1, None);
         fx.usage("free", 7);
-        assert_eq!(fx.read(|v| v.committed(Some(0))), 300, "ended: its spend");
+        assert_eq!(
+            fx.read(|v| v.committed(Some(0))),
+            marion_core::price::Usd::from_micros(300),
+            "ended: its spend"
+        );
         assert_eq!(
             fx.read(|v| v.committed(Some(1))),
-            5_007,
+            marion_core::price::Usd::from_micros(5_007),
             "running: its allowance; no allowance: its spend"
         );
-        assert_eq!(fx.read(|v| v.committed(None)), 5_307);
+        assert_eq!(
+            fx.read(|v| v.committed(None)),
+            marion_core::price::Usd::from_micros(5_307)
+        );
         fx.usage("i", 6_000);
         assert_eq!(
             fx.read(|v| v.committed(Some(1))),
-            6_207,
+            marion_core::price::Usd::from_micros(6_207),
             "a spend past the allowance counts whole"
         );
     }

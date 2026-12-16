@@ -682,6 +682,8 @@ fn root_spec(dir: &Path, agent_type: &str) -> RootSpec {
         // What `blocked_bound_secs(None, <type>)` resolves to for every type this fixture
         // drives — §3.1's default, stated rather than left to a `Default`.
         bound_secs: marion_core::agent_type::DEFAULT_TIMEOUT_SECS,
+        // The lane of a release no machine has installed: the same on every machine.
+        lane_release: crate::run::LaneRelease::Stated(marion_harness::spec::Release::Unread),
         profile: None,
     }
 }
@@ -789,6 +791,8 @@ fn a_roots_intent_records_the_bound_its_launch_was_resolved_to() {
         repo: repo.clone(),
         state: dir.join("state"),
         bound_secs: 300,
+        // The lane of a release no machine has installed: the same on every machine.
+        lane_release: crate::run::LaneRelease::Stated(marion_harness::spec::Release::Unread),
         ..root_spec(&dir, "claude")
     })
     .expect("the root compiles");
@@ -1043,7 +1047,7 @@ fn a_refused_root_that_ran_is_journalled_exited_and_one_that_never_ran_aborted()
     );
     assert_eq!(n.spawn_aborted, None, "{n:?}");
     assert!(matches!(
-        roots_terminal_lifecycle(&Err(refusal()), true, false),
+        roots_terminal_lifecycle(&Err(refusal()), true, None),
         marion_core::event::Lifecycle::Exited {
             status: ExitStatus::Failed,
             ..
@@ -1230,6 +1234,50 @@ fn temp(name: &str) -> marion_testsupport::Scratch {
     let dir = marion_testsupport::scratch(&format!("root-{name}"));
     std::fs::create_dir_all(dir.join("repo")).unwrap();
     dir
+}
+
+/// **A root prepares at an unread release and is refused at its launch, before any process**, on
+/// a row whose argv reads the release: preparing needs no binary (the sweep below runs where none
+/// is installed), and starting the process is what the release gate holds, naming the harness and
+/// why. Driven off the built-ins whose row reads one, not a name.
+///
+/// Mutation: drop the gate from `launch_inner` and the launch runs its program.
+#[test]
+fn a_root_at_an_unread_release_is_refused_at_launch_before_any_process() {
+    let dir = temp("unread-release");
+    let mut refused = 0;
+    for name in marion_core::agent_type::builtin_names() {
+        let agent_type = builtin(name).unwrap();
+        if agent_type.acp_agent.is_some()
+            || !marion_harness::adapter::harness_spec(agent_type.harness).reads_release()
+        {
+            continue;
+        }
+        let Ok(mut node) = prepare(&root_spec(&dir, name)) else {
+            continue;
+        };
+        node.release = marion_harness::spec::Release::Unread;
+        let started = |_: i32| panic!("{name}: a process started at an unread release");
+        let err = launch_owned(
+            &node,
+            StdDuration::from_secs(5),
+            StdDuration::from_secs(5),
+            None,
+            Some(&started),
+            None,
+            None,
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{name}: launched at an unread release"))
+        .to_string();
+        assert!(
+            err.contains(&agent_type.harness.to_string()) && err.contains("`--version`"),
+            "{name}: {err}"
+        );
+        refused += 1;
+    }
+    assert!(refused > 0, "some built-in root reads its release");
 }
 
 /// **Every built-in prepares** — argv compiled, configuration on disk, prompt where its surface
@@ -2633,7 +2681,7 @@ fn a_resumed_root_keeps_its_first_launchs_trust_record() {
         state: dir.join("state"),
         resume: Some(RootResume {
             agent_id: first.agent_id.clone(),
-            session: "s1".into(),
+            session: Some("s1".into()),
             usage: None,
             trust: recorded.clone(),
         }),
@@ -2650,6 +2698,40 @@ fn a_resumed_root_keeps_its_first_launchs_trust_record() {
         !resumed.trust.now().own,
         "the config the root planted is not the operator's on its resume"
     );
+}
+
+/// **A root with no session to hand back starts again in place**, as a child does: under its own
+/// id, with no resume flag, and with its task kept as the operator asked it (never the type's
+/// prefixed text, which the start-again's launch prefixes once more) and left alone by the
+/// relaunch.
+#[test]
+fn a_root_lost_before_its_first_reply_starts_again_under_its_own_id() {
+    let (dir, repo) = temp_repo("root-start-again");
+    let first = prepare(&RootSpec {
+        repo: repo.clone(),
+        state: dir.join("state"),
+        prompt: "list the limiter files".into(),
+        ..root_spec(&dir, "claude-orchestrator")
+    })
+    .expect("the root compiles");
+    let kept = || crate::node_detail::kept_prompt(&first.project, &first.agent_id);
+    assert_eq!(kept().as_deref(), Some("list the limiter files"));
+    let again = prepare(&RootSpec {
+        repo: repo.clone(),
+        state: dir.join("state"),
+        prompt: "list the limiter files\n\ncarry on".into(),
+        resume: Some(RootResume {
+            agent_id: first.agent_id.clone(),
+            session: None,
+            usage: None,
+            trust: Default::default(),
+        }),
+        ..root_spec(&dir, "claude-orchestrator")
+    })
+    .expect("the start-again compiles");
+    assert_eq!(again.agent_id, first.agent_id, "the node keeps its own id");
+    assert_eq!(again.resumed, None, "no session is handed to the harness");
+    assert_eq!(kept().as_deref(), Some("list the limiter files"));
 }
 
 /// **A key rotation's relaunch asks the root's trust again**, wired: a config the root planted in
@@ -2776,7 +2858,7 @@ fn a_continuation_and_a_resume_launch_ask_the_roots_trust_again() {
         assert_eq!(next.resume.as_deref(), Some("s1"));
         let resumed = prepare(&spec(Some(RootResume {
             agent_id: first.agent_id.clone(),
-            session: "s1".into(),
+            session: Some("s1".into()),
             usage: None,
             trust: first.trust.record.clone(),
         })))
@@ -2788,4 +2870,182 @@ fn a_continuation_and_a_resume_launch_ask_the_roots_trust_again() {
         );
     }
     assert!(continuing > 0, "some built-in root continues headless");
+}
+
+/// **A root marion ended names who it was ended for**: a budget's stop is told as the budget's,
+/// never as the operator's kill, and the operator's is told as the operator's.
+#[test]
+fn a_cancelled_roots_ending_names_the_cancel_it_was_ended_for() {
+    let ending = |by: &CancelBy| match roots_terminal_lifecycle(
+        &Ok(ran(&[], 0, Some(0), "")),
+        true,
+        Some(by),
+    ) {
+        marion_core::event::Lifecycle::Exited { status, exit } => {
+            assert_eq!(status, ExitStatus::Cancelled);
+            exit.description
+        }
+        other => panic!("{other:?}"),
+    };
+    let budget = ending(&CancelBy::Budget {
+        basis: marion_core::price::Basis::Listed,
+        priced: Default::default(),
+        owner: marion_core::contract::AgentId("root".into()),
+        scope: marion_core::budget::BudgetScope::Tree,
+        spent: marion_core::price::Usd::from_micros(7_084_300),
+        limit: marion_core::price::Usd::from_micros(6_000_000),
+    });
+    assert!(
+        budget.contains("the tree budget of root: $7.08 spent against a limit of $6.00"),
+        "{budget}"
+    );
+    assert!(!budget.contains("operator"), "{budget}");
+    assert!(budget.ends_with("root exited with code 0"), "{budget}");
+    let operator = ending(&CancelBy::Operator);
+    assert!(
+        operator.contains("on a cancel by the operator"),
+        "{operator}"
+    );
+}
+
+/// **A type that may only read launches as a root exactly as it launches as a child**, on every
+/// harness row: both ask [`crate::run::read_only_launch`], so a row that can refuse a write
+/// renders its switch on the root's launch, and one that cannot refuses the root with the words
+/// it refuses the child with. Was: a codex reader passed `trust allow` and `workflow check` and
+/// then failed as a root with "codex: no mapping for marion tool `read`", the root's launch never
+/// having been told it was read-only.
+///
+/// Mutation: drop `read_only` from the root's `Extras` and the codex row fails to prepare.
+#[test]
+fn a_read_only_type_launches_as_a_root_as_it_launches_as_a_child() {
+    use marion_harness::spec::ReadOnly;
+    let mut prepared = 0;
+    for h in Harness::ALL {
+        let Some(name) = marion_core::agent_type::builtin_names()
+            .iter()
+            .find(|n| builtin(n).is_some_and(|t| t.harness == h))
+        else {
+            continue;
+        };
+        let base = builtin(name).unwrap();
+        let dir = temp(&format!("read-only-{h}"));
+        marion_testsupport::fixture_repo(&dir);
+        let row = format!(
+            "[[agent]]\nname = \"reader\"\nharness = \"{h}\"\ndescription = \"reads\"\n\
+             tools = [\"read\"]\n{}",
+            base.acp_agent
+                .as_ref()
+                .map(|a| format!("acp_agent = {a:?}\n"))
+                .unwrap_or_default()
+        );
+        let types = dir.join("repo").join(crate::run::AGENT_TYPES_FILE);
+        std::fs::create_dir_all(types.parent().unwrap()).unwrap();
+        std::fs::write(&types, row).unwrap();
+        let Ok(table) = crate::run::agent_types(&dir.join("repo")) else {
+            // A row whose harness cannot provide `read` at all is refused when the table is read,
+            // for a root and a child alike.
+            continue;
+        };
+        let reader = table.resolve("reader").expect("the reader resolves");
+        let mut spec = RootSpec {
+            agent_type: "reader".into(),
+            ..root_spec(&dir, name)
+        };
+        if marion_harness::adapter::harness_spec(h)
+            .no_recipe(Auth::Canned)
+            .is_some()
+            || base.acp_agent.as_deref().is_some_and(|s| {
+                marion_harness::acp::Binding::resolve(s)
+                    .unwrap()
+                    .canned()
+                    .is_none()
+            })
+        {
+            spec.auth = Auth::Inherited;
+            spec.base_url = None;
+        }
+        let root = prepare(&spec);
+        match crate::run::read_only_launch(
+            &crate::run::on_headless_lane_at(reader.clone(), &spec.lane_release),
+            false,
+            false,
+        ) {
+            Err(child) => {
+                let root = root.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(root.contains(&child.to_string()), "{h}: {root} / {child}");
+            }
+            Ok(read_only) => {
+                assert!(read_only.is_read_only(), "{h}");
+                let node = root.unwrap_or_else(|e| panic!("{h}: a reader cannot be a root: {e}"));
+                let args = node.invocation.args.join(" ");
+                let vars = &node.invocation.env;
+                match marion_harness::adapter::read_only_rule(h, base.acp_agent.as_deref()) {
+                    ReadOnly::Pair { key, value, .. } => assert!(
+                        args.contains(key) && args.contains(value),
+                        "{h}: its switch is on the root's argv: {args}"
+                    ),
+                    ReadOnly::EnvVar { key, value, .. } => {
+                        assert!(vars.iter().any(|(k, v)| k == key && v == value), "{h}")
+                    }
+                    _ => {}
+                }
+                // Its own spawns are judged by what this launch held it to: neither writing nor
+                // running anything, on a row that grants both without a declaration too.
+                let recorded =
+                    crate::types_snapshot::TypesSnapshot::read(&node.project, &node.agent_id)
+                        .unwrap()
+                        .expect("the root's launch records its authority")
+                        .caller_authority(&reader, marion_harness::containment::Host::NONE);
+                assert!(!recorded.write && !recorded.shell, "{h}: {recorded:?}");
+                prepared += 1;
+            }
+        }
+    }
+    assert!(prepared > 0, "some row prepares a reader as a root");
+}
+
+/// **A root refused after its type resolves is in the tree as a failed launch, with its reason**,
+/// as a child is: its intent and a `SpawnAborted` carrying the refusal's own words, replayed as
+/// `LaunchFailed`, terminal, so it is never offered a resume. One refused before (a type no table
+/// names) journals nothing at all.
+///
+/// Mutation: drop the `SpawnAborted` after `prepare_journaled` and the node replays unresolved.
+#[test]
+fn a_root_refused_after_its_type_resolves_replays_as_a_failed_launch() {
+    let dir = temp("refused-launch-failed");
+    let spec = RootSpec {
+        profile: Some("no-such-profile".into()),
+        auth: Auth::Inherited,
+        base_url: None,
+        ..root_spec(&dir, "codex")
+    };
+    let why = prepare(&spec)
+        .map(|_| ())
+        .expect_err("no such profile")
+        .to_string();
+    let project = ProjectDir::new(&spec.state, &crate::socket::project_root(&spec.repo));
+    let tree = marion_core::registry::replay(&std::fs::read(project.journal()).unwrap());
+    let [node] = tree.nodes() else {
+        panic!("one node: {:?}", tree.nodes());
+    };
+    assert_eq!(node.state, marion_core::node::NodeState::LaunchFailed);
+    assert_eq!(node.state_reason.as_deref(), Some(why.as_str()));
+    assert!(node.is_root());
+    assert!(crate::restart::resumable(&tree).is_empty());
+
+    let ghost_dir = temp("refused-unknown-type");
+    let ghost = RootSpec {
+        agent_type: "no-such-type".into(),
+        ..root_spec(&ghost_dir, "codex")
+    };
+    assert!(matches!(
+        prepare(&ghost),
+        Err(RootError::UnknownAgentType(_))
+    ));
+    let project = ProjectDir::new(&ghost.state, &crate::socket::project_root(&ghost.repo));
+    let journal = std::fs::read(project.journal()).unwrap_or_default();
+    assert!(
+        marion_core::registry::replay(&journal).nodes().is_empty(),
+        "nothing journaled for a type no table names"
+    );
 }

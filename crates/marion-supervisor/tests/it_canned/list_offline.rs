@@ -165,6 +165,8 @@ fn ls_of_a_finished_node_prints_its_contract_from_the_journal_without_a_supervis
     for (key, want) in [
         ("task", "--top N".to_string()),
         ("tokens", "1200 in · 340 out · 5000 cached".to_string()),
+        // The fixture's usage names no model, so its price rests on the fallback rate.
+        ("cost", "(estimate)".to_string()),
         ("branch", fx.branch.clone()),
         ("result", "done".to_string()),
         ("merge", format!("git merge --no-ff -- {}", fx.branch)),
@@ -200,4 +202,404 @@ fn ls_of_a_finished_node_prints_its_contract_from_the_journal_without_a_supervis
         String::from_utf8_lossy(&unknown.stderr)
     );
     assert_untouched(&state, &before);
+}
+
+/// **A task id names its node**: it is the handle a backgrounded spawn gives its parent, so the
+/// id a parent's operator is shown, and `marion ls <task id>` prints that node as its agent id does,
+/// saying once that nobody serves the project, though it read the journal twice (as a node, then
+/// as a task; live run s4, 2026-11-17, said it twice).
+#[test]
+fn ls_of_a_task_id_prints_the_node_it_names() {
+    let (_dir, repo, state, fx) = bed("list-offline-task");
+    let task = fx
+        .branch
+        .strip_prefix("marion/")
+        .expect("the fixture's branch is its task id");
+    let by_agent = marion(&["ls", &fx.child.0], &repo, &state);
+    let by_task = marion(&["ls", task], &repo, &state);
+    let said = String::from_utf8_lossy(&by_task.stderr);
+    assert!(by_task.status.success(), "{said}");
+    assert_eq!(by_task.stdout, by_agent.stdout);
+    assert_eq!(
+        said.matches("no supervisor is serving").count(),
+        1,
+        "{said}"
+    );
+}
+
+const WF: &str = "01a0e64e-5000-7000-8000-00000000000b";
+const STEP: &str = "01a0e64e-5001-7000-8000-00000000000c";
+
+/// The finished project with a closed one-step workflow run appended to its journal: the run's
+/// open, its step node's spawn to exit with priced usage, and its close.
+fn workflow_bed(tag: &str) -> (Scratch, PathBuf, PathBuf) {
+    use marion_core::contract::{AgentId, ExitStatus, ProcessExit, TokenUsage};
+    use marion_core::journal::{
+        Exited, RecordKind, SpawnIntent, UsageExtent, UsageRecorded, WorkflowClosed,
+        WorkflowOpened, WorkflowStepDecided,
+    };
+    use marion_core::workflow::{
+        Outcome, StepRow, StepVerdict, WorkflowId, WorkflowResult, WorkflowSeat,
+    };
+    let (dir, repo, state, _fx) = bed(tag);
+    let project = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    );
+    let (wf, step) = (WorkflowId(WF.into()), AgentId(STEP.into()));
+    let kinds = vec![
+        RecordKind::WorkflowOpened(WorkflowOpened {
+            wf_id: wf.clone(),
+            name: "ship".into(),
+            digest: "ab".into(),
+            requester: AgentId(marion_core::workflow::OPERATOR.into()),
+            base: None,
+            deadline: None,
+            budget_usd: Some(marion_core::price::Usd::from_micros(5_000_000)),
+            step_ids: vec!["plan".into(), "ship".into()],
+        }),
+        RecordKind::SpawnIntent(SpawnIntent {
+            agent_id: step.clone(),
+            parent_id: None,
+            agent_type: "fixture-worker".into(),
+            harness: marion_core::harness::Harness::ALL[0],
+            depth: 0,
+            task_id: None,
+            timeout_secs: Some(300),
+            verification: vec![],
+            review_of: None,
+            race: None,
+            budget: None,
+            workflow: Some(WorkflowSeat {
+                wf_id: wf.clone(),
+                step: 0,
+                round: 0,
+                part: 0,
+            }),
+            trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
+        }),
+        RecordKind::UsageRecorded(UsageRecorded {
+            model: None,
+            agent_id: step.clone(),
+            usage: TokenUsage {
+                input: 1000,
+                output: 100,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: None,
+            },
+            turns: vec![],
+            extent: UsageExtent::Whole,
+        }),
+        RecordKind::Exited(Exited {
+            agent_id: step.clone(),
+            status: ExitStatus::Ok,
+            exit: ProcessExit {
+                code: Some(0),
+                signal: None,
+                description: "child exited with code 0".into(),
+            },
+        }),
+        RecordKind::WorkflowStepDecided(WorkflowStepDecided {
+            wf_id: wf.clone(),
+            step: 0,
+            round: 0,
+            verdict: StepVerdict::Succeeded,
+            nodes: vec![step.clone()],
+            note: None,
+        }),
+        RecordKind::WorkflowStepDecided(WorkflowStepDecided {
+            wf_id: wf.clone(),
+            step: 1,
+            round: 0,
+            verdict: StepVerdict::Skipped,
+            nodes: vec![],
+            note: None,
+        }),
+        RecordKind::WorkflowClosed(WorkflowClosed {
+            wf_id: wf.clone(),
+            outcome: Outcome::Succeeded,
+        }),
+    ];
+    append(&project, kinds);
+    // The scoreboard the run wrote as it closed, which `workflow status` reads its steps from.
+    let row = |id: &str, kind: &str, verdict, nodes: Vec<AgentId>| StepRow {
+        id: id.into(),
+        kind: kind.into(),
+        verdict: Some(verdict),
+        nodes,
+        branch: None,
+        note: None,
+        work: None,
+    };
+    let result = WorkflowResult {
+        wf_id: wf.clone(),
+        name: "ship".into(),
+        outcome: Outcome::Succeeded,
+        steps: vec![
+            row("plan", "agent", StepVerdict::Succeeded, vec![step]),
+            row("ship", "land", StepVerdict::Skipped, vec![]),
+        ],
+    };
+    let written = project.workflow(&wf);
+    std::fs::create_dir_all(written.path()).unwrap();
+    std::fs::write(written.result(), serde_json::to_vec(&result).unwrap()).unwrap();
+    (dir, repo, state)
+}
+
+/// `kinds` appended to `project`'s journal under a fixture writer of their own.
+fn append(project: &marion_core::paths::ProjectDir, kinds: Vec<marion_core::journal::RecordKind>) {
+    use marion_core::journal::{JournalRecord, WriterId, encode};
+    let mut journal = std::fs::read(project.journal()).unwrap();
+    for (seq, kind) in kinds.into_iter().enumerate() {
+        journal.extend(
+            encode(&JournalRecord {
+                writer: WriterId("fixture-workflow".into()),
+                seq: seq as u64,
+                ts: marion_core::encoding::SystemTime::from_unix_millis(
+                    1_790_000_100_000 + seq as u64,
+                ),
+                mono_ns: seq as u64,
+                provenance: marion_core::ir::Provenance::marion(),
+                src_seq: None,
+                kind,
+            })
+            .unwrap(),
+        );
+    }
+    std::fs::write(project.journal(), journal).unwrap();
+}
+
+/// **A run whose first step failed before it launched anything is still found**: no step node
+/// names it, so `marion workflow status` reads the journal's own workflow records and prints the
+/// run, its failed step and why. Was: "no workflow run in this project".
+#[test]
+fn a_workflow_run_that_made_no_node_prints_its_state_and_why_it_failed() {
+    use marion_core::contract::AgentId;
+    use marion_core::journal::{RecordKind, WorkflowClosed, WorkflowOpened, WorkflowStepDecided};
+    use marion_core::workflow::{Outcome, StepVerdict, WorkflowId};
+    let (_dir, repo, state, _fx) = bed("list-offline-wf-nodeless");
+    let project = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    );
+    let wf = WorkflowId("01a1e7cb-2249-784c-a3d6-64e17a3b2077".into());
+    let why = "ghost: no profile named `no-such-profile`";
+    append(
+        &project,
+        vec![
+            RecordKind::WorkflowOpened(WorkflowOpened {
+                wf_id: wf.clone(),
+                name: "lf".into(),
+                digest: "ab".into(),
+                requester: AgentId(marion_core::workflow::OPERATOR.into()),
+                base: None,
+                deadline: None,
+                budget_usd: None,
+                step_ids: vec!["only".into()],
+            }),
+            RecordKind::WorkflowStepDecided(WorkflowStepDecided {
+                wf_id: wf.clone(),
+                step: 0,
+                round: 0,
+                verdict: StepVerdict::Failed,
+                nodes: vec![],
+                note: Some(why.into()),
+            }),
+            RecordKind::WorkflowClosed(WorkflowClosed {
+                wf_id: wf.clone(),
+                outcome: Outcome::Failed { step: 0 },
+            }),
+        ],
+    );
+    let before = contents(&state);
+    let head = format!("workflow lf {} — failed", wf.0);
+    // `marion ls <id>` reads the run as `workflow status` does (one function): it said "no node
+    // in this project's forest", and said nobody serves the project twice.
+    for args in [["workflow", "status"].as_slice(), ["ls"].as_slice()] {
+        for target in [&wf.0[..13], wf.0.as_str()] {
+            let argv: Vec<&str> = args.iter().copied().chain([target]).collect();
+            let status = marion(&argv, &repo, &state);
+            let shown = String::from_utf8_lossy(&status.stdout);
+            let said = String::from_utf8_lossy(&status.stderr);
+            assert!(status.status.success(), "{argv:?}: {said}");
+            let shown: Vec<&str> = shown.lines().collect();
+            // The scoreboard's own row; its kind is `?` because this journal-only fixture wrote
+            // no spec beside the run.
+            assert_eq!(
+                shown,
+                [
+                    head.as_str(),
+                    " 1 only         ?        failed",
+                    &format!("   {why}"),
+                ],
+                "{argv:?}"
+            );
+            assert!(
+                said.matches("no supervisor is serving").count() <= 1,
+                "{argv:?}: {said}"
+            );
+        }
+    }
+    // And `ls --plain` lists it, though no step node heads it.
+    let list = marion(&["ls", "--plain"], &repo, &state);
+    let listed = String::from_utf8_lossy(&list.stdout);
+    assert!(listed.lines().any(|l| l == head), "{listed}");
+    assert_untouched(&state, &before);
+}
+
+/// **A workflow run's status and spend are reachable from the CLI**, with nobody serving:
+/// `ls --plain` heads the run's steps with its own line, and `marion workflow status <id>` and
+/// `marion ls <id>` print the run, its spend against its budget, and its steps.
+#[test]
+fn a_workflow_runs_status_and_spend_print_from_the_journal_without_a_supervisor() {
+    let (_dir, repo, state) = workflow_bed("list-offline-wf");
+    let before = contents(&state);
+
+    let list = marion(&["ls", "--plain"], &repo, &state);
+    let listed = String::from_utf8_lossy(&list.stdout);
+    let lines: Vec<&str> = listed.lines().collect();
+    let head = lines
+        .iter()
+        .position(|l| l.ends_with(WF))
+        .unwrap_or_else(|| panic!("no header line for the run: {listed}"));
+    assert!(
+        lines[head].starts_with("✓ succeeded workflow ship · succeeded · Σ$"),
+        "{listed}"
+    );
+    assert!(lines[head + 1].contains(STEP), "the step follows: {listed}");
+    assert_untouched(&state, &before);
+
+    let status = marion(&["workflow", "status", &WF[..13]], &repo, &state);
+    let shown = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let shown: Vec<&str> = shown.lines().collect();
+    assert_eq!(shown[0], lines[head], "{shown:?}");
+    assert!(
+        shown[1].starts_with("  budget $") && shown[1].ends_with(" (estimate) of $5.00"),
+        "{shown:?}"
+    );
+    // Every step of the recipe, in `workflow run`'s words — the skipped one too — each step
+    // that ran followed by its node.
+    assert_eq!(shown[2], " 1 plan         agent    succeeded", "{shown:?}");
+    assert!(
+        shown[3].starts_with("   ✓ exited:ok ") && shown[3].contains(STEP),
+        "{shown:?}"
+    );
+    assert_eq!(shown[4], " 2 ship         land     skipped", "{shown:?}");
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    let ls = marion(&["ls", WF], &repo, &state);
+    assert!(ls.status.success());
+    assert_eq!(ls.stdout, status.stdout, "ls <wf id> is the same status");
+    assert_untouched(&state, &before);
+
+    let unknown = marion(&["workflow", "status", "nope"], &repo, &state);
+    assert!(!unknown.status.success());
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("no workflow run `nope`"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
+}
+
+/// **A node resumed after its supervisor was lost does not claim an exact spend**: its first
+/// lifetime has no exit on record, so whatever it spent after its last recorded usage (on an ACP
+/// lane, the whole turn in flight) is unknown, and `marion ls <id>` says its figures are a floor.
+#[test]
+fn a_node_resumed_after_a_lost_supervisor_shows_its_spend_as_a_floor() {
+    use marion_core::contract::{AgentId, ExitStatus, ProcessExit, TokenUsage};
+    use marion_core::journal::{
+        Exited, RecordKind, SpawnIntent, Spawned, UsageExtent, UsageRecorded,
+    };
+    let (_dir, repo, state, _fx) = bed("list-offline-lost-run");
+    let project = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    );
+    let node = AgentId("01a0e64e-6000-7000-8000-00000000000d".into());
+    let spawned = |pid| {
+        RecordKind::Spawned(Spawned {
+            agent_id: node.clone(),
+            harness_version: "2.3.0".into(),
+            model: None,
+            pid: Some(pid),
+            start_id: None,
+            provider: None,
+            route: None,
+            credential: None,
+            repo_config_held: Default::default(),
+        })
+    };
+    append(
+        &project,
+        vec![
+            RecordKind::SpawnIntent(SpawnIntent {
+                agent_id: node.clone(),
+                parent_id: None,
+                agent_type: "fixture-worker".into(),
+                harness: marion_core::harness::Harness::ALL[0],
+                depth: 0,
+                task_id: None,
+                timeout_secs: Some(300),
+                verification: vec![],
+                review_of: None,
+                race: None,
+                budget: None,
+                workflow: None,
+                trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
+            }),
+            // Lost mid-turn: no usage, no exit, then the resume's lifetime.
+            spawned(98_392),
+            spawned(98_685),
+            RecordKind::UsageRecorded(UsageRecorded {
+                model: None,
+                agent_id: node.clone(),
+                usage: TokenUsage {
+                    input: 834,
+                    output: 474,
+                    cache_read: 91_136,
+                    cache_write: 0,
+                    reasoning: None,
+                },
+                turns: vec![],
+                extent: UsageExtent::Whole,
+            }),
+            RecordKind::Exited(Exited {
+                agent_id: node.clone(),
+                status: ExitStatus::Ok,
+                exit: ProcessExit {
+                    code: Some(0),
+                    signal: None,
+                    description: "root exited with code 0".into(),
+                },
+            }),
+        ],
+    );
+    let shown = marion(&["ls", &node.0], &repo, &state);
+    let text = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    assert!(
+        text.contains("  tokens     834 in · 474 out · 91136 cached, or more\n"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("  cost       $") && l.ends_with(", or more")),
+        "{text}"
+    );
+    assert!(text.contains("  uncounted  "), "{text}");
 }

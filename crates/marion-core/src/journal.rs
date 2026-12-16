@@ -102,6 +102,11 @@ impl JournalRecord {
 /// **Additive by rule.** A new variant may be added; an existing one may only gain
 /// `#[serde(default)]` fields. Both directions are exercised in this module's tests, because "an
 /// older record must still deserialize" is the property the journal's whole value rests on.
+///
+/// `SpawnIntent` is the large variant. Left unboxed for [`crate::proto::method::Call`]'s reason: a
+/// record is decoded, folded and dropped one at a time (replay keeps the intent, never the
+/// record), so none is ever stored in bulk.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordKind {
     /// §6.1 step 7, first half: *"Journal the spawn intent, start the process, journal
@@ -195,6 +200,11 @@ pub enum RecordKind {
     /// contract to carry it — and one per run, so replay **adds** a node's records: a resumed node
     /// is several runs, each recording its own. No record is no claim, which is not zero.
     ///
+    /// **And as the run goes, its figure so far** ([`UsageExtent::SoFar`]), at each usage unit its
+    /// stream states between turns, so a supervisor killed mid-run leaves its spend on the record.
+    /// Each replaces the one before it, and the run's closing record replaces them all: the run's
+    /// figure is counted once, whichever of them the journal ends on.
+    ///
     /// **Not a barrier**: losing one on the ~50 ms timer costs a usage figure a view falls back to
     /// reading the node's stream for, never an untracked process.
     UsageRecorded(UsageRecorded),
@@ -236,6 +246,14 @@ pub enum RecordKind {
     /// The operator asked a workflow run to stop: durable before any of its nodes is cancelled,
     /// so a restart launches nothing past it. About no one node.
     WorkflowCancelRequested(WorkflowCancelRequested),
+    /// A run opened ([`crate::runs`]): its budget and clock, before any member's `SpawnIntent`,
+    /// whose fsync makes it durable. About no one node.
+    RunOpened(RunOpened),
+    /// A run was asked to stop — by the operator or by its spent budget — durable before any of its
+    /// members is cancelled, so a restart admits no member past it. About no one node.
+    RunCancelRequested(RunCancelRequested),
+    /// A run ended: its cancel ended every live member. About no one node.
+    RunClosed(RunClosed),
     /// A node's spend crossed a line of its budget ([`crate::budget`]): the warn line, which tells
     /// the owner once, or the limit, which the [`Self::CancelRequested`] it precedes acts on. Not a
     /// barrier: the cancel that follows a `Stop` is.
@@ -316,11 +334,15 @@ impl RecordKind {
             | RecordKind::WorkflowOpened(_)
             | RecordKind::WorkflowStepDecided(_)
             | RecordKind::WorkflowClosed(_)
-            | RecordKind::WorkflowCancelRequested(_) => None,
+            | RecordKind::WorkflowCancelRequested(_)
+            | RecordKind::RunOpened(_)
+            | RecordKind::RunCancelRequested(_)
+            | RecordKind::RunClosed(_) => None,
         }
     }
 
-    /// A record about a run of many nodes rather than about one: a race's or a workflow's.
+    /// A record about a run of many nodes rather than about one: a race's, a workflow's or a
+    /// run's.
     pub fn is_group_record(&self) -> bool {
         matches!(
             self,
@@ -330,6 +352,9 @@ impl RecordKind {
                 | RecordKind::WorkflowStepDecided(_)
                 | RecordKind::WorkflowClosed(_)
                 | RecordKind::WorkflowCancelRequested(_)
+                | RecordKind::RunOpened(_)
+                | RecordKind::RunCancelRequested(_)
+                | RecordKind::RunClosed(_)
         )
     }
 }
@@ -421,7 +446,7 @@ pub struct SpawnIntent {
     /// not a review is byte-identical to what the previous build wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_of: Option<AgentId>,
-    /// **The node's token budget, as resolved at spawn** ([`crate::budget`]) — its tree limit
+    /// **The node's dollar budget, as resolved at spawn** ([`crate::budget`]) — its tree limit
     /// already narrowed to what its nearest budgeted ancestor had left. Recorded so a restart
     /// enforces the budget the node was spawned under.
     ///
@@ -436,6 +461,29 @@ pub struct SpawnIntent {
     /// to what the previous build wrote, and an older intent replays as recording none.
     #[serde(default, skip_serializing_if = "TrustRecord::is_empty")]
     pub trust: TrustRecord,
+    /// **The run this node is a member of** ([`crate::runs`]): the run its spawn named, or its
+    /// parent's. Recorded on the intent so a restart counts the node against the run's budget.
+    ///
+    /// **Additive**: absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::runs::RunId>,
+    /// **The ref its spawn named as the commit to cut its worktree from** (`agent/spawn`'s `base`),
+    /// as the caller spelled it; the commit it resolved to is the contract's `base_commit`.
+    /// Recorded so a resume's contract still says it.
+    ///
+    /// **Additive**: absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// **The spawn's `report_schema`**, as compact JSON — what the node's reports are held to.
+    /// Recorded so a resumed node is held to the schema it was spawned with: the copy in its agent
+    /// dir is the node's to write, so the journal, which it cannot, is the authority. A raw value
+    /// rather than a checked [`crate::report_schema::ReportSchema`], so a schema this build could
+    /// not check never costs the intent its replay; a resume checks it again and refuses by name.
+    /// Sized with the verification lines under one cap, for the reason those are.
+    ///
+    /// **Additive**: absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_schema: Option<Box<serde_json::Value>>,
 }
 
 /// **What a node's repository-config trust is held to, decided once for its tree and never
@@ -543,7 +591,7 @@ pub struct WorkflowOpened {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<crate::encoding::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
+    pub budget_usd: Option<crate::price::Usd>,
     /// Each step's id, in order: what a view names a step by. Ids only — never a prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_ids: Vec<String>,
@@ -576,6 +624,36 @@ pub struct WorkflowClosed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowCancelRequested {
     pub wf_id: crate::workflow::WorkflowId,
+}
+
+/// See [`RecordKind::RunOpened`]. Never a prompt: a run holds no task of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOpened {
+    pub run_id: crate::runs::RunId,
+    /// The operator's own name for it, capped by the opening call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Tokens the run's members and everything below them may spend together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<crate::price::Usd>,
+    /// When the run's wall clock ends, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<crate::encoding::SystemTime>,
+}
+
+/// See [`RecordKind::RunCancelRequested`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCancelRequested {
+    pub run_id: crate::runs::RunId,
+    /// Why, where it was not the operator's call: the run's budget was spent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// See [`RecordKind::RunClosed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunClosed {
+    pub run_id: crate::runs::RunId,
 }
 
 /// §6.1 step 7's confirmation: the process exists.
@@ -722,12 +800,21 @@ pub enum CancelBy {
     Cascade { from: AgentId },
     /// The cancel of workflow run `wf_id`, whose step the node was running.
     Workflow { wf_id: crate::workflow::WorkflowId },
-    /// `owner`'s budget on `scope` was spent: `spent` tokens against a limit of `limit`.
+    /// The cancel of run `run_id` ([`crate::runs`]), whose member the node was: the operator's
+    /// `run/cancel`, or the run's spent budget.
+    Run { run_id: crate::runs::RunId },
+    /// `owner`'s budget on `scope` was spent: `spent` dollars against a limit of `limit`, priced
+    /// on `basis` — [`crate::price::Basis::Fallback`] where some of it was a model with no price
+    /// row, so the figure is an estimate.
     Budget {
         owner: AgentId,
         scope: crate::budget::BudgetScope,
-        spent: u64,
-        limit: u64,
+        spent: crate::price::Usd,
+        limit: crate::price::Usd,
+        basis: crate::price::Basis,
+        /// The models it was priced at, and whether a subscription login ran any of it.
+        #[serde(default, skip_serializing_if = "crate::price::Priced::is_empty")]
+        priced: crate::price::Priced,
     },
 }
 
@@ -739,15 +826,24 @@ impl CancelBy {
             CancelBy::Node { caller } => format!("its ancestor {}", caller.0),
             CancelBy::Cascade { from } => format!("the cancel of its ancestor {}", from.0),
             CancelBy::Workflow { wf_id } => format!("the cancel of workflow run {}", wf_id.0),
+            CancelBy::Run { run_id } => format!("the cancel of run {}", run_id.0),
             CancelBy::Budget {
                 owner,
                 scope,
                 spent,
                 limit,
+                basis,
+                priced,
             } => format!(
-                "the {} budget of {}: {spent} tokens spent against a limit of {limit}",
+                "the {} budget of {}: {spent} spent against a limit of {limit}{}{}{}",
                 scope.word(),
-                owner.0
+                owner.0,
+                match priced.models.as_slice() {
+                    [] => String::new(),
+                    models => format!(" (priced at {})", models.join(", ")),
+                },
+                basis.note(),
+                priced.subscription_note()
             ),
         }
     }
@@ -769,6 +865,34 @@ pub struct UsageRecorded {
     /// harness's units are not turns. Absent on the wire when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<u64>,
+    /// The model the run's tokens are priced at ([`crate::price`]): the one its stream named, else
+    /// the one its launch asked for. Absent where neither said, and the run is then priced at the
+    /// table's fallback rate — never as free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether this is the run's whole figure or its figure so far. Absent on the wire for the
+    /// whole, so a closing record reads as every earlier build wrote it.
+    #[serde(default, skip_serializing_if = "UsageExtent::is_whole")]
+    pub extent: UsageExtent,
+}
+
+/// **How much of its run a [`UsageRecorded`] covers.**
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageExtent {
+    /// The whole run: written as it ends. Replay adds it to the node's earlier runs.
+    #[default]
+    Whole,
+    /// The run in progress, so far: written at a usage unit between turns. Replay keeps the latest
+    /// one beside the node's ended runs until the run's [`Self::Whole`] replaces it, so a killed
+    /// supervisor's spend is kept and never counted twice.
+    SoFar,
+}
+
+impl UsageExtent {
+    pub fn is_whole(&self) -> bool {
+        *self == UsageExtent::Whole
+    }
 }
 
 /// See [`RecordKind::SessionObserved`].
@@ -858,8 +982,10 @@ pub struct BudgetCrossed {
     pub agent_id: AgentId,
     pub scope: crate::budget::BudgetScope,
     pub level: crate::budget::BudgetLevel,
-    pub spent: u64,
-    pub limit: u64,
+    pub spent: crate::price::Usd,
+    pub limit: crate::price::Usd,
+    /// How the spend was priced ([`crate::price::Basis`]).
+    pub basis: crate::price::Basis,
 }
 
 /// See [`RecordKind::ProfileFailover`].
@@ -968,8 +1094,8 @@ pub enum MessageSource {
     /// Marion itself, warning the recipient that its budget's warn line is crossed.
     BudgetWarning {
         scope: crate::budget::BudgetScope,
-        spent: u64,
-        limit: u64,
+        spent: crate::price::Usd,
+        limit: crate::price::Usd,
     },
     /// Marion itself, announcing that a race the recipient backgrounded was decided, and which
     /// seat's node won (none where no seat passed).
@@ -1121,6 +1247,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         })
     }
 
@@ -1291,8 +1420,8 @@ mod tests {
             RecordKind::SupervisorExited(SupervisorExited {}),
             RecordKind::SpawnIntent(SpawnIntent {
                 budget: Some(crate::budget::Budget {
-                    tokens: Some(50_000),
-                    tree_tokens: Some(200_000),
+                    usd: Some(crate::price::Usd::from_micros(500_000)),
+                    tree_usd: Some(crate::price::Usd::from_micros(2_000_000)),
                     warn_pct: 90,
                 }),
                 ..match intent() {
@@ -1304,8 +1433,9 @@ mod tests {
                 agent_id: AgentId("a-1".into()),
                 scope: crate::budget::BudgetScope::Tree,
                 level: crate::budget::BudgetLevel::Stop,
-                spent: 200_512,
-                limit: 200_000,
+                spent: crate::price::Usd::from_micros(2_000_512),
+                limit: crate::price::Usd::from_micros(2_000_000),
+                basis: crate::price::Basis::Fallback,
             }),
             RecordKind::CancelRequested(CancelRequested {
                 agent_id: AgentId("a-2".into()),
@@ -1313,8 +1443,13 @@ mod tests {
                 by: CancelBy::Budget {
                     owner: AgentId("a-1".into()),
                     scope: crate::budget::BudgetScope::Tree,
-                    spent: 200_512,
-                    limit: 200_000,
+                    spent: crate::price::Usd::from_micros(2_000_512),
+                    limit: crate::price::Usd::from_micros(2_000_000),
+                    basis: crate::price::Basis::Fallback,
+                    priced: crate::price::Priced {
+                        models: vec!["gpt-5-codex".into()],
+                        subscription: true,
+                    },
                 },
                 verb: "none".into(),
                 grace: crate::encoding::Millis(std::time::Duration::ZERO),
@@ -1348,6 +1483,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         };
         assert!(intent(None, None).is_root(), "the operator's own session");
         assert!(
@@ -1375,6 +1513,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         };
         let plain = serde_json::to_string(&RecordKind::SpawnIntent(intent.clone())).unwrap();
         assert!(!plain.contains("workflow"), "{plain}");
@@ -1413,6 +1554,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             })
             .is_barrier()
         );
@@ -1577,6 +1721,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(without)).unwrap(),
@@ -1599,6 +1746,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         };
         let line = serde_json::to_string(&RecordKind::SpawnIntent(with.clone())).unwrap();
         assert!(
@@ -1671,6 +1821,9 @@ mod tests {
             verification: vec![],
             race: None,
             workflow: None,
+            run: None,
+            base: None,
+            report_schema: None,
             trust: TrustRecord {
                 head: Some(crate::contract::Oid("c0ffee".into())),
                 checkout_root: None,
@@ -1710,6 +1863,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(intent(vec![]))).unwrap(),
@@ -1759,6 +1915,9 @@ mod tests {
             verification: vec![],
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         };
         assert_eq!(
             serde_json::to_string(&RecordKind::SpawnIntent(intent(None))).unwrap(),
@@ -2042,6 +2201,9 @@ mod tests {
             budget: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         };
         let line = serde_json::to_string(&RecordKind::SpawnIntent(seat.clone())).unwrap();
         assert!(line.contains(r#""race":{"race_id":"019f0000-0000-7000-8000-00000000000a","role":{"Candidate":3}}"#), "{line}");
@@ -2079,7 +2241,7 @@ mod tests {
             requester: AgentId(crate::workflow::OPERATOR.into()),
             base: Some("f".repeat(40)),
             deadline: None,
-            budget_tokens: Some(2_000_000),
+            budget_usd: Some(crate::price::Usd::from_micros(2_000_000)),
             step_ids: vec![],
         });
         let wf_decided = RecordKind::WorkflowStepDecided(WorkflowStepDecided {

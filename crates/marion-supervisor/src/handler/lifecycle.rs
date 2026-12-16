@@ -10,7 +10,7 @@ use marion_core::proto::{
 };
 
 use super::launch::root_spawn_authorized;
-use super::{Ending, NodeHandle, NodeOutcome, RegistryHandle, cancel, getpgid, lock};
+use super::{NodeHandle, NodeOutcome, RegistryHandle, cancel, getpgid, lock};
 use crate::serve::Peer;
 
 pub(super) trait QuitRuntime: Send + Sync {
@@ -42,15 +42,7 @@ impl RegistryHandle {
         let Some(node) = nodes.get_mut(agent_id) else {
             return true;
         };
-        if node.ending == Ending::ProcessEnded || !node.running() {
-            return false;
-        }
-        // A kill of a node already cancelling is the cancel's escalation: the cancel keeps its
-        // attribution, and the kill signals now rather than after the grace.
-        if !matches!(node.ending, Ending::CancelRequested(_)) {
-            node.ending = Ending::KillRequested;
-        }
-        true
+        node.running() && node.ending.claim_kill()
     }
 
     /// **A cancel's half of [`Ending`]**, the graceful sibling of [`Self::claim_kill`]: claim the
@@ -62,37 +54,35 @@ impl RegistryHandle {
         agent_id: &AgentId,
         by: &marion_core::journal::CancelBy,
     ) -> bool {
-        let mut nodes = lock(&self.nodes);
-        match nodes.get_mut(agent_id) {
-            Some(node) if node.running() && node.ending == Ending::Running => {
-                node.ending = Ending::CancelRequested(by.clone());
-                true
-            }
-            _ => false,
-        }
+        lock(&self.nodes)
+            .get_mut(agent_id)
+            .is_some_and(|node| node.running() && node.ending.claim_cancel(by))
     }
 
     /// A journal failure after [`Self::claim_cancel`]: hand the node's end back, so its thread
     /// records its own exit rather than wait for a cancel that will never confirm it.
+    ///
+    /// **Not once its process has ended**: the thread was told then that the cancel ended it and
+    /// writes no `Exited`, so the end stays the cancel's — handing it back would let a `node/kill`
+    /// claim the node and signal a pid already reaped.
     pub(super) fn unclaim_cancel(&self, agent_id: &AgentId) {
-        if let Some(node) = lock(&self.nodes).get_mut(agent_id)
-            && matches!(node.ending, Ending::CancelRequested(_))
-        {
-            node.ending = Ending::Running;
+        if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
+            node.ending.unclaim_cancel();
         }
     }
 
     /// The node's thread has seen its process end.
+    #[cfg(test)]
     pub(super) fn process_gone(&self, agent_id: &AgentId) -> bool {
         lock(&self.nodes)
             .get(agent_id)
-            .is_some_and(|n| n.process_gone)
+            .is_some_and(|n| n.ending.process_gone())
     }
 
     /// **`node/kill` on a node being cancelled**: tell the cancel to stop waiting out the grace.
     fn escalate(&self, agent_id: &AgentId) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.escalated = true;
+            node.ending.escalate();
         }
         self.ended.notify_all();
     }
@@ -121,7 +111,7 @@ impl RegistryHandle {
     pub(crate) fn cancelling(&self, agent_id: &AgentId) -> bool {
         lock(&self.nodes)
             .get(agent_id)
-            .is_some_and(|n| matches!(n.ending, Ending::CancelRequested(_)))
+            .is_some_and(|n| n.ending.cancelling())
     }
 
     /// **A node being cancelled spawns nothing** — no child and no race seat. Its subtree was
@@ -143,11 +133,7 @@ impl RegistryHandle {
     /// [`crate::run::SpawnObserver::ended_by`]. A kill is always the operator's — only an operator
     /// may call `node/kill` or confirm a KillTree.
     pub(crate) fn ended_by(&self, agent_id: &AgentId) -> Option<marion_core::journal::CancelBy> {
-        match &lock(&self.nodes).get(agent_id)?.ending {
-            Ending::KillRequested => Some(marion_core::journal::CancelBy::Operator),
-            Ending::CancelRequested(by) => Some(by.clone()),
-            Ending::Running | Ending::ProcessEnded => None,
-        }
+        lock(&self.nodes).get(agent_id)?.ending.ended_by()
     }
 
     /// Wait until every node in `ids` this supervisor owns has seen its process end, or
@@ -166,14 +152,14 @@ impl RegistryHandle {
                 .filter(|id| {
                     nodes
                         .get(*id)
-                        .is_some_and(|n| !n.process_gone && n.running())
+                        .is_some_and(|n| !n.ending.process_gone() && n.running())
                 })
                 .cloned()
                 .collect();
             let wait = deadline.saturating_duration_since(std::time::Instant::now());
             let escalated = watch
                 .iter()
-                .any(|id| nodes.get(id).is_some_and(|n| n.escalated));
+                .any(|id| nodes.get(id).is_some_and(|n| n.ending.escalated()));
             if left.is_empty() || wait.is_zero() || escalated {
                 return left;
             }
@@ -191,19 +177,41 @@ impl RegistryHandle {
     /// `false` settles the other way — the exit is the thread's to record, and a kill arriving now
     /// is refused rather than signalling a reaped pid.
     pub(crate) fn process_ended(&self, agent_id: &AgentId) -> bool {
+        self.process_ended_reported(agent_id, false)
+    }
+
+    /// [`Self::process_ended`] for a node whose thread read, before asking, whether the node had
+    /// reported — which turns a budget's stop into an overrun beside the node's own result
+    /// ([`Ending::process_ended`]).
+    pub(crate) fn process_ended_reported(&self, agent_id: &AgentId, reported: bool) -> bool {
         let mut nodes = lock(&self.nodes);
         let Some(node) = nodes.get_mut(agent_id) else {
             return false;
         };
-        node.process_gone = true;
+        let by_marion = node.ending.process_ended(reported);
         self.ended.notify_all();
-        match node.ending {
-            Ending::KillRequested | Ending::CancelRequested(_) => true,
-            Ending::Running | Ending::ProcessEnded => {
-                node.ending = Ending::ProcessEnded;
-                false
-            }
-        }
+        by_marion
+    }
+
+    /// **How marion ended the node**, settling nothing: what its thread writes into the contract.
+    pub(crate) fn marion_end(&self, agent_id: &AgentId) -> Option<super::MarionEnd> {
+        lock(&self.nodes).get(agent_id)?.ending.marion_end()
+    }
+
+    /// **A cancel about to `SIGKILL` what is left of an owned node**: `false` where its thread
+    /// already saw the process end, so nothing is signalled ([`Ending::claim_signal`]).
+    pub(super) fn claim_signal(&self, agent_id: &AgentId) -> bool {
+        lock(&self.nodes)
+            .get_mut(agent_id)
+            .is_some_and(|n| n.ending.claim_signal())
+    }
+
+    /// Whether a budget's stop of this node was overtaken by its report: its thread records its
+    /// own end, and the cancel confirms nothing over it.
+    pub(super) fn overrun(&self, agent_id: &AgentId) -> bool {
+        lock(&self.nodes)
+            .get(agent_id)
+            .is_some_and(|n| n.ending.overrun())
     }
 
     /// **A native root this supervisor claimed has reached its end**, and its table entry says so.
@@ -231,10 +239,12 @@ impl RegistryHandle {
         // Read while this process holds the child unreaped, so the start is the root's own.
         let root = crate::peer_tree::Root::of(pid);
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.pid = Some(pid);
-            node.tree_root = root;
-            node.pgid = (pgid > 0).then_some(pgid);
-            node.started_at = Some(std::time::SystemTime::now());
+            node.start(
+                pid,
+                (pgid > 0).then_some(pgid),
+                root,
+                std::time::SystemTime::now(),
+            );
         }
         self.rooted.notify_all();
         self.register_budget(agent_id);
@@ -245,7 +255,7 @@ impl RegistryHandle {
     pub(crate) fn record_native_root(&self, agent_id: &AgentId, pid: i32) {
         let root = crate::peer_tree::Root::of(pid);
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.tree_root = root;
+            node.root_native(root);
         }
         self.rooted.notify_all();
     }
@@ -255,7 +265,7 @@ impl RegistryHandle {
     /// rather than membership.
     pub(super) fn mark_finished(&self, agent_id: &AgentId, outcome: NodeOutcome) {
         if let Some(node) = lock(&self.nodes).get_mut(agent_id) {
-            node.outcome = Some(outcome);
+            node.finish(outcome);
         }
         self.ended.notify_all();
         // §5.7's second guard just moved; nothing else would wake the accept loop to re-read it.
@@ -280,7 +290,7 @@ impl RegistryHandle {
     /// ([`Self::owned_running`], [`Self::owned_nodes`]) answer the rest. The sentence is marion's
     /// own for a root and the spawn path's for a child; neither is derived from an exit code.
     pub fn owned_failure(&self, agent_id: &AgentId) -> Option<String> {
-        match lock(&self.nodes).get(agent_id)?.outcome.as_ref()? {
+        match lock(&self.nodes).get(agent_id)?.outcome()? {
             NodeOutcome::Child(r) => r.as_ref().as_ref().err().map(|e| e.to_string()),
             NodeOutcome::Root(r) => r.as_ref().err().cloned(),
         }
@@ -298,7 +308,7 @@ impl RegistryHandle {
 
     /// The pid this supervisor recorded for a node it owns, if a process exists yet.
     pub fn owned_pid(&self, agent_id: &AgentId) -> Option<i32> {
-        lock(&self.nodes).get(agent_id).and_then(|n| n.pid)
+        lock(&self.nodes).get(agent_id).and_then(NodeHandle::pid)
     }
 
     /// Whether one node this supervisor owns is still running. `None` if it owns no such node.
@@ -308,7 +318,7 @@ impl RegistryHandle {
 
     /// The node's own process group, as `getpgid(2)` reported it — §6.7's `killpg` target.
     pub fn owned_pgid(&self, agent_id: &AgentId) -> Option<i32> {
-        lock(&self.nodes).get(agent_id).and_then(|n| n.pgid)
+        lock(&self.nodes).get(agent_id).and_then(NodeHandle::pgid)
     }
 
     /// §9's contract this node runs under.
@@ -323,7 +333,9 @@ impl RegistryHandle {
 
     /// When the node's process came into existence.
     pub fn owned_started_at(&self, agent_id: &AgentId) -> Option<std::time::SystemTime> {
-        lock(&self.nodes).get(agent_id).and_then(|n| n.started_at)
+        lock(&self.nodes)
+            .get(agent_id)
+            .and_then(NodeHandle::started_at)
     }
 
     /// **Join every finished node's thread**, and answer whether any refused to be joined.
@@ -339,8 +351,7 @@ impl RegistryHandle {
     pub(super) fn join_finished_nodes(&self) {
         let joins: Vec<_> = lock(&self.nodes)
             .values_mut()
-            .filter(|n| !n.running())
-            .filter_map(|n| n.join.take())
+            .filter_map(NodeHandle::take_finished_join)
             .collect();
         for j in joins {
             // A panicking node's thread is not this supervisor's failure to report at exit — the
@@ -371,7 +382,7 @@ impl RegistryHandle {
                 .iter()
                 .filter(|n| {
                     n.parent_id().as_ref() == Some(&parent)
-                        && !n.state.is_exited()
+                        && !n.state.is_terminal()
                         && n.reap_state == ReapState::Live
                         && !Self::abandoned(n)
                 })
@@ -435,7 +446,7 @@ impl RegistryHandle {
             // An abandoned spawn never had a process ([`Self::abandoned`]), so it is not running
             // anywhere, in the background or otherwise.
             .filter(|n| {
-                !n.state.is_exited() && n.reap_state == ReapState::Live && !Self::abandoned(n)
+                !n.state.is_terminal() && n.reap_state == ReapState::Live && !Self::abandoned(n)
             })
             .map(|n| n.agent_id.clone())
             .collect()
@@ -501,7 +512,7 @@ impl RegistryHandle {
         // the intent, signals, and returns rather than confirming when it cannot observe the death;
         // a later confirmed `session/quit` KillTree then writes the `KillConfirmed` that does
         // observe it.
-        if holding().any(|n| n.reap_intent.is_some() && !n.state.is_exited()) {
+        if holding().any(|n| n.reap_intent.is_some() && !n.state.is_terminal()) {
             Some(ResidentReason::UnconfirmedReapIntent)
         } else if holding().any(|n| matches!(n.state, NodeState::Blocked(_))) {
             Some(ResidentReason::BlockedNode)
@@ -511,7 +522,7 @@ impl RegistryHandle {
             // process for reads as `NonTerminalNode` below, not here; both keep the supervisor
             // resident, and the word names which of the two the operator is looking at.
             Some(ResidentReason::SpawnOutstanding)
-        } else if holding().any(|n| !n.state.is_exited()) {
+        } else if holding().any(|n| !n.state.is_terminal()) {
             Some(ResidentReason::NonTerminalNode)
         } else {
             None
@@ -538,8 +549,9 @@ impl RegistryHandle {
             if !self.stopped_reported.swap(true, Ordering::SeqCst) {
                 eprintln!(
                     "marion-supervisor: this project's journal stopped being followable and this \
-                     supervisor is answering §5.7 from the tree as it stood before that point: \
-                     {reason}. It will not exit while that reading holds (§7.4, §11 item 29)."
+                     supervisor decides whether it may exit from the tree as it stood before \
+                     that point: {reason}. It will not exit on its own while that holds; end \
+                     its process once its nodes are done."
                 );
             }
             return Some(ResidentReason::RegistryStopped);
@@ -609,7 +621,7 @@ impl RegistryHandle {
 
     fn kill_tree(&self, confirmed: &[AgentId]) -> Result<SessionQuitResult, RpcError> {
         let nodes = self.nodes();
-        let targets: Vec<_> = nodes.iter().filter(|n| !n.state.is_exited()).collect();
+        let targets: Vec<_> = nodes.iter().filter(|n| !n.state.is_terminal()).collect();
         let mut expected: Vec<_> = targets.iter().map(|n| n.agent_id.0.clone()).collect();
         let mut stated: Vec<_> = confirmed.iter().map(|id| id.0.clone()).collect();
         expected.sort();
@@ -620,7 +632,7 @@ impl RegistryHandle {
                 format!(
                     "the confirmed kill list does not equal the supervisor's current non-terminal \
                      set; confirmed {stated:?}, current {expected:?}. Nothing was signalled. Render \
-                     the list again and confirm that exact set (§7.3.2)."
+                     the list again and confirm that exact set."
                 ),
                 "§7.3.2",
             ));
@@ -689,7 +701,8 @@ impl RegistryHandle {
             return Err(RpcError::internal(format!(
                 "marion journaled the kill intent for `{}` and signalled its per-node process \
                  tree, but could not observe its PID dead; the intent remains unconfirmed and \
-                 the supervisor will not exit (§6.7, §5.7)",
+                 the supervisor will not exit while it may still run. Check the process yourself \
+                 and stop it if it is still alive",
                 node.agent_id.0
             )));
         }
@@ -754,7 +767,7 @@ impl RegistryHandle {
                     "§2, §6.7",
                 )
             })?;
-        if node.state.is_exited() {
+        if node.state.is_terminal() {
             return Err(RpcError::refused(
                 "agent_id",
                 format!(
@@ -824,8 +837,8 @@ impl RegistryHandle {
         if let Some(node) = reaping.iter().find(|n| n.pid.is_none()) {
             return Err(RpcError::conflict(
                 &node.agent_id.0,
-                "the idle node has no recorded PID, so marion cannot perform and confirm §7.2's \
-                 reap without inventing an observation. Nothing was reaped.",
+                "the idle node has no recorded PID, so marion cannot stop it and confirm it \
+                 stopped without inventing an observation. Nothing was reaped.",
                 "§7.2",
             ));
         }
@@ -833,7 +846,7 @@ impl RegistryHandle {
         let detached: Vec<_> = nodes
             .iter()
             .filter(|n| {
-                !n.state.is_exited()
+                !n.state.is_terminal()
                     && n.reap_state == ReapState::Live
                     && !reaped_ids.contains(&n.agent_id)
             })
@@ -850,7 +863,8 @@ impl RegistryHandle {
                 return Err(RpcError::internal(format!(
                     "marion journaled the reap intent for `{}` and signalled its per-node process \
                      tree, but could not observe PID {pid} dead; the intent remains unconfirmed and \
-                     the supervisor will not exit (§7.2, §5.7)",
+                     the supervisor will not exit while it may still run. Check PID {pid} yourself \
+                     and stop it if it is still alive",
                     node.agent_id.0
                 )));
             }
@@ -945,8 +959,10 @@ impl KillBy {
 
     fn signalled(self) -> &'static str {
         match self {
-            KillBy::QuitKillTree => "marion sent SIGKILL for confirmed session/quit KillTree",
-            KillBy::NodeKill => "marion sent SIGKILL for the operator's node/kill",
+            KillBy::QuitKillTree => {
+                "marion sent SIGKILL: the client quit and confirmed stopping the whole tree"
+            }
+            KillBy::NodeKill => "marion sent SIGKILL: the operator killed this node",
             KillBy::Stop(StopReason::RaceDecided) => {
                 "marion sent SIGKILL: its race was decided by an earlier seat"
             }

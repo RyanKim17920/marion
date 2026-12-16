@@ -190,7 +190,10 @@ fn reached_the_bridge(node: &Node) -> String {
 /// same probe a child gets), so every stub here is invoked twice. Answering that argv on the first
 /// line keeps the probe from reaching `prologue` or the recording: a pid written there would be a
 /// second grandchild for the leak test to count, and a body that parks would park the probe for
-/// its whole bound.
+/// its whole bound. The answer is a release marion can read (`stub 0.0.0`, not a pre-release like
+/// `0.0.0-stub`): opencode's argv depends on its release, and a launch whose release it could not
+/// read is refused before the process exists. `0.0.0` is below every floor, so the argv is the
+/// 1.x one these tests assert.
 ///
 /// # `prologue` runs before the recording, and that ordering is load-bearing
 ///
@@ -213,7 +216,7 @@ fn stub_harness(dir: &Path, node: &Node, prologue: &str, body: &str) -> PathBuf 
         &program,
         format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = --version ]; then echo 0.0.0-stub; exit 0; fi\n\
+             if [ \"$1\" = --version ]; then echo stub 0.0.0; exit 0; fi\n\
              {prologue}\n\
              for a in \"$@\"; do echo \"ARG=$a\"; done > '{argv}'\n\
              env > '{env}'\n\
@@ -1169,7 +1172,17 @@ fn an_opencode_roots_stream_is_recorded_while_it_is_still_running() {
          live:\n{recorded}"
     );
     let events = events_file(&state).expect("an events file");
-    let prompt = std::fs::read_to_string(events.with_file_name("prompt.txt"))
+    // `<project>/prompts/<id>.txt`, outside the agent dir `<project>/agents/<id>/` the node writes.
+    let agent_dir = events.parent().unwrap();
+    let kept = agent_dir
+        .parent()
+        .unwrap()
+        .with_file_name("prompts")
+        .join(format!(
+            "{}.txt",
+            agent_dir.file_name().unwrap().to_string_lossy()
+        ));
+    let prompt = std::fs::read_to_string(kept)
         .expect("a root keeps the prompt it was launched with, for a watcher to show");
     assert!(prompt.contains("Delegate the task."), "{prompt}");
     let final_record = std::fs::read_to_string(&events).unwrap();

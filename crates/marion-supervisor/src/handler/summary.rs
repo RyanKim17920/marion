@@ -41,19 +41,18 @@ impl Unprojectable {
             Unprojectable::NoIntent => RpcError::of(
                 FailureKind::Internal,
                 Some(&agent.0),
-                "the journal has records about this node but no `SpawnIntent` for it, so marion \
-                 does not know its agent type, its harness, its parent or its depth. Replay reports \
-                 that absence rather than filling it in, and this call will not invent one \
-                 (§4.2, §7.4).",
+                "the journal has records about this node but no spawn record for it, so marion \
+                 does not know its agent type, its harness, its parent or its depth, and will not \
+                 guess them. The journal may be damaged or truncated.",
                 "§4.2",
             ),
             Unprojectable::UnknownAgentType(t) => RpcError::not_found(
                 t,
                 format!(
                     "this node is recorded as agent type `{t}`, which this build of marion does \
-                     not have. §3.1 makes the agent type the source of its timeout bound and §9 \
-                     re-resolves that bound from the type rather than from a copy, so marion \
-                     cannot describe the node without it."
+                     not have. The agent type is where the node's limits come from, so marion \
+                     cannot describe the node without it. Restore the type's row in \
+                     .marion/agents.toml, or use the marion build that started the node."
                 ),
                 "§3.1",
             ),
@@ -72,7 +71,7 @@ impl Unprojectable {
                 Some(&agent.0),
                 format!(
                     "this node is recorded at depth {d}, which is not a depth a tree marion built \
-                     can reach (§6.1's default max_depth is 3). Reporting a saturated depth would \
+                     can reach. Reporting a saturated depth would \
                      place the node somewhere it is not."
                 ),
                 "§6.1",
@@ -108,6 +107,10 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
     let depth =
         u8::try_from(intent.depth).map_err(|_| Unprojectable::DepthOutOfRange(intent.depth))?;
     Ok(NodeSummary {
+        spent_usd: None,
+        spent_basis: None,
+        // The run its intent recorded: its spawn's, or its parent's, inherited.
+        run: intent.run.clone(),
         widened: node.widened.clone(),
         agent_id: node.agent_id.clone(),
         parent_id: intent.parent_id.clone(),
@@ -175,7 +178,7 @@ pub fn summarize(node: &ReplayedNode, pane: bool) -> Result<NodeSummary, Unproje
                 name: head.map(|h| h.name.clone()).unwrap_or_default(),
                 steps: head.map_or(0, |h| h.steps),
                 step_id: head.map(|h| h.step_id.clone()).unwrap_or_default(),
-                budget_tokens: head.and_then(|h| h.budget_tokens),
+                budget_usd: head.and_then(|h| h.budget_usd),
             }
         }),
     })
@@ -201,9 +204,10 @@ fn tally(node: &ReplayedNode) -> Option<marion_core::review::ReviewTally> {
 }
 
 /// What the operator is asked to do about the node's current state, where its last `StateChanged`
-/// said — only while it is `Blocked`, which is the state the attention queue shows it for.
+/// said — only while it is `Blocked`, which is the state the attention queue shows it for — or
+/// why its launch failed, the abort's reason the replay carried onto it.
 fn attention(node: &ReplayedNode) -> Option<String> {
-    matches!(node.state, NodeState::Blocked(_))
+    matches!(node.state, NodeState::Blocked(_) | NodeState::LaunchFailed)
         .then(|| node.state_reason.clone())
         .flatten()
 }
@@ -219,7 +223,7 @@ pub(crate) fn clock(
 ) {
     (
         node.spawned_ts.or(node.first_ts),
-        node.state.is_exited().then_some(node.state_ts).flatten(),
+        node.state.is_terminal().then_some(node.state_ts).flatten(),
     )
 }
 
@@ -286,22 +290,24 @@ impl Extra {
     }
 }
 
-/// The tree, as summaries, counting what could not be described.
+/// The tree as `scope` may read it, as summaries, counting what could not be described.
 ///
 /// `panes` is the set of nodes this supervisor holds a pty for, read **before** the shared lock was
 /// taken — see [`RegistryHandle::pane_ids`](super::RegistryHandle::pane_ids) for why it is a snapshot passed in rather than a map
-/// consulted here.
+/// consulted here. The count is the supervisor's own diagnostic and stays the whole tree's.
 pub(super) fn project(
     tree: &Replay,
     g: &mut Shared,
     panes: &HashSet<AgentId>,
     spending: &crate::spending::Spending,
+    scope: &super::ReadScope,
 ) -> Vec<NodeSummary> {
     let mut out = Vec::new();
     let mut lost = 0usize;
     for n in tree.nodes() {
         match summarize_spent(n, panes.contains(&n.agent_id), spending) {
-            Ok(s) => out.push(s),
+            Ok(s) if scope.sees(tree, &n.agent_id) => out.push(s),
+            Ok(_) => {}
             Err(_) => lost += 1,
         }
     }
@@ -399,6 +405,9 @@ pub(crate) fn summarize_spent(
 ) -> Result<NodeSummary, Unprojectable> {
     let mut s = summarize(n, pane)?;
     s.tokens = spending.shown_total(n);
+    let cost = spending.shown_cost(n);
+    s.spent_usd = cost.map(|c| c.usd);
+    s.spent_basis = cost.and_then(|c| c.basis);
     Ok(s)
 }
 

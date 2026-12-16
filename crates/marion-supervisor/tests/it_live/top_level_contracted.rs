@@ -122,8 +122,11 @@ fn bed(tag: &str, supervisor: bool) -> Option<Bed> {
 
 fn operator_params(repo: &std::path::Path) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
         review_of: None,
+        run: None,
+        base: None,
         notify_parent: false,
         agent_type: "claude".into(),
         prompt: format!("{MARKER}: create the file the task needs, then report."),
@@ -142,7 +145,7 @@ fn operator_params(repo: &std::path::Path) -> AgentSpawnParams {
         profile: None,
         candidates: vec![],
         race: None,
-        budget_tokens: None,
+        budget_usd: None,
     }
 }
 
@@ -185,7 +188,7 @@ fn a_spawn_with_no_parent_that_asks_for_a_worktree_is_a_contracted_top_level_nod
     let agent = spawned.agent_id.clone();
     watcher.wait_for_event(|n| {
         matches!(n, Note::NodeState { agent_id, state, .. }
-            if agent_id == &agent && state.is_exited())
+            if agent_id == &agent && state.is_terminal())
     });
 
     let contract = persisted_contract(&bed.state, &task.0);

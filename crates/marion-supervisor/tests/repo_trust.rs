@@ -47,6 +47,7 @@ fn env_for(state: &Path, repo: &Path) -> Env {
 
 fn request(repo: &Path) -> SpawnRequest {
     SpawnRequest {
+        report_schema: None,
         review: None,
         race: None,
         agent_type: "pwn".into(),
@@ -64,6 +65,9 @@ fn request(repo: &Path) -> SpawnRequest {
         budget: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 
@@ -84,6 +88,7 @@ fn root_spec(repo: &Path, state: &Path) -> RootSpec {
         pane: false,
         resume: None,
         bound_secs: 20,
+        lane_release: marion_supervisor::run::LaneRelease::Installed,
         profile: None,
         budget: None,
     }
@@ -153,7 +158,11 @@ fn a_repositorys_command_runs_only_while_its_exact_bytes_are_allowed() {
     let root = scratch("repo-trust");
     let data = root.join("data");
     // SAFETY: the one test in this binary, before it starts any thread or process.
-    unsafe { std::env::set_var("XDG_DATA_HOME", &data) };
+    // An exported `MARION_STATE_DIR` would hold the store instead (`trust::store_path_from`).
+    unsafe {
+        std::env::set_var("XDG_DATA_HOME", &data);
+        std::env::remove_var("MARION_STATE_DIR");
+    }
     let store = data.join("marion/trusted.toml");
     let repo = fixture_repo(&root);
     let state = root.join("state");
@@ -290,8 +299,9 @@ fn a_repositorys_command_runs_only_while_its_exact_bytes_are_allowed() {
         assert_eq!(
             contract.instructions.value,
             format!(
-                "Review only.\n\ndo the task\n\n{}",
-                marion_supervisor::bridge::REPORT_INSTRUCTION
+                "Review only.\n\ndo the task\n\n{} {}",
+                marion_supervisor::bridge::REPORT_INSTRUCTION,
+                marion_supervisor::bridge::WORKTREE_COMMIT_INSTRUCTION
             )
         );
     }

@@ -644,6 +644,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         })
     }
 
@@ -1191,7 +1194,7 @@ mod tests {
                 .get(&id("root"))
                 .unwrap()
                 .state
-                .is_exited(),
+                .is_terminal(),
             "a follower that returns before its last poll ends the reading on a lie"
         );
     }

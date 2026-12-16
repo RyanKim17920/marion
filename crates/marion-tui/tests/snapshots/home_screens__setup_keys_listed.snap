@@ -1,5 +1,6 @@
 ---
 source: crates/marion-tui/tests/home_screens.rs
+assertion_line: 923
 expression: "at_every_size(&setup_screen(&v, footer))"
 ---
 --- 80x24 ---
@@ -12,7 +13,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
     ◐ cx         logged out
   ◐ qwen         0.9.1     sign-in needed              headless · pane
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -31,7 +32,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
    77  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexc"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
   323  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
     8  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "adelresc"
    26  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "●openrouteropenrouter:wo"
     9  Style::new().green().bg(Color::Reset)  "●●●●●●●✓●"
@@ -48,7 +49,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
     ◐ cx         logged out
   ◐ qwen         0.9.1     sign-in needed              headless · pane
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -73,7 +74,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
    77  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexc"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
   328  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
     8  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "adelresc"
    26  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "●openrouteropenrouter:wo"
     9  Style::new().green().bg(Color::Reset)  "●●●●●●●✓●"
@@ -90,7 +91,7 @@ expression: "at_every_size(&setup_screen(&v, footer))"
     ◐ cx         logged out
   ◐ qwen         0.9.1     sign-in needed              headless · pane
   ● opencode     1.2.3     ready                       headless · pane · ACP
-    ⠇ oc         checking…
+    ◌ oc         checking…
   ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    headless · ACP
   ○ 1 not installed  agy
 
@@ -135,9 +136,81 @@ expression: "at_every_size(&setup_screen(&v, footer))"
    77  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexc"
     6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
   328  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
-    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·⠇"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
     8  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "adelresc"
    26  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "●openrouteropenrouter:wo"
     9  Style::new().green().bg(Color::Reset)  "●●●●●●●✓●"
    21  Style::new().red().bg(Color::Reset)  "✗tooold,needs≥0.0.350"
    24  Style::new().yellow().bg(Color::Reset)  "◐loggedout◐sign-inneeded"
+
+--- 60x20 ---
+ marion  setup                                 3 of 6 ready
+  harnesses
+  ● claude       2.1.268   ready                       hea…
+    ● work       default · logged in
+    ● personal   logged in
+  ● codex        0.61.0    ready                       hea…
+    ◐ cx         logged out
+  ◐ qwen         0.9.1     sign-in needed              hea…
+  ● opencode     1.2.3     ready                       hea…
+    ◌ oc         checking…
+  ✗ copilot      0.0.339   too old, needs ≥ 0.0.350    hea…
+  ○ 1 not installed  agy
+
+  api keys
+  ● anthropic    anthropic
+  ● openrouter   openrouter
+  ● openrouter   openrouter:work
+
+  files
+ a add key  del remove  r re-check  esc back
+--- styles ---
+   65  Style::new().fg(Color::Reset).bg(Color::Reset)  "claudeworkpersonalcodexc"
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+  185  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyharnesses2"
+    9  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "default·◌"
+    8  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "adelresc"
+   26  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "●openrouteropenrouter:wo"
+    7  Style::new().green().bg(Color::Reset)  "●●●●●●●"
+   21  Style::new().red().bg(Color::Reset)  "✗tooold,needs≥0.0.350"
+   24  Style::new().yellow().bg(Color::Reset)  "◐loggedout◐sign-inneeded"
+
+--- 40x12 ---
+ marion  setup             3 of 6 ready
+  ◐ qwen         0.9.1     sign-in nee…
+  ● opencode     1.2.3     ready      …
+    ◌ oc         checking…
+  ✗ copilot      0.0.339   too old, ne…
+  ○ 1 not installed  agy
+
+  api keys
+  ● anthropic    anthropic
+  ● openrouter   openrouter
+  ● openrouter   openrouter:work
+ a add key  del remove  esc back
+--- styles ---
+   40  Style::new().fg(Color::Reset).bg(Color::Reset)  "qwenopencodeoccopilotant"
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+  105  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6ready0.9.11.2.3"
+    1  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset)  "◌"
+    7  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "adelesc"
+   26  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "●openrouteropenrouter:wo"
+    3  Style::new().green().bg(Color::Reset)  "●●●"
+   11  Style::new().red().bg(Color::Reset)  "✗tooold,ne…"
+   12  Style::new().yellow().bg(Color::Reset)  "◐sign-innee…"
+
+--- 80x3 ---
+ marion  setup                                                     3 of 6 ready
+  ● openrouter   openrouter:work
+ a add key  del remove  r re-check  esc back
+--- styles ---
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+   38  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "setup3of6readyaddkeyremo"
+    8  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "adelresc"
+   26  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "●openrouteropenrouter:wo"
+
+--- 80x1 ---
+ a add key  del remove  r re-check  esc back
+--- styles ---
+   24  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "addkeyremovere-checkback"
+    8  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "adelresc"

@@ -17,6 +17,12 @@ tasks/
 .DS_Store
 __pycache__/
 *.pyc
+.mypy_cache/
+*.egg-info/
+
+# The TypeScript SDK's dependencies and compiled output; `npm ci` and `npm run build` remake them.
+node_modules/
+/sdk/typescript/dist/
 
 # `insta` writes these beside the accepted snapshot on any snapshot failure, and deletes
 # neither on a later pass — three mutation runs each left five untracked files behind. They are

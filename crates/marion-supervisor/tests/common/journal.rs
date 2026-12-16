@@ -71,6 +71,9 @@ pub fn a_finished_node(
         race: None,
         workflow: None,
         trust: Default::default(),
+        run: None,
+        base: None,
+        report_schema: None,
     }));
     next(RecordKind::Spawned(Spawned {
         repo_config_held: Default::default(),
@@ -139,7 +142,7 @@ pub fn state_of(journal: &Path, id: &AgentId) -> Option<NodeState> {
 }
 
 pub fn is_exited(journal: &Path, id: &AgentId) -> bool {
-    state_of(journal, id).is_some_and(|s| s.is_exited())
+    state_of(journal, id).is_some_and(|s| matches!(s, NodeState::Exited(_)))
 }
 
 /// Poll a journal fact under [`BOUND`]. The fact, never the time, is what is asserted.

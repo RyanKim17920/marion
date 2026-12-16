@@ -1,6 +1,6 @@
-//! **The three-axis checks: harness generality, efficiency, security.**
+//! **The three-axis checks: harness generality, efficiency, security — and shape.**
 //!
-//! Every marion change is judged on these three axes before it lands. This suite automates the
+//! Every marion change is judged on these axes before it lands. This suite automates the
 //! part of that judgement a syntax tree can answer, over every production source file in the
 //! workspace, so a regression is a failing `cargo test` rather than something a reviewer has to
 //! notice:
@@ -8,7 +8,9 @@
 //! - **generality** — no branching on *which* harness outside the row files ([`generality`]);
 //! - **efficiency** — no timer-driven polling in shipped code ([`efficiency`]);
 //! - **security** — no secret in a debug print, a log line, argv or a world-readable file, and no
-//!   login flow in tests ([`security`]).
+//!   login flow in tests ([`security`]);
+//! - **shape** — no implicit state machine: a lifecycle is one explicit enum, matched exhaustively
+//!   and rendered to text only at the edge ([`shape`]).
 //!
 //! # Allowlists are a ratchet
 //!
@@ -19,9 +21,11 @@
 
 mod efficiency;
 mod generality;
+mod prose;
 mod rules;
 mod scan;
 mod security;
+mod shape;
 mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,13 +47,17 @@ fn workspace_findings() -> &'static [Finding] {
             .unwrap_or_else(|| panic!("three-axis: {HARNESS_ENUM} not found"));
         let vocab = generality::vocabulary(&harness.ast);
         let mut all = Vec::new();
+        let mut shapes = Vec::new();
         for src in &sources {
             let facts = FileFacts {
                 row_file: generality::ROW_FILES.contains(&src.rel.as_str()),
                 secret_docs: security::writes_secret_docs(&src.ast),
             };
-            all.extend(scan::scan(src, &vocab, facts));
+            let (findings, shape) = scan::scan_with_shape(src, &vocab, facts);
+            all.extend(findings);
+            shapes.push((src.rel.clone(), shape));
         }
+        all.extend(shape::phase_fields(&shapes));
         all
     })
 }
@@ -168,6 +176,31 @@ fn efficiency() {
 #[test]
 fn security() {
     run(Axis::Security, "security.allow", security::FIX);
+}
+
+#[test]
+fn shape() {
+    run(Axis::Shape, "shape.allow", shape::FIX);
+}
+
+/// **No production string cites the design notes** ([`prose`]). No allowlist: there is no debt to
+/// track, so every finding fails.
+#[test]
+fn prose() {
+    let found: Vec<&Finding> = workspace_findings()
+        .iter()
+        .filter(|f| f.axis == Axis::Prose)
+        .collect();
+    let report: String = found
+        .iter()
+        .map(|f| format!("  {}:{}  in `{}`: {}\n", f.file, f.line, f.item, f.detail))
+        .collect();
+    assert!(
+        found.is_empty(),
+        "\nthree-axis Prose check failed.\n\nNew findings:\n{report}\nWhat to do instead: {}\n",
+        prose::FIX
+    );
+    eprintln!("three-axis Prose: ok — no design-note citation in user-facing text");
 }
 
 /// The walk must actually reach the shipped code: a resolver bug that silently found nothing

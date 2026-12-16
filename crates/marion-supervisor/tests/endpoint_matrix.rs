@@ -133,6 +133,7 @@ fn tree(tag: &str, base_url: Option<String>) -> Tree {
 
 fn request(t: &Tree, agent_type: &str, model: &str) -> SpawnRequest {
     SpawnRequest {
+        report_schema: None,
         budget: None,
         review: None,
         agent_type: agent_type.into(),
@@ -150,6 +151,9 @@ fn request(t: &Tree, agent_type: &str, model: &str) -> SpawnRequest {
         race: None,
         read_only: false,
         workflow: None,
+        run: None,
+        base: None,
+        base_ref: None,
     }
 }
 
@@ -1062,6 +1066,7 @@ fn a_rate_limited_root_fails_over_to_the_next_stated_credential_before_its_first
         pane: false,
         resume: None,
         bound_secs: 120,
+        lane_release: marion_supervisor::run::LaneRelease::Installed,
         profile: None,
         budget: None,
     })

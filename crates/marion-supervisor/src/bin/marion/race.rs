@@ -23,6 +23,8 @@ pub struct RaceArgs {
     pub prune: bool,
     pub detach: bool,
     pub timeout_secs: Option<u64>,
+    /// `--run <id>`: the run every seat joins, sharing its budget and clock (`marion runs open`).
+    pub run: Option<String>,
     pub place: Place,
     pub backend: Backend,
 }
@@ -82,6 +84,7 @@ fn take(
         "--first" => args.first = cli::switch(flag, inline)?,
         "--prune" => args.prune = cli::switch(flag, inline)?,
         "--detach" => args.detach = cli::switch(flag, inline)?,
+        "--run" => args.run = Some(words.value(flag, inline)?),
         "--timeout" => {
             let secs = words.value(flag, inline)?;
             args.timeout_secs = Some(secs.parse().map_err(|_| {
@@ -110,9 +113,12 @@ pub fn params(
     repo: &std::path::Path,
 ) -> marion_core::proto::params::AgentSpawnParams {
     marion_core::proto::params::AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
-        budget_tokens: None,
+        budget_usd: None,
         review_of: None,
+        run: args.run.clone().map(marion_core::runs::RunId),
+        base: None,
         notify_parent: false,
         agent_type: String::new(),
         prompt: args.prompt.clone(),
@@ -256,6 +262,8 @@ mod tests {
             "--prune",
             "--timeout",
             "600",
+            "--run",
+            "r-1",
         ]))
         .unwrap();
         assert_eq!(a.on, ["claude", "codex:gpt-5", "opencode:openrouter:qwen"]);
@@ -264,11 +272,13 @@ mod tests {
         assert_eq!(p.candidates, a.on);
         assert_eq!(p.verification, ["cargo test"]);
         assert_eq!(p.timeout_secs, Some(600));
+        assert_eq!(p.run, Some(marion_core::runs::RunId("r-1".into())));
         let race = p.race.expect("a policy");
         assert_eq!(race.first, Some(true));
         assert_eq!(race.losers, Some(Losers::Prune));
         let plain = parse(&argv(&["--prompt", "p", "--on", "a,b", "--verify", "true"])).unwrap();
-        assert_eq!(params(&plain, std::path::Path::new("/r")).race, None);
+        let plain = params(&plain, std::path::Path::new("/r"));
+        assert_eq!((plain.race, plain.run), (None, None));
     }
 
     /// A race nothing can decide, or with fewer than two seats, is refused before anything starts.

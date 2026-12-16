@@ -984,6 +984,33 @@ mod tests {
         );
     }
 
+    /// **An opencode endpoint launch on the 2.x lane is refused by name**, before any node exists:
+    /// the ACP adapter carries no endpoint recipe yet, so the lane offers no wire, while the 1.x
+    /// lane's `opencode run` resolves the same request. The open gap the guide names.
+    #[test]
+    fn an_opencode_endpoint_is_refused_by_name_on_the_acp_lane_and_resolved_on_run() {
+        use marion_harness::spec::Release;
+        let reg = Registry::seed();
+        let store = MemStore::with("openrouter", "sk-lane-test-1");
+        let opencode = marion_core::agent_type::builtin("opencode").unwrap();
+        let resolve = |release: &str| {
+            let t = crate::run::on_lane_at(opencode.clone(), &Release::Known(release.into()));
+            let wires = marion_harness::adapter_for_type(t.harness, t.acp_agent.as_deref())
+                .map(|a| a.endpoint_wires())
+                .unwrap_or_default();
+            resolve_endpoint(Some("openrouter:m"), &t, &wires, &reg, &store)
+        };
+        assert!(
+            resolve("1.18.33").unwrap().is_some(),
+            "opencode run resolves it"
+        );
+        let err = resolve("2.3.0").unwrap_err().to_string();
+        assert!(
+            err.contains("no endpoint wire") && err.contains("openrouter"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn redaction_removes_the_key_and_leaves_short_keys_alone() {
         let key = "sk-endpoint-test";

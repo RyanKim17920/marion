@@ -195,6 +195,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "apply_patch"),
         (agent_type::TOOL_BASH, "bash"),
     ],
+    read_granted_by: &[],
     // `<server>-<tool>`, a hyphen — the fifth spelling of one tool (s24, in `tools[]` and
     // `toolName` alike). The permission pattern for the same tool is a *different* string
     // ([`permission_pattern`]).
@@ -416,6 +417,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // watched `session.error` and a denied call, none of which is one of the ten; `--resume`,
     // `--session-id` and `--acp` exist on 1.0.83's `--help` and none has been driven, so none
     // is claimed. §3.3: a `false` here is "not measured", and it degrades visibly.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // Measured on 1.0.83 (`tests/fixtures/s24/`): `--available-tools` withholds every built-in it
     // does not name, and an ungranted `create` is denied at exit 0.
@@ -495,6 +497,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: Some("/data/statusCode"),
             kind: None,
+            attempt: None,
             words: &["/data/errorMessage"],
         },
         ErrorRule {
@@ -505,6 +508,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: Some("/data/statusCode"),
             kind: None,
+            attempt: None,
             words: &["/data/message", "/data/errorType"],
         },
     ],

@@ -116,6 +116,8 @@ struct Feed {
     lines: Vec<String>,
     eof: bool,
     woken: bool,
+    /// The node is being cancelled ([`crate::inbox::DeliveryPort::abort`]); stays set.
+    aborted: bool,
 }
 
 #[derive(Default)]
@@ -131,13 +133,27 @@ impl Shared {
 }
 
 /// The node's inbox's [`crate::inbox::DeliveryPort`] on a driver: a wake is one more event on the
-/// condvar every wait blocks on.
-struct Wake(Arc<Shared>);
+/// condvar every wait blocks on. A cancel is one too, taken only where the lane's loop reads it
+/// (`aborts`, [`Driver::abort_port`]); elsewhere the canceller is told the kill is all there is.
+struct Wake {
+    shared: Arc<Shared>,
+    aborts: bool,
+}
 
 impl crate::inbox::DeliveryPort for Wake {
     fn wake(&self) {
-        self.0.lock().woken = true;
-        self.0.cv.notify_all();
+        self.shared.lock().woken = true;
+        self.shared.cv.notify_all();
+    }
+
+    fn abort(&self) -> bool {
+        if self.aborts {
+            let mut feed = self.shared.lock();
+            feed.aborted = true;
+            feed.woken = true;
+            self.shared.cv.notify_all();
+        }
+        self.aborts
     }
 }
 
@@ -162,6 +178,13 @@ pub struct RpcRun {
     /// Where in [`Self::stdout`] the last prompt marion sent begins to be answered — 0 until a
     /// second one is sent. What the server wrote from here on is what it said in that turn.
     pub last_turn_at: usize,
+    /// Where the last turn stood toward the node's report when the lane cut it short
+    /// ([`crate::inbox::AfterReport::Spent`]: past the grace after the report). Set by the lane;
+    /// [`Driver::finish`] knows nothing of reports.
+    pub after_report: crate::inbox::AfterReport,
+    /// When the last report any turn made arrived ([`crate::inbox::AfterReport::reported_at`]),
+    /// as the lane noted it on [`Driver::reported_at`]. `None` where no turn reported.
+    pub reported_at: Option<marion_core::encoding::SystemTime>,
 }
 
 /// A spawned server with its stdout read line by line and its stderr drained, so a server request
@@ -187,6 +210,9 @@ pub(crate) struct Driver<'a, P> {
     /// interleaved with, and before, the response they belong to (S21), so an answer that lands
     /// while marion waits on an earlier id must still be there when marion asks for it.
     pub responses: Vec<(u64, String)>,
+    /// When the last report a turn made arrived: the lane notes it each time its turn's
+    /// [`crate::inbox::AfterReport`] arms, and [`Self::finish`] carries it to the run.
+    pub reported_at: Option<marion_core::encoding::SystemTime>,
     /// Called with every line, verbatim, in arrival order, exactly once.
     on_line: Option<&'a dyn Fn(&str)>,
     pub peer: P,
@@ -238,6 +264,7 @@ impl<'a, P: Peer> Driver<'a, P> {
             cursor: 0,
             last_turn_line: 0,
             responses: Vec::new(),
+            reported_at: None,
             on_line,
             peer,
         })
@@ -245,7 +272,23 @@ impl<'a, P: Peer> Driver<'a, P> {
 
     /// The port a node's inbox wakes this driver through.
     pub fn wake_port(&self) -> Arc<dyn crate::inbox::DeliveryPort> {
-        Arc::new(Wake(Arc::clone(&self.shared)))
+        Arc::new(Wake {
+            shared: Arc::clone(&self.shared),
+            aborts: false,
+        })
+    }
+
+    /// [`Self::wake_port`] for a lane whose loop ends its turn on a cancel ([`Self::aborted`]).
+    pub fn abort_port(&self) -> Arc<dyn crate::inbox::DeliveryPort> {
+        Arc::new(Wake {
+            shared: Arc::clone(&self.shared),
+            aborts: true,
+        })
+    }
+
+    /// Whether the node is being cancelled: its inbox asked the lane to end its turn.
+    pub fn aborted(&self) -> bool {
+        self.shared.lock().aborted
     }
 
     /// Whether the inbox woke the driver since the last take, clearing it.
@@ -475,6 +518,8 @@ impl<'a, P: Peer> Driver<'a, P> {
                 exit,
                 capture_truncated: !(stdout_complete && stderr_complete),
                 stopped: None,
+                after_report: Default::default(),
+                reported_at: self.reported_at,
             },
             collected.len(),
         )

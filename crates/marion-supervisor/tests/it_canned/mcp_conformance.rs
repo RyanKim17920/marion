@@ -1058,3 +1058,49 @@ fn tools_list_carries_the_agent_types_files_own_refusal() {
     );
     assert!(description.contains("codex ("), "{description}");
 }
+
+/// **A node cannot learn which workflow runs exist by cancelling one.** Workflows are the
+/// operator's, and a node sees only its own subtree: a `cancel` naming an existing run's id is
+/// answered exactly as one naming an id nothing has, with nothing in the answer about workflows.
+///
+/// Mutation: look the id up on disk for a node too, and the existing run is refused as a workflow
+/// while the unknown id is not.
+#[test]
+fn a_nodes_cancel_answers_an_existing_workflow_id_as_an_unknown_one() {
+    let dir = Scratch::new("wf-exists");
+    let state = dir.path.join("state");
+    let repo = dir.path.canonicalize().unwrap();
+    let project = marion_core::paths::ProjectDir::new(
+        &state,
+        &marion_supervisor::socket::project_root(&repo),
+    );
+    let existing = "019f0000-0000-7000-8000-00000000aaaa";
+    let unknown = "019f0000-0000-7000-8000-00000000bbbb";
+    let spec = project
+        .workflow(&marion_core::workflow::WorkflowId(existing.into()))
+        .spec();
+    std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+    std::fs::write(&spec, "{}").unwrap();
+    let mut b = Bridge::spawn_with(|cmd| {
+        cmd.env("MARION_REPO", &dir.path)
+            .env("MARION_STATE_DIR", &state);
+    });
+    b.initialize("2025-06-18");
+    let mut cancel = |n: u64, id: &str| {
+        b.send(&json!({
+            "jsonrpc": "2.0", "id": n, "method": "tools/call",
+            "params": {"name": "cancel", "arguments": {"id": id}},
+        }));
+        let v = b.recv();
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .replace(id, "<id>")
+    };
+    let of_existing = cancel(1, existing);
+    let of_unknown = cancel(2, unknown);
+    b.finish();
+    assert_eq!(of_existing, of_unknown);
+    assert!(!of_existing.contains("workflow"), "{of_existing}");
+}

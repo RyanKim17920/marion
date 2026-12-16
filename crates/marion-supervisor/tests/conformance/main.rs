@@ -78,13 +78,15 @@ fn battery() {
     // Where the gate will look for the records this writes: the account's state, which a test's
     // `$HOME` cannot move.
     let state = marion_harness::row_file::conformance_state();
-    // Read before any row runs: a run into the default `out` rewrites this very file.
-    let verified_cells = std::env::var(BASELINE)
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_out().join("matrix.json"));
-    let verified_cells: Option<Value> = std::fs::read_to_string(verified_cells)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
+    // Read before any row runs: a run into the default `out` rewrites this very file. A named
+    // baseline that cannot be read stops the run here, not after minutes of probes.
+    let baseline =
+        named_baseline(std::env::var(BASELINE).ok().as_deref()).unwrap_or_else(|e| panic!("{e}"));
+    let verified_cells: Option<Value> = baseline.clone().or_else(|| {
+        std::fs::read_to_string(default_out().join("matrix.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    });
     load_row_files();
 
     let mut results = Vec::new();
@@ -133,6 +135,7 @@ fn battery() {
             verified: verified
                 .and_then(|row| row["fixtures"].as_str())
                 .map(|d| default_out().join(d)),
+            listed: false,
         };
         let (version, mut outcomes) = probes::run_all(&mut ctx);
         let scrub = report::Scrub::new(&scratch);
@@ -180,10 +183,6 @@ fn battery() {
             .map(|(s, _)| s)
             .collect::<Vec<_>>()
     );
-    let baseline: Option<Value> = std::env::var(BASELINE)
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok());
     let rows: Vec<report::TargetResult> = results.iter().map(|(r, _)| r.clone()).collect();
     let matrix = report::write_matrix(&out, &rows, probes::PROBES);
     // Each row's summary is its merged matrix row, so a partial run's summary still names every
@@ -210,6 +209,92 @@ fn battery() {
             regressions.join("\n")
         );
     }
+}
+
+/// **The matrix `MARION_CONFORMANCE_BASELINE` names, read** — `None` only when it names none.
+///
+/// cargo runs this test from the crate's directory, not from where the operator typed the command,
+/// so a relative path would read another file or none: it is refused, and `scripts/conformance.sh`
+/// makes the path it passes absolute. A named baseline that cannot be read or parsed is an error,
+/// never a run without one, because a run without a baseline fails on no regression at all.
+fn named_baseline(var: Option<&str>) -> Result<Option<Value>, String> {
+    let Some(path) = var.filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    if Path::new(path).is_relative() {
+        return Err(format!(
+            "{BASELINE}={path:?} is relative, and this test does not run where it was typed; \
+             pass an absolute path (scripts/conformance.sh --baseline makes it one)"
+        ));
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("{BASELINE}={path:?} cannot be read: {e}"))?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("{BASELINE}={path:?} is not a matrix.json: {e}"))
+}
+
+#[test]
+fn a_named_baseline_is_read_or_refused_and_never_silently_dropped() {
+    assert_eq!(named_baseline(None), Ok(None));
+    assert_eq!(named_baseline(Some("")), Ok(None));
+    let relative = named_baseline(Some("tests/fixtures/conformance/matrix.json")).unwrap_err();
+    assert!(relative.contains("is relative"), "{relative}");
+
+    let dir = marion_testsupport::scratch("conformance-baseline");
+    let missing = dir.join("missing.json");
+    let e = named_baseline(Some(missing.to_str().unwrap())).unwrap_err();
+    assert!(e.contains("cannot be read"), "{e}");
+    let garbled = dir.join("garbled.json");
+    std::fs::write(&garbled, "not json").unwrap();
+    let e = named_baseline(Some(garbled.to_str().unwrap())).unwrap_err();
+    assert!(e.contains("is not a matrix.json"), "{e}");
+    let good = dir.join("matrix.json");
+    std::fs::write(&good, r#"{"harnesses":{}}"#).unwrap();
+    assert_eq!(
+        named_baseline(Some(good.to_str().unwrap())),
+        Ok(Some(json!({"harnesses": {}})))
+    );
+}
+
+/// **The nightly canary installs every adapter in the matrix whose handshake states its release**,
+/// from the package its row's install command names, under its release program: what the canary
+/// installs is row data held here, so a row added to the matrix is a row the canary runs. A twin
+/// row's agent is its row's binary, installed as that row; a pinned one is fetched at its pin.
+#[test]
+fn the_canary_installs_every_gated_adapter_in_the_matrix() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let canary = std::fs::read_to_string(root.join(".github/workflows/canary.yml")).unwrap();
+    let table: Vec<&str> = canary
+        .lines()
+        .skip_while(|l| l.trim() != "NPM_HARNESSES: >-")
+        .skip(1)
+        .take_while(|l| l.starts_with("    "))
+        .flat_map(str::split_whitespace)
+        .collect();
+    assert!(!table.is_empty(), "canary.yml has an NPM_HARNESSES table");
+    let matrix: Value =
+        serde_json::from_str(&std::fs::read_to_string(default_out().join("matrix.json")).unwrap())
+            .unwrap();
+    let mut checked = 0;
+    for (selector, built) in target::all() {
+        let Ok(t) = built else { continue };
+        let Some(agent) = t.acp_agent() else { continue };
+        let marion_harness::acp::Release::Handshake { program, verified } = agent.release else {
+            continue;
+        };
+        if verified.is_empty() || matrix["harnesses"].get(&selector).is_none() {
+            continue;
+        }
+        let package = agent
+            .install
+            .strip_prefix("npm i -g ")
+            .unwrap_or_else(|| panic!("{selector} installs from npm: {}", agent.install));
+        let entry = format!("{program}={package}");
+        assert!(table.contains(&entry.as_str()), "canary.yml lacks {entry}");
+        checked += 1;
+    }
+    assert!(checked > 0, "no gated adapter is in the matrix");
 }
 
 /// The operator's row files, then each `MARION_HARNESS_DIRS` directory's, into this process.
@@ -270,13 +355,20 @@ fn record_admission(
         .iter()
         .map(|o| (o.probe.to_string(), o.status.word().to_string()))
         .collect();
+    // A row with no canned launch ran no probe that needs a model: its usage-free cells are all
+    // there is to judge it on.
+    let canned = !r.outcomes.iter().any(|o| {
+        o.probe == "P-launch"
+            && matches!(&o.status, report::Status::Unsupported(why) if why.starts_with(probes::NO_CANNED))
+    });
     let verdict = match verified {
         Some(row) => row_file::admits_newer(&probes, &cells(row)),
+        None if !canned => row_file::admits_usage_free(&probes),
         None => row_file::admits(t.spec, &probes),
     };
     let h = t.agent_type.harness;
     let binary = t
-        .program()
+        .release_program()
         .and_then(|p| row_file::binary_on_path(&p, &std::env::var_os("PATH").unwrap_or_default()));
     let record = json!({
         "row": r.selector,
@@ -292,7 +384,13 @@ fn record_admission(
     });
     // The matrix's row name, which is the row file's name for a row from a file and keeps two ACP
     // agents' records apart (`acp-opencode`) for a built-in one.
-    let path = row_file::admission_path(state, &r.selector.replace(':', "-"), &r.version);
+    // Keyed on the release alone: an ACP agent's reading is `<name> <release>`, and its name may
+    // hold a `/` (`@agentclientprotocol/codex-acp`).
+    let path = row_file::admission_path(
+        state,
+        &r.selector.replace(':', "-"),
+        probes::release_of(&r.version),
+    );
     std::fs::create_dir_all(path.parent().expect("<state>/conformance"))
         .expect("create the conformance record directory");
     std::fs::write(
@@ -329,7 +427,7 @@ fn verified_row<'m>(
     matrix?["harnesses"].get(selector).filter(|row| {
         row["version"]
             .as_str()
-            .is_some_and(|v| t.spec.verified.contains(&v))
+            .is_some_and(|v| t.verified().contains(&probes::release_of(v)))
     })
 }
 

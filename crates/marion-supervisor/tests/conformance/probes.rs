@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use marion_core::contract::{FailureCause, TokenUsage};
-use marion_harness::grammar;
 use marion_harness::spec::{
     Approval, Arg, Field, HarnessSpec, MidTurn, NodeShape, TurnDelivery, UpdatePolicy,
 };
 use marion_harness::stream::{CallOutcome, ChildExit, json_frames};
+use marion_harness::{acp, grammar};
 use marion_supervisor::duplex::LaunchPath;
 use serde_json::{Value, json};
 
@@ -37,7 +37,13 @@ pub const PROBES: &[&str] = &[
     "P-errors",
     "P-tui",
     "P-untrusted-mcp",
+    "P-flags",
+    "P-handshake",
 ];
+
+/// How a probe that needs a model opens its refusal where the row has no canned launch: the
+/// admission record reads it to judge such a row on its usage-free cells alone.
+pub const NO_CANNED: &str = "marion will not compile a canned launch";
 
 /// A healthy scripted turn on any harness is seconds; this bounds a wedged one.
 const TURN: Duration = Duration::from_secs(90);
@@ -59,6 +65,9 @@ pub struct Ctx<'a> {
     /// The committed transcripts of the row's newest verified release, where the matrix has them:
     /// the wire an unlisted release is held to ([`ask_shape_drift`]). Cleared for a listed one.
     pub verified: Option<PathBuf>,
+    /// Whether the version P-version read is one the row lists: such a release is the bar itself
+    /// ([`run_all`] sets it, after P-version).
+    pub listed: bool,
 }
 
 /// A program launched in place of the row's, with everything the row compiled plus `env` and
@@ -112,7 +121,28 @@ impl Ctx<'_> {
     }
 
     fn compile(&self, s: &Session, prompt: &str, knobs: &Knobs) -> Result<Launch, String> {
-        let mut launch = target::compile(self.t, &s.world, &s.provider.base_url(), prompt, knobs)?;
+        let launch = target::compile(self.t, &s.world, &s.provider.base_url(), prompt, knobs)?;
+        Ok(self.stood_in(s, launch))
+    }
+
+    /// The launch a probe that sends no prompt runs ([`target::scratch`]).
+    fn scratch(&self, s: &Session) -> Result<Launch, String> {
+        Ok(self.stood_in(s, target::scratch(self.t, &s.world)?))
+    }
+
+    /// The canned launch, or where the row has none, the scratch one, with why the canned one was
+    /// refused: what the probes that need no model run.
+    fn usage_free(&self, s: &Session, prompt: &str) -> Result<(Launch, Option<String>), String> {
+        match self.compile(s, prompt, &Knobs::default()) {
+            Ok(l) => Ok((l, None)),
+            Err(canned) => self
+                .scratch(s)
+                .map(|l| (l, Some(canned.clone())))
+                .map_err(|e| format!("{canned}; and no scratch launch either: {e}")),
+        }
+    }
+
+    fn stood_in(&self, s: &Session, mut launch: Launch) -> Launch {
         if let Some(si) = &self.stand_in {
             launch.inv.program = si.program.display().to_string();
             launch.inv.env.extend(si.env.iter().cloned());
@@ -121,7 +151,7 @@ impl Ctx<'_> {
                 .env
                 .push(("MARION_STAND_IN_PROVIDER".into(), s.provider.base_url()));
         }
-        Ok(launch)
+        launch
     }
 }
 
@@ -157,7 +187,8 @@ pub fn run_all(c: &mut Ctx<'_>) -> (String, Vec<Outcome>) {
     let (version, v) = p_version(c);
     // A listed release is the bar itself: a person listed it having read its wire, so its own run
     // re-records that wire rather than being held to the release before it.
-    if c.t.spec.verified.contains(&version.as_str()) {
+    c.listed = c.t.verified().contains(&release_of(&version));
+    if c.listed {
         c.verified = None;
     }
     eprintln!(
@@ -168,7 +199,7 @@ pub fn run_all(c: &mut Ctx<'_>) -> (String, Vec<Outcome>) {
         v.observed
     );
     let mut outcomes = vec![v];
-    let probes: [fn(&mut Ctx<'_>) -> Outcome; 11] = [
+    let probes: [fn(&mut Ctx<'_>) -> Outcome; 13] = [
         p_launch,
         p_tools,
         p_activity,
@@ -180,6 +211,8 @@ pub fn run_all(c: &mut Ctx<'_>) -> (String, Vec<Outcome>) {
         p_errors,
         p_tui,
         p_untrusted_mcp,
+        p_flags,
+        p_handshake,
     ];
     // `MARION_CONFORMANCE_PROBES=P-tui,P-errors` runs only those; the rest are not run, and the
     // matrix and the row's directory keep their last results for the same version.
@@ -276,7 +309,7 @@ fn ask_shape_drift(dir: &Path, asked: &[Value]) -> Option<String> {
 fn p_version(c: &mut Ctx<'_>) -> (String, Outcome) {
     const P: &str = "P-version";
     let s = c.session(P, "");
-    let launch = match c.compile(&s, &prompt("CONFVERSION"), &Knobs::default()) {
+    let (launch, canned_refused) = match c.usage_free(&s, &prompt("CONFVERSION")) {
         Ok(l) => l,
         Err(e) => {
             let o =
@@ -284,25 +317,24 @@ fn p_version(c: &mut Ctx<'_>) -> (String, Outcome) {
             return ("unknown".into(), o);
         }
     };
+    if let Some(why) = &canned_refused {
+        s.log.note(format!(
+            "no canned launch ({why}); read on a scratch launch"
+        ));
+    }
     let version = match c.t.path {
         LaunchPath::Acp => acp_version(&launch, &s.log),
-        _ => flag_version(&launch.inv.program, c.t.spec),
+        _ => flag_version(&launch, c.t.spec, canned_refused.is_some()),
     };
     // An ACP agent's switch is its refinement row's: the protocol row has no program of its own.
     let updates =
         c.t.acp_agent()
             .map_or(c.t.spec.updates, |a| a.updates.policy());
     let (policy_ok, policy) = update_policy_reaches(updates, &launch);
-    // An ACP agent's reading is `<name> <version>`.
+    // An ACP agent's reading is `<name> <version>`, and its releases are its own row's.
     let listed = version
         .as_deref()
-        .and_then(|v| v.split_whitespace().last())
-        .is_some_and(|v| {
-            // An ACP agent's releases are its program's row's.
-            marion_testsupport::gated_row(&launch.inv.program)
-                .map_or(c.t.spec.verified, |s| s.verified)
-                .contains(&v)
-        });
+        .is_some_and(|v| c.t.verified().contains(&release_of(v)));
     let admitted = if listed {
         "listed in the row's verified releases"
     } else {
@@ -311,8 +343,13 @@ fn p_version(c: &mut Ctx<'_>) -> (String, Outcome) {
     s.log
         .note(format!("version {version:?}; {policy}; {admitted}"));
     let observed = format!(
-        "{} ({admitted}); {policy}",
-        version.as_deref().unwrap_or("no version read")
+        "{} ({admitted}); {policy}{}",
+        version.as_deref().unwrap_or("no version read"),
+        if canned_refused.is_some() {
+            "; read on a scratch launch, the row having no canned one"
+        } else {
+            ""
+        }
     );
     let o = Outcome::judged(
         P,
@@ -323,10 +360,25 @@ fn p_version(c: &mut Ctx<'_>) -> (String, Outcome) {
     (version.unwrap_or_else(|| "unknown".into()), o)
 }
 
+/// The release token of a version reading: an ACP agent's `<name> <version>` ends in it.
+pub fn release_of(version: &str) -> &str {
+    version.split_whitespace().last().unwrap_or(version)
+}
+
 /// Through `marion_harness::probe`, the constructor every marion probe uses, so the switch here is
-/// the row's in whatever shape it has; a row that probe refuses has no version read.
-fn flag_version(program: &str, spec: &HarnessSpec) -> Option<String> {
-    let mut probe = marion_harness::probe::version_probe(spec, program).ok()?;
+/// the row's in whatever shape it has; a row that probe refuses has no version read. A scratch
+/// launch's environment rides along, so its scratch homes are the ones read.
+fn flag_version(launch: &Launch, spec: &HarnessSpec, scratch: bool) -> Option<String> {
+    let mut probe = marion_harness::probe::version_probe(spec, &launch.inv.program).ok()?;
+    if scratch {
+        for k in &launch.inv.env_remove {
+            probe.command.env_remove(k);
+        }
+        probe
+            .command
+            .envs(launch.inv.env.iter().cloned())
+            .current_dir(&launch.inv.cwd);
+    }
     let out = probe.command.output().ok()?;
     let text = format!(
         "{}\n{}",
@@ -351,7 +403,10 @@ fn acp_version(launch: &Launch, log: &Arc<Log>) -> Option<String> {
     });
     let info = info?;
     let name = info["name"].as_str().unwrap_or("agent");
-    info["version"].as_str().map(|v| format!("{name} {v}"))
+    // The release token alone (`0.36.0 (commit 7c61e5bb)` is 0.36.0), so it ends the reading.
+    let v = info["version"].as_str()?;
+    let v = marion_harness::probe::version_in(v).unwrap_or(v);
+    Some(format!("{name} {v}"))
 }
 
 fn update_policy_reaches(policy: UpdatePolicy, launch: &Launch) -> (bool, String) {
@@ -406,12 +461,7 @@ fn p_launch(c: &mut Ctx<'_>) -> Outcome {
         .add_turn(c.turn(marker, 0, "conformance launch ok"));
     let launch = match c.compile(&s, &prompt(marker), &Knobs::default()) {
         Ok(l) => l,
-        Err(e) => {
-            return Outcome::unsupported(
-                P,
-                format!("marion will not compile a canned launch: {e}"),
-            );
-        }
+        Err(e) => return Outcome::unsupported(P, format!("{NO_CANNED}: {e}")),
     };
     let node = match Node::start(
         c.t.path,
@@ -823,8 +873,18 @@ fn p_approval(c: &mut Ctx<'_>) -> Outcome {
             }
         }),
         // No mode set is marion's own default for every built-in: the agent's own permission ask
-        // then reaches marion, and marion answers it with the agent's allow option.
-        Approval::SessionMode { .. } => Box::new(|_: &mut Launch| {}),
+        // then reaches marion, and marion answers it with the agent's allow option. An agent whose
+        // own default runs the tool unasked would never put that answer to the test, so where the
+        // row of the binary it runs states the operator config that contests the default, its
+        // documents carry it: the agent then asks, and only marion's answer runs `report`.
+        Approval::SessionMode { .. } => {
+            let contest = session_contest(c.t);
+            Box::new(move |l: &mut Launch| {
+                if let Some(c) = contest {
+                    contest_documents(&l.files, c);
+                }
+            })
+        }
         Approval::OperatorAllowlist { rule, file, .. } => {
             return Outcome::unsupported(
                 P,
@@ -852,6 +912,9 @@ fn p_approval(c: &mut Ctx<'_>) -> Outcome {
         Approval::DeclarationKey {
             contest: Some(c), ..
         } => format!("; operator config contesting it: {c}"),
+        Approval::SessionMode { .. } => session_contest(c.t).map_or(String::new(), |c| {
+            format!("; operator config contesting the agent's default: {c}")
+        }),
         _ => String::new(),
     };
     s.log.note(format!(
@@ -925,6 +988,17 @@ fn p_approval(c: &mut Ctx<'_>) -> Outcome {
         }
     );
     Outcome::judged(P, granted && ungranted_ok, expected, observed)
+}
+
+/// The operator config that makes an ACP agent ask where its default would not: the `contest` of
+/// the built-in row whose binary the agent runs ([`acp::Binding::twin`]), where that row's grant is
+/// a declaration key whose harness runs the tool unasked by default. `None` for any other agent.
+fn session_contest(t: &Target) -> Option<&'static str> {
+    let twin = acp::Binding::refined(t.acp_agent()?).twin()?;
+    match twin.approval {
+        Approval::DeclarationKey { contest, .. } => contest,
+        _ => None,
+    }
 }
 
 fn strip_flag(args: &mut Vec<String>, flag: &str, takes_value: bool) {
@@ -2059,6 +2133,362 @@ fn tail(screen: &[String], n: usize) -> Vec<&str> {
     lines[lines.len().saturating_sub(n)..].to_vec()
 }
 
+// --- P-flags ------------------------------------------------------------------------------------
+
+/// **Every literal flag the row renders on a launch is still named by the harness's help**, read
+/// with no model turn: `<program> <command…> --help` for each command the row's argv and pane open
+/// with (`marion_harness::probe::flag_surfaces`), under the row's no-self-update switch and the
+/// canned launch's scratch homes. A release that removed or renamed a flag fails here rather than
+/// at its first launch. A flag can work and still be absent from help (a hidden option), so an
+/// absence is judged against what the row's newest verified release already left out
+/// ([`judge_flags`]).
+pub fn p_flags(c: &mut Ctx<'_>) -> Outcome {
+    const P: &str = "P-flags";
+    // An ACP agent's surface is its own argv after its harness word: the words before it are a
+    // runner's, and its help is asked through them.
+    let (runner, surfaces) = match c.t.acp_agent() {
+        Some(agent) => match acp_flag_surface(&agent) {
+            Ok(s) => (agent.argv[1..=agent.harness_word].to_vec(), vec![s]),
+            Err(why) => return Outcome::unsupported(P, why),
+        },
+        None => {
+            // The release the canned launch below is compiled against, so a flag only some
+            // releases take is asked of exactly the launches that render it.
+            let release = marion_supervisor::run::launch_release(c.t.adapter.as_ref());
+            match marion_harness::probe::flag_surfaces(c.t.spec, release.known()) {
+                Ok(s) if s.is_empty() => {
+                    return Outcome::unsupported(P, "the row's argv renders no literal flag");
+                }
+                Ok(s) => (Vec::new(), s),
+                Err(why) => return Outcome::unsupported(P, why),
+            }
+        }
+    };
+    let s = c.session(P, "");
+    let launch = match c.usage_free(&s, &prompt("CONFFLAGS")) {
+        Ok((l, _)) => l,
+        Err(e) => {
+            return Outcome::unsupported(
+                P,
+                format!("marion will not compile a canned launch: {e}"),
+            );
+        }
+    };
+    let mut absent = Vec::new();
+    for surface in &surfaces {
+        let words: Vec<&str> = runner.iter().chain(&surface.command).copied().collect();
+        let shown = std::iter::once(launch.inv.program.as_str())
+            .chain(words.iter().copied())
+            .chain(["--help"])
+            .collect::<Vec<_>>()
+            .join(" ");
+        // An ACP agent's help runs as its launches do, under the agent's own update switch, which
+        // the launch's environment carries; a row's under its switch, as `--version` is read.
+        // Kept alive until the help has run: a switched probe's settings document goes with it.
+        let (mut plain, mut switched) = (None, None);
+        let probe = if c.t.acp_agent().is_some() {
+            let mut command = std::process::Command::new(&launch.inv.program);
+            command.args(&words).arg("--help");
+            plain.insert(command)
+        } else {
+            match marion_harness::probe::help_probe(c.t.spec, &launch.inv.program, &words) {
+                Ok(p) => &mut switched.insert(p).command,
+                Err(e) => return Outcome::unsupported(P, format!("`{shown}` is not run: {e}")),
+            }
+        };
+        for k in &launch.inv.env_remove {
+            probe.env_remove(k);
+        }
+        // The launch's environment, scratch homes included, so the help reads none of the
+        // operator's configuration.
+        probe
+            .envs(launch.inv.env.iter().cloned())
+            .current_dir(&launch.inv.cwd);
+        let text = match probe.output() {
+            Ok(out) => format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) => {
+                return Outcome::judged(
+                    P,
+                    false,
+                    "the help of every command the row's launches run under",
+                    format!("`{shown}` did not run: {e}"),
+                );
+            }
+        };
+        let gone = marion_harness::probe::absent_flags(&text, &surface.flags);
+        s.log.w(
+            "note",
+            &json!({"help": shown, "command": surface.command, "flags": surface.flags, "absent": gone}),
+        );
+        absent.extend(gone.iter().map(|f| flag_key(&surface.command, f)));
+    }
+    let bar = c.verified.as_deref().and_then(recorded_absent_flags);
+    judge_flags(&absent, c.listed, bar.as_ref())
+}
+
+/// **An ACP agent's help surface**, from its row: the words after its harness word — the bare ones
+/// its command, the rest its flags — and the flag its declaration rides where that is argv. The
+/// words before the harness word are a runner's (`npx -y`), never the harness's.
+fn acp_flag_surface(agent: &acp::Agent) -> Result<marion_harness::probe::FlagSurface, String> {
+    let own = &agent.argv[agent.harness_word + 1..];
+    let command: Vec<&'static str> = own
+        .iter()
+        .copied()
+        .take_while(|w| !w.starts_with('-'))
+        .collect();
+    let mut flags: Vec<&'static str> = own[command.len()..]
+        .iter()
+        .filter(|w| w.starts_with('-'))
+        .map(|w| w.split('=').next().unwrap_or(w))
+        .collect();
+    if let acp::Declaration::Argv { flag, .. } = agent.declaration {
+        flags.push(flag);
+    }
+    if flags.is_empty() {
+        return Err(if agent.harness_word > 0 {
+            format!(
+                "the agent renders no flag of its own after its harness word `{}`; the words \
+                 before it are its runner's",
+                agent.argv[agent.harness_word]
+            )
+        } else {
+            "the agent's argv renders no literal flag".into()
+        });
+    }
+    Ok(marion_harness::probe::FlagSurface { command, flags })
+}
+
+/// A flag as P-flags records it: its command's words, then the flag (`run --pure`, `--tools`).
+fn flag_key(command: &[&str], flag: &str) -> String {
+    command
+        .iter()
+        .copied()
+        .chain([flag])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The flags the verified release's committed P-flags transcript under `dir` found absent, or
+/// `None` where it has none (it predates the probe).
+fn recorded_absent_flags(dir: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let text = std::fs::read_to_string(dir.join("p-flags.jsonl")).ok()?;
+    let mut out = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let Ok(l) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let (Some(command), Some(absent)) = (
+            l["msg"]["command"].as_array(),
+            l["msg"]["absent"].as_array(),
+        ) else {
+            continue;
+        };
+        let words: Vec<&str> = command.iter().filter_map(Value::as_str).collect();
+        out.extend(
+            absent
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|f| flag_key(&words, f)),
+        );
+    }
+    Some(out)
+}
+
+/// **P-flags' verdict.** Nothing absent passes. A listed release passes whatever its help leaves
+/// out: a person listed it having run its launches, so what it leaves out is hidden, not gone, and
+/// its transcript is the bar. Any other release fails on a flag absent from its help that the
+/// bar's help named; with no bar to read, an absence cannot be told from a removal and the cell
+/// is unsupported, naming the flags.
+fn judge_flags(
+    absent: &[String],
+    listed: bool,
+    bar: Option<&std::collections::BTreeSet<String>>,
+) -> Outcome {
+    const P: &str = "P-flags";
+    let expected = "every literal flag the row renders is named by its command's `--help`, or was \
+                    already absent from a listed release's";
+    if absent.is_empty() {
+        return Outcome::judged(P, true, expected, "every flag is named by its help");
+    }
+    let list = absent.join(", ");
+    if listed {
+        return Outcome::judged(
+            P,
+            true,
+            expected,
+            format!("absent from a listed release's help, so hidden and the bar: {list}"),
+        );
+    }
+    let Some(bar) = bar else {
+        return Outcome::unsupported(
+            P,
+            format!(
+                "absent from help: {list}; no listed release's P-flags transcript to tell a flag \
+                 hidden from help from one removed"
+            ),
+        );
+    };
+    let new: Vec<&str> = absent
+        .iter()
+        .filter(|f| !bar.contains(*f))
+        .map(String::as_str)
+        .collect();
+    let observed = if new.is_empty() {
+        format!("absent from help as on the verified release: {list}")
+    } else {
+        format!(
+            "absent from help, and named on the verified release: {}",
+            new.join(", ")
+        )
+    };
+    Outcome::judged(P, new.is_empty(), expected, observed)
+}
+
+// --- P-handshake --------------------------------------------------------------------------------
+
+/// **An ACP agent's protocol, checked with no model** ([`marion_harness::acp_probe`]): on the scratch
+/// launch, `initialize` (protocol version, identity, release, capabilities), then the `session/new`
+/// marion compiles for the row, its declaration in it, then stdin closed and the exit waited on. No
+/// prompt is sent. The cell is the capability set ([`acp_probe::capabilities`]), held to the one the
+/// row's newest verified release recorded: a capability dropped fails, one added passes. It also
+/// fails where the agent answers as another than its row names, or states no release where its
+/// row's release is read off this handshake.
+pub fn p_handshake(c: &mut Ctx<'_>) -> Outcome {
+    use marion_harness::acp_probe;
+    const P: &str = "P-handshake";
+    let Some(agent) = c.t.acp_agent() else {
+        return Outcome::unsupported(
+            P,
+            "not an ACP row: there is no protocol handshake to read; P-version and P-flags read \
+             its release and its help",
+        );
+    };
+    let s = c.session(P, "");
+    let launch = match c.scratch(&s) {
+        Ok(l) => l,
+        Err(e) => return Outcome::unsupported(P, format!("no launch to start: {e}")),
+    };
+    let mut command = std::process::Command::new(&launch.inv.program);
+    for k in &launch.inv.env_remove {
+        command.env_remove(k);
+    }
+    command
+        .args(&launch.inv.args)
+        .envs(launch.inv.env.iter().cloned())
+        .current_dir(&launch.inv.cwd);
+    // The session marion compiled, its declaration in it; a row whose declaration rides argv
+    // (`acp::Declaration::Argv`) has the flag in the launch and an empty session block.
+    let session = launch.session.clone().unwrap_or_else(|| {
+        acp::session_new_request(
+            marion_harness::adapter::SESSION_NEW_ID,
+            &launch.inv.cwd,
+            &[],
+        )
+    });
+    let log = Arc::clone(&s.log);
+    let ran = acp_probe::run(command, Some(&session), BOOT, |dir, f| {
+        log.w(
+            match dir {
+                acp_probe::Dir::Sent => "c2s",
+                acp_probe::Dir::Received => "s2c",
+            },
+            f,
+        );
+    });
+    let h = match ran {
+        Ok(h) => h,
+        Err(e) => {
+            return Outcome::judged(
+                P,
+                false,
+                "the agent starts",
+                format!("`{}` did not start: {e}", launch.inv.program),
+            );
+        }
+    };
+    for line in h.stderr.lines() {
+        s.log.w("err", &json!(line));
+    }
+    let expected = "initialize answers protocol v1 as the row's agent, with a release where the \
+                    row reads it there; session/new with marion's declaration and the exit at \
+                    stdin EOF are recorded; no capability the verified release had is dropped";
+    let hs = match h.parsed(acp::Binding::refined(agent).anonymous_as()) {
+        Ok(hs) => hs,
+        Err(e) => return Outcome::judged(P, false, expected, format!("initialize: {e}")),
+    };
+    let mut wrong = Vec::new();
+    if !hs.anonymous && !agent.agent_info.is_empty() && hs.name != agent.agent_info {
+        wrong.push(format!(
+            "answers as `{}`, the row names `{}`",
+            hs.name, agent.agent_info
+        ));
+    }
+    let release = hs
+        .version
+        .as_deref()
+        .and_then(marion_harness::probe::version_in);
+    if release.is_none() && agent.release.from_handshake() {
+        wrong.push("states no release, which its row reads off this handshake".into());
+    }
+    let caps = acp_probe::capabilities(&h);
+    let session = match &h.session {
+        Some(Ok(_)) => "opened".to_string(),
+        Some(Err(why)) => why.clone(),
+        None => "not asked".into(),
+    };
+    let shutdown = match &h.shutdown {
+        acp_probe::Shutdown::AtEof(how) => format!("{how} at stdin EOF"),
+        acp_probe::Shutdown::Signalled(sig) => format!("needed {sig}"),
+    };
+    s.log.w(
+        "note",
+        &json!({"handshake": {
+            "agent": hs.name,
+            "version": release,
+            "capabilities": caps,
+            "session_new": session,
+            "shutdown": shutdown,
+            "left_behind": h.left_behind,
+        }}),
+    );
+    let bar = c.verified.as_deref().and_then(recorded_capabilities);
+    let judged = acp_probe::judge(&caps, if c.listed { None } else { bar.as_ref() });
+    let observed = format!(
+        "{} {}; capabilities {}; session/new {session}; {shutdown}{}; {}{}",
+        hs.name,
+        release.unwrap_or("(no release)"),
+        caps.iter().cloned().collect::<Vec<_>>().join(", "),
+        if h.left_behind {
+            "; left processes in its group"
+        } else {
+            ""
+        },
+        judged.as_ref().unwrap_or_else(|e| e),
+        wrong.iter().map(|w| format!("; {w}")).collect::<String>(),
+    );
+    Outcome::judged(P, wrong.is_empty() && judged.is_ok(), expected, observed)
+}
+
+/// The capability set the verified release's committed P-handshake transcript under `dir`
+/// recorded, or `None` where it has none.
+fn recorded_capabilities(dir: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let text = std::fs::read_to_string(dir.join("p-handshake.jsonl")).ok()?;
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|l| {
+            l["msg"]["handshake"]["capabilities"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+        })
+}
+
 /// Where a harness's fixtures go: `<out>/<selector>-<version>/`, selector made path-safe.
 pub fn fixture_dir(out: &Path, selector: &str, version: &str) -> PathBuf {
     // An ACP agent's version is its handshake's `<name> <version>`; the directory takes the number.
@@ -2069,6 +2499,319 @@ pub fn fixture_dir(out: &Path, selector: &str, version: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **P-approval contests an ACP agent's allow-by-default with its binary's own row's
+    /// contest**, so an ask reaches marion: `opencode acp` carries the `opencode` row's `marion_*:
+    /// ask`; an agent whose twin's grant is not a contested declaration key, or which has no twin,
+    /// carries none, and is judged as before.
+    #[test]
+    fn p_approval_contests_an_acp_agent_only_through_its_twin_rows_contest() {
+        let contests: std::collections::BTreeMap<String, Option<&str>> = target::all()
+            .into_iter()
+            .filter_map(|(selector, built)| Some((selector, session_contest(&built.ok()?))))
+            .filter(|(selector, _)| selector.starts_with("acp:"))
+            .collect();
+        let want = match marion_harness::opencode::SPEC.approval {
+            Approval::DeclarationKey { contest, .. } => contest,
+            other => panic!("opencode's grant moved: {}", other.kind()),
+        };
+        assert!(want.is_some());
+        assert_eq!(contests["acp:opencode"], want);
+        for (selector, contest) in &contests {
+            if selector != "acp:opencode" {
+                assert_eq!(*contest, None, "{selector}");
+            }
+        }
+    }
+
+    /// P-flags passes with nothing absent; on a listed release whatever is absent is the bar; on
+    /// any other, only a flag the bar's help named fails it; with no bar, it cannot say.
+    #[test]
+    fn a_flag_absent_from_help_fails_only_against_a_bar_that_named_it() {
+        let words = |o: &Outcome| o.status.word();
+        let hidden = vec!["--permission-prompt-tool".to_string()];
+        let gone = vec!["run --pure".to_string(), "--permission-prompt-tool".into()];
+        let bar: std::collections::BTreeSet<String> = hidden.iter().cloned().collect();
+        assert_eq!(words(&judge_flags(&[], false, None)), "PASS");
+        assert_eq!(words(&judge_flags(&gone, true, None)), "PASS");
+        assert_eq!(words(&judge_flags(&hidden, false, Some(&bar))), "PASS");
+        let o = judge_flags(&gone, false, Some(&bar));
+        assert_eq!(words(&o), "FAIL");
+        assert!(o.observed.contains("run --pure"), "{}", o.observed);
+        assert!(
+            !o.observed.contains("--permission-prompt-tool"),
+            "{}",
+            o.observed
+        );
+        let o = judge_flags(&gone, false, None);
+        assert_eq!(words(&o), "UNSUPPORTED");
+        assert!(o.observed.contains("run --pure"), "{}", o.observed);
+    }
+
+    /// P-flags end to end against a stand-in for every row it applies to: asked for each command's
+    /// help, it passes on a help naming every flag, and with no flag named and no bar it says it
+    /// cannot tell. No real harness runs.
+    #[test]
+    fn p_flags_reads_each_rows_help_through_its_canned_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = marion_testsupport::scratch("conformance-p-flags");
+        let mut ran = 0;
+        for (selector, built) in target::all() {
+            let Ok(t) = built else { continue };
+            let release = marion_supervisor::run::launch_release(t.adapter.as_ref());
+            let Ok(surfaces) = marion_harness::probe::flag_surfaces(t.spec, release.known()) else {
+                continue;
+            };
+            if t.acp_agent().is_some() || surfaces.is_empty() {
+                continue;
+            }
+            let row = scratch.join(selector.replace(':', "-"));
+            std::fs::create_dir_all(&row).unwrap();
+            let all: Vec<&str> = surfaces.iter().flat_map(|s| s.flags.clone()).collect();
+            for (help, want) in [(all.join("\n"), "PASS"), (String::new(), "UNSUPPORTED")] {
+                std::fs::write(row.join("help.txt"), &help).unwrap();
+                let program = row.join("stand-in");
+                std::fs::write(
+                    &program,
+                    format!(
+                        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncat '{}'\n",
+                        row.join("args").display(),
+                        row.join("help.txt").display()
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let mut c = Ctx {
+                    t: &t,
+                    out: row.join("out"),
+                    scratch: row.join("worlds"),
+                    report_answered: None,
+                    stand_in: Some(StandIn {
+                        program,
+                        env: Vec::new(),
+                    }),
+                    verified: None,
+                    listed: false,
+                };
+                let o = p_flags(&mut c);
+                if o.observed
+                    .starts_with("marion will not compile a canned launch")
+                {
+                    // No scratch home to read the help under: P-version's n/a too.
+                    break;
+                }
+                assert_eq!(o.status.word(), want, "{selector}: {}", o.observed);
+            }
+            let Ok(args) = std::fs::read_to_string(row.join("args")) else {
+                continue;
+            };
+            assert!(args.lines().any(|l| l == "--help"), "{selector}: {args}");
+            ran += 1;
+        }
+        assert!(ran > 0, "no row has a flag to probe");
+    }
+
+    /// What every stand-in ACP agent below advertises.
+    const CAPS: &str = r#"{"loadSession":true,"sessionCapabilities":{"resume":{},"list":{}},"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true}}"#;
+
+    /// A context running `t` with [`marion_testsupport::ACP_STAND_IN`] answering as `name` at
+    /// `version`, its transcripts under `dir`.
+    fn acp_stand_in<'t>(
+        t: &'t Target,
+        dir: &Path,
+        name: &str,
+        version: &str,
+        caps: &str,
+    ) -> Ctx<'t> {
+        std::fs::create_dir_all(dir).unwrap();
+        let program = dir.join("stand-in");
+        marion_testsupport::write_executable(&program, marion_testsupport::ACP_STAND_IN);
+        Ctx {
+            t,
+            out: dir.join("out"),
+            scratch: dir.join("worlds"),
+            report_answered: None,
+            stand_in: Some(StandIn {
+                program,
+                env: vec![
+                    ("NAME".into(), name.into()),
+                    ("VERSION".into(), version.into()),
+                    ("CAPS".into(), caps.into()),
+                ],
+            }),
+            verified: None,
+            listed: false,
+        }
+    }
+
+    /// P-handshake end to end against a stand-in for every ACP row: answering as the row's agent
+    /// at a release, it passes and records its capability set; answering as another agent, or with
+    /// no release where the row reads its release off the handshake, it fails. No adapter runs.
+    #[test]
+    fn p_handshake_reads_each_acp_rows_protocol_through_a_stand_in() {
+        let scratch = marion_testsupport::scratch("conformance-p-handshake");
+        let mut ran = 0;
+        for (selector, built) in target::all() {
+            let Ok(t) = built else { continue };
+            let Some(agent) = t.acp_agent() else {
+                assert_eq!(
+                    p_handshake(&mut acp_stand_in(&t, &scratch.join("x"), "", "", CAPS))
+                        .status
+                        .word(),
+                    "UNSUPPORTED",
+                    "{selector} is not an ACP row"
+                );
+                continue;
+            };
+            let row = scratch.join(selector.replace(':', "-"));
+            let ok = row.join("ok");
+            let o = p_handshake(&mut acp_stand_in(&t, &ok, agent.agent_info, "1.2.3", CAPS));
+            if o.observed.starts_with("no launch to start") {
+                // A row marion holds (`acp::Agent::held`) launches nothing, scratch included.
+                continue;
+            }
+            assert_eq!(o.status.word(), "PASS", "{selector}: {}", o.observed);
+            let recorded = recorded_capabilities(&ok.join("out")).expect("the cell is recorded");
+            for cap in [
+                "loadSession",
+                "session.resume",
+                "session/new",
+                "select.mode",
+            ] {
+                assert!(recorded.contains(cap), "{selector}: {recorded:?}");
+            }
+            assert!(
+                recorded.contains("exits-at-eof"),
+                "{selector}: {recorded:?}"
+            );
+            if !agent.agent_info.is_empty() {
+                let o = p_handshake(&mut acp_stand_in(
+                    &t,
+                    &row.join("other"),
+                    "x",
+                    "1.2.3",
+                    CAPS,
+                ));
+                assert_eq!(o.status.word(), "FAIL", "{selector}: {}", o.observed);
+                assert!(o.observed.contains("answers as `x`"), "{}", o.observed);
+            }
+            if agent.release.from_handshake() {
+                let o = p_handshake(&mut acp_stand_in(
+                    &t,
+                    &row.join("unreleased"),
+                    agent.agent_info,
+                    "",
+                    CAPS,
+                ));
+                assert_eq!(o.status.word(), "FAIL", "{selector}: {}", o.observed);
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no ACP row ran");
+    }
+
+    /// **A newer release is held to the capability set its verified release recorded**: one that
+    /// lacks a capability the bar had fails naming it, one that only adds passes, and a listed
+    /// release is the bar itself.
+    #[test]
+    fn a_release_that_drops_a_verified_capability_fails_p_handshake() {
+        let scratch = marion_testsupport::scratch("conformance-p-handshake-bar");
+        let (_, t) = target::all()
+            .into_iter()
+            .find_map(|(s, t)| t.ok().filter(|t| t.acp_agent().is_some()).map(|t| (s, t)))
+            .expect("an ACP row");
+        let agent = t.acp_agent().unwrap();
+        let bar = scratch.join("verified");
+        std::fs::create_dir_all(&bar).unwrap();
+        let note = json!({"msg": {"handshake": {"capabilities": [
+            "loadSession", "protocol:1", "session.fork", "session/new"
+        ]}}});
+        std::fs::write(bar.join("p-handshake.jsonl"), format!("{note}\n")).unwrap();
+        let held = |dir: &str, caps: &str, listed: bool| {
+            let mut c = acp_stand_in(&t, &scratch.join(dir), agent.agent_info, "1.2.3", caps);
+            c.verified = Some(bar.clone());
+            c.listed = listed;
+            p_handshake(&mut c)
+        };
+        let o = held("lacks", CAPS, false);
+        assert_eq!(o.status.word(), "FAIL", "{}", o.observed);
+        assert!(
+            o.observed
+                .contains("dropped what the verified release had: session.fork")
+        );
+        let more = CAPS.replace(r#""list":{}"#, r#""list":{},"fork":{}"#);
+        let o = held("adds", &more, false);
+        assert_eq!(o.status.word(), "PASS", "{}", o.observed);
+        assert!(o.observed.contains("added"), "{}", o.observed);
+        assert_eq!(held("listed", CAPS, true).status.word(), "PASS");
+    }
+
+    /// **P-version reads an adapter's release off its handshake**, where its row has no canned
+    /// launch: a listed release reads as listed, another as not, and the probe passes on either,
+    /// since a version was read.
+    #[test]
+    fn p_version_reads_an_adapters_release_off_its_handshake() {
+        let scratch = marion_testsupport::scratch("conformance-p-version-acp");
+        let mut ran = 0;
+        for (selector, built) in target::all() {
+            let Ok(t) = built else { continue };
+            let Some(agent) = t.acp_agent() else { continue };
+            let Some(listed) = t.verified().last().copied() else {
+                continue;
+            };
+            let row = scratch.join(selector.replace(':', "-"));
+            for (version, word) in [(listed, "(listed in"), ("99.0.0", "not listed in")] {
+                let mut c = acp_stand_in(&t, &row.join(version), agent.agent_info, version, CAPS);
+                let (read, o) = p_version(&mut c);
+                if o.observed.starts_with(NO_CANNED) {
+                    // A held row launches nothing, scratch included.
+                    break;
+                }
+                assert_eq!(release_of(&read), version, "{selector}: {}", o.observed);
+                assert_eq!(o.status.word(), "PASS", "{selector}: {}", o.observed);
+                assert!(o.observed.contains(word), "{selector}: {}", o.observed);
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no ACP row has a verified release");
+    }
+
+    /// P-flags reads an ACP agent's surface off its row: the flags after its harness word, and
+    /// the one its declaration rides; a row whose words are all a runner's renders none.
+    #[test]
+    fn an_acp_rows_flags_are_the_words_after_its_harness_word() {
+        let surface = acp_flag_surface(&acp::COPILOT).unwrap();
+        assert!(surface.command.is_empty());
+        assert_eq!(surface.flags, ["--acp", acp::COPILOT_MCP_FLAG]);
+        let goose = acp_flag_surface(&acp::GOOSE).unwrap_err();
+        assert!(goose.contains("renders no literal flag"), "{goose}");
+        let pinned = acp_flag_surface(&acp::CLAUDE_ACP).unwrap_err();
+        assert!(pinned.contains("runner's"), "{pinned}");
+        let fast = acp_flag_surface(&acp::FAST_AGENT).unwrap();
+        assert_eq!(fast.flags, ["-x"]);
+    }
+
+    /// The bar is read back from the transcript P-flags writes: each note's command and absences.
+    #[test]
+    fn the_bar_is_the_verified_transcripts_absent_flags() {
+        let dir = marion_testsupport::scratch("p-flags-bar");
+        assert_eq!(recorded_absent_flags(&dir), None, "no transcript, no bar");
+        let log = Log::create(&dir.join("p-flags.jsonl"), crate::report::Scrub::default());
+        log.w(
+            "note",
+            &json!({"help": "h run --help", "command": ["run"], "flags": ["--pure", "-m"], "absent": ["--pure"]}),
+        );
+        log.w(
+            "note",
+            &json!({"help": "h --help", "command": [], "flags": ["-m"], "absent": []}),
+        );
+        log.note("not a help note");
+        drop(log);
+        assert_eq!(
+            recorded_absent_flags(&dir).map(|s| s.into_iter().collect::<Vec<_>>()),
+            Some(vec!["run --pure".to_string()])
+        );
+    }
 
     /// P-activity's expected figure: every counted request, or — for a row that says its figure
     /// leaves the rest out — only those that offered tools, wherever they fall in the run.

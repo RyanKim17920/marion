@@ -34,7 +34,12 @@ pub fn render(r: &Report) -> String {
 }
 
 fn node(out: &mut String, n: &NodeReport) {
-    let _ = writeln!(out, "## {} · {}\n", inline(&n.label), inline(&n.status));
+    let _ = writeln!(
+        out,
+        "## {} · {}\n",
+        inline(&n.label),
+        inline(&n.status.to_string())
+    );
     let mut facts = vec![
         ("harness", inline(&words::harness(n))),
         ("type", inline(&n.agent_type)),
@@ -176,7 +181,9 @@ fn node(out: &mut String, n: &NodeReport) {
 /// One timeline line: its time, then what it did — a call as it is, words the node said quoted.
 fn action(l: &ActionLine) -> String {
     match l.kind {
-        ActionKind::Call | ActionKind::Files => format!("{:>8}  {}", l.at, l.text),
+        ActionKind::Call | ActionKind::Files | ActionKind::Retry => {
+            format!("{:>8}  {}", l.at, l.text)
+        }
         ActionKind::Said => format!("{:>8}  “{}”", l.at, l.text),
         // A call's end, under the call it ends: its outcome and how long it took.
         ActionKind::Ended => format!("{:>8}    {}", l.at, l.text),

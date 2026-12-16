@@ -11,9 +11,9 @@
 //! behaviour is impossible without it, named in its doc; anything a client can derive from the
 //! journal it already replayed is not here.
 //!
-//! **This enum is not covered by [`crate::proto::Method::ALL`]'s pin.** `method.rs` asserts a length of
-//! fifteen, the exact fifteen wire strings in §2's order, and non-collision with these names — and
-//! it says fifteen *requests*. Notifications are a separate enum with a separate table, so adding
+//! **This enum is not covered by [`crate::proto::Method::ALL`]'s pin.** `method.rs` asserts the length,
+//! the exact wire strings in order, and non-collision with these names — and it counts
+//! *requests*. Notifications are a separate enum with a separate table, so adding
 //! one here is not a change to the request surface and does not move that pin. The
 //! `notification_names_never_collide_with_request_methods` test below is the join between the two.
 //!
@@ -22,7 +22,7 @@
 //! a truncated line is exactly where that goes wrong.
 //!
 //! There is now a **third** table, [`crate::proto::Input`], and it is the client→supervisor direction. The
-//! seam this module's doc describes above is what made it possible without moving the fifteen-pin;
+//! seam this module's doc describes above is what made it possible without moving the request pin;
 //! what it costs is that "id-less" no longer implies "outbound", so the disjointness assertion is
 //! three-way and lives in `input.rs` beside the newer table.
 
@@ -221,6 +221,9 @@ mod tests {
         vec![
             Event::NodeAdded {
                 node: Box::new(NodeSummary {
+                    spent_usd: None,
+                    spent_basis: None,
+                    run: None,
                     widened: vec![],
                     budget: None,
                     changed: None,

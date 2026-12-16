@@ -59,6 +59,10 @@ impl Proc {
         responder: Option<Responder>,
     ) -> std::io::Result<Self> {
         let mut cmd = Command::new(&inv.program);
+        // What the launch withholds from this process's environment (a scratch launch's logins).
+        for k in &inv.env_remove {
+            cmd.env_remove(k);
+        }
         cmd.args(&inv.args)
             .envs(inv.env.iter().cloned())
             // What marion's canned spawn adds beside the compiled env (`run::launch_only_child`):

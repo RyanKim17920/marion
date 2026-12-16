@@ -93,6 +93,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // No verb maps: which `-t` toolsets withhold writes is unmeasured, so the node runs on
     // Hermes' own tools and a declared verb is refused by name.
     tool_names: &[],
+    read_granted_by: &[],
     // `mcp__<server>__<tool>` (`tools/mcp_tool_schema.py`: "the convention shared by Claude Code,
     // Codex and OpenCode").
     spelling: Spelling::Fixed(ToolSpelling::McpDoubleUnderscore),
@@ -233,6 +234,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     axes: AxesRule::Split,
     model: ModelForm::AsGiven,
     readiness: Readiness::Ungated,
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // v0.22.2's default toolsets carry the file and terminal tools, and nothing marion compiles
     // withholds them.
@@ -327,6 +329,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
         },
         status: None,
         kind: None,
+        attempt: None,
         words: &["/error"],
     }],
     file_changes: None,

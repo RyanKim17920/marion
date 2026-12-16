@@ -71,6 +71,9 @@ fn intent(agent: &str, parent: Option<&str>, ty: &str, depth: u32) -> RecordKind
         race: None,
         workflow: None,
         trust: Default::default(),
+        run: None,
+        base: None,
+        report_schema: None,
     })
 }
 
@@ -182,6 +185,8 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
         1,
         2,
         RecordKind::UsageRecorded(marion_core::journal::UsageRecorded {
+            extent: Default::default(),
+            model: Some("claude-sonnet-4-6".into()),
             agent_id: id("child"),
             usage,
             turns: vec![],
@@ -203,6 +208,7 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
     );
     let spending = crate::spending::Spending::default();
     let live = crate::spending::Spent {
+        model: Some("claude-haiku-4-5".into()),
         usage: Some(marion_core::contract::TokenUsage {
             input: 7,
             ..Default::default()
@@ -212,6 +218,34 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
     spending.publish(&id("child"), live);
     let running = node_of(&[intent.clone(), recorded.clone()], "child");
     assert_eq!(spending.shown_total(&running), Some(127));
+    // Each run at its own model's rates: 90 in, 20 out and 10 cache reads on sonnet ($3, $15,
+    // $0.30 a million), 7 in on haiku ($1 a million), each rounded up to a millionth.
+    let usd = marion_core::price::Usd::from_micros;
+    let listed = |micros| marion_core::price::Cost {
+        usd: usd(micros),
+        basis: Some(marion_core::price::Basis::Listed),
+    };
+    assert_eq!(
+        spending.shown_cost(&running),
+        Some(listed(270 + 300 + 3 + 7))
+    );
+    // A run in progress on a model with no row makes the whole figure an estimate, and says so on
+    // the row a view reads.
+    let unpriced = crate::spending::Spent {
+        model: Some("marion-canned".into()),
+        ..spending.get(&id("child")).unwrap()
+    };
+    spending.publish(&id("child"), unpriced);
+    assert_eq!(
+        spending.shown_cost(&running).and_then(|c| c.basis),
+        Some(marion_core::price::Basis::Fallback)
+    );
+    assert_eq!(
+        crate::handler::summary::summarize_spent(&running, false, &spending)
+            .map(|s| s.spent_basis)
+            .ok(),
+        Some(Some(marion_core::price::Basis::Fallback))
+    );
     let records = [intent, recorded, ended];
     let n = node_of(&records, "child");
     assert_eq!(
@@ -219,6 +253,7 @@ fn an_ended_nodes_row_total_is_the_journals_and_a_running_ones_adds_its_live_run
         Some(120),
         "the stale live run is not added"
     );
+    assert_eq!(spending.shown_cost(&n), Some(listed(270 + 300 + 3)));
     spending.forget_ended(&replay_of(&records));
     assert_eq!(spending.get(&id("child")), None);
     assert_eq!(
@@ -404,7 +439,7 @@ fn an_undescribable_node_is_named_rather_than_filled_in() {
     assert_eq!(summarize(&orphan, false), Err(Unprojectable::NoIntent));
     let e = Unprojectable::NoIntent.as_error(&id("no-intent"));
     assert_eq!(e.kind(), Some(FailureKind::Internal));
-    assert!(e.message.contains("SpawnIntent"), "{e}");
+    assert!(e.message.contains("no spawn record"), "{e}");
 
     // (2) an agent type this build does not have — so §3.1's bound has no source.
     let unknown = node_of(&[line(0, 1, intent("a", None, "codex-turbo", 0))], "a");
@@ -460,6 +495,9 @@ fn an_unknown_type_projects_from_its_recorded_bound_and_not_otherwise() {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         })
     };
     let bounded = node_of(&[line(0, 1, intent_with(Some(120)))], "r");
@@ -501,20 +539,23 @@ fn a_recorded_type_is_resumed_only_under_the_harness_it_was_journaled_with() {
         race: None,
         workflow: None,
         trust: Default::default(),
+        run: None,
+        base: None,
+        report_schema: None,
     };
     std::fs::write(&file, row("codex")).unwrap();
     assert_eq!(
-        recorded_type(None, &repo, &intent).unwrap().harness,
+        recorded_type(None, &repo, &intent, None).unwrap().harness,
         Harness::Codex
     );
     std::fs::write(&file, row("claude")).unwrap();
-    let e = recorded_type(None, &repo, &intent).unwrap_err();
+    let e = recorded_type(None, &repo, &intent, None).unwrap_err();
     assert!(
         e.message.contains("journaled as codex") && e.message.contains("now says claude"),
         "{e}"
     );
     std::fs::remove_file(&file).unwrap();
-    let e = recorded_type(None, &repo, &intent).unwrap_err();
+    let e = recorded_type(None, &repo, &intent, None).unwrap_err();
     assert_eq!(e.kind(), Some(FailureKind::NotFound), "{e}");
     // A built-in is resolved regardless of the file, and the file's own refusal is its own.
     let builtin = SpawnIntent {
@@ -523,12 +564,94 @@ fn a_recorded_type_is_resumed_only_under_the_harness_it_was_journaled_with() {
         ..intent.clone()
     };
     assert_eq!(
-        recorded_type(None, &repo, &builtin).unwrap().harness,
+        recorded_type(None, &repo, &builtin, None).unwrap().harness,
         Harness::ClaudeCode
     );
     std::fs::write(&file, "[[agent]\n").unwrap();
-    let e = recorded_type(None, &repo, &builtin).unwrap_err();
+    let e = recorded_type(None, &repo, &builtin, None).unwrap_err();
     assert!(e.message.contains("agents.toml"), "{e}");
+}
+
+/// **A headless node is compared on the lane it ran on.** A plain `opencode` node of 2.x is driven
+/// through `opencode acp` and journaled as `acp`; its resume at a 2.x release is the same lane and
+/// resolves, its resume on a 1.x release (whose lane is `opencode run`) is refused by naming both
+/// lanes, the release and the floor, and so is a 1.x node's resume on 2.x. A pane is the row's
+/// TUI on every release, and none of it blames `.marion/agents.toml`, which names no built-in.
+#[test]
+fn a_headless_node_resumes_only_on_the_lane_its_installed_release_still_picks() {
+    use crate::run::LaneRelease;
+    use marion_harness::spec::Release;
+    let root = scratch("handler-recorded-lane");
+    let repo = marion_testsupport::fixture_repo(&root);
+    let at = |r: &str| LaneRelease::Stated(Release::Known(r.into()));
+    let acp = SpawnIntent {
+        budget: None,
+        review_of: None,
+        agent_id: id("o"),
+        parent_id: None,
+        agent_type: "opencode".into(),
+        harness: Harness::Acp,
+        depth: 0,
+        task_id: None,
+        timeout_secs: Some(60),
+        verification: vec![],
+        race: None,
+        workflow: None,
+        trust: Default::default(),
+        run: None,
+        base: None,
+        report_schema: None,
+    };
+    let ty = recorded_type(None, &repo, &acp, Some(&at("2.3.0"))).unwrap();
+    assert_eq!(
+        (ty.harness, ty.acp_agent.as_deref()),
+        (Harness::OpenCode, None),
+        "the row's own type comes back, for the relaunch to put on its lane again"
+    );
+    let e = recorded_type(None, &repo, &acp, Some(&at("1.18.33"))).unwrap_err();
+    assert!(
+        e.message.contains("ran on its acp lane")
+            && e.message.contains("opencode 1.18.33")
+            && e.message.contains("on its opencode lane")
+            && e.message.contains("2.0.0 or later")
+            && !e.message.contains("agents.toml"),
+        "{e}"
+    );
+    let run = SpawnIntent {
+        harness: Harness::OpenCode,
+        ..acp.clone()
+    };
+    assert_eq!(
+        recorded_type(None, &repo, &run, Some(&at("1.18.33")))
+            .unwrap()
+            .harness,
+        Harness::OpenCode
+    );
+    let e = recorded_type(None, &repo, &run, Some(&at("2.2.6"))).unwrap_err();
+    assert!(
+        e.message.contains("ran on its opencode lane")
+            && e.message.contains("before 2.0.0")
+            && !e.message.contains("agents.toml"),
+        "{e}"
+    );
+    let e = recorded_type(
+        None,
+        &repo,
+        &run,
+        Some(&LaneRelease::Stated(Release::Unread)),
+    )
+    .ok()
+    .map(|t| t.harness);
+    assert_eq!(
+        e,
+        Some(Harness::OpenCode),
+        "an unread release keeps the row's lane"
+    );
+    // A pane is the row's TUI whatever is installed.
+    assert_eq!(
+        recorded_type(None, &repo, &run, None).unwrap().harness,
+        Harness::OpenCode
+    );
 }
 
 /// Build a handle over a journal file, plus the recording sink a subscriber would be.
@@ -2222,7 +2345,7 @@ fn node_kill_journals_its_intent_before_the_signal_and_its_confirmation_after() 
     let exit = node.exit.as_ref().unwrap();
     assert_eq!(exit.signal, Some(9));
     assert!(
-        exit.description.contains("node/kill"),
+        exit.description.contains("the operator killed this node"),
         "{}",
         exit.description
     );
@@ -2316,6 +2439,272 @@ fn an_owned_node_that_marion_killed_is_told_so_when_its_thread_sees_the_process_
 fn process_ended_for_a_node_nobody_owns_is_never_attributed_to_a_kill() {
     let (fx, _) = recording_fx_with("handler-kill-unowned", running_root("root", 101));
     assert!(!fx.handle.process_ended(&id("root")));
+}
+
+/// **A spawn that aborts before its process exists**: claimed, never started, finished with
+/// marion's reason. No pid, no group, no start time; no process was ever seen ending; and its
+/// end can no longer be claimed by a kill or a cancel.
+#[test]
+fn a_node_claimed_but_never_started_finishes_without_a_process() {
+    let (fx, _) = recording_fx_with(
+        "handle-never-started",
+        vec![intent("root", None, "claude", 0)],
+    );
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    assert_eq!(fx.handle.owned_running(&root), Some(true));
+    assert_eq!(fx.handle.owned_pid(&root), None);
+    assert_eq!(fx.handle.owned_pgid(&root), None);
+    assert_eq!(fx.handle.owned_started_at(&root), None);
+
+    fx.handle.mark_finished(
+        &root,
+        NodeOutcome::Root(Err("aborted before the spawn".into())),
+    );
+    assert_eq!(fx.handle.owned_running(&root), Some(false));
+    assert_eq!(
+        fx.handle.owned_failure(&root).as_deref(),
+        Some("aborted before the spawn")
+    );
+    assert_eq!(fx.handle.owned_pid(&root), None);
+    assert!(!fx.handle.process_gone(&root), "no process ever existed");
+    assert!(!fx.handle.claim_kill(&root));
+    assert!(
+        !fx.handle
+            .claim_cancel(&root, &marion_core::journal::CancelBy::Operator)
+    );
+    assert_eq!(fx.handle.ended_by(&root), None);
+    fx.handle.join_finished_nodes();
+}
+
+/// **A start records the pid, its group and its start time at once**, read off a real process.
+#[test]
+fn a_started_node_records_its_pid_group_and_start_together() {
+    let (fx, _) = recording_fx_with("handle-started", vec![intent("root", None, "claude", 0)]);
+    let root = id("root");
+    let pid = std::process::id() as i32;
+    fx.handle.claim(&root, None, fx.path.clone());
+    let before = std::time::SystemTime::now();
+    fx.handle.mark_started(&root, pid);
+    assert_eq!(fx.handle.owned_pid(&root), Some(pid));
+    // SAFETY: reads this test process's own group.
+    let group = unsafe { getpgid(pid) };
+    assert_eq!(fx.handle.owned_pgid(&root), Some(group));
+    assert!(
+        fx.handle
+            .owned_started_at(&root)
+            .is_some_and(|at| at >= before)
+    );
+    assert_eq!(fx.handle.owned_running(&root), Some(true));
+}
+
+/// **A process that ends on its own — or on its own thread's timeout kill, which is the same
+/// moment to the table** — is its thread's to record: no kill or cancel may claim it afterwards,
+/// and asking again settles nothing new.
+#[test]
+fn a_process_that_ends_unasked_is_its_threads_to_record() {
+    let (fx, _) = recording_fx_with("handle-ends-unasked", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(!fx.handle.process_gone(&root));
+    assert!(!fx.handle.process_ended(&root));
+    assert!(fx.handle.process_gone(&root));
+    assert_eq!(fx.handle.ended_by(&root), None);
+    assert!(!fx.handle.claim_kill(&root));
+    assert!(
+        !fx.handle
+            .claim_cancel(&root, &marion_core::journal::CancelBy::Operator)
+    );
+    assert!(!fx.handle.cancelling(&root));
+    assert!(
+        !fx.handle.process_ended(&root),
+        "asked twice, answered the same"
+    );
+    assert_eq!(
+        fx.handle.owned_running(&root),
+        Some(true),
+        "until its thread finishes"
+    );
+    fx.handle.mark_finished(&root, NodeOutcome::Root(Ok(())));
+    assert_eq!(fx.handle.owned_running(&root), Some(false));
+    assert!(!fx.handle.claim_kill(&root));
+}
+
+/// **A cancel's claim, then the process's end**: the thread is told the cancel ended it. A second
+/// cancel is refused; a kill is the cancel's escalation and keeps the cancel's attribution.
+#[test]
+fn a_process_that_ends_after_a_cancel_claimed_it_is_the_cancels() {
+    use marion_core::journal::CancelBy;
+    let (fx, _) = recording_fx_with("handle-cancel-then-end", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_cancel(&root, &CancelBy::Operator));
+    assert!(fx.handle.cancelling(&root));
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+    assert!(
+        !fx.handle.claim_cancel(&root, &CancelBy::Operator),
+        "one cancel at a time"
+    );
+    assert!(fx.handle.claim_kill(&root), "a kill escalates a cancel");
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+    assert!(fx.handle.process_ended(&root));
+    assert!(fx.handle.process_gone(&root));
+    assert!(fx.handle.cancelling(&root));
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+}
+
+/// **A kill's claim, then the process's end**: a cancel arriving after the kill is refused, the
+/// thread is told the kill ended it, and the kill's claim still answers `true` until the thread
+/// has finished.
+#[test]
+fn a_cancel_after_a_kill_claimed_the_node_is_refused() {
+    use marion_core::journal::CancelBy;
+    let (fx, _) = recording_fx_with("handle-kill-then-cancel", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_kill(&root));
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+    assert!(
+        !fx.handle
+            .claim_cancel(&root, &CancelBy::Node { caller: id("p") })
+    );
+    assert!(!fx.handle.cancelling(&root));
+    assert!(fx.handle.process_ended(&root));
+    assert!(fx.handle.process_gone(&root));
+    assert!(fx.handle.claim_kill(&root));
+    fx.handle.mark_finished(&root, NodeOutcome::Root(Ok(())));
+    assert!(
+        !fx.handle.claim_kill(&root),
+        "a finished node is nobody's to claim"
+    );
+    assert_eq!(fx.handle.ended_by(&root), Some(CancelBy::Operator));
+}
+
+/// **A cancel whose intent could not be journaled hands the end back** while the process runs:
+/// the thread then records its own exit.
+#[test]
+fn an_unclaimed_cancel_hands_the_end_back_to_the_thread() {
+    use marion_core::journal::CancelBy;
+    let (fx, _) = recording_fx_with("handle-unclaim", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_cancel(&root, &CancelBy::Operator));
+    fx.handle.unclaim_cancel(&root);
+    assert!(!fx.handle.cancelling(&root));
+    assert_eq!(fx.handle.ended_by(&root), None);
+    assert!(!fx.handle.process_ended(&root));
+    fx.handle.unclaim_cancel(&root);
+    assert!(
+        !fx.handle.claim_kill(&root),
+        "an unclaim never reopens a settled end"
+    );
+}
+
+/// **A cancel whose thread was already told it ended the node is never handed back.** The
+/// thread took the cancel's answer at its process's end and writes no `Exited`; handing the end
+/// back to it would leave a `node/kill` free to claim the node and signal a pid already reaped.
+#[test]
+fn a_cancel_the_thread_was_already_told_of_is_never_handed_back() {
+    use marion_core::journal::CancelBy;
+    let (fx, runtime) = recording_fx_with("handle-unclaim-after-end", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_cancel(&root, &CancelBy::Operator));
+    assert!(
+        fx.handle.process_ended(&root),
+        "the thread is told the cancel ended it"
+    );
+    fx.handle.unclaim_cancel(&root);
+    assert_eq!(
+        fx.handle.ended_by(&root),
+        Some(CancelBy::Operator),
+        "what the thread was told stays true"
+    );
+    let _ = node_kill(&fx, "root");
+    assert!(
+        runtime.killed().is_empty(),
+        "a reaped pid is never signalled"
+    );
+}
+
+/// **Resume claims an ended node afresh**: a new entry, running, with no process, no claim on its
+/// end and nothing seen ending, whatever its previous life left behind.
+#[test]
+fn a_reclaimed_node_starts_its_lifecycle_afresh() {
+    use marion_core::journal::CancelBy;
+    let (fx, _) = recording_fx_with("handle-reclaim", running_root("root", 101));
+    let root = id("root");
+    fx.handle.claim(&root, None, fx.path.clone());
+    fx.handle.mark_started(&root, 101);
+    assert!(fx.handle.claim_kill(&root));
+    assert!(fx.handle.process_ended(&root));
+    fx.handle
+        .mark_finished(&root, NodeOutcome::Root(Err("killed".into())));
+
+    fx.handle.claim(&root, None, fx.path.clone());
+    assert_eq!(fx.handle.owned_running(&root), Some(true));
+    assert_eq!(fx.handle.owned_pid(&root), None);
+    assert_eq!(fx.handle.owned_pgid(&root), None);
+    assert_eq!(fx.handle.owned_started_at(&root), None);
+    assert_eq!(fx.handle.owned_failure(&root), None);
+    assert_eq!(fx.handle.ended_by(&root), None);
+    assert!(!fx.handle.process_gone(&root));
+    assert!(fx.handle.claim_cancel(&root, &CancelBy::Operator));
+}
+
+/// **A native root's three ends**, none of which leaves its entry reading as running: its pane
+/// process exits on its own; an operator's kill claimed it first; or its launch was refused
+/// before any process existed. It records a tree root but never a pid, so the kill and quit
+/// paths read it as they always have.
+#[test]
+fn a_native_roots_end_closes_its_entry_on_every_path() {
+    let (fx, _) = recording_fx_with("handle-native", vec![]);
+    let me = std::process::id() as i32;
+    for agent in ["exits", "killed", "refused"] {
+        fx.handle.claim(&id(agent), None, fx.path.clone());
+    }
+    for agent in ["exits", "killed"] {
+        fx.handle.record_native_root(&id(agent), me);
+        assert_eq!(fx.handle.owned_pid(&id(agent)), None);
+        assert_eq!(fx.handle.owned_pgid(&id(agent)), None);
+        assert_eq!(fx.handle.owned_started_at(&id(agent)), None);
+    }
+
+    assert!(!fx.handle.process_ended(&id("exits")));
+    fx.handle
+        .finished_native(&id("exits"), Err("native node exited with code 1".into()));
+
+    assert!(fx.handle.claim_kill(&id("killed")));
+    assert!(fx.handle.process_ended(&id("killed")));
+    fx.handle.finished_native(&id("killed"), Ok(()));
+
+    fx.handle
+        .finished_native(&id("refused"), Err("the native launch was refused".into()));
+
+    for agent in ["exits", "killed", "refused"] {
+        assert_eq!(fx.handle.owned_running(&id(agent)), Some(false), "{agent}");
+        assert!(!fx.handle.claim_kill(&id(agent)), "{agent}");
+    }
+    assert!(fx.handle.process_gone(&id("exits")));
+    assert!(fx.handle.process_gone(&id("killed")));
+    assert!(
+        !fx.handle.process_gone(&id("refused")),
+        "no process existed to be seen ending"
+    );
+    assert_eq!(
+        fx.handle.ended_by(&id("killed")),
+        Some(marion_core::journal::CancelBy::Operator)
+    );
+    assert_eq!(fx.handle.owned_failure(&id("killed")), None);
+    assert_eq!(
+        fx.handle.owned_failure(&id("exits")).as_deref(),
+        Some("native node exited with code 1")
+    );
 }
 
 /// **One supervisor is one writer, across every RPC it serves — `seq` and `mono_ns` say so or
@@ -2797,7 +3186,7 @@ fn a_snapshot_and_its_subscription_meet_exactly_with_no_gap_and_no_overlap() {
             .get(&id("child"))
             .unwrap()
             .state
-            .is_exited())));
+            .is_terminal())));
     for r in [&mut er, &mut lr] {
         let Frame::Notification(n) = next_frame(r) else {
             panic!("both subscribers hear the exit")
@@ -2836,7 +3225,7 @@ fn a_flush_walks_the_tree_only_for_a_subscriber_and_only_when_it_changed() {
     );
 
     let (out, captured) = crate::serve::capture(ConnId(77));
-    let snapshot = h.subscribe(&out);
+    let snapshot = h.subscribe(&out, &ReadScope::Everything);
     assert_eq!(
         snapshot.nodes.len(),
         2,
@@ -4304,7 +4693,7 @@ fn an_exited_pane_node_with_no_event_stream_still_attaches_over_v1() {
     let (out, _rx) = crate::serve::capture(ConnId(1_301));
     let attached =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect("an ended pane is its own record");
     let pane = attached.pane.expect("the Completed pane is advertised");
     assert!(pane.ended && !pane.writable);
@@ -4321,7 +4710,7 @@ fn an_exited_pane_node_with_no_event_stream_still_attaches_over_v1() {
     let (out, _rx) = crate::serve::capture(ConnId(1_302));
     let refused =
         w.fx.handle
-            .node_attach(&id("root"), false, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), false, &out)
             .unwrap_err();
     assert!(
         refused.message.contains("never recorded"),
@@ -4339,16 +4728,29 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     let w = Wired::new("handler-pane-live-projection");
     let host = pane(&w, "root", "sleep 30");
     say(&events_of(&w.fx, "root"), "root", &["ready"]);
-    assert!(w.fx.handle.node_get(&id("root"), None).unwrap().node.pane);
+    assert!(
+        w.fx.handle
+            .node_get(&ReadScope::Everything, &id("root"), None, None)
+            .unwrap()
+            .node
+            .pane
+    );
     assert!(w.fx.handle.pane_ids().contains(&id("root")));
 
     w.fx.handle.closing_pane(&id("root"), &host);
-    assert!(!w.fx.handle.node_get(&id("root"), None).unwrap().node.pane);
+    assert!(
+        !w.fx
+            .handle
+            .node_get(&ReadScope::Everything, &id("root"), None, None)
+            .unwrap()
+            .node
+            .pane
+    );
     assert!(!w.fx.handle.pane_ids().contains(&id("root")));
     let (closing_out, _closing_rx) = crate::serve::capture(ConnId(1_111));
     let closing =
         w.fx.handle
-            .node_attach(&id("root"), false, &closing_out)
+            .node_attach(&ReadScope::Everything, &id("root"), false, &closing_out)
             .unwrap();
     assert!(!closing.node.pane);
     assert!(closing.pane.is_none());
@@ -4357,7 +4759,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     let (closing_v1_out, closing_v1_rx) = crate::serve::capture(closing_v1_conn);
     let closing_v1 =
         w.fx.handle
-            .node_attach(&id("root"), true, &closing_v1_out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &closing_v1_out)
             .expect("Closing remains explicitly replayable");
     let closing_v1_pane = closing_v1.pane.expect("Closing advertises only v1 replay");
     assert!(
@@ -4409,12 +4811,19 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
             if matches!(&note.event, Event::NodePaneFrame(frame)
                 if matches!(frame.frame, marion_core::proto::PaneFrameKindV1::End {}))
     ));
-    assert!(!w.fx.handle.node_get(&id("root"), None).unwrap().node.pane);
+    assert!(
+        !w.fx
+            .handle
+            .node_get(&ReadScope::Everything, &id("root"), None, None)
+            .unwrap()
+            .node
+            .pane
+    );
     assert!(!w.fx.handle.pane_ids().contains(&id("root")));
     let (completed_out, _completed_rx) = crate::serve::capture(ConnId(1_112));
     let completed =
         w.fx.handle
-            .node_attach(&id("root"), false, &completed_out)
+            .node_attach(&ReadScope::Everything, &id("root"), false, &completed_out)
             .unwrap();
     assert!(!completed.node.pane);
     assert!(completed.pane.is_none());
@@ -4422,7 +4831,7 @@ fn only_live_panes_are_projected_and_ended_ones_attach_only_over_v1() {
     let (completed_v1_out, _completed_v1_rx) = crate::serve::capture(ConnId(1_205));
     let completed_v1 =
         w.fx.handle
-            .node_attach(&id("root"), true, &completed_v1_out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &completed_v1_out)
             .expect("Completed remains explicitly replayable");
     let completed_v1_pane = completed_v1
         .pane
@@ -4450,7 +4859,7 @@ fn ready_pane_v1_subscription_survives_same_host_completion() {
     let (out, captured) = crate::serve::capture(conn);
     let attached =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect("Live v1 attach");
     let descriptor = attached
         .pane
@@ -4527,7 +4936,7 @@ fn node_attach_summary_matches_the_post_replay_pane_selection() {
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     let attaching = std::thread::spawn(move || {
         result_tx
-            .send(handle.node_attach(&id("root"), true, &out))
+            .send(handle.node_attach(&ReadScope::Everything, &id("root"), true, &out))
             .expect("the assertion side is alive");
     });
     reached_rx
@@ -4575,7 +4984,7 @@ fn pane_v1_attach_refuses_a_replaced_generation_at_final_selection() {
 
     let error =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect_err("a dead Ready descriptor was returned");
 
     assert_eq!(error.kind(), Some(FailureKind::Conflict));
@@ -4606,7 +5015,7 @@ fn pane_v1_attach_separates_a_busy_writer_from_a_pane_that_ended() {
     let (writer_out, _writer_rx) = crate::serve::capture(writer_conn);
     let first =
         w.fx.handle
-            .node_attach(&id("root"), true, &writer_out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &writer_out)
             .expect("the first attach takes the write half");
     let first_pane = first.pane.expect("a live pane answers v1");
     assert!(first_pane.writable);
@@ -4616,7 +5025,7 @@ fn pane_v1_attach_separates_a_busy_writer_from_a_pane_that_ended() {
     let (reader_out, _reader_rx) = crate::serve::capture(reader_conn);
     let second =
         w.fx.handle
-            .node_attach(&id("root"), true, &reader_out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &reader_out)
             .expect("a second attach is read-only, not refused");
     let second_pane = second.pane.expect("a live pane answers v1");
     assert!(!second_pane.writable);
@@ -4652,7 +5061,7 @@ fn pane_v1_attach_finalizes_same_host_closing_as_read_only() {
 
     let attached =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect("same-host Closing keeps replay reachable");
     let pane = attached.pane.expect("Closing remains v1 replayable");
     let descriptor = pane.pane_ready.expect("the reserved descriptor survives");
@@ -4684,7 +5093,7 @@ fn failed_pane_v1_reservation_has_no_attach_side_effects() {
 
     let error =
         w.fx.handle
-            .node_attach(&id("root"), true, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), true, &out)
             .expect_err("invalid replay silently downgraded");
 
     assert_eq!(error.kind(), Some(FailureKind::Internal));
@@ -4949,7 +5358,7 @@ fn an_events_only_attach_takes_no_pane_and_no_write_half() {
     let (out, rx) = crate::serve::capture(conn);
     let attached =
         w.fx.handle
-            .node_attach(&id("root"), false, &out)
+            .node_attach(&ReadScope::Everything, &id("root"), false, &out)
             .expect("an events-only attach does not consult replay state");
 
     assert!(attached.pane.is_none(), "an events-only attach got a pane");
@@ -6143,7 +6552,7 @@ fn an_exited_node_with_no_stream_is_refused_as_unrecorded_rather_than_replayed_a
         w.fx.handle.live.refresh();
         w.fx.handle
             .live
-            .read(|r| r.tree().get(&id("root")).unwrap().state.is_exited())
+            .read(|r| r.tree().get(&id("root")).unwrap().state.is_terminal())
     }));
 
     let mut c = w.dial();
@@ -6370,12 +6779,12 @@ mod owns_nodes {
     use std::os::unix::fs::PermissionsExt;
 
     /// A handle that **owns** what it spawns, over a real repo and a real project directory.
-    struct Owning {
-        handle: Arc<RegistryHandle>,
-        project: ProjectDir,
+    pub(super) struct Owning {
+        pub(super) handle: Arc<RegistryHandle>,
+        pub(super) project: ProjectDir,
         /// The tree these nodes live in. Held because it is now a per-node fact the fixture
         /// has to state when it claims one — see [`NodeHandle::repo`].
-        repo: PathBuf,
+        pub(super) repo: PathBuf,
         /// **Declared last so it is dropped last.** Rust drops fields in declaration order,
         /// and a scratch directory removed while a node's thread is still writing into it
         /// would turn a clean failure into an unrelated io error.
@@ -6427,7 +6836,7 @@ mod owns_nodes {
         }
     }
 
-    fn owning(tag: &str, records: Vec<RecordKind>) -> Owning {
+    pub(super) fn owning(tag: &str, records: Vec<RecordKind>) -> Owning {
         let dir = scratch(tag);
         let repo = fixture_repo(&dir);
         let state = dir.join("state");
@@ -6472,11 +6881,14 @@ mod owns_nodes {
         }
     }
 
-    fn params(caller: Option<SpawnCaller>, secs: u64) -> AgentSpawnParams {
+    pub(super) fn params(caller: Option<SpawnCaller>, secs: u64) -> AgentSpawnParams {
         AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             candidates: vec![],
             race: None,
             notify_parent: false,
@@ -6540,14 +6952,16 @@ mod owns_nodes {
             &n,
             None,
             Some(marion_core::budget::Budget {
-                tokens: Some(100),
+                usd: Some(marion_core::price::Usd::from_micros(100)),
                 ..Default::default()
             }),
-            0,
+            Default::default(),
         );
+        // 85 input tokens on Haiku 4.5, a dollar a million: 85 millionths, past the 80% line.
         fx.handle.spending.publish(
             &n,
             crate::spending::Spent {
+                model: Some("claude-haiku-4-5".into()),
                 usage: Some(marion_core::contract::TokenUsage {
                     input: 85,
                     ..Default::default()
@@ -6696,10 +7110,10 @@ mod owns_nodes {
             "owns-budget-snapshot",
             vec![intent("root", None, "claude", 0)],
         );
-        let row = |tokens: u64| {
+        let row = |usd: u64| {
             format!(
                 "[[agent]]\nname = \"capped\"\nharness = \"codex\"\ndescription = \"x\"\n\
-                 budget = {{ tokens = {tokens} }}\n"
+                 budget = {{ usd = {usd} }}\n"
             )
         };
         let file = fx.repo.join(crate::run::AGENT_TYPES_FILE);
@@ -6712,9 +7126,13 @@ mod owns_nodes {
         std::fs::write(&file, row(999_999)).unwrap();
         let budget = fx
             .handle
-            .child_budget(&fx.repo, "capped", None, Some(&id("root")))
+            .child_budget(&fx.repo, "capped", None, Some(&id("root")), None)
             .expect("the snapshot's row states a budget");
-        assert_eq!(budget.tokens, Some(100), "{budget:?}");
+        assert_eq!(
+            budget.usd,
+            Some(marion_core::price::Usd::from_micros(100_000_000)),
+            "{budget:?}"
+        );
     }
 
     /// **`notify/configure` turns a running supervisor's notices off and on**: a node that
@@ -7009,6 +7427,8 @@ mod owns_nodes {
                 &fx,
                 AgentSpawnParams {
                     review_of: Some(id(target)),
+                    run: None,
+                    base: None,
                     ..params(
                         Some(SpawnCaller {
                             agent_id: id("root"),
@@ -7052,6 +7472,8 @@ mod owns_nodes {
             &fx,
             AgentSpawnParams {
                 review_of: Some(id("root")),
+                run: None,
+                base: None,
                 ..params(
                     Some(SpawnCaller {
                         agent_id: id("root"),
@@ -7775,11 +8197,11 @@ mod owns_nodes {
     }
 
     /// A call as connection `conn` makes it, through the one dispatch every socket call takes.
-    fn call_on(fx: &Owning, conn: ConnId, call: Call) -> Result<MethodResult, RpcError> {
+    pub(super) fn call_on(fx: &Owning, conn: ConnId, call: Call) -> Result<MethodResult, RpcError> {
         fx.handle.call(conn, &call, &crate::serve::sink(conn))
     }
 
-    fn hello_operator(fx: &Owning, conn: ConnId) -> Result<MethodResult, RpcError> {
+    pub(super) fn hello_operator(fx: &Owning, conn: ConnId) -> Result<MethodResult, RpcError> {
         let state = &fx.handle.spawn_env.as_ref().unwrap().state;
         let key = crate::operator_key::read(state)
             .unwrap()
@@ -7790,6 +8212,7 @@ mod owns_nodes {
             Call::SessionHello(marion_core::proto::params::SessionHelloParams {
                 operator: Some(key),
                 node: None,
+                protocol: None,
             }),
         )
     }
@@ -7831,6 +8254,7 @@ mod owns_nodes {
             Call::SessionHello(marion_core::proto::params::SessionHelloParams {
                 operator: Some(Secret::new("0".repeat(64))),
                 node: None,
+                protocol: None,
             }),
         );
         assert!(wrong.is_err(), "a guessed key is refused");
@@ -7845,6 +8269,79 @@ mod owns_nodes {
             hello_operator(&fx, ConnId(73)).is_err(),
             "a connection says who it speaks for once"
         );
+    }
+
+    /// The operator's hello stating `protocol`, on `conn`.
+    fn hello_speaking(
+        fx: &Owning,
+        conn: ConnId,
+        protocol: Option<u32>,
+    ) -> Result<MethodResult, RpcError> {
+        let mut p = fx.handle.operator_hello();
+        p.protocol = protocol;
+        call_on(fx, conn, Call::SessionHello(p))
+    }
+
+    /// **A hello that states no protocol number is served as before, and every answer names the
+    /// supervisor's**: clients older than the number keep working, and newer ones learn it.
+    #[test]
+    fn a_hello_without_a_protocol_number_is_served_and_told_the_supervisors() {
+        let fx = owning(
+            "owns-hello-proto-none",
+            vec![intent("root", None, "claude", 0)],
+        );
+        for (conn, stated) in [
+            (ConnId(81), None),
+            (ConnId(82), Some(marion_core::proto::PROTOCOL_VERSION)),
+        ] {
+            match hello_speaking(&fx, conn, stated) {
+                Ok(MethodResult::SessionHello(r)) => {
+                    assert_eq!(
+                        r.protocol,
+                        Some(marion_core::proto::PROTOCOL_VERSION),
+                        "stated {stated:?}"
+                    );
+                    assert_eq!(
+                        r.principal,
+                        marion_core::proto::result::SessionPrincipal::Operator
+                    );
+                }
+                other => panic!("stated {stated:?}: {other:?}"),
+            }
+            assert!(call_on(&fx, conn, quit_detach()).is_ok());
+        }
+    }
+
+    /// **A client stating another protocol number is refused before its key is looked at**, as
+    /// `Unsupported` naming `protocol` and both numbers, and its connection speaks for nobody.
+    #[test]
+    fn a_hello_stating_another_protocol_number_is_refused() {
+        let fx = owning(
+            "owns-hello-proto-other",
+            vec![intent("root", None, "claude", 0)],
+        );
+        for theirs in [0, marion_core::proto::PROTOCOL_VERSION + 1, u32::MAX] {
+            let conn = ConnId(83 + u64::from(theirs % 7));
+            let e = hello_speaking(&fx, conn, Some(theirs)).expect_err("another number");
+            assert_eq!(e.kind(), Some(marion_core::proto::FailureKind::Unsupported));
+            assert_eq!(
+                e.data.as_ref().and_then(|d| d.subject.as_deref()),
+                Some("protocol")
+            );
+            assert!(
+                e.message.contains(&format!("protocol {theirs}"))
+                    && e.message.contains(&format!(
+                        "protocol {}",
+                        marion_core::proto::PROTOCOL_VERSION
+                    )),
+                "{}",
+                e.message
+            );
+            assert!(
+                call_on(&fx, conn, quit_detach()).is_err(),
+                "a refused hello binds no principal"
+            );
+        }
     }
 
     /// **The operator's key is refused from inside a node's process tree** — defense in depth
@@ -7895,6 +8392,7 @@ mod owns_nodes {
                     agent_id: id("root"),
                     node_token: token.clone(),
                 }),
+                protocol: None,
             }),
         );
         assert!(
@@ -7952,6 +8450,8 @@ mod owns_nodes {
                 name: "ship".into(),
                 inputs: Default::default(),
                 repo: fx.repo.clone(),
+                budget_usd: None,
+                wall_secs: None,
             }),
         )
         .expect_err("a node cannot start the operator's contracted nodes");
@@ -7970,6 +8470,49 @@ mod owns_nodes {
         )
         .expect_err("a node cannot stop the operator's workflow run");
         assert!(stop.message.contains("operator"), "{}", stop.message);
+        // Runs and landing are the operator's: a node neither opens, lists, ends a run nor lands.
+        // (It reads its own run with `run/get`: `reads_are_confined_to_the_callers_subtree`.)
+        let run = marion_core::runs::RunId("r-1".into());
+        for (what, call) in [
+            (
+                "run/open",
+                Call::RunOpen(marion_core::proto::params::RunOpenParams::default()),
+            ),
+            (
+                "run/list",
+                Call::RunList(marion_core::proto::params::RunListParams {}),
+            ),
+            (
+                "run/cancel",
+                Call::RunCancel(marion_core::proto::params::RunCancelParams {
+                    run_id: run.clone(),
+                    force: true,
+                }),
+            ),
+            (
+                "node/land",
+                Call::NodeLand(marion_core::proto::params::NodeLandParams {
+                    agent_id: id("root"),
+                    onto: "main".into(),
+                    mode: marion_core::workflow::LandMode::Ff,
+                }),
+            ),
+        ] {
+            let e = call_on(&fx, conn, call).expect_err(what);
+            assert!(e.message.contains("operator"), "{what}: {}", e.message);
+        }
+        // Nor does a node in no run put its child into one.
+        let mut into_run = params(
+            Some(SpawnCaller {
+                agent_id: id("root"),
+                node_token: token.clone(),
+            }),
+            60,
+        );
+        into_run.run = Some(run);
+        let e = call_on(&fx, conn, Call::AgentSpawn(into_run))
+            .expect_err("a node cannot put its child into a run");
+        assert!(e.message.contains("only the operator"), "{}", e.message);
 
         let forged = call_on(
             &fx,
@@ -7980,9 +8523,103 @@ mod owns_nodes {
                     agent_id: id("root"),
                     node_token: Secret::new("f".repeat(64)),
                 }),
+                protocol: None,
             }),
         );
         assert!(forged.is_err(), "a forged token names nobody");
+    }
+
+    /// `node/get` for `agent`, asking for task `task`'s contract.
+    fn contract_of(agent: &str, task: &marion_core::contract::TaskId) -> Call {
+        Call::NodeGet(marion_core::proto::params::NodeGetParams {
+            agent_id: id(agent),
+            activity: None,
+            contract: Some(task.clone()),
+        })
+    }
+
+    /// **`node/get` hands back a task's contract when asked, to whoever may read it**: the
+    /// operator and the nodes above it (and itself), never a node beside it, which reads nothing of
+    /// it at all. An unknown task is `NotFound` naming it, and a call that asks for nothing is the
+    /// answer it always was.
+    #[test]
+    fn node_get_returns_a_contract_only_to_a_principal_that_may_read_it() {
+        let fx = owning(
+            "owns-get-contract",
+            vec![
+                intent("root", None, "claude", 0),
+                intent("child", Some("root"), "claude", 1),
+                intent("sibling", None, "claude", 0),
+            ],
+        );
+        let contract = crate::bridge::contract_that_ran(crate::spawn::ChildOutcome {
+            exit_code: Some(0),
+            ..Default::default()
+        });
+        let task = contract.task_id.clone();
+        let path = fx.project.agent(&id("child")).contract(&task);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&contract).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        // As written: the file's timestamps are millisecond-encoded.
+        let expected = marion_core::cap::cap_for_return(serde_json::from_slice(&bytes).unwrap());
+
+        let got = |conn: ConnId, agent: &str| match call_on(&fx, conn, contract_of(agent, &task)) {
+            Ok(MethodResult::NodeGet(r)) => Ok(r.contract.map(|c| *c)),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        let operator = ConnId(91);
+        assert!(hello_operator(&fx, operator).is_ok());
+        assert_eq!(got(operator, "child").unwrap(), Some(expected.clone()));
+        match call_on(
+            &fx,
+            operator,
+            Call::NodeGet(marion_core::proto::params::NodeGetParams::of(id("child"))),
+        ) {
+            Ok(MethodResult::NodeGet(r)) => assert_eq!(r.contract, None, "asked for none"),
+            other => panic!("{other:?}"),
+        }
+        let unknown = marion_core::contract::TaskId("no-such-task".into());
+        let e = call_on(&fx, operator, contract_of("child", &unknown)).expect_err("no such task");
+        assert_eq!(e.kind(), Some(marion_core::proto::FailureKind::NotFound));
+        assert!(e.message.contains("no-such-task"), "{}", e.message);
+
+        let as_node = |conn: ConnId, agent: &str| {
+            let token = fx.handle.claim(&id(agent), None, fx.repo.clone());
+            let said = call_on(
+                &fx,
+                conn,
+                Call::SessionHello(marion_core::proto::params::SessionHelloParams {
+                    operator: None,
+                    node: Some(SpawnCaller {
+                        agent_id: id(agent),
+                        node_token: token,
+                    }),
+                    protocol: None,
+                }),
+            );
+            assert!(said.is_ok(), "{said:?}");
+        };
+        let parent = ConnId(92);
+        as_node(parent, "root");
+        assert_eq!(got(parent, "child").unwrap(), Some(expected.clone()));
+        let own = ConnId(93);
+        as_node(own, "child");
+        assert_eq!(got(own, "child").unwrap(), Some(expected));
+        let beside = ConnId(94);
+        as_node(beside, "sibling");
+        let e = got(beside, "child").expect_err("a node beside it reads no contract");
+        assert_eq!(e.kind(), Some(marion_core::proto::FailureKind::NotFound));
+        assert!(
+            call_on(
+                &fx,
+                beside,
+                Call::NodeGet(marion_core::proto::params::NodeGetParams::of(id("child")))
+            )
+            .is_err(),
+            "nor the row"
+        );
     }
 
     /// The `ForeignPeer` records in `fx`'s journal, in order.
@@ -8019,6 +8656,7 @@ mod owns_nodes {
                     agent_id: id(agent),
                     node_token: token.clone(),
                 }),
+                protocol: None,
             }),
             &out,
         )
@@ -8918,6 +9556,9 @@ mod owns_nodes {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             }),
             spawned("child"),
             session("child", workspace),
@@ -9007,6 +9648,49 @@ mod owns_nodes {
             2,
             "replay folds the second spawn as generation two"
         );
+    }
+
+    /// **A plain `opencode` root that ran on its ACP lane resumes, through the type check that
+    /// refused every one.** Its intent says `acp` (a 2.x launch rewrites the type before it
+    /// journals), and the comparison used to be against the row's own `opencode`. With a 2.x
+    /// installed the relaunch is on the same lane and comes back as generation two; with a 1.x
+    /// installed, whose lane is `opencode run`, it is refused by naming both lanes and the floor,
+    /// never `.marion/agents.toml`. Canned auth throughout: the relaunch reaches no provider.
+    #[test]
+    fn resume_relaunches_a_plain_opencode_root_journaled_on_its_acp_lane() {
+        if !marion_testsupport::harness_available("opencode") {
+            return;
+        }
+        let mut records = lost_root("ses_lane", None, None);
+        let RecordKind::SpawnIntent(i) = &mut records[0] else {
+            panic!("the fixture opens with the intent")
+        };
+        i.agent_type = "opencode".into();
+        i.harness = Harness::Acp;
+        let RecordKind::Spawned(s) = &mut records[1] else {
+            panic!("the fixture's second record is the launch")
+        };
+        // A canned ACP session's model rides opencode's config document, so it must be named.
+        s.model = Some(agent_type::OPENCODE_DEFAULT_MODEL.into());
+        let RecordKind::SessionObserved(s) = &mut records[2] else {
+            panic!("the fixture's third record is the session")
+        };
+        s.harness = Harness::Acp;
+        let fx = orphaning("resume-oc-lane", records);
+        let lane = crate::run::on_headless_lane(agent_type::builtin("opencode").unwrap()).harness;
+        match (lane, resume(&fx, id("root"), "carry on from here")) {
+            (Harness::Acp, Ok(r)) => {
+                assert_eq!((r.agent_id, r.spawn_generation), (id("root"), 2));
+                settle(&fx, &id("root"));
+            }
+            (Harness::OpenCode, Err(e)) => assert!(
+                e.message.contains("ran on its acp lane")
+                    && e.message.contains("2.0.0 or later")
+                    && !e.message.contains("agents.toml"),
+                "{e}"
+            ),
+            (lane, other) => panic!("lane {lane}: {other:?}"),
+        }
     }
 
     /// **A resume relaunches a lost child into its own id, under its own parent.**
@@ -9412,3 +10096,9 @@ fn a_nodes_trust_record_is_kept_for_the_nodes_it_spawns() {
     assert_eq!(owner.trust_record(&id("root")), Some(record));
     assert_eq!(owner.trust_record(&id("nobody")), None);
 }
+
+/// Runs, spawn bases and `node/land`, served.
+mod runs_land;
+
+/// What a node may read and act on: itself and its subtree.
+mod subtree_scope;

@@ -116,6 +116,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_READ, "view_file"),
         (agent_type::TOOL_WRITE, WRITE_TOOL),
     ],
+    read_granted_by: &[],
     spelling: Spelling::Fixed(ToolSpelling::ServerSlashTool),
     // One route: the root's document. There is no canned route to state a second one for; the
     // adapter refuses a canned launch by name.
@@ -243,6 +244,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     readiness: Readiness::Ungated,
     // Nothing measured beyond what the row compiles: `--conversation` is the row's resume
     // grammar (s32), not this table's supervisor-driven `resume`. `false` is "not measured".
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised::NONE,
     // Measured on 1.2.8 (s32): in the default `request-review` mode a headless `write_to_file` is
     // auto-denied; `--mode accept-edits` is what a `write` compiles.

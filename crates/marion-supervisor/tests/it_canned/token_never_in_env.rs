@@ -73,6 +73,9 @@ fn root_spec(dir: &Path, agent_type: &str, auth: Auth) -> RootSpec {
         pane: false,
         resume: None,
         bound_secs: marion_core::agent_type::DEFAULT_TIMEOUT_SECS,
+        lane_release: marion_supervisor::run::LaneRelease::Stated(
+            marion_harness::spec::Release::Unread,
+        ),
         profile: None,
     }
 }
@@ -314,6 +317,22 @@ fn no_harness_or_bridge_environment_holds_a_node_token_on_any_row_in_either_mode
                 held_refused.contains(&h),
                 "{h:?}: a held row was neither prepared nor refused as held: {covered:?}"
             );
+            continue;
+        }
+        // A row whose every built-in type moves to another headless lane on the release installed
+        // here (`HeadlessLane::AcpFrom`) launches no node of its own; that lane's carriers are the
+        // ones prepared, and this row's are checked on a release that keeps it.
+        let own: Vec<_> = marion_core::agent_type::builtin_names()
+            .iter()
+            .filter_map(|n| marion_core::agent_type::builtin(n))
+            .filter(|t| t.harness == h)
+            .collect();
+        if !own.is_empty()
+            && own
+                .into_iter()
+                .all(|t| marion_supervisor::run::on_headless_lane(t).harness != h)
+        {
+            eprintln!("{h:?}: skipped: the release installed here runs its nodes on another lane");
             continue;
         }
         let carriers = row.token;

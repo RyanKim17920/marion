@@ -19,7 +19,10 @@
 //! 7. on the wall clock's expiry, an **interrupt** of the running turn, repeated without awaiting
 //!    its answer (P7: a second interrupt of an interrupted turn is never answered), then marion
 //!    kills the turn's processes itself (P7: app-server leaves a running command running), and the
-//!    group.
+//!    group;
+//! 8. on a cancel ([`crate::inbox::Inboxes::abort`]), where the row's headless abort is the channel's,
+//!    one interrupt of the running turn, its answer awaited for half the row's grace, then the same
+//!    kill, so the session ends by marion's shutdown before the canceller's grace runs out.
 //!
 //! The transcript is the server's stdout and nothing else, as on ACP: every frame it wrote, in
 //! order, which the row's stream grammar reads — an item that completes after its turn included.
@@ -31,8 +34,9 @@ use serde_json::Value;
 
 use marion_harness::Invocation;
 use marion_harness::rpc_channel::{RpcChannel, Startup};
+use marion_harness::spec::AbortVerb;
 
-use crate::inbox::{Message, TurnFeed};
+use crate::inbox::{Boundary, Descendants, Message, TurnFeed};
 use crate::kill::kill_process_tree;
 use crate::rpc::{Peer, RpcRun, clip, excerpt};
 
@@ -83,6 +87,9 @@ pub struct AppServerSpec<'a> {
     /// **A frame that ends the session now**, with why — the row's refused-credential reading
     /// (`HarnessAdapter::auth_refusal`), which no retry heals, as on the duplex path.
     pub stop_on: Option<crate::duplex::StopOn<'a>>,
+    /// The row's headless abort: [`AbortVerb::Channel`] has a cancel end the running turn by the
+    /// channel's interrupt; any other verb leaves a cancel to the canceller's kill.
+    pub abort: AbortVerb,
 }
 
 /// Why marion has no transcript: each names what marion asked for and did not get, in the server's
@@ -136,6 +143,17 @@ pub enum AppServerError {
     },
     #[error("marion's MCP server `{server}` failed to start: {why}")]
     McpFailed { server: String, why: String },
+    /// The server exited while marion was still setting it up: before it answered a setup step,
+    /// or before marion's tools were ready. Its exit and its stderr's last lines are the reason,
+    /// said at once and in the words the duplex transport uses, never as a wait that ran out.
+    #[error(
+        "the node {status} before marion's tools were ready; {}",
+        crate::duplex::last_words(.stderr)
+    )]
+    DiedBeforeReady {
+        status: crate::duplex::ExitWords,
+        stderr: String,
+    },
 }
 
 /// What the server told marion about its thread, off its notifications.
@@ -262,11 +280,19 @@ pub fn run_app_server(spec: AppServerSpec<'_>) -> Result<RpcRun, AppServerError>
         next_id: FIRST_TURN_ID,
         deadline,
         turns: spec.turns.as_ref(),
+        // Half the grace: the shutdown that follows has the other half before the canceller kills.
+        abort_answer: matches!(spec.abort, AbortVerb::Channel { .. })
+            .then(|| Duration::from_millis(u64::from(spec.abort.grace_ms()) / 2)),
     };
     let end = session.run(&mut node, spec.prompt)?;
     let stopped = node.peer.stopped.take();
-    let mut run = node.finish(end == End::TimedOut).0;
+    let mut run = node
+        .finish(matches!(end, End::TimedOut | End::AfterReport))
+        .0;
     run.stopped = stopped;
+    if end == End::AfterReport {
+        run.after_report = crate::inbox::AfterReport::Spent;
+    }
     Ok(run)
 }
 
@@ -303,6 +329,9 @@ fn request(
         if out_of_time(node, deadline) {
             return Ok(None);
         }
+        if exited(node) {
+            return Err(died(node));
+        }
         return Err(node.refuse(|end, frames| AppServerError::Silent {
             step,
             waited,
@@ -337,6 +366,7 @@ fn gate(
             })
         }
         None if out_of_time(node, deadline) => Ok(None),
+        None if exited(node) => Err(died(node)),
         None => Err(node.refuse(|end, _| AppServerError::McpNeverReady {
             server: server.to_string(),
             waited,
@@ -352,6 +382,9 @@ struct Session<'s> {
     next_id: u64,
     deadline: Instant,
     turns: Option<&'s TurnFeed>,
+    /// How long a cancelled turn's interrupt is waited on, where the row's abort is the channel's;
+    /// `None` leaves a cancel to the canceller's kill.
+    abort_answer: Option<Duration>,
 }
 
 /// How a session's turn loop ended.
@@ -361,9 +394,15 @@ enum End {
     Finished,
     /// marion's wall clock expired: the running turn was interrupted and its processes killed.
     TimedOut,
+    /// The running turn ran on past [`crate::inbox::REPORT_GRACE`] after the node's report: it was
+    /// interrupted and its processes killed, as at the wall clock.
+    AfterReport,
     /// A frame said the session cannot succeed (a refused credential): what the turn started is
     /// killed, and the server is shut down.
     Stopped,
+    /// The node was cancelled: the running turn was interrupted and its processes killed, and the
+    /// server is shut down inside the row's abort grace.
+    Cancelled,
 }
 
 /// A turn request marion is waiting on the answer to, and the message it carries, if any.
@@ -384,13 +423,18 @@ impl Session<'_> {
     /// the session.
     fn run(&mut self, node: &mut Driver<'_>, prompt: &str) -> Result<End, AppServerError> {
         let first = self.id();
+        // Counted before the turn starts, so a frame the server writes at once is still read.
+        let mut read = node.frame_count();
         send(
             node,
             &self.c.turn_request(first, &self.thread, prompt),
             self.c.turns.start,
         )?;
         if let Some(feed) = self.turns {
-            feed.source.attach_port(node.wake_port());
+            feed.source.attach_port(match self.abort_answer {
+                Some(_) => node.abort_port(),
+                None => node.wake_port(),
+            });
         }
         let folds = self.turns.is_some_and(TurnFeed::folds);
         // Messages whose steer lost the race with the turn's end: each is the next turn.
@@ -402,77 +446,119 @@ impl Session<'_> {
         }];
         // The turn marion last started, once its answer names it.
         let mut current: Option<String> = None;
+        // The running turn's standing toward the report, and how many of its frames that was read
+        // over: its wait runs to the grace once a frame holds the report (`AfterReport`).
+        let mut after = crate::inbox::AfterReport::Unreported;
         loop {
             let mut woken = false;
-            let settled = node.settle_until(self.deadline, |d| {
-                if d.peer.stopped.is_some() {
-                    return Some(());
-                }
-                woken |= d.take_wake();
-                // Answers to what marion sent: a start names its turn, a steer the turn it joined.
-                for p in std::mem::take(&mut pending) {
-                    let Some(line) = answer_to(d, p.id) else {
-                        pending.push(p);
-                        continue;
-                    };
-                    let answer: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                    let turn = self.c.answered_turn(&answer);
-                    match (turn, p.steer) {
-                        (Some(t), false) => {
-                            current = Some(t);
-                            if let (Some(feed), Some(msg)) = (self.turns, &p.msg) {
-                                feed.source.delivered(&msg.id, VIA_NEXT_TURN);
+            // Re-entered once, with the grace as its bound, when a frame arms it.
+            let settled = loop {
+                let mut armed = false;
+                let got = node.settle_until(after.bound(self.deadline), |d| {
+                    if d.peer.stopped.is_some() || d.aborted() {
+                        return Some(true);
+                    }
+                    if let Some(feed) = self
+                        .turns
+                        .filter(|_| after == crate::inbox::AfterReport::Unreported)
+                        && d.frame_count() > read
+                    {
+                        // Counted first: a frame landing between the two reads is read again
+                        // next time, never skipped.
+                        let upto = d.frame_count();
+                        let new = d.frames_since(read);
+                        read = upto;
+                        after = feed.after_line(after, &new, || d.frames_since(d.last_turn_line));
+                        d.reported_at = after.reported_at().or(d.reported_at);
+                        armed = after != crate::inbox::AfterReport::Unreported;
+                    }
+                    woken |= d.take_wake();
+                    // Answers to what marion sent: a start names its turn, a steer the turn it joined.
+                    for p in std::mem::take(&mut pending) {
+                        let Some(line) = answer_to(d, p.id) else {
+                            pending.push(p);
+                            continue;
+                        };
+                        let answer: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                        let turn = self.c.answered_turn(&answer);
+                        match (turn, p.steer) {
+                            (Some(t), false) => {
+                                current = Some(t);
+                                if let (Some(feed), Some(msg)) = (self.turns, &p.msg) {
+                                    feed.source.delivered(&msg.id, VIA_NEXT_TURN);
+                                }
                             }
-                        }
-                        (Some(_), true) => {
-                            if let (Some(feed), Some(msg)) = (self.turns, &p.msg) {
-                                feed.source.delivered(&msg.id, VIA_MID_TURN);
+                            (Some(_), true) => {
+                                if let (Some(feed), Some(msg)) = (self.turns, &p.msg) {
+                                    feed.source.delivered(&msg.id, VIA_MID_TURN);
+                                }
                             }
-                        }
-                        // The turn ended before the steer landed: the message is the next turn.
-                        (None, true) => carried.extend(p.msg),
-                        (None, false) => {
-                            if let (Some(feed), Some(msg)) = (self.turns, &p.msg) {
-                                feed.source
-                                    .dropped(&msg.id, &format!("the server refused it: {line}"));
+                            // The turn ended before the steer landed: the message is the next turn.
+                            (None, true) => carried.extend(p.msg),
+                            (None, false) => {
+                                if let (Some(feed), Some(msg)) = (self.turns, &p.msg) {
+                                    feed.source.dropped(
+                                        &msg.id,
+                                        &format!("the server refused it: {line}"),
+                                    );
+                                }
                             }
                         }
                     }
-                }
-                let running = current
-                    .as_ref()
-                    .filter(|t| !d.peer.closed.contains(t))
-                    .cloned();
-                // A folding row takes a message into the running turn once its id is known.
-                if let (Some(turn), Some(feed), true) = (&running, self.turns, folds && woken) {
-                    woken = false;
-                    while let Some(msg) = feed.source.take_next() {
-                        let id = self.id();
-                        let text = crate::inbox::render(&msg);
-                        let frame = self.c.steer_request(id, &self.thread, turn, &text);
-                        match d.write(&frame) {
-                            Ok(()) => pending.push(Pending {
-                                id,
-                                msg: Some(msg),
-                                steer: true,
-                            }),
-                            Err(e) => {
-                                feed.source
-                                    .dropped(&msg.id, &format!("the server's stdin closed: {e}"));
+                    let running = current
+                        .as_ref()
+                        .filter(|t| !d.peer.closed.contains(t))
+                        .cloned();
+                    // A folding row takes a message into the running turn once its id is known.
+                    if let (Some(turn), Some(feed), true) = (&running, self.turns, folds && woken) {
+                        woken = false;
+                        while let Some(msg) = feed.source.take_next() {
+                            let id = self.id();
+                            let text = crate::inbox::render(&msg);
+                            let frame = self.c.steer_request(id, &self.thread, turn, &text);
+                            match d.write(&frame) {
+                                Ok(()) => pending.push(Pending {
+                                    id,
+                                    msg: Some(msg),
+                                    steer: true,
+                                }),
+                                Err(e) => {
+                                    feed.source.dropped(
+                                        &msg.id,
+                                        &format!("the server's stdin closed: {e}"),
+                                    );
+                                }
                             }
                         }
                     }
+                    // Settled: nothing unanswered, and no turn of marion's still open.
+                    (pending.is_empty() && running.is_none())
+                        .then_some(true)
+                        .or(armed.then_some(false))
+                });
+                match got {
+                    Some(false) => continue,
+                    Some(true) => break Some(()),
+                    None => break None,
                 }
-                // Settled: nothing unanswered, and no turn of marion's still open.
-                (pending.is_empty() && running.is_none()).then_some(())
-            });
+            };
             if settled.is_none() {
                 // A server that died answers nothing more; its stream says what became of the turn.
                 if exited(node) {
                     return Ok(End::Finished);
                 }
-                self.interrupt(node, current.as_deref());
-                return Ok(End::TimedOut);
+                self.interrupt(node, current.as_deref(), INTERRUPTS, INTERRUPT_WAIT);
+                return Ok(match after.expired(Some(self.deadline)).spent() {
+                    true => End::AfterReport,
+                    false => End::TimedOut,
+                });
+            }
+            if let Some(wait) = self.abort_answer.filter(|_| node.aborted()) {
+                // The cancel's own wake, consumed; a turn already closed has nothing to interrupt.
+                node.take_wake();
+                let running = current.filter(|t| !node.peer.closed.contains(t));
+                self.interrupt(node, running.as_deref(), 1, wait);
+                return Ok(End::Cancelled);
             }
             if node.peer.stopped.is_some() {
                 // The turn is still retrying what cannot succeed: end what it started, then let the
@@ -484,31 +570,41 @@ impl Session<'_> {
             let Some(feed) = self.turns else {
                 return Ok(End::Finished);
             };
-            // §7.6's grace turn: a child whose last turn holds no report is asked once, as its next.
+            // The shared rule, §7.6's grace turn included (`TurnFeed::boundary`).
             let since = node.frames_since(node.last_turn_line);
-            feed.ask_for_report(&since, Instant::now() < self.deadline);
-            let msg = match carried.pop_front() {
-                Some(m) => m,
-                None => match feed.source.take_or_seal() {
-                    Some(m) => m,
-                    // Owed a background child's end: wait for the inbox, bounded by the wall clock —
-                    // unless the node reported, which concludes it (§7.6's reported-early exemption).
-                    None if feed.source.held() && !feed.reported(&node.frames_since(0)) => {
-                        if node
-                            .settle_until(self.deadline, |d| d.take_wake().then_some(()))
-                            .is_none()
-                        {
-                            return Ok(if exited(node) {
-                                End::Finished
-                            } else {
-                                End::TimedOut
-                            });
-                        }
-                        // Round again with nothing in flight: the boundary takes the message.
-                        continue;
+            let decided = feed.boundary(
+                carried.pop_front(),
+                feed.report_of(&since),
+                Instant::now() < self.deadline,
+                Descendants::AfterSession,
+                || feed.reported(&node.frames_since(0)),
+            );
+            let msg = match decided {
+                Boundary::Deliver(m) | Boundary::AskForReport(m) => m,
+                // Owed a background child's end: wait for the inbox, bounded by the wall clock.
+                Boundary::Hold => {
+                    if node
+                        .settle_until(self.deadline, |d| d.take_wake().then_some(()))
+                        .is_none()
+                    {
+                        return Ok(if exited(node) {
+                            End::Finished
+                        } else {
+                            End::TimedOut
+                        });
                     }
-                    None => return Ok(End::Finished),
-                },
+                    // Round again with nothing in flight: the boundary takes the message.
+                    continue;
+                }
+                // Idle at the clock with a turn waiting: no turn to interrupt. A steer that lost
+                // its race and still waits here is dropped like the inbox's.
+                Boundary::Expired => {
+                    for m in carried.drain(..) {
+                        feed.source.dropped(&m.id, crate::inbox::CLOCK_SPENT);
+                    }
+                    return Ok(End::TimedOut);
+                }
+                Boundary::End => return Ok(End::Finished),
             };
             let id = self.id();
             let text = crate::inbox::render(&msg);
@@ -516,6 +612,8 @@ impl Session<'_> {
             match node.write(&self.c.turn_request(id, &self.thread, &text)) {
                 Ok(()) => {
                     node.last_turn_line = before;
+                    after = crate::inbox::AfterReport::Unreported;
+                    read = before;
                     pending.push(Pending {
                         id,
                         msg: Some(msg),
@@ -531,15 +629,21 @@ impl Session<'_> {
         }
     }
 
-    /// The wall clock expired mid-turn: interrupt it — again, unanswered, if it does not close —
-    /// then kill what it started. `turn` is `None` when the server never named one.
-    fn interrupt(&mut self, node: &mut Driver<'_>, turn: Option<&str>) {
+    /// End the running turn: interrupt it — up to `tries` times, each given `wait` to close — then
+    /// kill what it started. `turn` is `None` when the server never named one, or none is running.
+    fn interrupt(
+        &mut self,
+        node: &mut Driver<'_>,
+        turn: Option<&str>,
+        tries: usize,
+        wait: Duration,
+    ) {
         // Enumerated **before** the interrupt: ending the turn ends a command's host, and a command
         // that `setsid`s (codex's `exec_command`) then belongs to pid 1, in a group no walk from the
         // server reaches any more.
         let below = crate::kill::groups_below(node.pid);
         if let Some(turn) = turn {
-            for _ in 0..INTERRUPTS {
+            for _ in 0..tries {
                 let id = self.id();
                 if node
                     .write(&self.c.interrupt_request(id, &self.thread, turn))
@@ -547,7 +651,7 @@ impl Session<'_> {
                 {
                     break;
                 }
-                let closed = node.settle_until(Instant::now() + INTERRUPT_WAIT, |d| {
+                let closed = node.settle_until(Instant::now() + wait, |d| {
                     d.peer.closed.iter().any(|t| t == turn).then_some(())
                 });
                 if closed.is_some() {
@@ -570,6 +674,16 @@ impl Session<'_> {
 /// Whether the server's process has exited ([`Driver::exited`]: unreaped).
 fn exited(node: &mut Driver<'_>) -> bool {
     node.exited()
+}
+
+/// The refusal for a server that exited during setup: its own status (it was not marion's kill)
+/// and its stderr, collected as the session is closed.
+fn died(node: &mut Driver<'_>) -> AppServerError {
+    let (end, _) = node.finish(false);
+    AppServerError::DiedBeforeReady {
+        status: crate::duplex::ExitWords::of_parts(end.exit.code, end.exit.signal),
+        stderr: end.stderr,
+    }
 }
 
 /// The answer to `id`, taken out of the driver's index so a later request never sees it.
@@ -606,7 +720,11 @@ mod tests {
     ///   with it running; the server then ends on stdin EOF and leaves it to pid 1;
     /// - `late`: as `hold`, but the steer is refused as arriving after the turn (P6's error);
     /// - `auth`: the turn reports a provider 401 it is retrying, and never completes;
+    /// - `report`: the turn calls marion's `report`, then never completes (a harness retrying after
+    ///   its report);
     /// - `never` / `failed`: marion's MCP server never reports ready / reports failed;
+    /// - `die` / `die0`: the server exits with a line on stderr while marion's MCP server is
+    ///   starting (3) / instead of answering `initialize` (2);
     /// - `refuse`: a `thread/resume` is refused as a missing rollout (P8).
     const FAKE: &str = r#"
 import json, os, subprocess, sys, time
@@ -625,6 +743,8 @@ for line in sys.stdin:
     meth = m.get("method"); i = m.get("id")
     u = "u-%d" % turn
     if meth == "initialize":
+        if mode == "die0":
+            sys.stderr.write("Error: not logged in\n"); sys.stderr.flush(); sys.exit(2)
         out({"id": i, "result": {"userAgent": "fake"}})
     elif meth in ("thread/start", "thread/resume"):
         if meth == "thread/resume" and mode == "refuse":
@@ -633,6 +753,8 @@ for line in sys.stdin:
         out({"id": i, "result": {"thread": {"id": tid}}})
         out({"method": "mcpServer/startupStatus/updated", "params": {"threadId": tid, "name": "marion", "status": "starting", "error": None}})
         if mode == "never": continue
+        if mode == "die":
+            sys.stderr.write("Error: model x not found\n"); sys.stderr.flush(); sys.exit(3)
         time.sleep(0.3)
         st = "failed" if mode == "failed" else "ready"
         note("startup", status=st)
@@ -646,6 +768,8 @@ for line in sys.stdin:
         elif mode == "auth":
             for n in range(3):
                 out({"method": "error", "params": {"error": {"message": "Reconnecting... %d/5" % (n + 1), "additionalDetails": "unexpected status 401 Unauthorized"}, "threadId": "t-1", "turnId": u, "willRetry": True}})
+        elif mode == "report":
+            out({"method": "item/completed", "params": {"turnId": u, "item": {"type": "mcpToolCall", "id": "r1", "server": "marion", "tool": "report", "status": "completed", "arguments": {"narrative": "REPORTED"}}}})
         elif mode == "leave":
             child = subprocess.Popen(["sleep", "60"], start_new_session=True); note("pid", pid=child.pid)
             out({"method": "item/completed", "params": {"turnId": u, "item": {"type": "agentMessage", "id": "m", "text": "left it running"}}})
@@ -717,6 +841,7 @@ for line in sys.stdin:
                 on_line: None,
                 turns,
                 stop_on: None,
+                abort: marion_harness::codex::SPEC.abort.headless,
             }
         }
 
@@ -837,6 +962,40 @@ for line in sys.stdin:
         let run = run_app_server(bed.spec(Duration::from_secs(1), None)).expect("a timed-out run");
         assert!(run.exit.timed_out, "{run:?}");
         assert!(bed.read("turn/start").is_none());
+    }
+
+    /// **A server that exits during setup is refused at once with its exit and its stderr**, as
+    /// the duplex transport refuses one, never after the readiness bound as a server that "did not
+    /// report ready" or "did not answer".
+    #[test]
+    fn a_server_that_dies_during_setup_is_refused_with_its_exit_and_stderr() {
+        for (mode, code, said) in [
+            ("die", 3, "Error: model x not found"),
+            ("die0", 2, "Error: not logged in"),
+        ] {
+            let bed = Bed::new(&format!("as-{mode}"), mode);
+            let started = Instant::now();
+            let e = run_app_server(bed.spec(Duration::from_secs(60), None)).unwrap_err();
+            assert!(
+                matches!(
+                    &e,
+                    AppServerError::DiedBeforeReady { status, stderr }
+                        if *status == crate::duplex::ExitWords::Code(code) && stderr.contains(said)
+                ),
+                "{mode}: {e}"
+            );
+            let words = e.to_string();
+            assert!(
+                words.contains(&format!("exited with code {code}")) && words.contains(said),
+                "{words}"
+            );
+            assert!(!words.contains("within"), "{words}");
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "refused at once, not at the readiness bound"
+            );
+            assert!(bed.read("turn/start").is_none());
+        }
     }
 
     /// A resume the server cannot honour (an ephemeral or unknown thread, P8) is a refusal in its
@@ -969,6 +1128,30 @@ for line in sys.stdin:
         assert_eq!(fx.delivered(), [(id, VIA_NEXT_TURN.to_string())]);
     }
 
+    /// **A turn that runs on after its report is interrupted at the grace, not at the clock**: the
+    /// item that carries the report arms it, the turn never completes, and the session is cut one
+    /// grace later with `turn/interrupt`, recording [`crate::inbox::AfterReport::Spent`].
+    ///
+    /// Mutation: drop the arm in `Session::run` and the session waits out its 20 s bound.
+    #[test]
+    fn a_turn_that_runs_on_after_its_report_is_interrupted_at_the_grace() {
+        let bed = Bed::new("as-after-report", "report");
+        let fx = fed(MidTurn::Queue);
+        let feed = fx
+            .feed
+            .clone()
+            .reading_reports(Arc::new(|stretch: &str| stretch.contains("REPORTED")))
+            .with_report_grace(Duration::from_millis(300));
+        let started = Instant::now();
+        let run = run_app_server(bed.spec(Duration::from_secs(20), Some(feed))).expect("a session");
+        assert!(started.elapsed() < Duration::from_secs(10), "{run:?}");
+        assert_eq!(run.after_report, crate::inbox::AfterReport::Spent);
+        assert_eq!(bed.count("turn/interrupt"), 1, "ended the row's way");
+        // Dated at the report's arrival, a whole grace before the turn was ended.
+        let reported = run.reported_at.expect("the report's arrival is kept").0;
+        assert!(reported.elapsed().unwrap() >= Duration::from_millis(300));
+    }
+
     /// **A message held for the boundary is the next turn** of the same process, journaled
     /// `app-server:next-turn` — a queueing feed, so it waits out the running turn.
     #[test]
@@ -1002,6 +1185,79 @@ for line in sys.stdin:
             serde_json::json!({"threadId": "t-1", "turnId": "u-1"})
         );
         assert_eq!(bed.count("turn/interrupt"), 1, "answered, so not repeated");
+    }
+
+    /// **A cancelled turn is ended by one `turn/interrupt`**, its command killed, and the session
+    /// shut down inside the row's abort grace — a cancel, not a timeout. The lane took no abort, so
+    /// every cancel of a codex node was a SIGKILL at once.
+    ///
+    /// Mutation: attach `wake_port` instead of `abort_port` and the inbox's abort answers `false`.
+    #[test]
+    fn a_cancelled_turn_is_interrupted_within_the_abort_grace() {
+        let bed = Bed::new("as-cancel", "sleep");
+        let fx = fed(MidTurn::Queue);
+        let grace = Duration::from_millis(u64::from(
+            marion_harness::codex::SPEC.abort.headless.grace_ms(),
+        ));
+        let (run, took) = std::thread::scope(|s| {
+            let canceller = s.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(20);
+                while !bed.log().iter().any(|e| e["k"] == "pid") {
+                    assert!(Instant::now() < until, "the turn never started its command");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                fx.inboxes.cancel(&fx.agent);
+                let at = Instant::now();
+                (fx.inboxes.abort(&fx.agent), at)
+            });
+            let run = run_app_server(bed.spec(Duration::from_secs(60), Some(fx.feed.clone())))
+                .expect("the session ends");
+            let (took_abort, at) = canceller.join().unwrap();
+            assert!(took_abort, "the lane takes the abort");
+            (run, at.elapsed())
+        });
+        assert!(
+            took < grace,
+            "ended {took:?} after the cancel, past the {grace:?} grace"
+        );
+        assert!(
+            !run.exit.timed_out,
+            "a cancel is not a session marion timed out: {run:?}"
+        );
+        assert_eq!(bed.count("turn/interrupt"), 1, "one interrupt, answered");
+        assert!(run.stdout.contains("interrupted"), "{}", run.stdout);
+        assert!(
+            marion_testsupport::until(|| dead(bed.pid())),
+            "the cancelled turn's command survived: {:?}",
+            marion_testsupport::liveness(bed.pid())
+        );
+    }
+
+    /// **A row whose headless abort is not the channel's leaves a cancel to the kill**: the inbox's
+    /// abort answers `false`, so the canceller says the kill is all there is.
+    #[test]
+    fn a_row_without_a_channel_abort_does_not_take_a_cancel() {
+        let bed = Bed::new("as-no-abort", "sleep");
+        let fx = fed(MidTurn::Queue);
+        let run = std::thread::scope(|s| {
+            let canceller = s.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(20);
+                while !bed.log().iter().any(|e| e["k"] == "pid") {
+                    assert!(Instant::now() < until, "the turn never started its command");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                fx.inboxes.cancel(&fx.agent);
+                fx.inboxes.abort(&fx.agent)
+            });
+            let run = run_app_server(AppServerSpec {
+                abort: AbortVerb::None { note: "t" },
+                ..bed.spec(Duration::from_secs(3), Some(fx.feed.clone()))
+            })
+            .expect("a session");
+            assert!(!canceller.join().unwrap(), "no abort for this row");
+            run
+        });
+        assert!(run.exit.timed_out, "ended by its clock: {run:?}");
     }
 
     /// **A command that left the tree before the kill dies all the same**: its host ended with the

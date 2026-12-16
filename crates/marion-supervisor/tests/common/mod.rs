@@ -40,6 +40,36 @@ use marion_core::proto::{Call, Frame, Outcome, Request, RequestId};
 use marion_supervisor::socket::{SocketPaths, own_uid, socket_paths};
 use serde_json::Value;
 
+/// The lane a headless `opencode` node runs on, by the release first on `PATH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpencodeLane {
+    /// Below 2.0.0: `opencode run --format json`, one launch per turn.
+    Run,
+    /// From 2.0.0: `opencode acp` (`HeadlessLane::AcpFrom` on the row).
+    Acp,
+}
+
+/// **Whether a headless `opencode` node of the release first on `PATH` runs on `lane`**, the lane
+/// the calling test covers. A test asked on the other lane says so on stderr, naming the release,
+/// and is skipped: there is no node of its lane to drive. Read through the supervisor's own lane
+/// choice, so a test and a launch cannot disagree on which lane a release takes.
+pub fn opencode_on_lane(test: &str, lane: OpencodeLane) -> bool {
+    let ty = marion_core::agent_type::builtin("opencode").expect("the built-in resolves");
+    let found = match marion_supervisor::run::on_headless_lane(ty).harness {
+        marion_core::harness::Harness::OpenCode => OpencodeLane::Run,
+        _ => OpencodeLane::Acp,
+    };
+    if found == lane {
+        return true;
+    }
+    eprintln!(
+        "{test}: skipped: it covers opencode's {lane:?} lane, and the opencode first on PATH \
+         ({:?}) runs a headless node on its {found:?} lane",
+        marion_testsupport::gate("opencode")
+    );
+    false
+}
+
 /// A bound that exists only to fail: nothing here waits on work a test has not already caused.
 const BOUND: Duration = Duration::from_secs(60);
 
@@ -131,6 +161,9 @@ impl Supervisor {
                 "--detached",
             ])
             .env("PATH", path_env)
+            // The bed names its state with the flag and its trust store with `XDG_DATA_HOME`; an
+            // exported `MARION_STATE_DIR` would move the store away from the bed's.
+            .env_remove("MARION_STATE_DIR")
             .envs(extra.iter().map(|(k, v)| (*k, *v)))
             .env(
                 marion_harness::os_sandbox::SANDBOX_ENV,
@@ -304,14 +337,16 @@ pub fn needs_wider_opt_in(root: &str, child: &str) -> bool {
     let ty = |n: &str| {
         marion_core::agent_type::builtin(n).unwrap_or_else(|| panic!("{n} is a built-in type"))
     };
+    let typed =
+        |t: &marion_core::agent_type::AgentType| marion_harness::authority::Hold::of(t, false);
     // Judged as the supervisor judges a canned tree on this host: marion's own sandbox contains
     // the nodes it will run under it.
     let host = marion_harness::containment::Host::here(marion_harness::Auth::Canned, true);
     let (root, child) = (ty(root), ty(child));
     marion_harness::authority::permits_between(
-        &marion_harness::authority::Authority::on(&root, host),
+        &marion_harness::authority::Authority::launched(&root, host, typed(&root)),
         &root.name,
-        &marion_harness::authority::Authority::on(&child, host),
+        &marion_harness::authority::Authority::launched(&child, host, typed(&child)),
         &child.name,
     )
     .is_err()

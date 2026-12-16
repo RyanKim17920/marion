@@ -185,14 +185,16 @@ impl Walk<'_> {
         let root_prompt = contract.is_none() && node.is_root();
         let (task, task_withheld) = match &contract {
             Some(c) => (Some(crate::node_detail::task_sent(c)), false),
-            None if root_prompt => match std::fs::read_to_string(dir.prompt()) {
-                Ok(p) if self.opts.include_prompt => (
-                    Some(crate::node_detail::task_of(&p, Vec::new(), Vec::new())),
-                    false,
-                ),
-                Ok(_) => (None, true),
-                Err(_) => (None, false),
-            },
+            None if root_prompt => {
+                match crate::node_detail::kept_prompt(self.project, &node.agent_id) {
+                    Some(p) if self.opts.include_prompt => (
+                        Some(crate::node_detail::task_of(&p, Vec::new(), Vec::new())),
+                        false,
+                    ),
+                    Some(_) => (None, true),
+                    None => (None, false),
+                }
+            }
             None => (None, false),
         };
 
@@ -209,7 +211,10 @@ impl Walk<'_> {
         let label = crate::handler::summarize(node, false)
             .map(|s| crate::node_label::label_of(&s))
             .unwrap_or_else(|_| format!("{agent_type} {short}"));
-        let usage = node.usage.or(completion.and_then(|c| c.usage));
+        // What the journal holds, a lost run's figure so far included: an export is read with no
+        // live figure for any run.
+        let spent = node.on_record();
+        let usage = spent.usage.or(completion.and_then(|c| c.usage));
         let changed = completion.map(|c| c.changed_paths.len() + c.changed_paths_omitted);
         let report = NodeReport {
             short,
@@ -219,7 +224,10 @@ impl Walk<'_> {
             harness: harness.cli_name(),
             agent_type,
             model: node.model.clone(),
-            status: crate::node_label::state_label(node.state, node.reap_state),
+            status: super::model::NodeStatus {
+                state: node.state,
+                reap: node.reap_state,
+            },
             task,
             task_withheld,
             steers: self
@@ -282,8 +290,10 @@ impl Walk<'_> {
         };
         let own = Own {
             tokens: usage.map(|u| u.total()),
+            usd: usage.map(|_| spent.cost.usd),
+            basis: usage.and(spent.cost.basis),
             changed: changed.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-            live: !node.state.is_exited() && node.reap_state == ReapState::Live,
+            live: !node.state.is_terminal() && node.reap_state == ReapState::Live,
             started,
             ended,
         };

@@ -66,20 +66,32 @@ pub enum NodeState {
     Idle,
     Blocked(BlockReason),
     Exited(ExitStatus),
+    /// **marion abandoned the launch before the node's process existed** — a refused compile, a
+    /// worktree or config document that could not be made, a harness that would not start. As
+    /// final as an exit, but nothing ran, so there is no exit status, nothing to resume and no
+    /// spend; the journal's `SpawnAborted` carries the reason, which views say beside it.
+    LaunchFailed,
 }
 
 impl NodeState {
-    /// §7.6's gating set names `state == Exited(_)` as one of its two disjuncts; this is that
-    /// half. The other half is [`ReapState::is_terminal_for_gating`], and **neither is the whole
-    /// rule** — the rule is their disjunction, which lives with the gate, not here.
-    pub fn is_exited(self) -> bool {
-        matches!(self, NodeState::Exited(_))
+    /// **Nothing more will happen to this lifetime of the node**: its process exited, or its launch
+    /// failed before one existed. §7.6's gating set names `state == Exited(_)` as one of its two
+    /// disjuncts, and a launch that failed is that half too: nothing is left to wait for. The other
+    /// half is [`ReapState::is_terminal_for_gating`], and **neither is the whole rule** — the rule
+    /// is their disjunction, which lives with the gate, not here.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, NodeState::Exited(_) | NodeState::LaunchFailed)
     }
 
     pub fn exit_status(self) -> Option<ExitStatus> {
         match self {
             NodeState::Exited(s) => Some(s),
-            _ => None,
+            NodeState::Spawning
+            | NodeState::Ready
+            | NodeState::Running
+            | NodeState::Idle
+            | NodeState::Blocked(_)
+            | NodeState::LaunchFailed => None,
         }
     }
 }
@@ -144,6 +156,7 @@ mod tests {
                 NodeState::Exited(ExitStatus::TimedOut),
                 r#"{"Exited":"TimedOut"}"#,
             ),
+            (NodeState::LaunchFailed, r#""LaunchFailed""#),
         ];
         for (state, wire) in cases {
             assert_eq!(serde_json::to_string(&state).unwrap(), wire);
@@ -166,8 +179,10 @@ mod tests {
     #[test]
     fn the_gating_disjuncts_are_each_only_half_the_rule() {
         // §7.6 is emphatic that ReapedIdle and Orphaned gate *even though neither is an exit*.
-        assert!(!NodeState::Running.is_exited());
-        assert!(NodeState::Exited(ExitStatus::Ok).is_exited());
+        assert!(!NodeState::Running.is_terminal());
+        assert!(NodeState::Exited(ExitStatus::Ok).is_terminal());
+        assert!(NodeState::LaunchFailed.is_terminal());
+        assert_eq!(NodeState::LaunchFailed.exit_status(), None);
         assert!(!ReapState::Live.is_terminal_for_gating());
         assert!(ReapState::ReapedIdle.is_terminal_for_gating());
         assert!(ReapState::Orphaned.is_terminal_for_gating());

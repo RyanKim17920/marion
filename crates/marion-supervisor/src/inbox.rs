@@ -52,7 +52,7 @@ use marion_core::contract::{AgentId, TaskId};
 use marion_core::journal::{
     MessageDelivered, MessageDropped, MessageQueued, MessageSource, RecordKind,
 };
-use marion_harness::spec::{MidTurn, TurnDelivery};
+use marion_harness::spec::{MidTurn, OwedReport, TurnDelivery};
 
 /// Marion's name for one message, shared by the records that audit it.
 pub type MessageId = String;
@@ -155,20 +155,27 @@ impl TurnSource for BoundInbox {
 /// `parse_stream`). What a feed asks with before it lets a child end unreported.
 pub type ReportReader = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// **Everything a typed-turn driver needs to take more than the turn it was launched with**: the
-/// node's inbox, and what its row does with a message that arrives while a turn is running
-/// ([`MidTurn`], measured per harness and per ACP agent in S31).
+/// **Everything a turn driver needs to take more than the turn it was launched with**: the node's
+/// inbox, what its row does with a message that arrives while a turn is running ([`MidTurn`],
+/// measured per harness and per ACP agent in S31), and whether its row can be asked for a report
+/// it still owes ([`OwedReport`]).
 #[derive(Clone)]
 pub struct TurnFeed {
     pub source: Arc<dyn TurnSource>,
     pub mid_turn: MidTurn,
+    /// What [`Self::boundary`] does with a turn that left the node's report owed — the row's
+    /// [`TurnDelivery::owed_report`], narrowed by a lane that finds it cannot carry a turn after
+    /// all (a relaunch whose stream named no session).
+    pub owed_report: OwedReport,
     /// How to tell a turn that reported from one that did not — a child's feed only, since a root
-    /// never reports. `None` asks for nothing ([`Self::ask_for_report`]).
+    /// never reports. `None` owes nothing ([`Self::report_of`]).
     pub reports: Option<ReportReader>,
     /// How to tell a turn that ended on the harness's own failure claim (a usage limit, a refused
     /// key) — which marion does not answer with a request for a report, as the relaunch lane does
     /// not relaunch an involuntary stop. `None` reads no turn as failed.
     pub failures: Option<ReportReader>,
+    /// How long a turn may run on after the node's report ([`AfterReport`]): [`REPORT_GRACE`].
+    pub report_grace: std::time::Duration,
 }
 
 impl TurnFeed {
@@ -182,8 +189,10 @@ impl TurnFeed {
         TurnFeed {
             source,
             mid_turn,
+            owed_report: delivery.owed_report(),
             reports: None,
             failures: None,
+            report_grace: REPORT_GRACE,
         }
     }
 
@@ -203,21 +212,17 @@ impl TurnFeed {
         }
     }
 
-    /// **At the node's last boundary, one re-prompt for a report it never made** (§7.6's grace
-    /// turn): `since` is what the node wrote since its last turn was delivered, and `time_left`
-    /// whether its clock can carry one more. Queues marion's request when that stretch holds no
-    /// report or failure claim and the node has not been asked before; the driver's `take_or_seal` then takes it
-    /// as the next turn, the way it takes a steer. `true` iff a request was queued.
-    pub fn ask_for_report(&self, since: &str, time_left: bool) -> bool {
+    /// **Where `since` — what the node wrote since its last turn was delivered — leaves its
+    /// report**, read the row's way: [`Report::Excused`] for a feed that reads none (a root's) or
+    /// a stretch that holds the harness's own failure claim.
+    pub fn report_of(&self, since: &str) -> Report {
         match &self.reports {
-            Some(reported)
-                if time_left
-                    && !reported(since)
-                    && !self.failures.as_ref().is_some_and(|failed| failed(since)) =>
-            {
-                self.source.request_report()
+            None => Report::Excused,
+            Some(reported) if reported(since) => Report::Made,
+            Some(_) if self.failures.as_ref().is_some_and(|failed| failed(since)) => {
+                Report::Excused
             }
-            _ => false,
+            Some(_) => Report::Owed,
         }
     }
 
@@ -229,10 +234,251 @@ impl TurnFeed {
         self.reports.as_ref().is_some_and(|r| r(stretch))
     }
 
+    /// [`AfterReport::after_line`], the turn's stream (`turn`, read only when `line` may carry the
+    /// report) read the row's way. A feed that reads no report (a root's) never arms the grace.
+    pub fn after_line(
+        &self,
+        state: AfterReport,
+        line: &str,
+        turn: impl FnOnce() -> String,
+    ) -> AfterReport {
+        state.after_line(line, self.report_grace, || self.reported(&turn()))
+    }
+
+    /// The same feed, its turns given `grace` after a report rather than [`REPORT_GRACE`]: a test's
+    /// way to watch the grace run out without waiting a minute for it.
+    pub fn with_report_grace(self, grace: std::time::Duration) -> Self {
+        TurnFeed {
+            report_grace: grace,
+            ..self
+        }
+    }
+
     /// A message that arrives mid-turn is written at once rather than held for the boundary.
     pub fn folds(&self) -> bool {
         self.mid_turn == MidTurn::Fold
     }
+
+    /// **The decision at every lane's turn boundary** — the duplex, ACP, app-server and
+    /// continuation drivers all take it here, in this order:
+    ///
+    /// 1. **A message already waiting is the next turn**: `carried` (one the lane already holds),
+    ///    else the inbox's oldest.
+    /// 2. Otherwise a lane that holds for live descendants here ([`Descendants::Gate`]) holds, and
+    ///    a message that ends the hold is the next turn.
+    /// 3. Otherwise **a turn that left the report owed ([`Report::Owed`]), on a row that can take
+    ///    one more ([`OwedReport::AskOnce`]), is answered with marion's one request**, which is
+    ///    the next turn ([`Boundary::AskForReport`]). The inbox asks a node at most once, never
+    ///    while a backgrounded child's end is still owed to it (that end is its next turn), and
+    ///    never once it is cancelled, so the wait for a report is one turn inside the node's clock.
+    /// 4. Otherwise the inbox is taken or sealed in one step; an empty inbox still owed a
+    ///    background child's end holds ([`Boundary::Hold`]) — unless `reported` (asked only then,
+    ///    as it reads the node's whole stream) says the node concluded.
+    ///
+    /// No turn starts past the node's clock: with `time_left` false, a message that would be the
+    /// next turn is dropped by name ([`CLOCK_SPENT`]) with every other waiting one, nothing is
+    /// asked, and the decision is [`Boundary::Expired`].
+    pub fn boundary(
+        &self,
+        carried: Option<Message>,
+        report: Report,
+        time_left: bool,
+        descendants: Descendants<'_>,
+        reported: impl FnOnce() -> bool,
+    ) -> Boundary {
+        let waiting = match (carried.or_else(|| self.source.take_next()), descendants) {
+            (Some(m), _) => Some(m),
+            (None, Descendants::Gate(hold)) => hold(),
+            (None, Descendants::AfterSession) => None,
+        };
+        if let Some(m) = waiting {
+            return self.start(m, time_left);
+        }
+        if time_left && report == Report::Owed && self.owed_report == OwedReport::AskOnce {
+            self.source.request_report();
+        }
+        match self.source.take_or_seal() {
+            Some(m) => self.start(m, time_left),
+            None if self.source.held() && !reported() => Boundary::Hold,
+            None => Boundary::End,
+        }
+    }
+
+    /// `m` as the next turn, or, past the clock, dropped with every other waiting message.
+    fn start(&self, m: Message, time_left: bool) -> Boundary {
+        if time_left {
+            return match m.source {
+                Source::ReportRequested => Boundary::AskForReport(m),
+                _ => Boundary::Deliver(m),
+            };
+        }
+        let mut next = Some(m);
+        while let Some(m) = next {
+            self.source.dropped(&m.id, CLOCK_SPENT);
+            next = self.source.take_or_seal();
+        }
+        Boundary::Expired
+    }
+}
+
+/// Why a message taken for a node's next turn was dropped at a boundary past the node's clock.
+pub const CLOCK_SPENT: &str =
+    "the node's wall clock is spent, so no next turn can carry this message";
+
+/// **How long a turn may run on after the node's report** before marion ends it ([`AfterReport`]).
+///
+/// After `report` a well-behaved harness has one model round trip left: the tool's answer goes back
+/// to the model, which closes the turn with a line of text. Sixty seconds covers that round trip on
+/// a slow or loaded provider, and is short beside the default wall clock (900 s): a turn still
+/// running past it is a harness retrying or looping on work that is already reported (opencode 2.x
+/// retried a 503 for minutes after its report, backing off longer each time), and the contract
+/// already holds everything it will record.
+pub const REPORT_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// **The argument every `report` call carries** (its one required field): a line that does not
+/// name it cannot be the one that holds the report, so [`AfterReport::after_line`] reads the
+/// turn's stream only on a line that does.
+const REPORT_ARGUMENT: &str = "narrative";
+
+/// **Where a running turn stands toward the node's report** — the one rule every turn lane holds
+/// a turn to once it has reported: armed once, by the first line of the turn that the row reads as
+/// its report, then the turn has [`REPORT_GRACE`] to end on its own, after which the lane ends it
+/// the way it ends a turn at the wall clock (the row's abort, then the process tree) and records
+/// [`AfterReport::Spent`]. The grace is a deadline the lane's own wait already runs to
+/// ([`Self::bound`]), so it costs no timer of its own and no wakeup until it is due.
+///
+/// A new turn marion delivers starts [`AfterReport::Unreported`] again: a report concludes the turn
+/// it was made in, and a turn a steer asked for is work of its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AfterReport {
+    /// No report in the running turn.
+    #[default]
+    Unreported,
+    /// The node reported at `at`, the moment the line carrying its report arrived; the turn has
+    /// until `until` to end.
+    Grace {
+        until: std::time::Instant,
+        at: marion_core::encoding::SystemTime,
+    },
+    /// The grace ran out with the turn still running, and the lane ended it.
+    Spent,
+}
+
+impl AfterReport {
+    /// The state after the turn's stream gained `line`: [`Self::Grace`] for `grace` from now, the
+    /// first time a line that may carry the report finds the turn's stream (`reported`) holding
+    /// it; unchanged otherwise.
+    pub fn after_line(
+        self,
+        line: &str,
+        grace: std::time::Duration,
+        reported: impl FnOnce() -> bool,
+    ) -> Self {
+        match self {
+            AfterReport::Unreported if line.contains(REPORT_ARGUMENT) && reported() => {
+                AfterReport::Grace {
+                    until: std::time::Instant::now() + grace,
+                    at: marion_core::encoding::SystemTime(std::time::SystemTime::now()),
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// **When the running turn's report arrived**: the instant its grace armed, while it runs.
+    /// A lane keeps it past the turn as `reported = after.reported_at().or(reported)`, so the
+    /// contract's `timestamps.reported` is the arrival of the last report any turn made — the
+    /// report whose narrative the contract states.
+    pub fn reported_at(self) -> Option<marion_core::encoding::SystemTime> {
+        match self {
+            AfterReport::Grace { at, .. } => Some(at),
+            AfterReport::Unreported | AfterReport::Spent => None,
+        }
+    }
+
+    /// **What a wait inside the turn runs to**: the node's `clock`, or the grace's end where that
+    /// is earlier.
+    pub fn bound(self, clock: std::time::Instant) -> std::time::Instant {
+        match self {
+            AfterReport::Grace { until, .. } => clock.min(until),
+            AfterReport::Unreported | AfterReport::Spent => clock,
+        }
+    }
+
+    /// [`Self::bound`] for a lane whose clock may be absent (a root with no wall clock).
+    pub fn bound_of(self, clock: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        match (self, clock) {
+            (_, Some(clock)) => Some(self.bound(clock)),
+            (AfterReport::Grace { until, .. }, None) => Some(until),
+            (AfterReport::Unreported | AfterReport::Spent, None) => None,
+        }
+    }
+
+    /// **A wait inside the turn reached its bound**: [`Self::Spent`] where the grace was what ran
+    /// out (the lane then ends the turn as reported), unchanged where it was the clock.
+    pub fn expired(self, clock: Option<std::time::Instant>) -> Self {
+        match self {
+            AfterReport::Grace { until, .. }
+                if std::time::Instant::now() >= until && clock.is_none_or(|c| until < c) =>
+            {
+                AfterReport::Spent
+            }
+            other => other,
+        }
+    }
+
+    /// Whether the lane ended the turn on the grace.
+    pub fn spent(self) -> bool {
+        self == AfterReport::Spent
+    }
+}
+
+/// **Where the turn that just ended leaves the node's report** — what [`TurnFeed::boundary`]
+/// reads to decide whether to ask for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Report {
+    /// The turn reported.
+    Made,
+    /// The turn ended without the report the node owes.
+    Owed,
+    /// Nothing to ask for: the node owes no report (a root), or its turn ended on the harness's
+    /// own failure claim, which a request would not cure.
+    Excused,
+}
+
+/// **Where a lane holds its node for live descendants** (§7.6): the one difference between lanes
+/// the boundary rule keeps, named here rather than left to which driver runs.
+pub enum Descendants<'a> {
+    /// The node is still in its session at the boundary, and the rule's own hold is the wait: a
+    /// backgrounded child's end owed to it is waited for ([`Boundary::Hold`]) as its next turn,
+    /// and it is not asked for its report while that end is owed. §7.6's gate runs once, after the
+    /// session ends (`run.rs`). The typed lanes (duplex, ACP, app-server), whose event loops wait
+    /// on the node's own channel and its inbox, with no registry signal to hold on.
+    AfterSession,
+    /// The node is a stopped process between runs, so the lane runs §7.6's gate here, before the
+    /// rule asks: the hook waits for the node's live descendants on the registry's change signal
+    /// and on the inbox, and returns a message that ends the hold early. The continuation lane.
+    Gate(&'a mut dyn FnMut() -> Option<Message>),
+}
+
+/// What a turn driver does at a turn boundary ([`TurnFeed::boundary`]).
+#[derive(Debug)]
+pub enum Boundary {
+    /// Write this message as the node's next turn.
+    Deliver(Message),
+    /// **The node's report is owed and its row can take another turn**: marion's one request for
+    /// it is the node's next turn, written like any message. Not asked twice, so the node's next
+    /// boundary without a message ends it.
+    AskForReport(Message),
+    /// Nothing waits, and a background child's end is still owed to a node that has not reported:
+    /// wait for the node's port, then decide again.
+    Hold,
+    /// The node's wall clock is spent with a turn still waiting: it takes no more turns, the lane
+    /// ends it as timed out, and what waited was dropped by name.
+    Expired,
+    /// The node takes no more turns: its inbox sealed, or it reported, which concludes it however
+    /// much it is owed (§7.6's reported-early exemption). A report still owed here is missing.
+    End,
 }
 
 impl std::fmt::Debug for TurnFeed {
@@ -338,8 +584,8 @@ pub enum Source {
     /// Marion itself: the recipient's spend crossed its budget's warn line ([`crate::budget`]).
     BudgetWarning {
         scope: marion_core::budget::BudgetScope,
-        spent: u64,
-        limit: u64,
+        spent: marion_core::price::Usd,
+        limit: marion_core::price::Usd,
     },
     /// Marion itself: a race the recipient backgrounded was decided. The text is the decision as
     /// a `wait` on the race would return it.
@@ -486,18 +732,20 @@ pub const REPORT_REQUEST: &str = "marion: your turn ended without a call to mari
 /// **marion's warning that a node's budget is nearly spent** — what its next turn reads.
 pub fn budget_warning_text(
     scope: marion_core::budget::BudgetScope,
-    spent: u64,
-    limit: u64,
+    spent: marion_core::price::Usd,
+    limit: marion_core::price::Usd,
+    basis: marion_core::price::Basis,
 ) -> String {
     let whose = match scope {
-        marion_core::budget::BudgetScope::Node => "your token budget",
+        marion_core::budget::BudgetScope::Node => "your budget",
         marion_core::budget::BudgetScope::Tree => {
-            "the token budget you share with the agents you spawned"
+            "the budget you share with the agents you spawned"
         }
     };
     format!(
-        "marion: {spent} of {limit} tokens of {whose} are spent. At {limit} marion stops you and \
-         everything below you, keeping the work you committed: wrap up, commit, and report now."
+        "marion: {spent} of the {limit} of {whose} is spent{}. At {limit} marion stops you and \
+         everything below you, keeping the work you committed: wrap up, commit, and report now.",
+        basis.note()
     )
 }
 
@@ -700,7 +948,8 @@ impl Inboxes {
 
     /// **Queue marion's request that `agent` report** ([`REPORT_REQUEST`]), journaled like any
     /// message and taken at the node's boundary like one. **At most once per node**: `false`,
-    /// and nothing queued, when it was asked before, or its inbox is sealed or absent — **or a
+    /// and nothing queued, when it was asked before, or its inbox is sealed, cancelled (a cancel
+    /// or a spent budget asked the node to stop, not to say more) or absent — **or a
     /// backgrounded child's end is still owed to it**: that end is its next turn, and asking now
     /// would press it to report before its children are done (§7.6 holds first, then asks).
     pub fn request_report(&self, agent: &AgentId) -> bool {
@@ -708,7 +957,7 @@ impl Inboxes {
             let mut boxes = self.lock();
             let Some(inbox) = boxes
                 .get_mut(agent)
-                .filter(|b| !b.sealed && !b.asked_for_report && b.owed == 0)
+                .filter(|b| !b.sealed && !b.cancelled && !b.asked_for_report && b.owed == 0)
             else {
                 return false;
             };
@@ -990,6 +1239,319 @@ pub(crate) mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    /// **The one boundary rule, over every case a lane meets, under each policy.** Each row sets
+    /// up the inbox and the turn that just ended, then states what the rule decides under
+    /// [`OwedReport::AskOnce`] (a row that can take another turn) and [`OwedReport::EndMissing`]
+    /// (one that cannot), and what it leaves behind: the inbox sealed, the whole stream read,
+    /// messages dropped past the clock, the descendant hold run. Every row runs under both
+    /// [`Descendants`] kinds; a gate that ends its hold with a message is its own row.
+    #[test]
+    fn the_boundary_rule_decides_every_case_under_each_policy() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Want {
+            Deliver(&'static str),
+            Ask,
+            Hold,
+            Expired,
+            End,
+        }
+        #[derive(Clone, Copy, Default)]
+        struct Given {
+            queued: bool,
+            carried: bool,
+            child_end_owed: bool,
+            asked_before: bool,
+            cancelled: bool,
+            clock_spent: bool,
+            reported_whole: bool,
+            gate_wakes: bool,
+        }
+        struct Case {
+            name: &'static str,
+            given: Given,
+            report: Report,
+            ask_once: Want,
+            end_missing: Want,
+            read_whole: bool,
+            dropped: usize,
+        }
+        let g = Given::default();
+        let case = |name, given, report, ask_once, end_missing| Case {
+            name,
+            given,
+            report,
+            ask_once,
+            end_missing,
+            read_whole: false,
+            dropped: 0,
+        };
+        let cases = [
+            // The turn reported.
+            case("report delivered", g, Report::Made, Want::End, Want::End),
+            case(
+                "report delivered, a steer waits",
+                Given { queued: true, ..g },
+                Report::Made,
+                Want::Deliver("queued"),
+                Want::Deliver("queued"),
+            ),
+            // The report is owed and was never asked for.
+            case(
+                "report owed, never asked",
+                g,
+                Report::Owed,
+                Want::Ask,
+                Want::End,
+            ),
+            case(
+                "report owed, a steer waits: the steer first, nothing asked yet",
+                Given { queued: true, ..g },
+                Report::Owed,
+                Want::Deliver("queued"),
+                Want::Deliver("queued"),
+            ),
+            case(
+                "report owed, a carried steer beats the queue",
+                Given {
+                    queued: true,
+                    carried: true,
+                    ..g
+                },
+                Report::Owed,
+                Want::Deliver("carried"),
+                Want::Deliver("carried"),
+            ),
+            Case {
+                read_whole: true,
+                ..case(
+                    "report owed, a child's end owed: hold, ask later",
+                    Given {
+                        child_end_owed: true,
+                        ..g
+                    },
+                    Report::Owed,
+                    Want::Hold,
+                    Want::Hold,
+                )
+            },
+            Case {
+                read_whole: true,
+                ..case(
+                    "a child's end owed but the node reported: reported early, end",
+                    Given {
+                        child_end_owed: true,
+                        reported_whole: true,
+                        ..g
+                    },
+                    Report::Owed,
+                    Want::End,
+                    Want::End,
+                )
+            },
+            // The report is still owed after marion's one request.
+            case(
+                "report owed after the nudge",
+                Given {
+                    asked_before: true,
+                    ..g
+                },
+                Report::Owed,
+                Want::End,
+                Want::End,
+            ),
+            // The clock is spent.
+            case(
+                "clock spent, nothing waits: no ask",
+                Given {
+                    clock_spent: true,
+                    ..g
+                },
+                Report::Owed,
+                Want::End,
+                Want::End,
+            ),
+            Case {
+                dropped: 1,
+                ..case(
+                    "clock spent, a steer waits: dropped, expired",
+                    Given {
+                        clock_spent: true,
+                        queued: true,
+                        ..g
+                    },
+                    Report::Owed,
+                    Want::Expired,
+                    Want::Expired,
+                )
+            },
+            Case {
+                dropped: 2,
+                ..case(
+                    "clock spent, carried and queued: both dropped",
+                    Given {
+                        clock_spent: true,
+                        queued: true,
+                        carried: true,
+                        ..g
+                    },
+                    Report::Owed,
+                    Want::Expired,
+                    Want::Expired,
+                )
+            },
+            // A cancel (or a spent budget, which cancels the subtree).
+            case(
+                "cancel requested",
+                Given {
+                    cancelled: true,
+                    ..g
+                },
+                Report::Owed,
+                Want::End,
+                Want::End,
+            ),
+            // The harness's own failure claim, or a node that owes no report (a root).
+            case(
+                "failure claim or no report owed",
+                g,
+                Report::Excused,
+                Want::End,
+                Want::End,
+            ),
+        ];
+        let gate_case = case(
+            "a descendant's end wakes the hold",
+            Given {
+                gate_wakes: true,
+                ..g
+            },
+            Report::Owed,
+            Want::Deliver("woken"),
+            Want::Deliver("woken"),
+        );
+        let policies = [OwedReport::AskOnce, OwedReport::EndMissing];
+        let runs = cases
+            .iter()
+            .flat_map(|c| [(c, false), (c, true)])
+            .chain([(&gate_case, true)]);
+        for (c, gated) in runs {
+            for policy in policies {
+                let name = format!("{} ({policy:?}, gate here: {gated})", c.name);
+                let given = c.given;
+                let (inboxes, log) = recording();
+                let inboxes = Arc::new(inboxes);
+                let a = id("a");
+                inboxes.open(&a);
+                if given.queued {
+                    inboxes
+                        .enqueue(&a, TYPED, Source::Operator, "queued".into())
+                        .unwrap();
+                }
+                if given.child_end_owed {
+                    assert!(inboxes.owe(&a));
+                }
+                if given.asked_before {
+                    assert!(inboxes.request_report(&a));
+                    let m = inboxes.take_next(&a).unwrap();
+                    assert_eq!(m.source, Source::ReportRequested, "{name}");
+                }
+                if given.cancelled {
+                    inboxes.cancel(&a);
+                }
+                let feed = TurnFeed {
+                    owed_report: policy,
+                    ..TurnFeed::new(
+                        Arc::new(BoundInbox::new(Arc::clone(&inboxes), a.clone())),
+                        TYPED,
+                    )
+                };
+                let carried = given.carried.then(|| Message {
+                    id: "m-carried".into(),
+                    source: Source::Operator,
+                    text: "carried".into(),
+                    queued_at: SystemTime::now(),
+                });
+                let mut held = 0;
+                let mut hold = || {
+                    held += 1;
+                    given.gate_wakes.then(|| Message {
+                        id: "m-woken".into(),
+                        source: Source::Operator,
+                        text: "woken".into(),
+                        queued_at: SystemTime::now(),
+                    })
+                };
+                let descendants = if gated {
+                    Descendants::Gate(&mut hold)
+                } else {
+                    Descendants::AfterSession
+                };
+                let mut read = false;
+                let got = feed.boundary(carried, c.report, !given.clock_spent, descendants, || {
+                    read = true;
+                    given.reported_whole
+                });
+                let got = match got {
+                    Boundary::Deliver(m) => match m.text.as_str() {
+                        "queued" => Want::Deliver("queued"),
+                        "carried" => Want::Deliver("carried"),
+                        "woken" => Want::Deliver("woken"),
+                        other => panic!("{name}: delivered {other:?}"),
+                    },
+                    Boundary::AskForReport(m) => {
+                        assert_eq!(m.source, Source::ReportRequested, "{name}");
+                        Want::Ask
+                    }
+                    Boundary::Hold => Want::Hold,
+                    Boundary::Expired => Want::Expired,
+                    Boundary::End => Want::End,
+                };
+                let want = match policy {
+                    OwedReport::AskOnce => c.ask_once,
+                    OwedReport::EndMissing => c.end_missing,
+                };
+                assert_eq!(got, want, "{name}");
+                if given.queued && given.carried {
+                    let left = usize::from(!given.clock_spent);
+                    assert_eq!(inboxes.queued(&a), left, "{name}: the queued message stays");
+                }
+                let accepts = inboxes
+                    .enqueue(&a, TYPED, Source::Operator, "late".into())
+                    .is_ok();
+                // A cancelled inbox refuses whether or not it sealed; an owed one does not seal.
+                if !given.cancelled {
+                    let sealed = matches!(want, Want::End | Want::Expired) && !given.child_end_owed;
+                    assert_eq!(!accepts, sealed, "{name}: sealed");
+                }
+                assert_eq!(read, c.read_whole, "{name}: the whole stream read");
+                let dropped = records(&log)
+                    .iter()
+                    .filter(
+                        |r| matches!(r, RecordKind::MessageDropped(d) if d.reason == CLOCK_SPENT),
+                    )
+                    .count();
+                assert_eq!(dropped, c.dropped, "{name}: dropped past the clock");
+                let gate_ran = gated && !given.queued && !given.carried;
+                assert_eq!(held, usize::from(gate_ran), "{name}: the hold ran");
+                if matches!(want, Want::Deliver(_)) {
+                    assert!(
+                        given.asked_before
+                            || !records(&log).iter().any(|r| {
+                                matches!(
+                                    r,
+                                    RecordKind::MessageQueued(MessageQueued {
+                                        source: MessageSource::ReportRequested,
+                                        ..
+                                    })
+                                )
+                            }),
+                        "{name}: a waiting turn is taken before anything is asked"
+                    );
+                }
+            }
+        }
     }
 
     /// Messages come out in the order they went in, each once.
@@ -1564,42 +2126,50 @@ pub(crate) mod tests {
         assert!(!inboxes.request_report(&a), "sealed: nothing more is asked");
     }
 
-    /// **The feed asks only where it can and should**: a node whose last turn holds no report,
-    /// with time left, on a feed that knows how to read a report (a child's). A root's feed has
-    /// no reader, since a root never reports.
+    /// **A cancelled node is not asked for its report**: a cancel (or a spent budget, which
+    /// cancels the subtree) stops the node, and its boundary before the seal must not queue — and
+    /// journal — a request no turn will carry.
     #[test]
-    fn a_feed_asks_for_a_report_only_for_an_unreported_turn_with_time_left() {
+    fn a_cancelled_node_is_not_asked_for_its_report() {
+        let (inboxes, log) = recording();
+        let a = id("a");
+        inboxes.open(&a);
+        inboxes.cancel(&a);
+        assert!(!inboxes.request_report(&a));
+        assert!(
+            records(&log).is_empty(),
+            "nothing queued, nothing journaled"
+        );
+        assert_eq!(inboxes.take_or_seal(&a), None);
+    }
+
+    /// **The feed reads where a turn leaves the report, the row's way**: a stretch with the
+    /// report made it; one without owes it — unless it holds the harness's own failure claim, or
+    /// the feed reads no reports at all (a root's, since a root never reports), which excuses it.
+    #[test]
+    fn a_feed_reads_a_turn_as_reported_owed_or_excused() {
         let (inboxes, _) = recording();
         let inboxes = Arc::new(inboxes);
-        let feed = |agent: &str, reads: bool| {
-            let a = id(agent);
-            inboxes.open(&a);
-            let feed = TurnFeed::new(Arc::new(BoundInbox::new(Arc::clone(&inboxes), a)), TYPED);
-            if reads {
-                feed.reading_reports(Arc::new(|since: &str| since.contains("REPORTED")))
-            } else {
-                feed
-            }
-        };
-        assert!(!feed("reported", true).ask_for_report("… REPORTED …", true));
-        assert!(
-            !feed("late", true).ask_for_report("nothing", false),
-            "no time left"
+        let a = id("a");
+        inboxes.open(&a);
+        let root = TurnFeed::new(Arc::new(BoundInbox::new(Arc::clone(&inboxes), a)), TYPED);
+        let child = root
+            .clone()
+            .reading_reports(Arc::new(|since: &str| since.contains("REPORTED")))
+            .reading_failures(Arc::new(|since: &str| since.contains("LIMIT")));
+        assert_eq!(child.report_of("… REPORTED …"), Report::Made);
+        assert_eq!(child.report_of("nothing"), Report::Owed);
+        assert_eq!(child.report_of("… LIMIT …"), Report::Excused);
+        assert_eq!(
+            root.report_of("nothing"),
+            Report::Excused,
+            "a root owes none"
         );
-        assert!(
-            !feed("root", false).ask_for_report("nothing", true),
-            "a root is never asked"
+        assert_eq!(
+            root.owed_report,
+            OwedReport::AskOnce,
+            "a typed row takes one more turn"
         );
-        assert!(
-            !feed("limited", true)
-                .reading_failures(Arc::new(|since: &str| since.contains("LIMIT")))
-                .ask_for_report("… LIMIT …", true),
-            "a turn that ended on its own failure claim is not answered with a request"
-        );
-        let child = feed("child", true);
-        assert!(child.ask_for_report("nothing", true));
-        assert!(!child.ask_for_report("nothing", true), "once");
-        assert_eq!(inboxes.queued(&id("child")), 1);
     }
 
     /// An announcement that will not be delivered by the inbox — the parent's lane pushes it
@@ -1693,6 +2263,60 @@ pub(crate) mod tests {
         assert!(turns.held(), "open and unsealed");
         assert_eq!(turns.take_or_seal(), None);
         assert!(!turns.held());
+    }
+
+    /// **The rule after a report, as one value**: armed once, only by a line that names the report's
+    /// argument and a turn the row reads as reported; it bounds a wait at the earlier of the clock
+    /// and the grace; and a wait that ran out is the grace's ([`AfterReport::Spent`]) only where
+    /// the grace was the earlier bound and has passed.
+    #[test]
+    fn a_turn_is_held_to_the_grace_only_once_it_has_reported() {
+        use std::time::{Duration, Instant};
+        let grace = Duration::from_millis(50);
+        let never = AfterReport::Unreported.after_line("a plain line", grace, || panic!("read"));
+        assert_eq!(never, AfterReport::Unreported, "no `narrative`, no read");
+        let unread = AfterReport::Unreported.after_line(r#"{"narrative":"x"}"#, grace, || false);
+        assert_eq!(unread, AfterReport::Unreported, "the row says not yet");
+        let before = std::time::SystemTime::now();
+        let armed = AfterReport::Unreported.after_line(r#"{"narrative":"x"}"#, grace, || true);
+        let AfterReport::Grace { until, at } = armed else {
+            panic!("armed: {armed:?}")
+        };
+        // The report's arrival is the instant the grace armed, and a lane reads it from the state.
+        assert!(at.0 >= before && at.0 <= std::time::SystemTime::now());
+        assert_eq!(armed.reported_at(), Some(at));
+        assert_eq!(AfterReport::Unreported.reported_at(), None);
+        assert_eq!(AfterReport::Spent.reported_at(), None);
+        assert_eq!(
+            armed.after_line(r#"{"narrative":"y"}"#, grace, || panic!("read")),
+            armed,
+            "armed once"
+        );
+        let clock = Instant::now() + Duration::from_secs(60);
+        assert_eq!(armed.bound(clock), until);
+        assert_eq!(AfterReport::Unreported.bound(clock), clock);
+        assert_eq!(armed.bound_of(None), Some(until));
+        assert_eq!(AfterReport::Unreported.bound_of(None), None);
+        assert_eq!(armed.expired(Some(clock)), armed, "not yet passed");
+        std::thread::sleep(grace);
+        assert_eq!(armed.expired(Some(clock)), AfterReport::Spent);
+        assert_eq!(armed.expired(None), AfterReport::Spent);
+        let early = until - Duration::from_millis(1);
+        assert_eq!(
+            armed.expired(Some(early)),
+            armed,
+            "the clock was the earlier bound"
+        );
+        // A root's feed reads no report, so its turns never arm.
+        let feed = TurnFeed::new(
+            Arc::new(BoundInbox::new(Arc::new(recording().0), id("r"))),
+            TYPED,
+        );
+        assert_eq!(
+            feed.after_line(AfterReport::Unreported, r#"{"narrative":"x"}"#, || "x"
+                .into()),
+            AfterReport::Unreported
+        );
     }
 
     #[test]

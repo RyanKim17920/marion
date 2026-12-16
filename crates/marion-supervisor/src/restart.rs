@@ -227,7 +227,7 @@ pub fn apply(tree: &mut Replay) -> Vec<Marked> {
 pub fn resumable(tree: &Replay) -> Vec<&ReplayedNode> {
     tree.nodes()
         .iter()
-        .filter(|n| n.reap_state == ReapState::ReapedIdle && !n.state.is_exited())
+        .filter(|n| n.reap_state == ReapState::ReapedIdle && !n.state.is_terminal())
         .collect()
 }
 
@@ -382,6 +382,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             }));
             self.push(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -460,6 +463,9 @@ mod tests {
             race: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         }));
         log.push(RecordKind::SpawnAborted(SpawnAborted {
             agent_id: id("nevergot"),
@@ -502,7 +508,7 @@ mod tests {
         assert_eq!(exited.state, NodeState::Exited(ExitStatus::Ok));
         let lost = tree.get(&id("lost")).unwrap();
         assert!(
-            !lost.state.is_exited(),
+            !lost.state.is_terminal(),
             "Orphaned is not an exit (§7.6, node.rs)"
         );
         assert_eq!(

@@ -23,8 +23,9 @@ use crate::auth::Auth;
 use crate::caps::Capabilities;
 use crate::env_filter::{EnvGrant, LoginEnv};
 use crate::grammar::{
-    ActivityRule, CallEnd, CallShape, Cond, ErrorRule, Name, OnRefusedReport, Pairing, PathList,
-    Reasoning, SessionId, StreamGrammar, TextUnit, ToolUnit, UsageFold, UsageRule, Verdict, Where,
+    ActivityRule, CallEnd, CallShape, Cond, ErrorRule, ModelName, Name, OnRefusedReport, Pairing,
+    PathList, Reasoning, SessionId, StreamGrammar, TextUnit, ToolUnit, UsageFold, UsageRule,
+    Verdict, Where,
 };
 pub use crate::mcp_bridge::BridgeEnv;
 use crate::profile::{ProfileCarrier, Status as ProfileStatus};
@@ -147,7 +148,12 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // (`apply_patch, create_goal, exec_command, …`) identical under both sandbox modes with no
     // read tool in it — reading a file is `exec_command`, the shell, which also writes and reaches
     // the network. A reader of `tools: [read]` would take a codex node for read-only when it is
-    // nothing of the kind.
+    // nothing of the kind. On a read-only launch the row's sandbox switch makes it exactly that,
+    // so there `read` is satisfied by the switch (`ReadOnly::satisfies_read`), not by this list.
+    // On a writable launch that also declares `write`, `edit` or `bash`, the `workspace-write`
+    // sandbox those compile is a shell that reads, so `read` beside them is satisfied by that
+    // grant (`read_granted_by`): the documented coder, `["read", "write", "edit", "bash"]`, runs
+    // here as it does on every row that maps `read`, and claims nothing it does not have.
     //
     // `edit` and `bash` are satisfied the same way: `apply_patch` and `exec_command` are in the
     // declaration under every sandbox mode (s14), and the sandbox is what bounds them.
@@ -155,6 +161,11 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_WRITE, "sandbox:workspace-write"),
         (agent_type::TOOL_EDIT, "sandbox:workspace-write"),
         (agent_type::TOOL_BASH, "sandbox:workspace-write"),
+    ],
+    read_granted_by: &[
+        agent_type::TOOL_WRITE,
+        agent_type::TOOL_EDIT,
+        agent_type::TOOL_BASH,
     ],
     // Flat, as on Claude Code: S6 measured codex running **code mode**, where a model reaches marion
     // by writing `await tools.mcp__marion__report({…})`. The `{"name","namespace"}` pair is codex's
@@ -276,9 +287,12 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         ),
     },
     abort: Aborts {
-        headless: AbortVerb::None {
-            note: "`codex exec` is launch-only: no channel is open after launch to carry an \
-                   interrupt, and SIGINT mid-turn is unmeasured",
+        headless: AbortVerb::Channel {
+            grace_ms: 5_000,
+            note: "S36 P7 (0.155.1, tests/fixtures/app-server-0.155.1): app-server's \
+                   `turn/interrupt` answers `{}` at once and `turn/completed` follows `interrupted`; \
+                   the turn's commands keep running, so marion kills them, and P9: the server exits \
+                   0 within 20 ms of stdin EOF",
         },
         interactive: AbortVerb::None {
             note: "Esc or Ctrl-C into this TUI mid-turn is unmeasured (probe P-cancel-2), so a \
@@ -328,6 +342,17 @@ pub const SPEC: HarnessSpec = HarnessSpec {
                 answer: DialogAnswer::Decline(b"\r"),
                 note: "0.163.0 restricted open of an untrusted checkout, default `1. Open restricted`: CR opens it, nothing saved",
             },
+            // 0.167.0 on (conformance P-tui on 0.169.0, 2026-11-15,
+            // `tests/fixtures/s37-boot-dialogs/codex-0.169.0-restricted.raw`) words the same
+            // screen the same, but its second option leaves for codex's own launcher:
+            // `› 1. Open restricted` / `2. Back to Agent Command Center` / `enter continue · esc
+            // back`. The default is still the restriction marion chose, and still records nothing.
+            BootDialog {
+                needle: "› 1. Open restricted 2. Back to Agent Command Center",
+                action: "open {repo} restricted in codex (Enter), or trust it with `marion trust allow --repo`",
+                answer: DialogAnswer::Decline(b"\r"),
+                note: "0.169.0 restricted open of an untrusted checkout, default `1. Open restricted`: CR opens it, nothing saved",
+            },
             // 0.160.1 heads both of its folder screens `Folder access`: the `Trust this folder?`
             // above (conformance P-tui, `tests/fixtures/s37-boot-dialogs/codex-0.160.1.raw`), and,
             // on an operator's own login (the live TUI run, 2026-10-16), `› 1. Open restricted` /
@@ -341,6 +366,16 @@ pub const SPEC: HarnessSpec = HarnessSpec {
                 action: "answer codex's folder access dialog in {repo} once (run `codex` there); worktrees inherit it",
                 answer: DialogAnswer::Hold,
                 note: "0.160.1 folder screens' last option and footer, selection not read",
+            },
+            // The same hold for 0.167.0's folder screens, which end on `2. Back to Agent Command
+            // Center` over `enter continue · esc back`: any variant but the restricted open above
+            // (a `Trust this folder?` among them) waits for the operator, never for a paste's
+            // Enter.
+            BootDialog {
+                needle: "2. Back to Agent Command Center enter continue · esc back",
+                action: "answer codex's folder access dialog in {repo} once (run `codex` there); worktrees inherit it",
+                answer: DialogAnswer::Hold,
+                note: "0.169.0 folder screens' last option and footer, selection not read",
             },
         ],
         // Conformance P-tui with a scripted escalated `exec_command` under `approval_policy =
@@ -400,6 +435,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // the thread's running total after every response (P4) — marion has driven all three
     // (`tests/it_live/codex_app_server.rs`). Nothing earlier than that version is claimed. [`EXEC`]
     // inherits the claim and its `LaunchOnly` ceiling clips it.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities::NONE,
         from_version: &[
@@ -458,6 +494,14 @@ pub const EXEC: HarnessSpec = HarnessSpec {
                    once before the first request, never mid-run",
         },
         ..SPEC.delivery
+    },
+    // The channel's `turn/interrupt` goes with the channel.
+    abort: Aborts {
+        headless: AbortVerb::None {
+            note: "`codex exec` is launch-only: no channel is open after launch to carry an \
+                   interrupt, and SIGINT mid-turn is unmeasured",
+        },
+        ..SPEC.abort
     },
     note: "S6 on codex 0.146.0 for exec --json (tests/fixtures/s6), the headless row before S36",
     ..SPEC
@@ -558,6 +602,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             status: None,
             // `usage_limit_exceeded` / `usage_limit_reached` on an account's spent window.
             kind: Some("/codex_error_info"),
+            attempt: None,
             words: &["/message"],
         },
         ErrorRule {
@@ -568,6 +613,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/error/message"],
         },
     ],
@@ -827,6 +873,7 @@ pub const APP_STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: Some("/params/error/codexErrorInfo"),
+            attempt: None,
             // The provider's own words ride `additionalDetails` (`unexpected status 401 …`), the
             // retry count `message` (`Reconnecting... 1/5`): conformance P-errors on 0.155.1.
             words: &["/params/error/additionalDetails", "/params/error/message"],
@@ -842,6 +889,7 @@ pub const APP_STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: Some("/params/turn/error/codexErrorInfo"),
+            attempt: None,
             words: &["/params/turn/error/message"],
         },
     ],
@@ -857,8 +905,17 @@ pub const APP_STREAM: StreamGrammar = StreamGrammar {
         list: "/params/item/changes",
         path: "/path",
     }),
-    // No S36 frame was read for the running model; the exec row's measurement is not this one.
-    model: None,
+    // The answer to `thread/start` (and to `thread/resume`) names the model the thread runs, the
+    // operator's configured default included, beside the thread it opens
+    // (`conformance/codex-0.163.0/p-launch.jsonl`, `p-resume.jsonl`: `result.model`).
+    model: Some(ModelName {
+        at: Where {
+            frame: &[Cond::Has("/result/thread/id"), Cond::Has("/result/model")],
+            each: None,
+            unit: &[],
+        },
+        path: "/result/model",
+    }),
     session: Some(SessionId {
         at: Where {
             frame: &[Cond::Has("/result/thread/id")],
@@ -884,7 +941,9 @@ pub const APP_STREAM: StreamGrammar = StreamGrammar {
             "/params/tokenUsage/total/reasoningOutputTokens",
         )),
         input_includes_cache: true,
-        fold: UsageFold::Session,
+        // Each frame is its thread's running total, and a turn can run a second thread whose
+        // totals arrive interleaved with the first's (0.169.0): each thread is its own session.
+        fold: UsageFold::SessionPer("/params/threadId"),
         // The thread's running total follows every response, so a turn cut short has already
         // been counted up to its last one.
         in_flight: None,
@@ -1247,9 +1306,9 @@ approval_policy = "never"
 
 # Measured on 0.146.0: `codex exec` starts a **background** `git fetch` of the curated plugin
 # marketplace into `$CODEX_HOME/.tmp/plugins-clone-*`, and it OUTLIVES the exec process. marion
-# deletes the agent-dir with the node (§6.4), so that fetch would keep writing into a directory
-# that is being removed — and, worse, it is precisely the untracked runaway §9's kill rule exists
-# to prevent: by the time `exec` has exited its descendants have reparented to pid 1 and no
+# deletes the agent-dir with the node, so that fetch would keep writing into a directory
+# that is being removed — and, worse, it is precisely the untracked runaway process marion's kill
+# rule exists to prevent: by the time `exec` has exited its descendants have reparented to pid 1 and no
 # ancestry walk can find them. It also reaches the network on a run whose whole point is that it
 # does not. There is nothing for marion to reap here, so the fix is to never start it.
 [features]

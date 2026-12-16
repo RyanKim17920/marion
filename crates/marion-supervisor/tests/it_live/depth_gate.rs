@@ -399,10 +399,13 @@ exit 0
 /// The spawn a chain node is asked for: a shim of the chain's own type, holding its depth open.
 fn chain_params(repo: Option<&Path>, depth: u32) -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         // The chain's root is the operator's, opted in: this file tests depth, not containment
         // (`containment.rs` does), and its node under test runs on every harness.
         wider_children: repo.map(|_| true),
         review_of: None,
+        run: None,
+        base: None,
         notify_parent: false,
         agent_type: CHAIN_TYPE.into(),
         prompt: format!("depth-gate chain node at depth {depth}: hold until released"),
@@ -425,7 +428,7 @@ fn chain_params(repo: Option<&Path>, depth: u32) -> AgentSpawnParams {
         profile: None,
         candidates: vec![],
         race: None,
-        budget_tokens: None,
+        budget_usd: None,
     }
 }
 
@@ -436,7 +439,7 @@ fn is_terminal(journal: &Path, id: &marion_core::contract::AgentId) -> bool {
             replay
                 .nodes()
                 .iter()
-                .any(|n| &n.agent_id == id && n.state.is_exited())
+                .any(|n| &n.agent_id == id && n.state.is_terminal())
         })
         .unwrap_or(false)
 }
@@ -512,6 +515,8 @@ fn drive(node: &Node) -> Evidence {
         Some(&caller),
         AgentSpawnParams {
             review_of: None,
+            run: None,
+            base: None,
             native_launch: None,
             agent_type: node.agent_type.into(),
             prompt: format!("{DELEGATOR_MARKER}: delegate this task to a child of your own."),
@@ -818,6 +823,15 @@ fn a_codex_child_at_max_depth_is_refused_a_grandchild_rather_than_running_one() 
 
 #[test]
 fn an_opencode_child_at_max_depth_is_refused_a_grandchild_rather_than_running_one() {
+    // The chain is shims of `opencode run`, and its nodes' tokens are read from the declarations
+    // that lane writes to disk; an `opencode acp` node's ride its `session/new` instead. The gate
+    // itself sits in `run_spawn` before any adapter compiles, so it is the same on either lane.
+    if !common::opencode_on_lane(
+        "an_opencode_child_at_max_depth_is_refused_a_grandchild_rather_than_running_one",
+        common::OpencodeLane::Run,
+    ) {
+        return;
+    }
     refuses_a_grandchild(&OPENCODE);
 }
 
@@ -899,6 +913,8 @@ fn a_claude_child_below_max_depth_spawns_a_codex_grandchild_and_reads_its_contra
         Some(&root),
         AgentSpawnParams {
             review_of: None,
+            run: None,
+            base: None,
             agent_type: CLAUDE.agent_type.into(),
             prompt: format!("{DELEGATOR_MARKER}: delegate this task to a codex child."),
             acceptance_criteria: vec!["the task is delegated".into()],

@@ -38,6 +38,7 @@ mod pane_attach;
 mod permission_round_trip;
 mod pi_rpc;
 mod race;
+mod read_only_spawn;
 mod restart_resume;
 mod review;
 mod timeout_kill;

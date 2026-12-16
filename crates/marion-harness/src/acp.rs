@@ -56,7 +56,8 @@ use crate::auth::Auth;
 use crate::caps::Capabilities;
 use crate::env_filter::{EnvGrant, LoginEnv};
 use crate::grammar::{
-    ActivityRule, Cond, Reasoning, SessionId, TextUnit, ToolUnit, UsageFold, UsageRule, Where,
+    ActivityRule, Cond, ErrorRule, ModelName, Reasoning, SessionId, TextUnit, ToolUnit, UsageFold,
+    UsageRule, Where,
 };
 use crate::spec;
 use crate::spec::{
@@ -92,8 +93,11 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     stream: None,
     // **Every marion verb is refused, by name.** ACP has no availability axis at all: nothing in
     // `initialize` or `session/new` names, grants or withholds a tool of the agent's own, and the
-    // agent's tool list is a fact about a vendor this row is deliberately blind to.
+    // agent's tool list is a fact about a vendor this row is deliberately blind to. Only an agent
+    // whose recipe holds its binary to a declared set maps one, through that binary's row
+    // (`Binding::tool_gate`, `AcpAdapter::tool_row`).
     tool_names: &[],
+    read_granted_by: &[],
     spelling: Spelling::PerAgent,
     // The one route that is a pipe rather than a file or an environ: `session/new`'s `mcpServers`.
     mcp: McpRoutes {
@@ -236,6 +240,10 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     //   saw in a `session/new` result), and marion has driven none of them against a live
     //   agent. §3.3's *degrade visibly*: a `false` here is "marion has not measured it", and
     //   the honest cost is an understated tool rather than a greyed-in action that then fails.
+    //   `steer` and `interrupt` are published anyway where this row's own `delivery` and `abort`
+    //   say marion uses them ([`crate::caps::measured`]), so the capability line cannot deny
+    //   the `session/prompt` and `session/cancel` every ACP node is driven with.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities {
             fork: true,
@@ -301,8 +309,9 @@ pub enum AcpError {
     #[error("the agent's `initialize` frame carries neither `result` nor `error`")]
     NeitherResultNorError,
     #[error(
-        "the agent speaks ACP wire v{got}; marion speaks v{PROTOCOL_VERSION} (§5.2: v2 is still \
-         behind `unstable_protocol_v2`)"
+        "the agent speaks ACP wire v{got}; marion speaks v{PROTOCOL_VERSION} (v2 is still \
+         behind `unstable_protocol_v2`); use an agent release that speaks \
+         v{PROTOCOL_VERSION}"
     )]
     ProtocolVersion { got: u64 },
     #[error(
@@ -682,6 +691,12 @@ pub struct Agent {
     pub id: &'static str,
     /// The agent's own argv, verbatim as the spike launched it.
     pub argv: &'static [&'static str],
+    /// **Which word of [`Self::argv`] is the harness's own program.** The words before it are a
+    /// runner's (`npx -y`), never the harness's; the words after it are the harness's command and
+    /// flags, so a help probe asks `<argv up to it> <command…> --help` about exactly those flags.
+    pub harness_word: usize,
+    /// Where this agent's release is read, and which releases are verified.
+    pub release: Release,
     /// **Other programs the install puts on `PATH` that run this agent's binary**, by file name:
     /// a command starting with one, then the row's arguments, runs this row's binary as its
     /// `argv[0]` does (`same_program`), so it is held and refused as the row is. Empty for most.
@@ -702,9 +717,14 @@ pub struct Agent {
     pub reasoning: Option<Reasoning>,
     /// **Why this agent's `session/prompt` answers carry no usage at all**, or `None` for an agent
     /// read under [`USAGE`]. Where it is `Some` the agent is read under no usage rule
-    /// ([`Binding::usage`]): its figure is not a claim of zero, and a token budget on it is
+    /// ([`Binding::usage`]): its figure is not a claim of zero, and a budget on it is
     /// refused, since a budget that could never trip is not one.
     pub unreported_usage: Option<&'static str>,
+    /// **Where this agent reports a provider error on a frame that is not error-shaped**, read
+    /// beside every error-shaped frame and stderr ([`AcpAdapter`]'s `failure_cause`). A retry
+    /// notice is a `session/update` like any other, so without its rule a run the provider
+    /// rate-limited for its whole life names no cause. Empty where none was measured.
+    pub errors: &'static [ErrorRule],
     /// Where this agent's no-self-update switch comes from, applied to every launch of it
     /// ([`AcpAdapter`]'s `fields`): the built-in row of the binary it runs, or its own.
     pub updates: AgentUpdates,
@@ -744,6 +764,42 @@ pub struct Agent {
     /// What starting this agent costs ([`crate::spec::Boot`]) — the budget its `initialize` and
     /// `session/new` are waited on for. The same binary's harness row where there is one.
     pub boot: Boot,
+}
+
+/// **Where an ACP agent's release is read, and which releases marion verified** — what the version
+/// gate and the conformance admission records key on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    /// The built-in row running the same binary: its `--version` names the release, and its
+    /// `verified` list is this agent's too (`opencode acp` is opencode's release).
+    Row(Harness),
+    /// The adapter's own release, which it states only as `agentInfo.version` in its `initialize`
+    /// answer: it has no `--version` marion asks. `program` is the file name on `PATH` whose
+    /// digest an admission record carries; `verified` lists the releases its row was captured on
+    /// (S33), newest last, and an empty list gates nothing.
+    Handshake {
+        program: &'static str,
+        verified: &'static [&'static str],
+    },
+    /// The argv names the release itself (a runner fetching a pinned package), so no newer release
+    /// reaches a launch until the argv is edited and there is none to admit.
+    Pinned(&'static str),
+}
+
+impl Release {
+    /// The releases this agent is verified on: the twin row's list, its own, or its pin.
+    pub fn verified(self) -> Vec<&'static str> {
+        match self {
+            Self::Row(h) => crate::adapter::harness_spec(h).verified.to_vec(),
+            Self::Handshake { verified, .. } => verified.to_vec(),
+            Self::Pinned(v) => vec![v],
+        }
+    }
+
+    /// Whether the release is read off the `initialize` answer rather than a `--version`.
+    pub fn from_handshake(self) -> bool {
+        !matches!(self, Self::Row(_))
+    }
 }
 
 /// **Where an agent's no-self-update switch comes from** — linked, never copied, so a twin row's
@@ -875,30 +931,95 @@ pub enum CannedRecipe {
     OpencodeConfigDocument,
 }
 
+impl CannedRecipe {
+    /// **The built-in row whose documents the recipe writes**, read by the same binary that row
+    /// launches: what the agent's switches and tool names are linked to, never copied from.
+    pub fn row(self) -> &'static HarnessSpec {
+        match self {
+            CannedRecipe::OpencodeConfigDocument => &opencode::SPEC,
+        }
+    }
+
+    /// **The read-only switch the recipe's documents carry**: its row's own ([`Self::row`]),
+    /// because both documents (the config file and `OPENCODE_CONFIG_CONTENT`) are the ones that
+    /// row's switch rides on `opencode run`.
+    pub fn read_only(self) -> ReadOnly {
+        self.row().read_only
+    }
+
+    /// **How the recipe's documents hold a node to the tools its type declares**: the row's
+    /// binary's own permission keys ([`opencode::TOOL_GATE`]), in the same documents its read-only
+    /// switch rides. What lets an agent of this recipe accept `tools` at all, mapped through its
+    /// row's names ([`Self::row`]), where ACP itself has no availability axis.
+    pub fn tool_gate(self) -> spec::ToolGate {
+        match self {
+            CannedRecipe::OpencodeConfigDocument => opencode::TOOL_GATE,
+        }
+    }
+}
+
 /// `opencode acp` — the one agent measured all the way to a tool call (S21).
+/// **2.x's retry notice**, the one place `opencode acp` names a provider's 429 or 500: each retry
+/// is a `session_info_update` whose `_meta["opencode/retry"].error` is the `{message, status,
+/// type}` object the `run` row's `retry` frame carries (`"status": 429, "type":
+/// "provider.rate-limit"`), cleared to `null` when the retry goes out. Conformance P-errors on
+/// 2.2.6 (2026-11-16): nothing on stderr names either, so without this rule a run rate-limited for
+/// its whole life named no cause. 1.x logs each retry on stderr instead and sends no such frame.
+const OPENCODE_RETRY: [ErrorRule; 1] = [ErrorRule {
+    at: Where {
+        frame: &[Cond::Has(
+            "/params/update/_meta/opencode~1retry/error/status",
+        )],
+        each: None,
+        unit: &[],
+    },
+    status: Some("/params/update/_meta/opencode~1retry/error/status"),
+    kind: Some("/params/update/_meta/opencode~1retry/error/type"),
+    attempt: Some("/params/update/_meta/opencode~1retry/attempt"),
+    words: &["/params/update/_meta/opencode~1retry/error/message"],
+}];
+
 pub const OPENCODE: Agent = Agent {
     boot: crate::opencode::BOOT,
     id: "opencode",
-    // `--print-logs --log-level ERROR`: a retried 429 or 500 is named only in opencode's log
-    // (the `opencode` row's argv says why), so it is asked for on stderr.
-    argv: &["opencode", "acp", "--print-logs", "--log-level", "ERROR"],
+    // No flags: a retried 429 or 500 is named only in opencode's log, asked for on stderr by the
+    // `opencode` row's env (`OPENCODE_PRINT_LOGS`, `OPENCODE_LOG_LEVEL`), which this agent's
+    // launches render under every auth: the one spelling 1.x and 2.x both take. 2.x's `acp`
+    // always runs its own private server (`opencode serve --stdio --port 0`, 2.2.6), never the
+    // operator's background service, so it needs no `--standalone`.
+    argv: &["opencode", "acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::OpenCode),
     aliases: &[],
     tools: Some(ToolSpelling::ServerUnderscoreTool),
     canned: Some(CannedRecipe::OpencodeConfigDocument),
     declaration: Declaration::Session,
-    // S31 `p0a/acp-opencode-fold` (opencode 1.18.32): the second prompt is folded into the running
-    // loop and both responses arrive when it drains.
-    mid_turn: Some(MidTurn::Fold),
+    // **Queue, on every release.** S31 `p0a/acp-opencode-fold` (1.18.32) measured a second prompt
+    // folded into the running loop, but 2.x refuses one outright: conformance P-midturn on 2.2.6
+    // answered it `Session already has an active ACP prompt` and it never reached the model. A
+    // queued prompt is the next turn on either major (P-midturn on 1.19.5 already saw it run as
+    // its own turn), and the agent's release is not known before its first turn.
+    mid_turn: Some(MidTurn::Queue),
     // s36 (1.18.32): the prompt response's `thoughtTokens` 7 sits beside `outputTokens` 43 of the
     // provider's 50 completion tokens, and `totalTokens` 1050 counts both.
     reasoning: Some(Reasoning::Beside(THOUGHT_TOKENS)),
     unreported_usage: None,
+    errors: &OPENCODE_RETRY,
     // The same binary as opencode's row, one subcommand over.
     updates: AgentUpdates::Twin(Harness::OpenCode),
     login_guard: None,
     held: None,
     login_refusal: None,
-    residuals: &[],
+    // With the title agent off (`opencode::TITLE_AGENT_OFF`), 2.x's `session/prompt` usage is every
+    // request of the turn (conformance P-activity PASS on 2.2.6 and 2.3.0, 2026-11-16). 1.x's is
+    // the turn's last step alone, and nothing else on its wire names the others.
+    residuals: &[
+        "opencode 1.x over ACP reports only the last model step of a turn in its \
+                  `session/prompt` usage (conformance P-activity on 1.18.33: 211 input tokens of \
+                  the provider's 322), so a multi-step turn's spend and dollar cost are under-counted \
+                  and a budget trips late; 2.x counts every step. A headless `opencode` node on 1.x \
+                  runs `opencode run`, whose stream counts every step",
+    ],
     repo_config: &[],
     agent_info: "OpenCode",
     install: "brew install opencode",
@@ -908,8 +1029,10 @@ pub const OPENCODE: Agent = Agent {
         mode: true,
     },
     note: "S21: initialize, session/new, session/prompt and a real `marion_report` tool call, \
-           against opencode 1.17.3. Its canned recipe is inferred from S13 over the same binary, \
-           not measured on the `acp` subcommand",
+           against opencode 1.17.3; the canned recipe was since measured on `acp` itself (the \
+           conformance battery on 1.19.3, 2.2.6 and 2.3.0). It runs every tool unasked by \
+           default and asks over `session/request_permission` where its config says `ask` \
+           (P-approval, 2026-11-16, 1.18.33, 2.2.6 and 2.3.0: one ask, answered allow-once)",
 };
 
 /// `@agentclientprotocol/claude-agent-acp` — an ACP Registry **shim**, not a vendor's own server.
@@ -922,6 +1045,8 @@ pub const CLAUDE_ACP: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "claude-acp",
     argv: &["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.66.0"],
+    harness_word: 2,
+    release: Release::Pinned("0.66.0"),
     aliases: &[],
     tools: Some(ToolSpelling::McpDoubleUnderscore),
     canned: None,
@@ -931,6 +1056,7 @@ pub const CLAUDE_ACP: Agent = Agent {
     mid_turn: Some(MidTurn::Fold),
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The shim runs the claude build its SDK bundles (`claudeCliPath`, 0.81.2 acp-agent.js:515),
     // not the operator's `claude`, unless CLAUDE_CODE_EXECUTABLE names one. It is a sibling build
     // with the same updater, and the shim spreads its own process environment into the child's
@@ -967,6 +1093,11 @@ pub const CODEX_ACP: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "codex-acp",
     argv: &["codex-acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "codex-acp",
+        verified: &["1.13.1"],
+    },
     aliases: &[],
     tools: Some(ToolSpelling::McpDotted),
     canned: None,
@@ -979,6 +1110,7 @@ pub const CODEX_ACP: Agent = Agent {
     // the latter).
     reasoning: Some(Reasoning::Within(THOUGHT_TOKENS)),
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in codex-acp 1.13.1, which runs its own bundled \
                `codex app-server` (@openai/codex ^0.156.1), not the operator's codex; codex's \
@@ -1017,6 +1149,8 @@ pub const COPILOT: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "copilot",
     argv: &["copilot", "--acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Copilot),
     aliases: &[],
     tools: Some(ToolSpelling::ServerHyphenTool),
     canned: None,
@@ -1033,6 +1167,7 @@ pub const COPILOT: Agent = Agent {
     mid_turn: Some(MidTurn::Queue),
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as copilot's row: S33 ran it with this switch set by hand.
     updates: AgentUpdates::Twin(Harness::Copilot),
     login_guard: None,
@@ -1060,6 +1195,11 @@ pub const KILO: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "kilo",
     argv: &["kilo", "acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "kilo",
+        verified: &["7.8.1"],
+    },
     aliases: &[],
     tools: None,
     // opencode's config document is likely its shape too, and that is exactly an unmeasured claim.
@@ -1068,6 +1208,7 @@ pub const KILO: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no switch was searched for in kilo 7.8.1; it is an opencode fork, and opencode's \
                variable is not assumed to be its",
@@ -1094,6 +1235,8 @@ pub const QWEN: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "qwen",
     argv: &["qwen", "--acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Qwen),
     aliases: &[],
     tools: None,
     canned: None,
@@ -1101,6 +1244,7 @@ pub const QWEN: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as qwen's row.
     updates: AgentUpdates::Twin(Harness::Qwen),
     login_guard: None,
@@ -1126,6 +1270,8 @@ pub const GOOSE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "goose",
     argv: &["goose", "acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Goose),
     aliases: &[],
     tools: None,
     canned: None,
@@ -1133,6 +1279,7 @@ pub const GOOSE: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as goose's row, which never updates itself.
     updates: AgentUpdates::Twin(Harness::Goose),
     login_guard: None,
@@ -1158,6 +1305,11 @@ pub const FAST_AGENT: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "fast-agent",
     argv: &["fast-agent-acp", "-x"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "fast-agent-acp",
+        verified: &["0.10.37"],
+    },
     aliases: &[],
     // S33 watched a real `tools/call` reach the bridge, titled `marion/report` — which the generic
     // reading already reads, so no spelling of its own is recorded.
@@ -1167,6 +1319,7 @@ pub const FAST_AGENT: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in fast-agent-acp 0.10.37",
     }),
@@ -1193,6 +1346,11 @@ pub const VIBE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "vibe",
     argv: &["vibe-acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "vibe-acp",
+        verified: &["2.25.8"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1200,6 +1358,7 @@ pub const VIBE: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in mistral-vibe 2.25.8",
     }),
@@ -1224,6 +1383,11 @@ pub const VTCODE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "vtcode",
     argv: &["vtcode", "acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "vtcode",
+        verified: &["0.169.0"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1231,6 +1395,7 @@ pub const VTCODE: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in vtcode 0.169.0",
     }),
@@ -1257,6 +1422,11 @@ pub const AUGGIE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "auggie",
     argv: &["auggie", "--acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "auggie",
+        verified: &["0.36.0"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1269,6 +1439,7 @@ pub const AUGGIE: Agent = Agent {
         "auggie reports no token usage over ACP (0.36.0 source, unmeasured); its --print json \
          states only billing, in credits or usd, with --show-cost",
     ),
+    errors: &[],
     // Unmeasured: the TUI and daemon updaters read `AUGMENT_DISABLE_AUTO_UPDATE` (any value);
     // no ACP-mode call site was found in 0.36.0's bundle.
     updates: AgentUpdates::Own(UpdatePolicy::Env {
@@ -1312,6 +1483,11 @@ pub const QODER: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "qoder",
     argv: &["qodercli", "--acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "qodercli",
+        verified: &["1.1.64"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1319,6 +1495,7 @@ pub const QODER: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     updates: AgentUpdates::Own(UpdatePolicy::None {
         note: "no updater was searched for in qoder-cli 1.1.64",
     }),
@@ -1339,6 +1516,8 @@ pub const CLINE: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "cline",
     argv: &["cline", "--acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Cline),
     aliases: &[],
     tools: None,
     canned: None,
@@ -1346,6 +1525,7 @@ pub const CLINE: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as cline's row, at the release that row measured.
     updates: AgentUpdates::Twin(Harness::Cline),
     login_guard: None,
@@ -1366,6 +1546,11 @@ pub const PI_ACP: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "pi-acp",
     argv: &["pi-acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "pi-acp",
+        verified: &["0.0.34"],
+    },
     aliases: &[],
     tools: None,
     canned: None,
@@ -1373,6 +1558,7 @@ pub const PI_ACP: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // A shim over the operator's `pi`, which 0.0.34 starts as `pi --mode rpc` with its own
     // environment (dist/index.js:137), so the pi row's variable reaches it. The shim itself has
     // no updater, but it asks npm for pi's latest version on every new session
@@ -1400,6 +1586,8 @@ pub const HERMES: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "hermes",
     argv: &["hermes", "acp"],
+    harness_word: 0,
+    release: Release::Row(Harness::Hermes),
     aliases: &[],
     tools: None,
     canned: None,
@@ -1407,6 +1595,7 @@ pub const HERMES: Agent = Agent {
     mid_turn: None,
     reasoning: None,
     unreported_usage: None,
+    errors: &[],
     // The same binary as the `hermes` row, in-process at v0.22.2 (a later release turns `acp`
     // into a viewer of a gateway daemon, which the row's pin keeps out).
     updates: AgentUpdates::Twin(Harness::Hermes),
@@ -1443,6 +1632,11 @@ pub const CURSOR: Agent = Agent {
     boot: UNMEASURED_AGENT,
     id: "cursor",
     argv: &["agent", "acp"],
+    harness_word: 0,
+    release: Release::Handshake {
+        program: "agent",
+        verified: &[],
+    },
     // Unmeasured: the installer links `cursor-agent` beside `agent`, to the same binary.
     aliases: &["cursor-agent"],
     // Unmeasured: source titles an MCP call `"<server>: <tool>"`, its arguments under `args`
@@ -1462,6 +1656,7 @@ pub const CURSOR: Agent = Agent {
          headless `-p` result does, as `usage {inputTokens, outputTokens, cacheReadTokens, \
          cacheWriteTokens}`",
     ),
+    errors: &[],
     // Unmeasured: the background updater starts only on the interactive and `-p` paths, so no
     // flag rides argv; its one persistent switch is the operator's own cli-config.json, which
     // marion never writes. `None` also keeps every version probe off the binary, and the
@@ -1645,6 +1840,28 @@ impl Binding {
         self.refinement.and_then(|a| a.canned)
     }
 
+    /// The read-only switch this agent's binary carries in the documents its recipe writes
+    /// ([`CannedRecipe::read_only`]), on every auth; `None` where no recipe is measured, and the
+    /// protocol row's scope-only rule then applies.
+    pub fn read_only(&self) -> Option<ReadOnly> {
+        self.canned().map(CannedRecipe::read_only)
+    }
+
+    /// The sandbox rule of the row whose documents and env the agent's recipe renders
+    /// ([`CannedRecipe::row`]): that row was measured running under marion's sandbox with exactly
+    /// those, and the agent is the same binary reading them. `None` where no recipe is measured,
+    /// and the protocol row's refusal then applies.
+    pub fn os_sandbox(&self) -> Option<crate::os_sandbox::OsSandboxRule> {
+        self.canned().map(|r| r.row().os_sandbox)
+    }
+
+    /// The tool gate this agent's binary carries in the documents its recipe writes
+    /// ([`CannedRecipe::tool_gate`]), with the row whose tool names it maps through; `None` where
+    /// no recipe is measured, and a declared tool is then refused by name.
+    pub fn tool_gate(&self) -> Option<(spec::ToolGate, &'static HarnessSpec)> {
+        self.canned().map(|r| (r.tool_gate(), r.row()))
+    }
+
     /// What this agent was measured to do with a prompt sent mid-turn, where a row measured it.
     /// `None` is "the row's generic answer applies", never "unsafe".
     pub fn mid_turn(&self) -> Option<MidTurn> {
@@ -1684,6 +1901,12 @@ impl Binding {
     /// arguments the command starts with ([`same_program`]). Only binary facts are read off it.
     fn binary(&self) -> Option<Agent> {
         self.refinement.or_else(|| same_program(&self.argv))
+    }
+
+    /// The provider-error rules of the binary this launch runs ([`Agent::errors`]), found as its
+    /// hold is; none for a command no row's starts.
+    pub fn errors(&self) -> &'static [ErrorRule] {
+        self.binary().map_or(&[], |a| a.errors)
     }
 
     /// The agent's own hold ([`Agent::held`]): the bound row's, or the row whose binary the
@@ -1962,6 +2185,21 @@ pub const SESSION: SessionId = SessionId {
     // there is no first session unit to check against it.
     resumes_in_place: false,
     by_title: None,
+};
+
+/// Where an ACP session names its model: the `currentValue` of the [`MODEL_CATEGORY`] select among
+/// an answer's `configOptions` — `session/new` and `session/load` state the agent's default (the
+/// operator's configured one), and `session/set_config_option` answers with the value a launch
+/// chose, so the latest answer is the model the turns run on. Protocol-wide, like [`USAGE`]:
+/// `opencode acp` (conformance 1.19.3), `claude-agent-acp` and `codex-acp` (`s22`), and every s33
+/// agent that offers a model select. An agent that offers none (copilot, S28) names no model.
+pub const MODEL: ModelName = ModelName {
+    at: Where {
+        frame: &[Cond::Has("/result/configOptions")],
+        each: Some("/result/configOptions"),
+        unit: &[Cond::Eq("/category", MODEL_CATEGORY)],
+    },
+    path: "/currentValue",
 };
 
 /// How an ACP tool call ends: the protocol's own `status` on its `tool_call` or a later
@@ -2384,6 +2622,7 @@ fn read_report_args(u: &Value, reading: Reading, out: &mut StreamOutcome) {
     if !commits.is_empty() {
         out.result_commits = commits;
     }
+    out.note_report(args);
 }
 
 /// Why a failed call to marion failed, in the agent's own words — or, where it gave none, the
@@ -2494,7 +2733,7 @@ impl AcpAdapter {
             .ok_or(HarnessError::MissingInput {
                 harness: Harness::Acp,
                 what: "`acp` is a protocol, not a program: one adapter serves many agents and \
-                       marion may not choose one for the operator (§6.4). Name it in the agent \
+                       marion may not choose one for the operator. Name it in the agent \
                        type's `acp_agent` — a refinement row's id, or the agent's command",
             })?;
         let named =
@@ -2634,6 +2873,53 @@ impl HarnessAdapter for AcpAdapter {
         self.binding.as_ref().and_then(Binding::anonymous_as)
     }
 
+    /// The row of the binary the agent runs ([`Binding::twin`]), whose profiles are directories
+    /// that binary logged into: `opencode acp` runs on an `opencode` profile. The protocol's own
+    /// name, which states no carrier, for an agent with no built-in twin.
+    fn profile_harness(&self) -> Harness {
+        self.binding
+            .as_ref()
+            .and_then(Binding::twin)
+            .map_or(Harness::Acp, |row| row.harness)
+    }
+
+    /// The bound agent's switch where its recipe's documents carry one ([`Binding::read_only`]),
+    /// which `fields` and `config_files` render; the protocol row's scope-only rule otherwise.
+    fn read_only_rule(&self) -> spec::ReadOnly {
+        self.binding
+            .as_ref()
+            .and_then(Binding::read_only)
+            .unwrap_or(self.spec().read_only)
+    }
+
+    /// The bound agent's tool gate where its recipe writes one ([`Binding::tool_gate`]): the
+    /// binary denies each undeclared verb. Any other agent is offered its whole tool set.
+    fn tool_hold(&self) -> spec::ToolHold {
+        match self.binding.as_ref().and_then(Binding::tool_gate) {
+            Some(_) => spec::ToolHold::GatedWhenDeclared,
+            None => spec::ToolHold::Everything,
+        }
+    }
+
+    /// The bound agent's recipe row's rule ([`Binding::os_sandbox`]); the protocol row's refusal
+    /// for any other command.
+    fn os_sandbox_rule(&self) -> crate::os_sandbox::OsSandboxRule {
+        self.binding
+            .as_ref()
+            .and_then(Binding::os_sandbox)
+            .unwrap_or(self.spec().os_sandbox)
+    }
+
+    /// The row of the binary whose documents gate the agent's tools ([`Binding::tool_gate`]), so
+    /// a declared `tools` list is mapped through that binary's names; the protocol row, which maps
+    /// nothing, for any other agent.
+    fn tool_row(&self) -> &'static HarnessSpec {
+        self.binding
+            .as_ref()
+            .and_then(Binding::tool_gate)
+            .map_or(self.spec(), |(_, row)| row)
+    }
+
     /// argv is the agent's own, verbatim as S20 launched it, and **nothing else is compiled into
     /// it** — [`SPEC`]'s one row splices [`spec::Field::AgentArgs`] and names no program of
     /// its own, because the program is the agent's.
@@ -2702,8 +2988,11 @@ impl HarnessAdapter for AcpAdapter {
             // operator's own login and config stay where opencode finds them. The inline document
             // is the ACP one ([`opencode::acp_session_document`]): the bridge rides `session/new`,
             // and only its call timeout has to be carried beside it.
-            (_, Some(CannedRecipe::OpencodeConfigDocument)) => {
-                f.inline_config = Some(opencode::acp_session_document());
+            (_, Some(recipe @ CannedRecipe::OpencodeConfigDocument)) => {
+                f.inline_config = Some(opencode::acp_session_document(
+                    spec.extra.read_only,
+                    &recipe.tool_gate().denials(&spec.tools),
+                ));
                 // opencode's no-self-update switch is the agent row's, applied below.
                 let env = spec::render_env(opencode::SPEC.env, &f);
                 // And, live, no session model where only the type's plumbing default was given:
@@ -2733,6 +3022,9 @@ impl HarnessAdapter for AcpAdapter {
         };
         apply_updates(binding, &mut f)?;
         apply_login_guard(binding, spec, &mut f)?;
+        // A profile is the binary's, carried by its row's variable on every auth the carrier
+        // applies under (live only).
+        f.profile_carrier = binding.twin().and_then(|row| row.profile);
         // The agent type's approval mode rides the session too, set by the driver after the model.
         f.session_mode = spec.extra.approval_mode.clone();
         Ok(f)
@@ -2741,10 +3033,24 @@ impl HarnessAdapter for AcpAdapter {
     /// The row's constraint, plus the session mode where the launch sets one: the driver refuses a
     /// run whose agent does not offer it, so the record names a mode the session really ran in.
     fn compiled_permissions(&self, spec: &LaunchSpec) -> Result<Vec<String>, HarnessError> {
-        self.binding(spec)?;
+        let binding = self.binding(spec)?;
         // The refusal owed to a `tools:` declaration, as the default runs it.
-        self.axes(spec)?;
-        let mut out = vec![NO_TOOL_AVAILABILITY_SURFACE.to_string()];
+        let axes = self.axes(spec)?;
+        // A declaration held by the agent's own documents is that constraint: the tools offered,
+        // and each key denied. With none declared, the protocol's own absence of one.
+        let mut out = match binding.tool_gate() {
+            Some((gate, _)) if !spec.tools.is_empty() => axes
+                .tools
+                .iter()
+                .cloned()
+                .chain(
+                    gate.denials(&spec.tools)
+                        .into_iter()
+                        .map(|key| format!("{}:{key}=deny", gate.block)),
+                )
+                .collect(),
+            _ => vec![NO_TOOL_AVAILABILITY_SURFACE.to_string()],
+        };
         out.extend(
             spec.extra
                 .approval_mode
@@ -2775,7 +3081,7 @@ impl HarnessAdapter for AcpAdapter {
         }
         match binding.canned() {
             None => Ok(documents),
-            Some(CannedRecipe::OpencodeConfigDocument) => {
+            Some(recipe @ CannedRecipe::OpencodeConfigDocument) => {
                 let model = spec
                     .model
                     .as_deref()
@@ -2802,6 +3108,10 @@ impl HarnessAdapter for AcpAdapter {
                                 base_url,
                                 api_key: spec.api_key.clone(),
                                 key_header: Default::default(),
+                                // The recipe's switch (`CannedRecipe::read_only`), in the file as
+                                // in the inline document beside it, and its tool gate likewise.
+                                read_only: spec.extra.read_only,
+                                denied: recipe.tool_gate().denials(&spec.tools),
                             },
                             // **No `mcp` block.** marion's bridge is declared in `session/new`, and
                             // declaring it here as well would start a second copy of it.
@@ -2920,7 +3230,7 @@ impl HarnessAdapter for AcpAdapter {
     /// any spelling and matches nothing in any transcript. It is unreachable from a launch:
     /// `compile` refuses an unbound adapter by name before anything is put in front of a model.
     /// The row's typed turn, with the bound agent's measured [`spec::MidTurn`] where a refinement
-    /// row carries one: opencode and claude-agent-acp fold, codex-acp and copilot queue, and an
+    /// row carries one: claude-agent-acp folds, opencode, codex-acp and copilot queue, and an
     /// unmeasured agent keeps the row's queue.
     fn turn_delivery(&self, shape: spec::NodeShape) -> spec::TurnDelivery {
         match spec::delivery_for(self.spec(), shape) {
@@ -2956,16 +3266,45 @@ impl HarnessAdapter for AcpAdapter {
         self.binding.as_ref().map_or(Some(&USAGE), Binding::usage)
     }
 
+    /// Every error-shaped frame and stderr, as for any row with no stream grammar, and beside
+    /// them what the bound agent's own rules read off its other frames ([`Agent::errors`]).
+    fn failure_cause(
+        &self,
+        stderr: &str,
+        stdout: &str,
+        billing: crate::auth::Billing,
+    ) -> Option<marion_core::contract::FailureCause> {
+        let rules = self.binding.as_ref().map_or(&[][..], Binding::errors);
+        let reports = grammar::rule_error_reports(rules, &crate::stream::json_frames(stdout));
+        crate::auth::failure_cause_with(stderr, stdout, &reports, billing)
+    }
+
     /// The protocol's own `session/new` answer ([`SESSION`]), whatever the agent: where a
     /// session is named is a protocol fact, as spend is.
     fn session_id(&self, frame: &serde_json::Value) -> Option<String> {
         grammar::session_in(&SESSION, frame)
     }
 
+    /// The protocol's model select ([`MODEL`]), whatever the agent: where a session names its
+    /// model is a protocol fact, as its id is.
+    fn model_rule(&self) -> Option<&'static grammar::ModelName> {
+        Some(&MODEL)
+    }
+
     /// The protocol's `session/update` frames ([`ACTIVITY`]), whatever the agent: every
     /// agent names its calls and streams its words through the same updates.
     fn activity(&self) -> Option<&'static grammar::ActivityRule> {
         Some(&ACTIVITY)
+    }
+
+    /// The bound agent's own rules ([`Binding::errors`]); unbound — a reader that knows the
+    /// protocol and not which agent wrote the frames — every agent row's, each keyed on frames
+    /// only its agent writes (`_meta["opencode/retry"]`), so they read exactly that agent's own.
+    fn error_rules(&self) -> Vec<&'static grammar::ErrorRule> {
+        match &self.binding {
+            Some(b) => b.errors().iter().collect(),
+            None => AGENTS.iter().flat_map(|a| a.errors.iter()).collect(),
+        }
     }
 }
 
@@ -2992,6 +3331,70 @@ mod tests {
             ..spec::Fields::default()
         };
         apply_updates(&binding, &mut f).map(|()| f)
+    }
+
+    /// **A row's headless lane is an ACP agent running the row's own binary, from a release on**:
+    /// opencode's from 2.0.0, every earlier release and an unread one keeping `opencode run`, and
+    /// every other row its own argv. The agent's release is the row's, so the gate, the update
+    /// switch and the boot one row states are what the agent's launch reads.
+    #[test]
+    fn a_headless_lane_moves_to_an_acp_agent_on_the_same_binary_only_from_its_floor() {
+        let at = |r: &str| spec::Release::Known(r.into());
+        let lane = crate::opencode::SPEC.headless_lane;
+        for (release, agent) in [
+            (at("1.17.3"), None),
+            (at("1.18.33"), None),
+            (at("1.19.5"), None),
+            (spec::Release::Unread, None),
+            (at("2.0.0"), Some(OPENCODE.id)),
+            (at("2.2.6"), Some(OPENCODE.id)),
+            (at("2.3.0"), Some(OPENCODE.id)),
+        ] {
+            assert_eq!(lane.acp_agent_at(&release), agent, "{release:?}");
+        }
+        for h in Harness::ALL {
+            let row = crate::adapter::harness_spec(h);
+            match row.headless_lane {
+                spec::HeadlessLane::Own => {}
+                spec::HeadlessLane::AcpFrom { agent, note, .. } => {
+                    let a = super::agent(agent).unwrap_or_else(|| panic!("{h}: no agent {agent}"));
+                    assert_eq!(
+                        a.release,
+                        Release::Row(h),
+                        "{h}: {agent} runs another binary"
+                    );
+                    assert_eq!(
+                        a.updates,
+                        AgentUpdates::Twin(h),
+                        "{h}: {agent}'s update switch"
+                    );
+                    assert_eq!(a.boot, row.boot, "{h}: {agent}'s boot");
+                    assert!(!note.trim().is_empty(), "{h}: a lane with no measurement");
+                }
+            }
+        }
+        let moved: Vec<Harness> = Harness::ALL
+            .into_iter()
+            .filter(|h| crate::adapter::harness_spec(*h).headless_lane != spec::HeadlessLane::Own)
+            .collect();
+        assert_eq!(moved, [Harness::OpenCode]);
+    }
+
+    /// **A read-only `opencode acp` node is held by its row's own switch**, which its documents
+    /// carry, so it is guarded as an `opencode run` node is; a command no recipe covers keeps the
+    /// protocol's scope-only rule, by every route to it.
+    #[test]
+    fn an_agent_with_a_recipe_takes_its_binarys_read_only_switch() {
+        let opencode = crate::adapter::read_only_rule(Harness::Acp, Some(OPENCODE.id));
+        assert_eq!(opencode, crate::opencode::SPEC.read_only);
+        assert!(opencode.blocks_writes() && opencode.satisfies_read());
+        for generic in [Some("zed --acp"), Some(KILO.id), None] {
+            assert_eq!(
+                crate::adapter::read_only_rule(Harness::Acp, generic),
+                SPEC.read_only,
+                "{generic:?}"
+            );
+        }
     }
 
     /// **A linked twin's variable, or the agent's own, joins its env and leaves its argv alone** —
@@ -4271,6 +4674,52 @@ mod tests {
             .to_string()
     }
 
+    /// **Every row's release source names its own argv's harness word**, and a release read off
+    /// the handshake is the one its S33 capture answered with: the twin row runs that word, a
+    /// handshake release's program is that word, and a pin is that word's `@<version>`.
+    #[test]
+    fn every_rows_release_is_its_harness_words_and_its_capture() {
+        for a in AGENTS {
+            let id = a.id;
+            let word = a
+                .argv
+                .get(a.harness_word)
+                .unwrap_or_else(|| panic!("`{id}`'s harness word is past its argv"));
+            let captured = || {
+                let hs = AgentHandshake::parse_as(&s33_frame(id, 0), Some(id))
+                    .unwrap_or_else(|e| panic!("`{id}`'s capture is no handshake: {e}"));
+                hs.version
+                    .as_deref()
+                    .and_then(crate::probe::version_in)
+                    .map(str::to_string)
+            };
+            match a.release {
+                Release::Row(h) => assert_eq!(
+                    crate::adapter::harness_spec(h).program,
+                    Some(*word),
+                    "`{id}`'s twin row runs another program"
+                ),
+                Release::Handshake { program, verified } => {
+                    assert_eq!(program, *word, "`{id}`'s release program");
+                    if let Some(newest) = verified.last() {
+                        assert_eq!(captured().as_deref(), Some(*newest), "`{id}`'s capture");
+                    }
+                }
+                Release::Pinned(v) => {
+                    assert!(
+                        word.ends_with(&format!("@{v}")),
+                        "`{id}` pins {word}, not {v}"
+                    );
+                    assert_eq!(captured().as_deref(), Some(v), "`{id}`'s capture");
+                }
+            }
+            assert_eq!(
+                a.release.from_handshake(),
+                !matches!(a.release, Release::Row(_))
+            );
+        }
+    }
+
     /// **Every refinement row is a measurement, and this is the sweep that holds it to one.**
     ///
     /// Each row in [`AGENTS`] has an S33 capture named for its id, and every per-agent fact the row
@@ -4423,9 +4872,9 @@ mod tests {
         let expected: &[Row] = &[
             (
                 "opencode",
-                &["opencode", "acp", "--print-logs", "--log-level", "ERROR"],
+                &["opencode", "acp"],
                 Some(ToolSpelling::ServerUnderscoreTool),
-                Some(MidTurn::Fold),
+                Some(MidTurn::Queue),
             ),
             (
                 "claude-acp",
@@ -4798,6 +5247,7 @@ mod tests {
     fn an_agent_that_reports_no_usage_is_read_under_no_rule() {
         let silent = Agent {
             unreported_usage: Some("its prompt answers carry only stopReason"),
+            errors: &[],
             ..KILO
         };
         assert!(Binding::refined(silent).usage().is_none());
@@ -4842,5 +5292,48 @@ mod tests {
         );
         // One line, no embedded newline: the transport is newline-delimited.
         assert!(!serde_json::to_string(&r).unwrap().contains('\n'));
+    }
+
+    /// **opencode 2.x's ACP retry notice names the cause; nothing else does.** Verbatim
+    /// `session_info_update` frames of conformance P-errors on 2.2.6, whose stderr named neither
+    /// status: a 429 is the provider's rate limit on a key, a 500 an outage. An agent with no such
+    /// rule reads the same frames as conversation, and the cleared notice names nothing.
+    #[test]
+    fn opencode_2x_retry_notices_classify_a_429_and_a_500() {
+        use crate::HarnessAdapter;
+        use crate::auth::Billing;
+        use marion_core::contract::FailureCause;
+        let frame = |status: u16, kind: &str, message: &str| {
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "ses_e18bacf77ffeyZ7erLqB8IgqpD",
+                "update": {"_meta": {"opencode/retry": {"attempt": 2, "error": {
+                    "message": message, "status": status, "type": kind}}},
+                    "sessionUpdate": "session_info_update"}}})
+            .to_string()
+        };
+        let cleared = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"_meta":{"opencode/retry":null},"sessionUpdate":"session_info_update"}}}"#;
+        let opencode = AcpAdapter::resolve("opencode").unwrap();
+        let limited = format!(
+            "{}\n{cleared}\n",
+            frame(429, "provider.rate-limit", "rate limit exceeded")
+        );
+        assert!(matches!(
+            opencode.failure_cause("", &limited, Billing::ApiKey),
+            Some(FailureCause::RateLimit { .. })
+        ));
+        let outage = frame(500, "provider.internal", "internal server error");
+        assert!(matches!(
+            opencode.failure_cause("", &outage, Billing::ApiKey),
+            Some(FailureCause::Outage { .. })
+        ));
+        assert_eq!(opencode.failure_cause("", cleared, Billing::ApiKey), None);
+        // Each notice is a retry, at its attempt, read by the rules a live view reads.
+        let frames = crate::stream::json_frames(&limited);
+        let rules = crate::grammar::stream_error_rules(marion_core::harness::Harness::Acp);
+        let reports = crate::grammar::rule_error_reports(&rules, &frames);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].attempt, Some(2));
+        let other = AcpAdapter::resolve("goose").unwrap();
+        assert_eq!(other.failure_cause("", &limited, Billing::ApiKey), None);
     }
 }

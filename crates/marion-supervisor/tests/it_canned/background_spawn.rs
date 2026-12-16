@@ -553,9 +553,12 @@ fn fixture(tag: &str) -> Fixture {
     // capability, because there is no node behind it yet (`handler::root_spawn_authorized`).
     let answered = supervisor
         .call(Call::AgentSpawn(AgentSpawnParams {
+            report_schema: None,
             wider_children: None,
-            budget_tokens: None,
+            budget_usd: None,
             review_of: None,
+            run: None,
+            base: None,
             notify_parent: false,
             agent_type: CALLER_TYPE.into(),
             prompt: format!("{ROOT_MARKER}: hold until this fixture is torn down"),
@@ -2597,6 +2600,19 @@ fn a_child_that_stops_unreported_is_asked_once_and_its_report_is_the_contract() 
         comp.get("narrative_synthesized").is_none(),
         "false says nothing, so the parent's view leaves it out: {contract}"
     );
+    // The moments the lane saw, in the order they happened (RFC 3339 at one precision sorts as
+    // text): the first output, then the report's arrival, then the exit.
+    let at = |k: &str| {
+        contract["timestamps"][k]
+            .as_str()
+            .unwrap_or_else(|| panic!("timestamps.{k}: {contract}"))
+            .to_string()
+    };
+    let (first, reported, exited) = (at("first_output"), at("reported"), at("exited"));
+    assert!(
+        at("spawned") <= first && first <= reported && reported <= exited,
+        "{contract}"
+    );
     let asked = journal_records(&journal, "MessageQueued", |q| {
         q["source"] == "ReportRequested"
     });
@@ -2624,6 +2640,11 @@ fn a_child_that_never_reports_is_asked_once_and_its_last_words_are_marions_synth
     assert_eq!(comp["status"], "Unreported", "{contract}");
     assert_eq!(comp["narrative"]["value"], SECOND_WORDS, "{contract}");
     assert_eq!(comp["narrative_synthesized"], true);
+    assert!(contract["timestamps"]["reported"].is_null(), "{contract}");
+    assert!(
+        contract["timestamps"]["first_output"].is_string(),
+        "{contract}"
+    );
     let asked = journal_records(&journal, "MessageQueued", |q| {
         q["source"] == "ReportRequested"
     });
@@ -2640,8 +2661,8 @@ fn a_child_that_never_reports_is_asked_once_and_its_last_words_are_marions_synth
 }
 
 /// **A node may steer only below itself.** A child's bridge — started from the declaration marion
-/// wrote for the child — steering its parent or its sibling gets the supervisor's §5.4 refusal,
-/// verbatim, and queues nothing.
+/// wrote for the child — steering its parent or its sibling gets the supervisor's answer for an
+/// id outside its subtree, verbatim — the one an unknown id gets — and queues nothing.
 #[test]
 fn a_child_steering_its_parent_or_sibling_is_refused_verbatim() {
     let fx = fixture("bg-steer-upward");
@@ -2659,9 +2680,10 @@ fn a_child_steering_its_parent_or_sibling_is_refused_verbatim() {
         assert!(is_error(&reply), "{reply}");
         let text = text_of(&reply);
         assert!(
-            text.starts_with(
-                "marion: a node may steer or cancel only a node below it in the tree (§5.4)"
-            ),
+            text.contains(&format!(
+                "there is no node `{}` in this node's subtree, so there is nothing to steer.",
+                target.0
+            )),
             "the supervisor's sentence, verbatim: {text}"
         );
     }

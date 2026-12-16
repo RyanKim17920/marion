@@ -142,6 +142,9 @@ fn write_journal(p: &ProjectDir) {
             budget: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         })
     };
     let spawned = |agent: &str, version: &str, model: &str, credential: Option<&str>| {
@@ -170,6 +173,8 @@ fn write_journal(p: &ProjectDir) {
     };
     let usage = |agent: &str, input, output, cache_read, turns: Vec<u64>| {
         RecordKind::UsageRecorded(UsageRecorded {
+            extent: Default::default(),
+            model: None,
             agent_id: id(agent),
             usage: TokenUsage {
                 input,
@@ -308,7 +313,7 @@ fn claude_text(text: &str) -> String {
 }
 
 fn write_root(p: &ProjectDir) {
-    crate::node_detail::persist_root_prompt(&p.agent(&id(ROOT)), ROOT_PROMPT);
+    crate::node_detail::persist_prompt(p, &id(ROOT), ROOT_PROMPT);
     let frames = [
         claude_text("I'll read the api first, then hand the limiter to codex."),
         claude_call(

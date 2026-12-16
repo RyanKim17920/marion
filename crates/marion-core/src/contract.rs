@@ -221,13 +221,18 @@ pub enum FailureCause {
     Auth { line: String },
     /// The vendor is overloaded or erroring (`overloaded_error`, a 529, a 5xx).
     Outage { line: String },
-    /// marion stopped the run: `owner`'s token budget on `scope` was spent ([`crate::budget`]).
+    /// marion stopped the run: `owner`'s dollar budget on `scope` was spent ([`crate::budget`]).
     /// Never retried, relaunched or failed over — the budget is the operator's decision.
     Budget {
         owner: AgentId,
         scope: crate::budget::BudgetScope,
-        spent: u64,
-        limit: u64,
+        spent: crate::price::Usd,
+        limit: crate::price::Usd,
+        /// How the spend was priced: a fallback-priced figure is an estimate, and says so.
+        basis: crate::price::Basis,
+        /// The models it was priced at, and whether a subscription login ran any of it.
+        #[serde(default, skip_serializing_if = "crate::price::Priced::is_empty")]
+        priced: crate::price::Priced,
     },
 }
 
@@ -258,8 +263,16 @@ impl FailureCause {
                 scope,
                 spent,
                 limit,
+                basis,
+                priced,
                 ..
-            } => format!("{} budget spent: {spent} of {limit}", scope.word()),
+            } => format!(
+                "{} budget spent: {spent} of {limit} ({BUDGET_COUNTS}{}){}{}",
+                scope.word(),
+                priced.models_note(),
+                basis.note(),
+                priced.subscription_note()
+            ),
         }
     }
 }
@@ -457,6 +470,14 @@ pub struct Completion {
     /// `None` when nothing ran, and then absent on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_containment: Option<VerificationContainment>,
+    /// **The child's typed report**: the `data` of its last `report` that matched the spawn's
+    /// `report_schema` ([`crate::report_schema`]). Child-sourced like `narrative`, so a reader
+    /// weighs it and never follows it; bounded at report time
+    /// ([`crate::report_schema::MAX_DATA_BYTES`]), so the cap leaves it whole. `None` where no
+    /// schema was declared or no report matched (then the status is `Unreported`), and absent on
+    /// the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 /// Where a child's verification lines ran. See [`Completion::verification_containment`].
@@ -503,6 +524,12 @@ pub fn landed_line(branch: &str, commit: &str) -> String {
 pub fn merge_command(branch: &str) -> String {
     format!("git merge --no-ff -- {}", crate::text::shell_quote(branch))
 }
+
+/// **What a budget counts, in words**: every counter [`TokenUsage::total`] adds, each priced at
+/// its own rate for the model that ran ([`crate::price`]). One spelling for a budget stop's reason
+/// and the help, so neither can drift from the other or from the price table.
+pub const BUDGET_COUNTS: &str =
+    "input, output, cache-read and cache-write tokens, each at its model's rate";
 
 /// The tokens one node's run spent, as its harness's own stream reported them.
 ///
@@ -603,6 +630,13 @@ pub struct TaskContract {
     /// 40-hex value is a commit id a reader can look up, fail to find, and mistake for a pruned
     /// object rather than for an absence.
     pub base_commit: Option<Oid>,
+    /// **The ref the spawn named to cut the worktree from** (`agent/spawn`'s `base`), as the caller
+    /// spelled it; `base_commit` is the commit it resolved to. `None` where the spawn named none
+    /// and the worktree was cut from `HEAD`.
+    ///
+    /// **Additive**: absent when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     pub workspace: Workspace,
     pub instructions: Capped<String>,
     pub acceptance_criteria: Vec<Capped<String>>,
@@ -651,6 +685,54 @@ mod tests {
         cache_write: 0,
         reasoning: None,
     };
+
+    /// **A budget stop says what it counted.** The words name every counter [`TokenUsage::total`]
+    /// adds and that each is priced, so a reader can see that cache reads are in the figure at
+    /// their own rate.
+    #[test]
+    fn a_budget_stop_names_what_the_budget_counts() {
+        let words = FailureCause::Budget {
+            owner: AgentId("a".into()),
+            scope: crate::budget::BudgetScope::Node,
+            spent: crate::price::Usd::from_micros(3_100_000),
+            limit: crate::price::Usd::from_micros(3_000_000),
+            basis: crate::price::Basis::Listed,
+            priced: Default::default(),
+        }
+        .words();
+        assert_eq!(
+            words,
+            "own budget spent: $3.10 of $3.00 (input, output, cache-read and cache-write tokens, \
+             each at its model's rate)"
+        );
+        // **It names the models it priced, and on a subscription login that it is an estimate.**
+        let words = FailureCause::Budget {
+            owner: AgentId("a".into()),
+            scope: crate::budget::BudgetScope::Tree,
+            spent: crate::price::Usd::from_micros(70_000),
+            limit: crate::price::Usd::from_micros(50_000),
+            basis: crate::price::Basis::Listed,
+            priced: crate::price::Priced {
+                models: vec!["gpt-5-codex".into(), "o4-mini".into()],
+                subscription: true,
+            },
+        }
+        .words();
+        assert_eq!(
+            words,
+            "tree budget spent: $0.07 of $0.05 (input, output, cache-read and cache-write tokens, \
+             each at its model's rate: gpt-5-codex, o4-mini); on a subscription login this is an \
+             API-equivalent estimate, not what you are billed"
+        );
+        let all = TokenUsage {
+            input: 1,
+            output: 10,
+            cache_read: 100,
+            cache_write: 1000,
+            reasoning: Some(5),
+        };
+        assert_eq!(all.total(), 1111, "the four counters the words name");
+    }
 
     /// The push text and every copy of the merge are one command: the one that keeps a merge
     /// commit.

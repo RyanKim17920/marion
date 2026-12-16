@@ -37,6 +37,8 @@ mod cli;
 mod harness;
 #[path = "marion/race.rs"]
 mod race;
+#[path = "marion/runs.rs"]
+mod runs;
 #[path = "marion/search.rs"]
 mod search;
 #[path = "marion/workflow.rs"]
@@ -51,6 +53,7 @@ fn mcp_tool_names() -> Vec<String> {
         false,
         // The operator's client is offered `workflow`; which names it lists is not help's news.
         Some(""),
+        None,
     );
     listed["result"]["tools"]
         .as_array()
@@ -95,9 +98,18 @@ struct Args {
     /// `--allow-wider-children`: nodes in this run's tree may start children with more authority
     /// than their own, each one journaled. See `root::RootSpec::wider_children`.
     wider_children: bool,
-    /// `--budget-tokens <n>`: the root's tree token budget — what it and everything it spawns may
-    /// spend together before marion cancels the tree ([`marion_core::budget`]).
-    budget_tokens: Option<u64>,
+    /// `--budget-usd <n>`: the root's tree budget in US dollars — what it and everything it spawns
+    /// may spend together before marion cancels the tree ([`marion_core::budget`]).
+    budget_usd: Option<marion_core::price::Usd>,
+    /// `--run <id>`: the run the node joins, sharing its budget and clock (`marion runs open`).
+    /// Implies `--worktree`: a root joins no run.
+    run: Option<String>,
+    /// `--base <ref>`: the branch, tag or commit its worktree is cut from instead of `HEAD`.
+    /// Implies `--worktree`: a root is cut from nothing.
+    base: Option<String>,
+    /// `--report-schema <file>`: the JSON Schema its report's `data` must match, read and checked
+    /// here so a mistake names the file. Implies `--worktree`: a root has no contract to carry it.
+    report_schema: Option<serde_json::Value>,
 }
 
 /// `marion attach|cancel <id> [--repo <path>] [--state-dir <path>]`: one agent, and which project.
@@ -354,6 +366,32 @@ fn endpoint(backend: &Backend) -> Result<Option<String>, ExitCode> {
     })
 }
 
+/// **This project's supervisor, started where none is listening**, for a command whose answer
+/// only a supervisor has (`workflow run`, `runs`, `merge --onto`): its socket, and the connection that keeps it
+/// from idling out while the command waits. A refusal has printed its sentence.
+fn held_supervisor(
+    repo: &Path,
+    state: &Path,
+    backend: &Backend,
+) -> Result<(socket::SocketPaths, detach::Ensured), ExitCode> {
+    let base_url = endpoint(backend)?;
+    let key = socket::project_root(repo);
+    let sock = socket::socket_paths(state, &key, socket::own_uid());
+    let launch = detach::Launch {
+        program: supervisor_binary(),
+        state_dir: state.to_path_buf(),
+        project_root: key,
+        idle_grace: RUN_IDLE_GRACE,
+        auth: backend.auth(),
+        base_url,
+    };
+    let held = detach::ensure_supervisor(&sock, &launch).map_err(|e| {
+        err!("{}", supervisor_unreachable(sock.socket(), &e.to_string()));
+        ExitCode::FAILURE
+    })?;
+    Ok((sock, held))
+}
+
 /// Send `node/resume` and read its answer. The error is the whole sentence to print, `marion: `
 /// prefix included.
 fn resume_node(
@@ -514,34 +552,59 @@ fn home_on(repo: PathBuf, state: PathBuf) -> ExitCode {
 /// ([`marion_supervisor::tree::JournalView`]), printed by the same [`detail_text`] — a node on a
 /// retired harness too, headed by its [`marion_supervisor::tree::retired_line`].
 fn ls_one(target: &str, repo: &Path, state: &Path) -> ExitCode {
-    match node_detail(target, repo, state) {
+    // A task id names its node: it is the handle a backgrounded spawn gave its parent. The first
+    // read has already said where it read from, so the second does not say it again.
+    let found = node_detail(target, repo, state, true).or_else(|e| {
+        match marion_supervisor::tree::agent_of_task(repo, state, target) {
+            Some(agent) => node_detail(&agent.0, repo, state, false),
+            None => Err(e),
+        }
+    });
+    match found {
         Ok((head, id, detail, nodes)) => {
             let rollup = marion_supervisor::rollup::Rollup::build(&nodes);
             let subtree = id
                 .as_ref()
                 .filter(|id| rollup.has_children(id))
                 .and_then(|id| rollup.get(id));
+            let cost = id
+                .as_ref()
+                .and_then(|id| nodes.iter().find(|n| n.agent_id == *id))
+                .and_then(own_cost);
+            let lost_runs = id
+                .as_ref()
+                .and_then(|id| Some(journal_of(repo, state)?.get(id)?.lost_runs))
+                .unwrap_or(0);
             // A task, a narrative and a stream line are node-authored text.
             let _ = marion_supervisor::printable::show(
                 &mut std::io::stdout(),
-                &marion_supervisor::printable::printable(&detail_text(&head, &detail, subtree)),
+                &marion_supervisor::printable::printable(&detail_text(
+                    &head, &detail, subtree, cost, lost_runs,
+                )),
             );
             ExitCode::SUCCESS
         }
+        // No node by that id: it may name a workflow run, which has none of its own, and may
+        // have made no step node at all.
         Err(e) => {
-            err!("marion: {e}");
-            ExitCode::FAILURE
+            let nodes = forest(repo, state, false).unwrap_or_default();
+            workflow_status(target, repo, state, &nodes).unwrap_or_else(|| {
+                err!("marion: {e}");
+                ExitCode::FAILURE
+            })
         }
     }
 }
 
 /// One node's list line, id, detail and the forest it is in: from the serving supervisor, or as the
-/// journal and its contract left it when nobody serves the project (saying so on stderr).
+/// journal and its contract left it when nobody serves the project (saying so on stderr where
+/// `note`, as a command's first read does).
 #[allow(clippy::type_complexity)]
 fn node_detail(
     target: &str,
     repo: &Path,
     state: &Path,
+    note: bool,
 ) -> Result<
     (
         String,
@@ -555,7 +618,9 @@ fn node_detail(
     let offline = tree::JournalView::open(repo, state);
     offline.and_then(|view| match view {
         Some(view) => {
-            err!("{FROM_JOURNAL}");
+            if note {
+                err!("{FROM_JOURNAL}");
+            }
             let nodes = view.nodes();
             match view.retired(target) {
                 Some((line, d)) => Ok((line, None, d, nodes)),
@@ -592,16 +657,19 @@ fn shell_main(argv: &[String]) -> Result<ExitCode, Exit> {
 
 /// `diff`'s and `merge`'s words: `parse_attach`'s, plus `--at <commit>` (the commit a diff showed,
 /// which both refuse to go past) and, on `diff`, `--tip` (print only that commit: how the home
-/// screen learns which commit its `:diff` shows, so its `:merge` can pin it).
+/// screen learns which commit its `:diff` shows, so its `:merge` can pin it), and, on `merge`,
+/// `--onto <branch>` with its `--mode`: land through the supervisor's `node/land` instead.
 struct LandedArgs {
     attach: AttachArgs,
     at: Option<String>,
     tip: bool,
+    onto: Option<(String, marion_core::workflow::LandMode)>,
 }
 
 fn parse_landed(argv: &[String], what: &Landed) -> Result<LandedArgs, Exit> {
     let mut words = Words::after_verb(argv);
     let (mut target, mut place, mut at, mut tip) = (None, Place::default(), None, false);
+    let (mut onto, mut mode) = (None, None);
     while let Some(word) = words.next()? {
         match word {
             Word::Flag(f, v) if place.take(f, v, &mut words)? => {}
@@ -609,6 +677,21 @@ fn parse_landed(argv: &[String], what: &Landed) -> Result<LandedArgs, Exit> {
                 at = Some(words.value("--at", v)?);
             }
             Word::Flag("--tip", None) if matches!(what, Landed::Diff) => tip = true,
+            Word::Flag("--onto", v) if matches!(what, Landed::Merge) => {
+                onto = Some(words.value("--onto", v)?);
+            }
+            Word::Flag("--mode", v) if matches!(what, Landed::Merge) => {
+                use marion_core::workflow::LandMode;
+                mode = Some(match words.value("--mode", v)?.as_str() {
+                    "ff" => LandMode::Ff,
+                    "branch" => LandMode::Branch,
+                    other => {
+                        return Err(Exit::Usage(format!(
+                            "--mode takes ff or branch, not `{other}`"
+                        )));
+                    }
+                });
+            }
             Word::Flag(f, _) => return Err(cli::unknown(f)),
             Word::Plain(id) if target.is_none() => target = Some(id),
             Word::Plain(extra) => return Err(Exit::Usage(format!("unexpected `{extra}`"))),
@@ -621,6 +704,15 @@ fn parse_landed(argv: &[String], what: &Landed) -> Result<LandedArgs, Exit> {
         },
         at,
         tip,
+        onto: match (onto, mode) {
+            (Some(onto), mode) => Some((onto, mode.unwrap_or(marion_core::workflow::LandMode::Ff))),
+            (None, Some(_)) => {
+                return Err(Exit::Usage(
+                    "--mode is for --onto <branch>; a plain merge merges into your checkout".into(),
+                ));
+            }
+            (None, None) => None,
+        },
     })
 }
 
@@ -630,11 +722,12 @@ fn landed_main(argv: &[String], what: Landed) -> Result<ExitCode, Exit> {
         attach: args,
         at,
         tip,
+        onto,
     } = parse_landed(argv, &what)?;
     let Some((repo, state)) = resolve_project(&args.place) else {
         return Ok(ExitCode::FAILURE);
     };
-    let ran = node_detail(&args.agent_id, &repo, &state).and_then(|(_, _, d, _)| {
+    let ran = node_detail(&args.agent_id, &repo, &state, true).and_then(|(_, id, d, _)| {
         let branch = || {
             d.completion
                 .as_ref()
@@ -661,10 +754,32 @@ fn landed_main(argv: &[String], what: Landed) -> Result<ExitCode, Exit> {
                 );
                 Ok(())
             }
-            // A bare merge lands the tip as it is now, resolved once and printed, so what lands
-            // is one commit however the branch moves; `--at` lands only the commit reviewed.
             Landed::Merge => {
                 let branch = branch()?;
+                // `--onto`: the supervisor's `node/land`, which lands only a node that passed its
+                // checks and is still at its contract's commit; `--at` is checked here first, so
+                // a land, too, goes no further than the commit reviewed.
+                if let Some((onto, mode)) = onto {
+                    reviewed_tip(&repo, &branch, at.as_deref())
+                        .map_err(|e| format!("not landed: {e}"))?;
+                    let agent_id = id.ok_or("not landed: the supervisor names no such agent")?;
+                    let (sock, _held) = held_supervisor(&repo, &state, &Backend::from_env())
+                        .map_err(|_| "not landed".to_string())?;
+                    let landed = marion_supervisor::courier::node_land(
+                        &sock,
+                        marion_core::proto::params::NodeLandParams {
+                            agent_id,
+                            onto,
+                            mode,
+                        },
+                    )
+                    .map_err(|e| format!("not landed: {e}"))?;
+                    out!("marion: {}", landed.note);
+                    return Ok(());
+                }
+                // A bare merge lands the tip as it is now, resolved once and printed, so what
+                // lands is one commit however the branch moves; `--at` lands only the commit
+                // reviewed.
                 let commit = reviewed_tip(&repo, &branch, at.as_deref())
                     .map_err(|e| format!("not merged: {e}"))?;
                 run_status(branch_merge(&repo, &branch, &commit)?, "git merge")?;
@@ -803,12 +918,24 @@ fn live_node(
     })
 }
 
-/// A node's `head` line and its detail as the lines `marion ls <id>` prints. Tokens only, never a
-/// price.
+/// What one node's own runs cost, priced the way every view prices it (the rollup's `Own`), so a
+/// fallback-priced figure carries its `(estimate)` mark. `None` where the summary states no price.
+fn own_cost(n: &marion_core::proto::NodeSummary) -> Option<marion_core::price::Cost> {
+    use marion_supervisor::rollup::{Own, Totals};
+    n.spent_usd?;
+    Some(Totals::of(&Own::of_summary(n)).cost())
+}
+
+/// A node's `head` line and its detail as the lines `marion ls <id>` prints: the tokens its
+/// harness reported and, where the summary priced them, what they cost — each a floor, and said
+/// to be, where `lost_runs` of its lifetimes were lost with their supervisor
+/// ([`marion_core::registry::ReplayedNode::lost_runs`]).
 fn detail_text(
     head: &str,
     d: &marion_core::proto::result::NodeDetail,
     subtree: Option<&marion_supervisor::rollup::Totals>,
+    cost: Option<marion_core::price::Cost>,
+    lost_runs: u32,
 ) -> String {
     use marion_core::contract::Workspace;
     let mut out = format!("{head}\n");
@@ -835,13 +962,24 @@ fn detail_text(
             &format!("{} {} · {} bytes · {}", m.at, m.from, m.len, m.outcome),
         );
     }
+    // A lost lifetime's last turn (or run) never reported its usage, so nothing here is exact.
+    let floor = if lost_runs > 0 { ", or more" } else { "" };
     if let Some(u) = d.usage {
         kv(
             "tokens",
             &format!(
-                "{} in · {} out · {} cached",
+                "{} in · {} out · {} cached{floor}",
                 u.input, u.output, u.cache_read
             ),
+        );
+    }
+    if let Some(c) = cost {
+        kv("cost", &format!("{c}{floor}"));
+    }
+    if lost_runs > 0 && (d.usage.is_some() || cost.is_some()) {
+        kv(
+            "uncounted",
+            "what a run lost with its supervisor spent after its last recorded usage",
         );
     }
     if let Some(w) = &d.workspace {
@@ -891,17 +1029,76 @@ fn detail_text(
 
 /// The forest, one [`marion_supervisor::tree::list_line`] per node, filtered to the nodes that
 /// need the operator under `attention`: `marion list`, and `marion ls` without a terminal.
-fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
+/// **Every node of the project**: the live snapshot while a supervisor serves, the journal's
+/// record once nobody does — said so on stderr where `note`, as a command's first read does.
+fn forest(
+    repo: &Path,
+    state: &Path,
+    note: bool,
+) -> Result<Vec<marion_core::proto::NodeSummary>, String> {
     use marion_supervisor::tree;
-    // The live snapshot while a supervisor serves; the journal's record once nobody does.
-    let nodes = tree::JournalView::open(repo, state).and_then(|view| match view {
+    tree::JournalView::open(repo, state).and_then(|view| match view {
         Some(view) => {
-            err!("{FROM_JOURNAL}");
+            if note {
+                err!("{FROM_JOURNAL}");
+            }
             Ok(view.nodes())
         }
         None => tree::snapshot(repo, state),
-    });
-    let nodes = match nodes {
+    })
+}
+
+/// **A workflow run's status**, for `marion workflow status` and `marion ls <wf id>`: every step
+/// of the run from the journal's workflow records ([`marion_supervisor::workflow::recorded_steps`]),
+/// headed and followed by its step nodes ([`marion_supervisor::tree::workflow_status_lines`]),
+/// else, for a run no step node names (its first step failed before it launched one), headed by
+/// its own records ([`marion_supervisor::tree::workflow_record_lines`]). `None` where neither
+/// knows a run `target` starts.
+fn workflow_status(
+    target: &str,
+    repo: &Path,
+    state: &Path,
+    nodes: &[marion_core::proto::NodeSummary],
+) -> Option<ExitCode> {
+    use marion_supervisor::tree;
+    let project =
+        marion_core::paths::ProjectDir::new(state, &marion_supervisor::socket::project_root(repo));
+    let replay = journal_of(repo, state);
+    let steps = |run: &marion_core::registry::ReplayedWorkflow| {
+        replay.as_ref().map_or_else(Vec::new, |r| {
+            marion_supervisor::workflow::recorded_steps(&project, run, r.nodes(), r.races())
+        })
+    };
+    let lines = match tree::resolve_workflow(target, nodes) {
+        Some(wf_id) => {
+            let recorded = replay.as_ref().and_then(|r| r.workflow(&wf_id));
+            let steps = recorded.map(steps).unwrap_or_default();
+            tree::workflow_status_lines(&wf_id, nodes, std::time::SystemTime::now(), &steps)
+        }
+        None => {
+            let run = tree::recorded_workflow(replay.as_ref()?, target)?;
+            tree::workflow_record_lines(run, &steps(run))
+        }
+    };
+    let mut out = io::stdout().lock();
+    for line in lines {
+        if out_to!(out, "{}", marion_supervisor::printable::printable(&line)).is_err() {
+            break;
+        }
+    }
+    Some(ExitCode::SUCCESS)
+}
+
+/// The project's journal, read whole, or `None` where it cannot be read.
+fn journal_of(repo: &Path, state: &Path) -> Option<marion_core::registry::Replay> {
+    let project =
+        marion_core::paths::ProjectDir::new(state, &marion_supervisor::socket::project_root(repo));
+    marion_supervisor::journal::read(&project).ok()
+}
+
+fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
+    use marion_supervisor::tree;
+    let nodes = match forest(repo, state, true) {
         Ok(nodes) => nodes,
         Err(e) => {
             err!("marion: {e}");
@@ -910,10 +1107,20 @@ fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
     };
     let rollup = marion_supervisor::rollup::Rollup::build(&nodes);
     let mut out = io::stdout().lock();
+    let now = std::time::SystemTime::now();
+    let mut runs: Vec<&marion_core::workflow::WorkflowId> = Vec::new();
     for node in nodes
         .iter()
         .filter(|n| !attention || tree::attention_of(n).is_some())
     {
+        // A workflow run has no node of its own: its header line goes above its first step.
+        if let Some(wf) = node.workflow.as_ref().filter(|b| !runs.contains(&&b.wf_id)) {
+            runs.push(&wf.wf_id);
+            let head = tree::workflow_list_line(&wf.wf_id, &nodes, now);
+            if out_to!(out, "{}", marion_supervisor::printable::printable(&head)).is_err() {
+                return ExitCode::SUCCESS;
+            }
+        }
         let mut line = tree::list_line(node);
         if let Some(t) = rollup
             .get(&node.agent_id)
@@ -923,6 +1130,19 @@ fn list_lines(repo: &Path, state: &Path, attention: bool) -> ExitCode {
         }
         if out_to!(out, "{}", marion_supervisor::printable::printable(&line)).is_err() {
             // A closed stdout — `marion list | head -1` — is the reader's decision, not a failure.
+            return ExitCode::SUCCESS;
+        }
+    }
+    // A run whose first step failed before it launched a node has no step to head: its
+    // journal record is its line. None needs the operator, so the attention list leaves it out.
+    let nodeless = match attention {
+        true => Vec::new(),
+        false => journal_of(repo, state)
+            .map(|replay| tree::nodeless_workflow_lines(&replay, &nodes))
+            .unwrap_or_default(),
+    };
+    for line in nodeless {
+        if out_to!(out, "{}", marion_supervisor::printable::printable(&line)).is_err() {
             return ExitCode::SUCCESS;
         }
     }
@@ -1081,9 +1301,13 @@ fn cancel_main(argv: &[String]) -> Result<ExitCode, Exit> {
                     if below == 1 { "" } else { "s" }
                 ));
             }
+            // A node is killed when it is still running once its abort's grace ends, or at once
+            // where its row has no abort to send; either way, it did not stop in time.
             if forced > 0 {
                 line.push_str(&format!(
-                    "; {forced} ignored the abort or had none and were killed"
+                    "; {forced} did not stop within {} grace and {} killed",
+                    if forced == 1 { "its" } else { "their" },
+                    if forced == 1 { "was" } else { "were" },
                 ));
             }
             out!("{line}");
@@ -1149,7 +1373,10 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
         detach: false,
         wider_children: false,
         profile: None,
-        budget_tokens: None,
+        budget_usd: None,
+        run: None,
+        base: None,
+        report_schema: None,
     };
     while let Some(word) = words.next()? {
         match word {
@@ -1179,8 +1406,8 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
         ] {
             if stated {
                 return Err(Exit::Usage(format!(
-                    "{flag} is for an agent in your checkout; --worktree and --verify run it in \
-                     a worktree of its own"
+                    "{flag} is for an agent in your checkout; --worktree, --verify, --run, \
+                     --base and --report-schema run it in a worktree of its own"
                 )));
             }
         }
@@ -1189,11 +1416,17 @@ fn parse_args(argv: &[String]) -> Result<Args, Exit> {
 }
 
 impl Args {
-    /// **A contracted node rather than a root**: the operator asked for a worktree, or for checks,
-    /// which only a contract carries. The supervisor makes it the operator's own child — a
-    /// worktree on a `marion/` branch, verification, a contract — at the top of the tree.
+    /// **A contracted node rather than a root**: the operator asked for a worktree, for checks,
+    /// which only a contract carries, or for a run, a base or a typed report, which only a worktree
+    /// node takes. The
+    /// supervisor makes it the operator's own child — a worktree on a `marion/` branch,
+    /// verification, a contract — at the top of the tree.
     fn contracted(&self) -> bool {
-        self.worktree || !self.verify.is_empty()
+        self.worktree
+            || !self.verify.is_empty()
+            || self.run.is_some()
+            || self.base.is_some()
+            || self.report_schema.is_some()
     }
 }
 
@@ -1217,23 +1450,36 @@ fn apply_run_flag(
         "--prompt" => args.prompt = words.value(flag, inline)?,
         "--model" => args.model = Some(words.value(flag, inline)?),
         "--profile" => args.profile = Some(words.value(flag, inline)?),
+        "--run" => args.run = Some(words.value(flag, inline)?),
+        "--base" => args.base = Some(words.value(flag, inline)?),
+        "--report-schema" => {
+            args.report_schema = Some(read_report_schema(&words.value(flag, inline)?)?);
+        }
         "--timeout" => {
             let secs = words.value(flag, inline)?;
             args.timeout_secs = Some(secs.parse().map_err(|_| {
                 Exit::Usage(format!("--timeout takes whole seconds, not `{secs}`"))
             })?);
         }
-        "--budget-tokens" => {
+        "--budget-usd" => {
             let n = words.value(flag, inline)?;
-            args.budget_tokens = Some(n.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
-                Exit::Usage(format!(
-                    "--budget-tokens takes a positive whole number, not `{n}`"
-                ))
-            })?);
+            args.budget_usd = Some(cli::dollars(flag, &n)?);
         }
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// **`--report-schema <file>`'s schema**, read and checked as the supervisor will check it, so a
+/// schema it would refuse is refused here naming the file, before any agent starts.
+fn read_report_schema(path: &str) -> Result<serde_json::Value, Exit> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| Exit::Usage(format!("--report-schema: cannot read `{path}`: {e}")))?;
+    let schema: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Exit::Usage(format!("--report-schema: `{path}` is not JSON: {e}")))?;
+    marion_core::report_schema::ReportSchema::new(schema.clone())
+        .map_err(|why| Exit::Usage(format!("--report-schema: `{path}`: {why}")))?;
+    Ok(schema)
 }
 
 /// §9: "`marion run --timeout`, else its agent type's `timeout_secs`, else the same 900 s".
@@ -1875,6 +2121,9 @@ fn render_event(event: StreamEvent<'_>, out: &mut dyn Write) -> io::Result<()> {
 #[derive(Default)]
 struct LiveView {
     pending: Option<(AcpChunk, String)>,
+    /// The ids of the calls [`render_by_row`] already showed, so a call's later units do not
+    /// print it again.
+    calls: std::collections::BTreeSet<String>,
 }
 
 impl LiveView {
@@ -1889,8 +2138,14 @@ impl LiveView {
         // Asked into a scratch buffer: a known frame is rendered by [`Self::event`], which holds
         // ACP's chunks across frames.
         let mut row: Vec<u8> = Vec::new();
-        if !render_known_frame(frame, &mut Vec::new())? && render_by_row(harness, frame, &mut row)?
-        {
+        let read = if render_known_frame(frame, &mut Vec::new())? {
+            // A frame of a shape the console knows that the harness's error rules read as a
+            // retry (an ACP agent's `session_info_update` notice) is that retry's line.
+            render_errors(harness, frame, true, &mut self.calls, &mut row)?
+        } else {
+            render_by_row(harness, frame, &mut self.calls, &mut row)?
+        };
+        if read {
             self.flush(out)?;
             return out.write_all(&row);
         }
@@ -2016,6 +2271,10 @@ fn render_acp_update(update: &Value, out: &mut dyn Write) -> io::Result<()> {
             )
         }
         "tool_call_update" => render_acp_tool_update(update, out),
+        // The session's metadata (a title, an agent's `_meta`): a retry it announces is read by
+        // the agent's error rules first ([`render_errors`]); the rest, such as opencode clearing
+        // its retry notice, says nothing a watcher can act on, and `events.jsonl` keeps it.
+        "session_info_update" => Ok(()),
         "" => say(out, "acp", "a `session/update` with no `sessionUpdate`"),
         other => say(out, "acp", &format!("a `{other}` update")),
     }
@@ -2061,11 +2320,13 @@ fn mcp_result_text(text: &str) -> Option<String> {
 /// One parsed frame, by its `type`; each kind has a renderer of its own. A JSON-RPC frame is
 /// ACP's and has no `type`, so its shape is read first. A frame of a JSON-RPC server with no
 /// `jsonrpc` member (codex's app-server, S36 P2) is named by its `method`.
+///
+/// **A frame of no shape the console reads writes nothing here.** It used to be named by kind
+/// (`frame     turn.started`, `frame     system/hook_started`), and a codex run printed a dozen
+/// such lines that said nothing a watcher could act on. It is not lost: the journal's
+/// `events.jsonl` keeps every frame, and stdout carries the raw stream when it is not a terminal.
 fn render_frame(frame: &Value, out: &mut dyn Write) -> io::Result<()> {
-    if render_known_frame(frame, out)? {
-        return Ok(());
-    }
-    render_unknown_frame(frame, out)
+    render_known_frame(frame, out).map(|_| ())
 }
 
 /// [`render_frame`]'s shapes, each by its own renderer; `false`, having written nothing, for a
@@ -2083,8 +2344,8 @@ fn render_known_frame(frame: &Value, out: &mut dyn Write) -> io::Result<bool> {
         "system" if subtype == "init" => render_session_init(frame, out),
         "control_request" => render_control_request(frame, out),
         // The item-stream shape (codex `exec --json`): a finished message or reasoning item is
-        // the root's words, like an `assistant` text or `thinking` block. Other items keep the
-        // generic one-line name below.
+        // the root's words, like an `assistant` text or `thinking` block. Other items are read
+        // by the harness's row, or not shown.
         "item.completed" if frame["item"]["type"] == "agent_message" => say(
             out,
             "root",
@@ -2129,9 +2390,18 @@ fn render_known_frame(frame: &Value, out: &mut dyn Write) -> io::Result<bool> {
 /// nothing, where the row reads none from it.
 ///
 /// [`ActivityRule`]: marion_harness::grammar::ActivityRule
+///
+/// **One line per call, not per frame.** A row whose calls arrive as several units under one id
+/// (codex's `item.started`, then `item.completed`) is read one frame at a time here, so `seen`
+/// holds the ids already shown across the stream; a later unit of a shown call writes nothing,
+/// and an error line already shown is not written again.
+/// A call is `MARION` when the row's own stream grammar reads the frame as a call to one of
+/// marion's verbs ([`marion_harness::adapter::HarnessAdapter::marion_calls`]): codex names an MCP
+/// tool by bare verb and its server in another field, so a name prefix alone cannot tell.
 fn render_by_row(
     harness: marion_core::harness::Harness,
     frame: &Value,
+    seen: &mut std::collections::BTreeSet<String>,
     out: &mut dyn Write,
 ) -> io::Result<bool> {
     use marion_harness::grammar::{Activity, activity_stream};
@@ -2142,23 +2412,70 @@ fn render_by_row(
         return Ok(false);
     };
     let marion_prefix = adapter.marion_tool_name("");
-    let mut wrote = false;
-    for item in activity_stream(rule, std::slice::from_ref(frame)) {
+    let items = activity_stream(rule, std::slice::from_ref(frame));
+    let raw = frame.to_string();
+    let marion_verbs: Vec<String> = adapter
+        .marion_calls(&raw)
+        .into_iter()
+        .map(|c| c.verb)
+        .collect();
+    // A provider fault the row reads (codex's `error` and `turn.failed` frames), in its words: the
+    // console names no unread frame, so this is the only line such a frame gets.
+    let errors = render_errors(harness, frame, false, seen, out)?;
+    let read = !items.is_empty() || errors;
+    for item in items {
         match item.item {
             Activity::Call(call) => {
+                if let Some(id) = &call.id
+                    && !seen.insert(id.clone())
+                {
+                    continue;
+                }
                 let args = call_args(&call.args);
-                match call.name.strip_prefix(marion_prefix.as_str()) {
-                    Some(verb) => say(out, "MARION", format!("{verb}  {args}").trim_end())?,
-                    None => say(out, "tool", format!("{}  {args}", call.name).trim_end())?,
+                let verb = call
+                    .name
+                    .strip_prefix(marion_prefix.as_str())
+                    .unwrap_or(&call.name);
+                if marion_verbs.iter().any(|v| v == verb) {
+                    say(out, "MARION", format!("{verb}  {args}").trim_end())?;
+                } else {
+                    say(out, "tool", format!("{}  {args}", call.name).trim_end())?;
                 }
             }
             Activity::Said(text) => say(out, "root", &text)?,
             // The call's line already said what it was; its end is the tool result's news.
-            Activity::Ended(_) => continue,
+            Activity::Ended(_) => {}
         }
-        wrote = true;
     }
-    Ok(wrote)
+    Ok(read)
+}
+
+/// **The provider faults `frame` reports**, read by the harness's own error rules
+/// ([`marion_harness::grammar::stream_error_rules`], the ones a node's status and preview read
+/// retries by), one `error` line each; a retry says so and which attempt it is. `false`, having
+/// written nothing, for a frame no rule reads. With `retries_only`, only a report of a retry
+/// counts: a frame the console already renders keeps its own line for any other fault.
+///
+/// **One line per fault**: codex reports a refused model twice, as its `error` notification and
+/// again in the failed turn, and a retrying harness may announce one attempt more than once, so a
+/// line already shown is not shown again; a new attempt is a new line.
+fn render_errors(
+    harness: marion_core::harness::Harness,
+    frame: &Value,
+    retries_only: bool,
+    seen: &mut std::collections::BTreeSet<String>,
+    out: &mut dyn Write,
+) -> io::Result<bool> {
+    use marion_harness::grammar::{rule_error_reports, stream_error_rules};
+    let mut reports = rule_error_reports(&stream_error_rules(harness), std::slice::from_ref(frame));
+    reports.retain(|r| !retries_only || r.attempt.is_some());
+    for r in &reports {
+        let line = r.shown();
+        if seen.insert(format!("error\u{0}{line}")) {
+            say(out, "error", &line)?;
+        }
+    }
+    Ok(!reports.is_empty())
 }
 
 /// The `system/init` frame as one `session` line: model, tool count and each MCP server's status.
@@ -2218,21 +2535,6 @@ fn render_control_request(frame: &Value, out: &mut dyn Write) -> io::Result<()> 
     )
 }
 
-/// Rule 1. Not a dump and not silence: the kind, and its subtype when it has one.
-fn render_unknown_frame(frame: &Value, out: &mut dyn Write) -> io::Result<()> {
-    let subtype = frame["subtype"].as_str().unwrap_or_default();
-    let kind = frame["type"]
-        .as_str()
-        .or_else(|| frame["method"].as_str())
-        .unwrap_or_default();
-    let body = match (kind, subtype) {
-        ("", _) => "a stdout frame with no `type` or `method` field".to_string(),
-        (other, "") => other.to_string(),
-        (other, s) => format!("{other}/{s}"),
-    };
-    say(out, "frame", &body)
-}
-
 /// One [`ChildEvent`], as the line a watcher sees.
 ///
 /// **These are the minutes that used to be blank.** The root's own frames stop at
@@ -2243,12 +2545,12 @@ fn render_unknown_frame(frame: &Value, out: &mut dyn Write) -> io::Result<()> {
 fn render_child(event: &ChildEvent, out: &mut dyn Write) -> io::Result<()> {
     match event {
         ChildEvent::Started {
+            agent_id,
             agent_type,
             harness,
             depth,
             pid,
-            ..
-        } => render_child_started(agent_type, harness.as_ref(), *depth, *pid, out),
+        } => render_child_started(agent_id, agent_type, harness.as_ref(), *depth, *pid, out),
         ChildEvent::Aborted {
             agent_type, reason, ..
         } => say(
@@ -2283,11 +2585,17 @@ fn render_child(event: &ChildEvent, out: &mut dyn Write) -> io::Result<()> {
 /// A child with no intent record is a real case, not a defect: its intent may predate this
 /// watch's cursor. Naming it "a child" is honest; inventing an agent type would not be.
 fn child_name(agent_type: &Option<String>) -> String {
-    agent_type.clone().unwrap_or_else(|| "a child".into())
+    agent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| "a child".into(), str::to_string)
 }
 
-/// The `CHILD … started` line: the facts the intent record had, and only those.
+/// The `CHILD … started` line: the facts the intent record had, and only those. A child with no
+/// agent type is told apart by its node id, and a line with no facts has no `()`.
 fn render_child_started(
+    agent_id: &marion_core::contract::AgentId,
     agent_type: &Option<String>,
     harness: Option<&marion_core::harness::Harness>,
     depth: Option<u32>,
@@ -2295,6 +2603,10 @@ fn render_child_started(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let mut facts = Vec::new();
+    let named = agent_type.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if !named {
+        facts.push(agent_id.0.clone());
+    }
     if let Some(h) = harness {
         facts.push(h.to_string());
     }
@@ -2304,10 +2616,14 @@ fn render_child_started(
     if let Some(p) = pid {
         facts.push(format!("pid {p}"));
     }
+    let name = child_name(agent_type);
+    if facts.is_empty() {
+        return say(out, "CHILD", &format!("{name} started"));
+    }
     say(
         out,
         "CHILD",
-        &format!("{} started ({})", child_name(agent_type), facts.join(", ")),
+        &format!("{name} started ({})", facts.join(", ")),
     )
 }
 
@@ -2841,6 +3157,8 @@ fn main() -> ExitCode {
     let _ = marion_supervisor::private_fs::forbid_core_dumps();
     // Before anything parses an agent type or names a harness: the operator's own rows.
     marion_supervisor::install_harness_rows();
+    // Before anything prices a token offline (`marion ls` rebuilding cost from the journal).
+    marion_supervisor::install_operator_prices();
     let native_facades = production_native_facades();
     dispatch_native_facade_or_legacy(
         std::env::args_os().skip(1),
@@ -3305,30 +3623,64 @@ fn contract_verdict(
         );
         return ExitCode::FAILURE;
     };
+    // The cancel the journal holds for it: a budget's stop that landed after its report is an
+    // overrun its contract keeps the result of, said here with what it spent.
+    let cancel = std::fs::read(project.journal())
+        .ok()
+        .and_then(|b| marion_core::registry::replay(&b).get(agent).cloned())
+        .and_then(|n| n.cancel)
+        .map(|c| c.by);
+    for line in verdict_lines(&contract, cancel.as_ref()) {
+        err!("{line}");
+    }
+    match contract.completion.as_ref().map(|c| c.status) {
+        Some(ExitStatus::Ok) => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+/// [`contract_verdict`]'s lines: where the work is, its checks (or why none ran), what it reported,
+/// a budget it overran after reporting, and how it ended.
+fn verdict_lines(
+    contract: &marion_core::contract::TaskContract,
+    cancel: Option<&marion_core::journal::CancelBy>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     if let marion_core::contract::Workspace::Worktree { branch, .. } = &contract.workspace {
-        err!("marion: its work is on {branch}");
+        lines.push(format!("marion: its work is on {branch}"));
     }
     let Some(completion) = &contract.completion else {
-        err!("marion: its contract records no end");
-        return ExitCode::FAILURE;
+        lines.push("marion: its contract records no end".into());
+        return lines;
     };
-    let passed = completion
-        .evidence
-        .iter()
-        .filter(|e| e.exit_code == Some(0))
-        .count();
-    if !contract.verification.is_empty() {
-        err!(
-            "marion: {passed} of {} checks passed",
-            contract.verification.len()
-        );
+    let asked = contract.verification.len();
+    if asked > 0 && completion.evidence.is_empty() {
+        // Never "0 of n passed": nothing ran, and the end says why.
+        lines.push(format!(
+            "marion: checks not run ({asked} asked for): {}",
+            completion.exit.description
+        ));
+    } else if asked > 0 {
+        let passed = completion
+            .evidence
+            .iter()
+            .filter(|e| e.exit_code == Some(0))
+            .count();
+        lines.push(format!("marion: {passed} of {asked} checks passed"));
     }
-    err!("marion: it ended {}", completion.status.word());
-    if completion.status == ExitStatus::Ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    if let Some(data) = &completion.data {
+        lines.push(format!("marion: it reported {data}"));
     }
+    if let (ExitStatus::Ok, Some(by @ marion_core::journal::CancelBy::Budget { .. })) =
+        (completion.status, cancel)
+    {
+        lines.push(format!(
+            "marion: it reported, then overran {}",
+            by.describe()
+        ));
+    }
+    lines.push(format!("marion: it ended {}", completion.status.word()));
+    lines
 }
 
 /// **What a client does once its root exists** — one rule, read by `run` and `resume` both.
@@ -3549,11 +3901,14 @@ fn spawn_root(
 ) -> Result<marion_core::proto::result::AgentSpawnResult, String> {
     let id = supervisor.send(marion_core::proto::Call::AgentSpawn(
         marion_core::proto::params::AgentSpawnParams {
+            report_schema: args.report_schema.clone(),
             // The operator's own flag, and the only way it reaches the supervisor: no MCP tool and
             // no agent type sets it.
             wider_children: args.wider_children.then_some(true),
-            budget_tokens: args.budget_tokens,
+            budget_usd: args.budget_usd,
             review_of: None,
+            run: args.run.clone().map(marion_core::runs::RunId),
+            base: args.base.clone(),
             notify_parent: false,
             agent_type: args.agent_type.clone(),
             prompt: args.prompt.clone(),
@@ -3964,7 +4319,7 @@ mod tests {
         for v in cli::VERBS {
             assert_eq!(cli::verb(v.name).map(|found| found.name), Some(v.name));
         }
-        assert_eq!(cli::VERBS.len(), 22, "a command was added or dropped");
+        assert_eq!(cli::VERBS.len(), 23, "a command was added or dropped");
         assert_eq!(cli::verb("list").map(|v| v.name), Some("ls"));
         assert_eq!(cli::verb("tree").map(|v| v.name), Some("ls"));
         assert!(cli::verb("bogus").is_none());
@@ -4087,8 +4442,9 @@ mod tests {
             );
         }
         assert!(!cli::top_help().contains('§'));
-        // One screen: a 24-row terminal with a few rows of scrollback above it.
-        assert!(cli::top_help().lines().count() <= 32);
+        // One screen: a 24-row terminal with a few rows of scrollback above it. One row per
+        // command, so a command added is a row here.
+        assert!(cli::top_help().lines().count() <= 33);
     }
 
     /// **`--help` is a request for help anywhere before `--`, and a word after it.** So `marion
@@ -4396,15 +4752,133 @@ mod tests {
             bash[0].starts_with("tool") && bash[0].contains("bash"),
             "{bash:?}"
         );
-        assert_eq!(
-            shown_from(Harness::Pi, r#"{"type":"turn_start"}"#),
-            ["frame     turn_start"]
+        // A frame neither the console nor the row reads is kept in the journal, not shown.
+        assert!(shown_from(Harness::Pi, r#"{"type":"turn_start"}"#).is_empty());
+    }
+
+    /// **A codex call is one line, and marion's own verbs read as `MARION`.** Live: every codex
+    /// tool line printed twice (its `item.started`, then its `item.completed`), and `report` on
+    /// marion's server showed as `tool report`, because codex names an MCP tool by its bare verb
+    /// with the server in a field of its own. The frames are app-server 0.155.1 P4's
+    /// (`tests/fixtures/app-server-0.155.1/p4-items.jsonl`), cut to the fields read.
+    #[test]
+    fn a_codex_call_prints_once_and_a_marion_verb_is_marked() {
+        use marion_core::harness::Harness;
+        let started = r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"call_p4_report","server":"marion","tool":"report","status":"inProgress","arguments":{"narrative":"p4 report"},"result":null,"error":null}}}"#;
+        let completed = r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","id":"call_p4_report","server":"marion","tool":"report","status":"completed","arguments":{"narrative":"p4 report"},"result":{"content":[{"type":"text","text":"report recorded"}]},"error":null}}}"#;
+        let other = r#"{"method":"item/started","params":{"item":{"type":"mcpToolCall","id":"call_docs","server":"docs","tool":"report","status":"inProgress","arguments":{}}}}"#;
+        let shell_started = r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-1","command":"/bin/zsh -lc 'echo hello-p4'","status":"inProgress","exitCode":null}}}"#;
+        let shell_done = r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"exec-1","command":"/bin/zsh -lc 'echo hello-p4'","status":"completed","exitCode":0}}}"#;
+        let mut view = LiveView::default();
+        let mut buf: Vec<u8> = Vec::new();
+        for frame in [started, completed, other, shell_started, shell_done] {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            view.vendor(Harness::Codex, &v, &mut buf).unwrap();
+        }
+        let lines: Vec<String> = String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .collect();
+        assert_eq!(lines.len(), 3, "one line per call: {lines:?}");
+        assert!(
+            lines[0].starts_with("MARION") && lines[0].contains("report"),
+            "{lines:?}"
         );
+        assert!(
+            lines[1].starts_with("tool") && lines[1].contains("report"),
+            "a same-named tool on another server is not marion's: {lines:?}"
+        );
+        assert!(
+            lines[2].starts_with("tool") && lines[2].contains("echo hello-p4"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("frame")),
+            "a later unit of a shown call writes no `frame` line either: {lines:?}"
+        );
+    }
+
+    /// A provider fault codex's row reads is shown in codex's words, not as a bare frame kind.
+    #[test]
+    fn a_codex_error_frame_is_shown_in_its_words() {
+        let lines = shown_from(
+            marion_core::harness::Harness::Codex,
+            r#"{"method":"error","params":{"error":{"message":"Reconnecting... 1/5","additionalDetails":"unexpected status 401"}}}"#,
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("error") && lines[0].contains("unexpected status 401"),
+            "{lines:?}"
+        );
+    }
+
+    /// **A retry is said, once per attempt.** opencode 2.x's ACP lane announces each retry of a
+    /// refused request as a `session_info_update` carrying `_meta["opencode/retry"]`, then clears
+    /// it with `null`; the console showed only `acp a \`session_info_update\` update` for each
+    /// (live run s5, 2026-11-17, 503 "high demand"). Each attempt is now one line naming it, an
+    /// attempt announced twice is shown once, and the clearing frames say nothing.
+    #[test]
+    fn an_acp_agents_retry_is_one_line_per_attempt() {
+        let retry = |n: u32| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"_meta":{{"opencode/retry":{{"attempt":{n},"error":{{"message":"This model is currently experiencing high demand.","status":503,"type":"provider.internal"}},"nextRetryAt":"2026-11-17T05:48:31.512Z"}}}},"sessionUpdate":"session_info_update"}}}}}}"#
+            )
+        };
+        let cleared = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"_meta":{"opencode/retry":null},"sessionUpdate":"session_info_update"}}}"#;
+        let frames = [retry(2), cleared.into(), retry(3), retry(3), cleared.into()];
+        let mut buf: Vec<u8> = Vec::new();
+        let mut view = LiveView::default();
+        for frame in &frames {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            view.vendor(marion_core::harness::Harness::Acp, &v, &mut buf)
+                .unwrap();
+        }
+        view.flush(&mut buf).unwrap();
+        let shown = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), 2, "{shown}");
+        for (line, n) in lines.iter().zip([2, 3]) {
+            assert!(
+                line.starts_with(&format!(
+                    "error     retrying (attempt {n}): HTTP 503 provider.internal: This model"
+                )),
+                "{shown}"
+            );
+        }
+    }
+
+    /// **One fault is one line**: codex's app-server reports a refused model as its `error`
+    /// notification and again on the failed turn, and the console showed `error modelNotFound: …`
+    /// twice. A different fault still gets its own line.
+    #[test]
+    fn a_codex_fault_reported_twice_is_shown_once() {
+        let frames = [
+            r#"{"method":"error","params":{"error":{"message":"The 'm' model is not supported.","codexErrorInfo":"modelNotFound"}}}"#,
+            r#"{"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"The 'm' model is not supported.","codexErrorInfo":"modelNotFound"}}}}"#,
+            r#"{"method":"error","params":{"error":{"message":"Reconnecting... 1/5"}}}"#,
+        ];
+        let mut buf: Vec<u8> = Vec::new();
+        let mut view = LiveView::default();
+        for frame in frames {
+            let v: Value = serde_json::from_str(frame).unwrap();
+            view.vendor(marion_core::harness::Harness::Codex, &v, &mut buf)
+                .unwrap();
+        }
+        view.flush(&mut buf).unwrap();
+        let shown = String::from_utf8(buf).unwrap();
+        let errors: Vec<&str> = shown.lines().filter(|l| l.starts_with("error")).collect();
+        assert_eq!(errors.len(), 2, "{shown}");
+        assert!(
+            errors[0].contains("modelNotFound: The 'm' model"),
+            "{shown}"
+        );
+        assert!(errors[1].contains("Reconnecting"), "{shown}");
     }
 
     /// **A root's answer is shown as its words**, on the item-stream shape too (codex `exec
     /// --json`): `marion run codex --prompt "say hello"` rendered "frame item.completed" and never
-    /// the "Hello!" the root said. Other item kinds keep their one-line name.
+    /// the "Hello!" the root said. A frame the console does not read writes nothing.
     #[test]
     fn an_item_stream_message_is_rendered_as_the_roots_words() {
         assert_eq!(
@@ -4417,10 +4891,8 @@ mod tests {
             shown(r#"{"type":"item.completed","item":{"id":"i","type":"reasoning","text":"abc"}}"#),
             ["think     (3 characters of reasoning)"]
         );
-        assert_eq!(
-            shown(r#"{"type":"turn.started"}"#),
-            ["frame     turn.started"]
-        );
+        assert!(shown(r#"{"type":"turn.started"}"#).is_empty());
+        assert!(shown(r#"{"type":"system","subtype":"hook_started"}"#).is_empty());
     }
 
     /// The event a person runs `marion run` to watch: the root stopping working alone. It is marked
@@ -4561,14 +5033,16 @@ mod tests {
         assert!(lines[0].contains("denied"), "{:?}", lines[0]);
     }
 
-    /// **Rule 1: no frame kind is silent, and rule 2: none is a JSON dump.**
+    /// **No frame kind is a JSON dump, and a kind the console does not read is quiet.**
     ///
     /// The table is every `type`/`subtype` pair the recorded fixtures contain, plus two kinds that
-    /// exist nowhere — a plausible future one and a frame with no `type` at all. Each must produce
-    /// at least one line, and no line may be long enough to be a paste of the frame. The 30 kB
-    /// `initialize` `control_response` is in here for exactly that reason.
+    /// exist nowhere — a plausible future one and a frame with no `type` at all. No line may be
+    /// long enough to be a paste of the frame; the 30 kB `initialize` `control_response` is in here
+    /// for exactly that reason. A kind the console reads gives a line and any other gives none: a
+    /// live codex run printed a dozen bare `frame` lines (hooks, warnings) that said nothing a
+    /// watcher could act on. The journal keeps every frame, and stdout carries them raw.
     #[test]
-    fn every_frame_kind_including_one_nobody_has_seen_produces_a_line_and_never_a_json_dump() {
+    fn no_frame_kind_is_a_json_dump_and_an_unread_kind_is_quiet() {
         let catalogue = &[
             r#"{"type":"system","subtype":"init","model":"claude-opus-5","tools":["Task","Bash"],
                 "mcp_servers":[{"name":"marion","status":"connected"}],"cwd":"/repo"}"#,
@@ -4595,12 +5069,16 @@ mod tests {
             r#"{"type":"a_kind_from_a_future_cli","subtype":"nobody_has_measured_this"}"#,
             r#"{"session_id":"no type field at all"}"#,
         ];
+        // The kinds the console reads: the session, and the control traffic marion answers.
+        let read = |frame: &str| {
+            frame.contains(r#""subtype":"init""#) || frame.contains(r#""type":"control_"#)
+        };
         for frame in catalogue {
             let lines = shown(frame);
-            assert!(
-                !lines.is_empty() && lines.iter().any(|l| !l.trim().is_empty()),
-                "an unhandled frame kind rendered as silence, which reads exactly like nothing \
-                 having happened:\n{frame}"
+            assert_eq!(
+                lines.iter().any(|l| !l.trim().is_empty()),
+                read(frame),
+                "a read kind gives a line and an unread one none: {lines:?}\n{frame}"
             );
             for line in &lines {
                 assert!(
@@ -4627,6 +5105,107 @@ mod tests {
     /// a harness's frame — which is why reading specific fields is allowed here. If that shape
     /// moves, `contract_summary` returns `None` and the generic brief takes over: less detail, and
     /// never a wrong claim.
+    /// **A contracted root's verdict says what it can stand behind**: checks that never ran are
+    /// "not run" with the end that skipped them, never "0 of 1 passed"; checks that ran are
+    /// counted; and a budget that stopped it after its report is said with what it spent against
+    /// what limit.
+    #[test]
+    fn a_contract_verdict_says_checks_not_run_and_a_budget_overrun() {
+        use marion_core::contract::{AgentId, Oid, RepoIdentity, TaskId, Workspace};
+        use marion_supervisor::spawn::{ChildOutcome, build_contract};
+        let contract = |outcome: &ChildOutcome, evidence| {
+            build_contract(
+                TaskId("t".into()),
+                AgentId("r".into()),
+                marion_core::Harness::Acp,
+                RepoIdentity {
+                    git_common_dir: Some("/r/.git".into()),
+                    head_branch: None,
+                },
+                Some(Oid("a".repeat(40))),
+                Workspace::Worktree {
+                    path: "/wt".into(),
+                    branch: "marion/t".into(),
+                },
+                "do it",
+                &[],
+                &[],
+                &[],
+                marion_core::encoding::Duration::from_secs(900),
+                marion_core::encoding::SystemTime(std::time::SystemTime::now()),
+                outcome,
+                Some(vec![]),
+                None,
+                marion_supervisor::run::verification_commands(
+                    &["true".to_string()],
+                    std::path::Path::new("/wt"),
+                    None,
+                ),
+                evidence,
+            )
+        };
+        let timed_out = ChildOutcome {
+            timed_out: true,
+            ..ChildOutcome::default()
+        };
+        let lines = super::verdict_lines(&contract(&timed_out, vec![]), None);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("marion: checks not run (1 asked for): ")
+                    && l.contains("timeout")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("0 of 1")), "{lines:?}");
+
+        let done = ChildOutcome {
+            narrative: Some("did it".into()),
+            exit_code: Some(0),
+            ..ChildOutcome::default()
+        };
+        let checked = contract(
+            &done,
+            marion_supervisor::run::run_verification(
+                &marion_supervisor::run::verification_commands(
+                    &["true".to_string()],
+                    &std::env::temp_dir(),
+                    None,
+                ),
+                None,
+            ),
+        );
+        let budget = marion_core::journal::CancelBy::Budget {
+            owner: AgentId("r".into()),
+            scope: marion_core::budget::BudgetScope::Tree,
+            spent: marion_core::price::Usd::from_micros(9_214),
+            limit: marion_core::price::Usd::from_micros(2_000),
+            basis: marion_core::price::Basis::Listed,
+            priced: Default::default(),
+        };
+        let lines = super::verdict_lines(&checked, Some(&budget));
+        assert!(
+            lines.contains(&"marion: 1 of 1 checks passed".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l
+                .starts_with("marion: it reported, then overran the tree budget")
+                && l.contains("spent against a limit of")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("marion: it ended done")
+        );
+        // An operator's cancel is no overrun.
+        let operator =
+            super::verdict_lines(&checked, Some(&marion_core::journal::CancelBy::Operator));
+        assert!(
+            !operator.iter().any(|l| l.contains("overran")),
+            "{operator:?}"
+        );
+    }
+
     #[test]
     fn a_returned_contract_is_a_sentence_about_the_child_and_not_a_wall_of_json() {
         let contract = r#"{
@@ -4778,7 +5357,25 @@ mod tests {
             depth: None,
             pid: None,
         });
-        assert!(anonymous[0].contains("a child started"), "{anonymous:?}");
+        assert_eq!(anonymous, ["CHILD     a child started (a-2)"]);
+        // An empty agent type is no name either (live: "CHILD a child started ()"), and a named
+        // child with no other fact has no empty brackets.
+        let blank = child_lines(&ChildEvent::Started {
+            agent_id: agent("a-3"),
+            agent_type: Some(String::new()),
+            harness: Some(marion_core::harness::Harness::Codex),
+            depth: None,
+            pid: None,
+        });
+        assert_eq!(blank, ["CHILD     a child started (a-3, codex)"]);
+        let bare = child_lines(&ChildEvent::Started {
+            agent_id: agent("a-4"),
+            agent_type: Some("codex".into()),
+            harness: None,
+            depth: None,
+            pid: None,
+        });
+        assert_eq!(bare, ["CHILD     codex started"]);
     }
 
     /// The same truncate-success / keep-failure rule the rest of this renderer follows, and it
@@ -5042,6 +5639,9 @@ mod tests {
                             race: None,
                             workflow: None,
                             trust: Default::default(),
+                            run: None,
+                            base: None,
+                            report_schema: None,
                         }),
                     ),
                     // Written after the run is over, in the window between the stop and the last
@@ -5288,9 +5888,14 @@ mod tests {
     #[test]
     fn the_run_flag_table_is_marion_runs_own() {
         use marion_supervisor::run::RUN_FLAGS;
+        let schema =
+            std::env::temp_dir().join(format!("marion-flag-table-{}.json", std::process::id()));
+        std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+        let schema = schema.display().to_string();
         for (flag, takes_value) in RUN_FLAGS {
             let value = match *flag {
-                "--timeout" | "--budget-tokens" => "5",
+                "--timeout" | "--budget-usd" => "5",
+                "--report-schema" => schema.as_str(),
                 _ => "v",
             };
             let mut words = vec!["run", "codex", "--prompt", "p", flag];
@@ -5317,6 +5922,7 @@ mod tests {
                 _ => assert!(takes_value, "{flag} takes no value but accepted one"),
             }
         }
+        let _ = std::fs::remove_file(&schema);
         let help = cli::verb("run").map(|v| (v.help)()).unwrap();
         for word in help.split_whitespace() {
             let flag = word.trim_matches(['(', ')', ',', '.', ';', '`']);
@@ -5526,6 +6132,150 @@ mod tests {
                 "a root's {flag} beside a worktree is refused by name"
             );
         }
+    }
+
+    /// **`merge --onto` lands through the supervisor**: `--mode` defaults to `ff`, takes only `ff`
+    /// or `branch`, and means nothing without `--onto`; `--at` still pins the commit; neither
+    /// flag is `diff`'s or `shell`'s.
+    #[test]
+    fn merge_onto_lands_on_a_branch_in_a_mode() {
+        use marion_core::workflow::LandMode;
+        let land = |w: &[&str]| parse_landed(&argv(w), &Landed::Merge);
+        let plain = land(&["merge", "ab12"]).unwrap();
+        assert!(
+            plain.onto.is_none(),
+            "a bare merge merges into the checkout"
+        );
+        let ff = land(&["merge", "ab12", "--onto", "integration"]).unwrap();
+        assert_eq!(ff.onto, Some(("integration".into(), LandMode::Ff)));
+        let branch = land(&[
+            "merge",
+            "ab12",
+            "--onto=main",
+            "--mode=branch",
+            "--at",
+            "c0ffee",
+        ])
+        .unwrap();
+        assert_eq!(branch.onto, Some(("main".into(), LandMode::Branch)));
+        assert_eq!(branch.at.as_deref(), Some("c0ffee"));
+        let why = |w: &[&str]| match land(w) {
+            Err(Exit::Usage(m)) => m,
+            other => panic!("{w:?} parsed: {:?}", other.map(|a| a.onto)),
+        };
+        assert!(
+            why(&["merge", "ab12", "--onto", "main", "--mode", "merge"]).contains("ff or branch")
+        );
+        assert!(why(&["merge", "ab12", "--mode", "ff"]).contains("--mode is for --onto"));
+        assert!(why(&["merge", "ab12", "--onto"]).contains("needs a value"));
+        for what in [Landed::Diff, Landed::Shell] {
+            for flag in ["--onto", "--mode"] {
+                assert!(matches!(
+                    parse_landed(&argv(&["x", "ab12", flag, "v"]), &what),
+                    Err(Exit::Usage(m)) if m.contains("unknown option")
+                ));
+            }
+        }
+    }
+
+    /// **`--run` and `--base` make the run a contracted node too**: the supervisor takes either
+    /// only for a worktree node, so the CLI asks for one rather than sending a root it refuses.
+    #[test]
+    fn run_and_base_join_a_run_and_cut_from_a_base_in_a_worktree() {
+        let a = parse_args(&argv(&[
+            "run",
+            "claude",
+            "--prompt",
+            "p",
+            "--run",
+            "r-1",
+            "--base=feature/x",
+        ]))
+        .unwrap();
+        assert_eq!(a.run.as_deref(), Some("r-1"));
+        assert_eq!(a.base.as_deref(), Some("feature/x"));
+        assert!(
+            a.contracted(),
+            "a run's member and a based node are worktree nodes"
+        );
+        for flag in ["--run", "--base"] {
+            let only = parse_args(&argv(&["run", "claude", "--prompt", "p", flag, "v"])).unwrap();
+            assert!(only.contracted(), "{flag} alone implies the worktree");
+            let pane = parse_args(&argv(&[
+                "run", "claude", "--prompt", "p", flag, "v", "--pane",
+            ]));
+            assert!(
+                matches!(&pane, Err(Exit::Usage(m)) if m.contains("--pane")),
+                "{flag} beside --pane is refused by name"
+            );
+            assert!(parse_args(&argv(&["run", "claude", "--prompt", "p", flag])).is_err());
+        }
+        let plain = parse_args(&argv(&["run", "claude", "--prompt", "p"])).unwrap();
+        assert!(plain.run.is_none() && plain.base.is_none());
+    }
+
+    /// **`--report-schema <file>` is read and checked before anything starts**: a schema marion
+    /// can check rides the spawn and makes the run a worktree node (a root has no contract to
+    /// carry it); one it cannot, a file that is not JSON, and a missing file are each refused
+    /// naming the file, and the keyword where one is the reason.
+    #[test]
+    fn report_schema_reads_a_checked_schema_from_a_file_and_refuses_naming_it() {
+        let dir = std::env::temp_dir().join(format!("marion-report-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            path.display().to_string()
+        };
+        let run = |path: &str| {
+            parse_args(&argv(&[
+                "run",
+                "claude",
+                "--prompt",
+                "p",
+                "--report-schema",
+                path,
+            ]))
+        };
+
+        let good = file("good.json", r#"{"type":"object","required":["n"]}"#);
+        let a = run(&good).unwrap();
+        assert_eq!(
+            a.report_schema,
+            Some(serde_json::json!({"type": "object", "required": ["n"]}))
+        );
+        assert!(a.contracted(), "a typed report implies the worktree");
+
+        let pattern = file("pattern.json", r#"{"type":"string","pattern":"x"}"#);
+        let not_json = file("not.json", "{type");
+        let missing = dir.join("missing.json").display().to_string();
+        for (path, says) in [
+            (&pattern, "pattern"),
+            (&not_json, "not JSON"),
+            (&missing, "cannot read"),
+        ] {
+            assert!(
+                matches!(&run(path), Err(Exit::Usage(m)) if m.contains(path.as_str()) && m.contains(says)),
+                "{path} is refused naming the file and {says}"
+            );
+        }
+        let pane = parse_args(&argv(&[
+            "run",
+            "claude",
+            "--prompt",
+            "p",
+            "--report-schema",
+            &good,
+            "--pane",
+        ]));
+        assert!(matches!(&pane, Err(Exit::Usage(m)) if m.contains("--pane")));
+        assert!(
+            parse_args(&argv(&["run", "claude", "--prompt", "p"]))
+                .unwrap()
+                .report_schema
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The canned provider is a **fixture**, so reaching it is the thing that must be typed. A
@@ -6204,6 +6954,9 @@ mod tests {
                 race: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             })
         };
         let session = |pane: bool| {
@@ -6251,6 +7004,9 @@ mod tests {
     fn the_detail_shows_a_landed_diff_stat_only_when_there_is_one() {
         use marion_core::proto::result::{CompletionSummary, DiffStat, NodeDetail};
         let node = marion_core::proto::NodeSummary {
+            spent_usd: None,
+            spent_basis: None,
+            run: None,
             widened: vec![],
             budget: None,
             changed: None,
@@ -6294,7 +7050,7 @@ mod tests {
             ..Default::default()
         };
         let head = marion_supervisor::tree::list_line(&node);
-        let text = detail_text(&head, &with, None);
+        let text = detail_text(&head, &with, None, None, 0);
         assert!(text.contains("  diff       +6 −3 · 1 files\n"), "{text}");
         assert!(
             text.contains("  merge      git merge --no-ff -- marion/t-1\n"),
@@ -6304,16 +7060,63 @@ mod tests {
             completion: Some(completion(None)),
             ..Default::default()
         };
-        assert!(!detail_text(&head, &without, None).contains("diff"));
-        assert!(!detail_text(&head, &without, None).contains("why"));
+        assert!(!detail_text(&head, &without, None, None, 0).contains("diff"));
+        assert!(!detail_text(&head, &without, None, None, 0).contains("why"));
         let failed = NodeDetail {
             failure: Some("login refused: API Error: 403 forbidden".into()),
             ..Default::default()
         };
         assert!(
-            detail_text(&head, &failed, None)
+            detail_text(&head, &failed, None, None, 0)
                 .contains("  why        login refused: API Error: 403 forbidden\n"),
             "a failed node says why"
+        );
+
+        // **What the tokens cost**, through the one cost display: a leaf with no budget shows its
+        // dollars, a fallback-priced figure says it is an estimate, and no price is no line.
+        use marion_core::price::{Basis, Usd};
+        let used = NodeDetail {
+            usage: Some(marion_core::contract::TokenUsage {
+                input: 1200,
+                output: 300,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let priced = |basis| marion_core::proto::NodeSummary {
+            tokens: Some(1500),
+            spent_usd: Some(Usd::from_micros(4_200_000)),
+            spent_basis: Some(basis),
+            ..node.clone()
+        };
+        let listed = detail_text(&head, &used, None, own_cost(&priced(Basis::Listed)), 0);
+        assert!(
+            listed.contains("  tokens     1200 in · 300 out · 0 cached\n"),
+            "{listed}"
+        );
+        assert!(listed.contains("  cost       $4.20\n"), "{listed}");
+        let guessed = detail_text(&head, &used, None, own_cost(&priced(Basis::Fallback)), 0);
+        assert!(
+            guessed.contains("  cost       $4.20 (estimate)\n"),
+            "{guessed}"
+        );
+        assert_eq!(own_cost(&node), None, "an unpriced node states no cost");
+        assert!(!detail_text(&head, &used, None, own_cost(&node), 0).contains("cost"));
+        assert!(!listed.contains("uncounted"), "{listed}");
+
+        // **A lifetime lost with its supervisor leaves a floor, and the text says so**: on a lane
+        // whose usage arrives at a turn's end, the turn a `kill -9` cut off never reported, so
+        // the figures are what was recorded, not what was spent.
+        let lost = detail_text(&head, &used, None, own_cost(&priced(Basis::Listed)), 1);
+        assert!(
+            lost.contains("  tokens     1200 in · 300 out · 0 cached, or more\n")
+                && lost.contains("  cost       $4.20, or more\n")
+                && lost.contains("  uncounted  what a run lost with its supervisor spent"),
+            "{lost}"
+        );
+        assert!(
+            !detail_text(&head, &NodeDetail::default(), None, None, 1).contains("uncounted"),
+            "no figure, nothing to qualify"
         );
     }
 }

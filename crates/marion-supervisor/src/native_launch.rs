@@ -400,6 +400,9 @@ impl NativeNodeJournal {
                 race: None,
                 workflow: None,
                 trust: trust.clone(),
+                run: None,
+                base: None,
+                report_schema: None,
             }))
     }
 
@@ -1616,7 +1619,7 @@ mod tests {
         let replayed = Registry::boot_path(&journal_path).unwrap();
         let node = replayed.tree().get(&agent_id).expect("the node replays");
         assert!(
-            node.state.is_exited(),
+            node.state.is_terminal(),
             "the exit still lands on the running node: {:?}",
             node.state
         );

@@ -196,6 +196,12 @@ pub struct Extras {
     /// the node read this one tree there and nothing else of the parent's. `None` where the
     /// launch has no parent tree to read.
     pub parent_tree: Option<PathBuf>,
+    /// **The release of the program this launch runs**, as the supervisor's `--version` probe
+    /// read it before compiling ([`spec::Fields::release`]): what a row's
+    /// [`spec::Arg::FromRelease`] is rendered against. [`spec::Release::Unread`] where nobody asked
+    /// or the probe did not answer: that compiles, and a real launch of a row that reads the
+    /// release refuses it before its process exists ([`launchable_at`]).
+    pub release: spec::Release,
 }
 
 /// What the agent type asked for, in marion's vocabulary. Nothing here is harness-native.
@@ -357,6 +363,19 @@ pub enum HarnessError {
     /// quotes what was actually written.
     #[error("{harness}: no mapping for marion tool `{tool}`; this harness's adapter provides none")]
     UnsupportedTool { harness: Harness, tool: String },
+    /// A node that must only read (a type whose tools are `read` alone, or a read-only workflow
+    /// step) on a harness with no measured switch that refuses a write. **Refused rather than run
+    /// with more than it was given**: its write would land in its worktree before marion could
+    /// record it.
+    #[error(
+        "{harness}: `{agent_type}` must only read, and this harness has no switch that refuses a \
+         write ({note}); name a type on a harness that can be made read-only"
+    )]
+    CannotBeReadOnly {
+        harness: Harness,
+        agent_type: String,
+        note: &'static str,
+    },
     /// A run asked for a pane and this harness has no interactive shape marion can drive.
     ///
     /// **Refused, never silently downgraded to the headless shape.** A caller that asked for a
@@ -409,6 +428,42 @@ pub trait HarnessAdapter {
         self.spec().boot
     }
 
+    /// **How a read-only launch of this adapter is held to reading** — the row's
+    /// [`spec::ReadOnly`], or on the ACP adapter the bound agent's where its binary has a switch of
+    /// its own ([`crate::acp::Binding::read_only`]). What renders the switch, what a read-only
+    /// launch is refused for lacking, and what a reviewer's contract records all read this.
+    fn read_only_rule(&self) -> spec::ReadOnly {
+        self.spec().read_only
+    }
+
+    /// **How this adapter's launch holds a node to its declared `tools`** ([`spec::ToolHold`]):
+    /// the row's own measurement, or on the ACP adapter the bound agent's tool gate where its
+    /// recipe writes one. What a node's authority is read from, so it is what the launch renders.
+    fn tool_hold(&self) -> spec::ToolHold {
+        if self.spec().writes_without_grant {
+            spec::ToolHold::Everything
+        } else {
+            spec::ToolHold::Declared
+        }
+    }
+
+    /// **How marion's sandbox meets this adapter's process** — the row's
+    /// [`crate::os_sandbox::OsSandboxRule`], or on the ACP adapter the bound agent's where its
+    /// recipe renders the env its binary's row was measured under the sandbox with
+    /// ([`crate::acp::Binding::os_sandbox`]). What a launch attaches and what a node's containment
+    /// is labelled by both read this.
+    fn os_sandbox_rule(&self) -> crate::os_sandbox::OsSandboxRule {
+        self.spec().os_sandbox
+    }
+
+    /// **The harness whose profiles a node of this adapter runs on**: whose `profiles.toml`
+    /// entries it may name, and whose [`crate::profile::ProfileCarrier`] points it at one. Its own,
+    /// or on the ACP adapter the row of the binary its agent runs ([`crate::acp::Binding::twin`]):
+    /// a profile is a directory that binary was logged into, whichever subcommand reads it.
+    fn profile_harness(&self) -> Harness {
+        self.harness()
+    }
+
     /// The ACP adapter's: the row id an agent's `initialize` naming no agent is read as
     /// ([`crate::acp::Binding::anonymous_as`]). `None` on every other adapter, which speaks no
     /// handshake.
@@ -444,7 +499,7 @@ pub trait HarnessAdapter {
         }
         let mut inv = render_row(self.spec(), spec::Shape::Headless, &f)?;
         inv.env.extend(bridge_process_env(self, spec, ctx));
-        attach_sandbox(self.spec(), self.harness(), spec, &mut inv)?;
+        attach_sandbox(self.os_sandbox_rule(), self.harness(), spec, &mut inv)?;
         Ok(inv)
     }
 
@@ -603,7 +658,7 @@ pub trait HarnessAdapter {
         let f = self.fields(spec, ctx, spec::Shape::Pane)?;
         let mut inv = render_row(self.spec(), spec::Shape::Pane, &f)?;
         inv.env.extend(bridge_process_env(self, spec, ctx));
-        attach_sandbox(self.spec(), self.harness(), spec, &mut inv)?;
+        attach_sandbox(self.os_sandbox_rule(), self.harness(), spec, &mut inv)?;
         Ok(inv)
     }
 
@@ -756,7 +811,7 @@ pub trait HarnessAdapter {
                 &spec.cwd.to_string_lossy(),
                 spec.resume.as_deref(),
                 spec.extra.read_only,
-                crate::os_sandbox::replaced_fields(self.spec().os_sandbox, spec),
+                crate::os_sandbox::replaced_fields(self.os_sandbox_rule(), spec),
             )
         }))
     }
@@ -839,6 +894,15 @@ pub trait HarnessAdapter {
     /// rather than showing an empty peek.
     fn activity(&self) -> Option<&'static grammar::ActivityRule> {
         self.spec().stream?.activity.as_ref()
+    }
+
+    /// **The provider-error rules a running node's frames are read by** — the row's
+    /// [`grammar::StreamGrammar::errors`] — what a live view, a status peek and an activity page
+    /// read faults and retries by. Empty where the row reads none.
+    fn error_rules(&self) -> Vec<&'static grammar::ErrorRule> {
+        self.spec()
+            .stream
+            .map_or_else(Vec::new, |g| g.errors.iter().collect())
     }
 
     /// Whether `stdout` — the whole stream, or one turn's stretch of it — holds the node's
@@ -965,11 +1029,11 @@ pub trait HarnessAdapter {
     /// depends on the model (copilot's `create` vs `apply_patch`) lists each, and the launch offers
     /// all of them so whichever the model has is there.
     ///
-    /// The default is the row's [`spec::HarnessSpec::tool_names`], and a verb it does not list is
-    /// the refusal.
+    /// The default is the [`Self::tool_row`]'s [`spec::HarnessSpec::tool_names`], and a verb it
+    /// does not list is the refusal.
     fn tool_names(&self, tool: &str) -> Result<Vec<String>, HarnessError> {
         let names: Vec<String> = self
-            .spec()
+            .tool_row()
             .tool_names
             .iter()
             .filter(|(verb, _)| *verb == tool)
@@ -984,6 +1048,15 @@ pub trait HarnessAdapter {
         Ok(names)
     }
 
+    /// **The row whose tool vocabulary a declared `tools` list is mapped through**: its
+    /// [`spec::HarnessSpec::tool_names`] and [`spec::HarnessSpec::read_granted_by`]. The adapter's
+    /// own row, except on the ACP adapter bound to an agent whose recipe holds its binary to a
+    /// declared tool set ([`crate::acp::Binding::tool_gate`]): there it is the row of that binary,
+    /// whose names the agent's tools carry.
+    fn tool_row(&self) -> &'static spec::HarnessSpec {
+        self.spec()
+    }
+
     /// Every tool [`LaunchSpec::tools`] declares, in this harness's own spelling, or the first
     /// refusal.
     ///
@@ -992,8 +1065,35 @@ pub trait HarnessAdapter {
     /// the two harnesses that do nothing with the result — because the refusal is the part that is
     /// owed to a declaration on all four.
     fn native_tools(&self, spec: &LaunchSpec) -> Result<Vec<String>, HarnessError> {
+        self.map_tools(&spec.tools, spec.extra.read_only)
+    }
+
+    /// [`Self::native_tools`] over a declaration alone: `tools` launched read-only or not. What a
+    /// check run before any launch (`marion workflow check`, `marion trust allow`) asks, so a tool
+    /// the launch would refuse is refused there first, by the same rule.
+    fn map_tools(&self, tools: &[String], read_only: bool) -> Result<Vec<String>, HarnessError> {
         let mut out: Vec<String> = Vec::new();
-        for t in &spec.tools {
+        for t in tools {
+            // A read-only launch's `read`, on a row with no read tool whose read-only switch
+            // refuses every write: the switch is what grants it, and argv carries nothing more.
+            if read_only
+                && t == marion_core::agent_type::TOOL_READ
+                && self.read_only_rule().satisfies_read()
+                && !self.tool_row().tool_names.iter().any(|(verb, _)| verb == t)
+            {
+                continue;
+            }
+            // A writable launch's `read`, on a row with no read tool whose grant for another
+            // declared verb already reads: that grant is the read, and argv carries nothing more.
+            if !read_only
+                && t == marion_core::agent_type::TOOL_READ
+                && !self.tool_row().tool_names.iter().any(|(verb, _)| verb == t)
+                && tools
+                    .iter()
+                    .any(|other| self.tool_row().read_granted_by.contains(&other.as_str()))
+            {
+                continue;
+            }
             // Two verbs can map to one native tool (copilot's and pi's `edit` answers both `write`
             // and `edit`); the harness is offered it once.
             for native in self.tool_names(t)? {
@@ -1131,6 +1231,7 @@ fn neutral_fields(spec: &LaunchSpec, axes: spec::Axes) -> spec::Fields {
         output_last_message: spec.extra.output_last_message.clone(),
         resume: spec.resume.clone(),
         profile_dir: spec.extra.profile_dir.clone(),
+        release: spec.extra.release.clone(),
         read_only: spec.extra.read_only,
         writes: !spec.extra.read_only
             && spec
@@ -1169,6 +1270,25 @@ pub(crate) fn preconditions(
             })
         }
         _ => Ok(()),
+    }
+}
+
+/// **The launch gate on the release** ([`spec::HarnessSpec::launchable_at`]), in the adapter's
+/// error: asked by every real launch before its process exists, never by a compile. A row whose
+/// argv reads the release refuses [`spec::Release::Unread`] by its harness's name and the reason.
+pub fn launchable_at(row: &spec::HarnessSpec, release: &spec::Release) -> Result<(), HarnessError> {
+    row.launchable_at(release)
+        .map_err(|_| unread_release(row.harness))
+}
+
+/// [`spec::Refusal::UnreadRelease`]'s sentence.
+pub fn unread_release(harness: Harness) -> HarnessError {
+    HarnessError::MissingInput {
+        harness,
+        what: "its `--version` did not answer (is it installed and on PATH?), and this launch's \
+               command line depends on the release installed (a flag one major takes and another \
+               refuses); marion launches no release it could not read. Check that the program \
+               runs, then retry",
     }
 }
 
@@ -1364,6 +1484,7 @@ fn render_row(
         spec::Refusal::UntrustedRepoConfig { any_auth } => {
             untrusted_repo_config(row.harness, row.repo_config, any_auth)
         }
+        spec::Refusal::UnreadRelease => unread_release(row.harness),
         spec::Refusal::UnreadableRepoMcp => HarnessError::Unspellable {
             harness: row.harness,
             what: "this repository's .mcp.json does not read as an object of servers, so marion \
@@ -1519,29 +1640,33 @@ fn not_loaded(h: Harness) -> HarnessError {
     HarnessError::NotLoaded(h.as_str().to_string())
 }
 
-/// **Can a node of this agent type change files?** — §6.6's occupancy question: its type declares
-/// the write grant, or its harness writes without one ([`spec::HarnessSpec::writes_without_grant`]).
+/// **Can a node of this agent type change files?** — §6.6's occupancy question, as its type
+/// launches it ([`crate::authority::acts`]): its declared tools as its row holds it to them, or
+/// nothing where it is launched read-only behind a switch that refuses a write.
 pub fn writes_files(t: &marion_core::agent_type::AgentType) -> bool {
-    t.writes_files(harness_spec(t.harness).writes_without_grant)
+    typed_acts(t).write
 }
 
-/// **Can a node of this agent type run a command?** Its type declares the shell, or its harness
-/// grants its whole tool set without a declaration ([`spec::HarnessSpec::writes_without_grant`]).
+/// **Can a node of this agent type run a command?** As [`writes_files`], for the shell.
 pub fn runs_commands(t: &marion_core::agent_type::AgentType) -> bool {
-    t.runs_commands(harness_spec(t.harness).writes_without_grant)
+    typed_acts(t).shell
+}
+
+fn typed_acts(t: &marion_core::agent_type::AgentType) -> crate::authority::Acts {
+    crate::authority::acts(t, crate::authority::Hold::of(t, false))
 }
 
 /// The row's spec (`plan-harness-spec.md`).
 /// **marion's sandbox onto a node's invocation**, where it applies ([`crate::os_sandbox::applies`]):
 /// the plan [`Invocation::command`] runs the process under, or the refusal that stops the launch.
 fn attach_sandbox(
-    row: &spec::HarnessSpec,
+    rule: crate::os_sandbox::OsSandboxRule,
     harness: Harness,
     spec: &LaunchSpec,
     inv: &mut Invocation,
 ) -> Result<(), HarnessError> {
-    if crate::os_sandbox::applies(row.os_sandbox, spec) {
-        let plan = crate::os_sandbox::SandboxPlan::for_launch(row.os_sandbox, spec, inv)
+    if crate::os_sandbox::applies(rule, spec) {
+        let plan = crate::os_sandbox::SandboxPlan::for_launch(rule, spec, inv)
             .map_err(|why| HarnessError::Sandbox { harness, why })?;
         inv.sandbox = Some(plan);
     }
@@ -1550,6 +1675,27 @@ fn attach_sandbox(
 
 pub fn harness_spec(h: Harness) -> &'static spec::HarnessSpec {
     row(h).spec
+}
+
+/// **The read-only switch a node of an agent type gets** ([`HarnessAdapter::read_only_rule`]),
+/// from its harness and ACP agent alone, for a question asked before any launch exists (is a
+/// reviewer guarded, may a read-only node start). The row's own where no adapter binds.
+pub fn read_only_rule(h: Harness, acp_agent: Option<&str>) -> spec::ReadOnly {
+    adapter_for_type(h, acp_agent).map_or(harness_spec(h).read_only, |a| a.read_only_rule())
+}
+
+/// **How a node of an agent type is held to its declared tools** ([`HarnessAdapter::tool_hold`]),
+/// from its harness and ACP agent alone. Where no adapter binds, the row grants everything: the
+/// safe answer for a question about what a node can do.
+pub fn tool_hold(h: Harness, acp_agent: Option<&str>) -> spec::ToolHold {
+    adapter_for_type(h, acp_agent).map_or(spec::ToolHold::Everything, |a| a.tool_hold())
+}
+
+/// **How marion's sandbox meets a node of an agent type** ([`HarnessAdapter::os_sandbox_rule`]),
+/// from its harness and ACP agent alone: what labels its containment before any launch exists, by
+/// the rule its launch will apply. The row's own where no adapter binds.
+pub fn os_sandbox_rule(h: Harness, acp_agent: Option<&str>) -> crate::os_sandbox::OsSandboxRule {
+    adapter_for_type(h, acp_agent).map_or(harness_spec(h).os_sandbox, |a| a.os_sandbox_rule())
 }
 
 /// Object safety and the thread bounds, checked by the compiler. §5.2 requires both and says so of
@@ -1597,7 +1743,7 @@ pub fn adapter_for_type(h: Harness, acp_agent: Option<&str>) -> Result<BoxedAdap
         (Spelling::PerAgent, None) => Err(HarnessError::MissingInput {
             harness: h,
             what: "this harness is a protocol, not a program: one adapter serves many agents and \
-                   marion may not choose one for the operator (§6.4). Name it in the agent type's \
+                   marion may not choose one for the operator. Name it in the agent type's \
                    `acp_agent` — a refinement row's id, or the agent's command",
         }),
         (_, agent) => row.adapter(agent),
@@ -2516,10 +2662,43 @@ mod tests {
     }
 
     fn opencode_spec() -> LaunchSpec {
+        let base = codex_spec();
         LaunchSpec {
             model: Some("canned/canned-1".into()),
             api_key: Some("sk-fake".into()),
-            ..codex_spec()
+            // A launch reads its release (`Arg::FromRelease`); the newest listed one.
+            extra: Extras {
+                release: newest_listed(&crate::opencode::SPEC),
+                ..base.extra.clone()
+            },
+            ..base
+        }
+    }
+
+    /// The row's newest listed release, as a launch that read it would carry.
+    fn newest_listed(row: &spec::HarnessSpec) -> spec::Release {
+        spec::Release::Known(row.verified.last().expect("a listed release").to_string())
+    }
+
+    /// **The release gate's refusal names the harness and the reason**, for a row whose argv reads
+    /// the release, and only at an unread one; a row that reads none launches at either.
+    #[test]
+    fn the_release_gate_names_the_harness_and_why() {
+        for h in Harness::ALL {
+            let row = harness_spec(h);
+            let known = spec::Release::Known("999.0.0".into());
+            assert!(launchable_at(row, &known).is_ok(), "{h}");
+            match launchable_at(row, &spec::Release::Unread) {
+                Ok(()) => assert!(!row.reads_release(), "{h}"),
+                Err(e) => {
+                    assert!(row.reads_release(), "{h}");
+                    let said = e.to_string();
+                    assert!(
+                        said.starts_with(&h.to_string()) && said.contains("`--version`"),
+                        "{said}"
+                    );
+                }
+            }
         }
     }
 
@@ -3001,6 +3180,141 @@ mod tests {
                 .compiled_permissions(&reading(codex_spec()))
                 .is_err()
         );
+    }
+
+    /// **A read-only codex node may read**: its reading is the shell, and under the row's
+    /// `sandbox_mode = "read-only"` switch the shell refuses every write (s38), so `read` is that
+    /// switch — the launch compiles, and carries it.
+    #[test]
+    fn a_read_only_codex_launch_satisfies_read_with_its_sandbox() {
+        let spec = LaunchSpec {
+            extra: Extras {
+                read_only: true,
+                ..codex_spec().extra
+            },
+            ..reading(codex_spec())
+        };
+        let inv = CodexAdapter
+            .compile(&spec, &ctx())
+            .expect("a read-only codex launch may read");
+        let pair = format!(
+            "{}={}",
+            crate::codex::SANDBOX_KEY,
+            crate::codex::READ_ONLY_SANDBOX
+        );
+        assert!(inv.args.contains(&pair), "{:?}", inv.args);
+    }
+
+    /// **Every row answers every one of marion's tool words, read-only or not: mapped, or refused by
+    /// name.** And `read` is answered without a mapping only on a read-only launch whose row's
+    /// switch refuses every write — never on a launch that could write. The mapping is the
+    /// adapter's tool row's ([`HarnessAdapter::tool_row`]): the row itself, or for the bound
+    /// `opencode acp` agent the row of the binary whose documents gate its tools.
+    #[test]
+    fn every_row_maps_or_refuses_each_tool_word_by_name() {
+        for h in Harness::ALL {
+            let row = a_tool_row(h);
+            let a = launch_adapter(h).unwrap();
+            for verb in agent_type::TOOL_VOCABULARY {
+                let mapped = row.tool_names.iter().any(|(v, _)| *v == verb);
+                for read_only in [false, true] {
+                    let base = spec_for(h);
+                    let spec = LaunchSpec {
+                        tools: vec![verb.to_string()],
+                        extra: Extras {
+                            read_only,
+                            ..base.extra.clone()
+                        },
+                        ..base
+                    };
+                    match a.native_tools(&spec) {
+                        Ok(_) => assert!(
+                            mapped
+                                || (read_only
+                                    && verb == agent_type::TOOL_READ
+                                    && a.read_only_rule().satisfies_read()
+                                    && a.read_only_rule().blocks_writes()),
+                            "{h}: `{verb}` (read-only {read_only}) answered with no mapping"
+                        ),
+                        Err(HarnessError::UnsupportedTool { harness, tool }) => {
+                            assert!(!mapped, "{h}: `{verb}` is mapped yet refused");
+                            assert_eq!((harness, tool.as_str()), (h, verb));
+                        }
+                        Err(e) => panic!("{h}: `{verb}` refused other than by name: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// **The coder the guide documents, `["read", "write", "edit", "bash"]`, launches writable on
+    /// every row that maps or grants each of those verbs** — codex and goose among them, whose
+    /// `read` is their write grant's (`read_granted_by`) — and every other row refuses it by the
+    /// name of a verb it lacks, which `marion workflow check` and `marion trust allow` say before a
+    /// run starts. `read` alone, writable, is still refused where nothing grants it.
+    #[test]
+    fn the_documented_coder_maps_on_every_row_that_grants_its_tools() {
+        let coder: Vec<String> = agent_type::TOOL_VOCABULARY
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        for h in Harness::ALL {
+            let row = a_tool_row(h);
+            let a = launch_adapter(h).unwrap();
+            let granted = |verb: &str| {
+                row.tool_names.iter().any(|(v, _)| *v == verb)
+                    || (verb == agent_type::TOOL_READ
+                        && coder
+                            .iter()
+                            .any(|other| row.read_granted_by.contains(&other.as_str())))
+            };
+            match a.map_tools(&coder, false) {
+                Ok(_) => assert!(
+                    coder.iter().all(|v| granted(v)),
+                    "{h}: the coder answered with a verb nothing grants"
+                ),
+                Err(HarnessError::UnsupportedTool { harness, tool }) => {
+                    assert_eq!(harness, h);
+                    assert!(!granted(&tool), "{h}: `{tool}` is granted yet refused");
+                }
+                Err(e) => panic!("{h}: the coder refused other than by name: {e}"),
+            }
+            // The data is coherent: a row with a read tool of its own states no other grant of it,
+            // and each verb said to grant reading is one the row maps.
+            let maps = |verb: &str| row.tool_names.iter().any(|(v, _)| *v == verb);
+            assert!(
+                !maps(agent_type::TOOL_READ) || row.read_granted_by.is_empty(),
+                "{h}: maps `read` and also says another grant reads"
+            );
+            for verb in row.read_granted_by {
+                assert!(maps(verb), "{h}: `{verb}` grants reading but is not mapped");
+            }
+        }
+        for h in [Harness::Codex, Harness::Goose, Harness::ClaudeCode] {
+            assert!(
+                launch_adapter(h).unwrap().map_tools(&coder, false).is_ok(),
+                "{h}: the documented coder must launch"
+            );
+        }
+        let read = vec![agent_type::TOOL_READ.to_string()];
+        assert!(matches!(
+            CodexAdapter.map_tools(&read, false),
+            Err(HarnessError::UnsupportedTool { .. })
+        ));
+    }
+
+    /// The row a sweep's adapter of `h` maps tools through: `h`'s own, except that the ACP sweep
+    /// adapter is bound to `opencode acp`, whose recipe gates its tools with opencode's names — and
+    /// is that row only because the gate exists, which this asserts.
+    fn a_tool_row(h: Harness) -> &'static spec::HarnessSpec {
+        let a = launch_adapter(h).unwrap();
+        if h == Harness::Acp {
+            assert_eq!(a.tool_row().harness, Harness::OpenCode);
+            assert!(acp::Binding::refined(acp::OPENCODE).tool_gate().is_some());
+        } else {
+            assert_eq!(a.tool_row().harness, h);
+        }
+        a.tool_row()
     }
 
     /// **Every built-in's declaration is satisfiable by its own harness's adapter.**
@@ -3588,6 +3902,8 @@ mod tests {
                 base_url: "http://127.0.0.1:8099/v1".into(),
                 api_key: None,
                 key_header: Default::default(),
+                read_only: false,
+                denied: Vec::new(),
             },
             Some(&BridgeEnv {
                 node_token_file: None,
@@ -5990,10 +6306,11 @@ mod tests {
 
     /// **A live opencode node loads the operator's plugins, and a project's config once the
     /// operator has trusted the repository.** 1.18.32 gates the user's plugin list on `--pure`
-    /// (`Q.pure ? [] : plugin_origins`, internal plugins untouched), and an auth plugin supplies
-    /// the provider's `auth` hook. A project `opencode.json` / `.opencode/` can carry a JS plugin
-    /// opencode runs at startup, so an untrusted repository's is skipped (owner decision
-    /// 2026-10-16). Canned keeps both switches: there marion owns the provider.
+    /// (`Q.pure ? [] : plugin_origins`, internal plugins untouched), which only sets
+    /// `OPENCODE_PURE` (1.19.5), and an auth plugin supplies the provider's `auth` hook. A project
+    /// `opencode.json` / `.opencode/` can carry a JS plugin opencode runs at startup, so an
+    /// untrusted repository's is skipped (owner decision 2026-10-16). Canned keeps both switches:
+    /// there marion owns the provider.
     #[test]
     fn a_live_opencode_node_loads_the_operators_plugins_and_project_config() {
         let mut spec = opencode_live_spec();
@@ -6002,9 +6319,11 @@ mod tests {
         let live = OpenCodeAdapter.compile(&spec, &ctx()).unwrap();
         for inv in [&untrusted, &live] {
             assert!(
-                !inv.args.iter().any(|a| a == "--pure"),
-                "a live node must not skip the operator's plugins: {:?}",
-                inv.args
+                !inv.args.iter().any(|a| a == "--pure")
+                    && !inv.env.iter().any(|(k, _)| k == "OPENCODE_PURE"),
+                "a live node must not skip the operator's plugins: {:?} {:?}",
+                inv.args,
+                inv.env
             );
         }
         assert!(
@@ -6024,7 +6343,12 @@ mod tests {
             live.env
         );
         let canned = OpenCodeAdapter.compile(&opencode_spec(), &ctx()).unwrap();
-        assert!(canned.args.iter().any(|a| a == "--pure"));
+        assert!(
+            canned
+                .env
+                .iter()
+                .any(|(k, v)| k == "OPENCODE_PURE" && v == "1")
+        );
         assert!(
             canned
                 .env
@@ -7397,38 +7721,310 @@ mod tests {
             );
         }
     }
-    /// **Every marion verb is refused by name on ACP, and the refusal names both halves.**
+    /// **Every marion verb is refused by name on an ACP agent whose binary marion cannot hold to
+    /// it, and the refusal names both halves.** The protocol has no availability axis, so an agent
+    /// with no recipe (a command line, an unmeasured row) has nothing marion could enforce a
+    /// declaration through. Only a recipe's tool gate ([`acp::Binding::tool_gate`]) maps one:
+    /// `opencode acp`, held by its binary's own `permission` block, and an undeclared verb there is
+    /// a denial in that block, never an omission.
     ///
     /// The alternative — answering `write` because two other harnesses do — would claim a mapping
     /// onto a name marion has never seen this protocol use, and §11 item 24's whole subject is what
     /// a launch that quietly has no such tool costs.
     #[test]
-    fn acp_refuses_every_marion_verb_by_name_because_the_protocol_has_no_such_axis() {
-        for tool in [agent_type::TOOL_READ, agent_type::TOOL_WRITE, "invented"] {
-            let e = acp_adapter().tool_names(tool).unwrap_err();
-            assert_eq!(
-                e,
-                HarnessError::UnsupportedTool {
-                    harness: Harness::Acp,
-                    tool: tool.to_string(),
-                }
-            );
-            assert!(
-                e.to_string().contains(tool) && e.to_string().contains("acp"),
-                "the refusal must name the tool and the harness: {e}"
-            );
-            // And it aborts the launch rather than being dropped: a declared tool reaches
-            // `compile` through `native_tools`, which is the only reason that call is there.
+    fn acp_refuses_every_marion_verb_by_name_where_no_recipe_gates_it() {
+        let ungated = |agent: &str| {
             let spec = LaunchSpec {
-                tools: vec![tool.to_string()],
+                extra: Extras {
+                    acp_agent: Some(agent.into()),
+                    ..acp_spec().extra
+                },
                 ..acp_spec()
             };
-            assert!(acp_adapter().compile(&spec, &ctx()).is_err(), "{tool}");
-            assert!(acp_adapter().compiled_permissions(&spec).is_err(), "{tool}");
+            (adapter_for_type(Harness::Acp, Some(agent)).unwrap(), spec)
+        };
+        for (a, base) in [ungated("zed --acp"), ungated(acp::KILO.id)] {
+            assert_eq!(a.tool_row().harness, Harness::Acp);
+            for tool in [agent_type::TOOL_READ, agent_type::TOOL_WRITE, "invented"] {
+                let e = a.tool_names(tool).unwrap_err();
+                assert_eq!(
+                    e,
+                    HarnessError::UnsupportedTool {
+                        harness: Harness::Acp,
+                        tool: tool.to_string(),
+                    }
+                );
+                assert!(
+                    e.to_string().contains(tool) && e.to_string().contains("acp"),
+                    "the refusal must name the tool and the harness: {e}"
+                );
+                // And it aborts the launch rather than being dropped: a declared tool reaches
+                // `compile` through `native_tools`, which is the only reason that call is there.
+                let spec = LaunchSpec {
+                    tools: vec![tool.to_string()],
+                    ..base.clone()
+                };
+                assert!(a.compile(&spec, &ctx()).is_err(), "{tool}");
+                assert!(a.compiled_permissions(&spec).is_err(), "{tool}");
+            }
+            // The empty declaration still compiles, or the refusal above would be a refusal of
+            // everything.
+            assert!(a.compile(&base, &ctx()).is_ok());
         }
-        // The empty declaration every node marion spawns today still compiles, or the refusal above
-        // would be a refusal of everything.
-        assert!(acp_adapter().compile(&acp_spec(), &ctx()).is_ok());
+        // The gated agent maps through opencode's names and still refuses a word no row has.
+        assert_eq!(
+            acp_adapter().tool_names(agent_type::TOOL_BASH).unwrap(),
+            ["bash"]
+        );
+        assert!(matches!(
+            acp_adapter().tool_names("invented"),
+            Err(HarnessError::UnsupportedTool {
+                harness: Harness::Acp,
+                ..
+            })
+        ));
+    }
+
+    /// **A declared tool set on `opencode acp` is held by opencode's own `permission` block, on
+    /// every route the recipe writes**: the inline document under every auth and the canned config
+    /// file, each denying exactly the keys only undeclared verbs need. A type declaring all four
+    /// denies nothing, one declaring `read` alone is denied everything a read-only node is, and
+    /// the contract records the tools offered and each denial, so the record names what was
+    /// compiled.
+    #[test]
+    fn an_opencode_acp_declaration_denies_each_undeclared_verbs_keys_on_every_route() {
+        // A document with nothing to deny may carry no block at all.
+        let denied_in = |doc: &serde_json::Value| -> Vec<String> {
+            doc[opencode::APPROVAL_KEY]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, v)| *v == "deny" && k.as_str() != opencode::CODE_MODE_TOOL)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let declared = |tools: &[&str]| tools.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        for (tools, want) in [
+            (declared(&agent_type::TOOL_VOCABULARY), vec![]),
+            (
+                declared(&[agent_type::TOOL_READ, agent_type::TOOL_BASH]),
+                vec!["edit", "opencode_*"],
+            ),
+            (
+                declared(&[
+                    agent_type::TOOL_READ,
+                    agent_type::TOOL_WRITE,
+                    agent_type::TOOL_EDIT,
+                ]),
+                vec!["bash"],
+            ),
+            (
+                declared(&[agent_type::TOOL_READ]),
+                vec!["bash", "edit", "opencode_*"],
+            ),
+        ] {
+            for auth in [Auth::Inherited, Auth::Canned] {
+                let spec = LaunchSpec {
+                    tools: tools.clone(),
+                    auth,
+                    ..acp_spec()
+                };
+                let inv = acp_adapter()
+                    .compile(&spec, &ctx())
+                    .unwrap_or_else(|e| panic!("{tools:?} {auth:?}: {e}"));
+                let inline = inv
+                    .env
+                    .iter()
+                    .find(|(k, _)| k == opencode::CONFIG_CONTENT_ENV)
+                    .map(|(_, v)| serde_json::from_str::<serde_json::Value>(v).unwrap())
+                    .expect("the recipe's inline document");
+                let mut got = denied_in(&inline);
+                got.sort();
+                assert_eq!(got, want, "{tools:?} {auth:?} inline");
+                let files = acp_adapter().config_files(&spec, &ctx()).unwrap();
+                if auth == Auth::Canned {
+                    let (_, body) = files
+                        .iter()
+                        .find(|(p, _)| p.ends_with("opencode.json"))
+                        .expect("the canned config file");
+                    let mut got = denied_in(&serde_json::from_str(body).unwrap());
+                    got.sort();
+                    assert_eq!(got, want, "{tools:?} canned file");
+                }
+                let record = acp_adapter().compiled_permissions(&spec).unwrap();
+                for key in &want {
+                    assert!(
+                        record.contains(&format!("{}:{key}=deny", opencode::APPROVAL_KEY)),
+                        "{tools:?}: {record:?}"
+                    );
+                }
+                assert!(
+                    !record
+                        .iter()
+                        .any(|r| r == acp::NO_TOOL_AVAILABILITY_SURFACE),
+                    "a gated declaration is a compiled constraint: {record:?}"
+                );
+            }
+        }
+        // `read` alone denies what the read-only switch does, beside Code Mode's always-on denial.
+        let read_only: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(opencode::READ_ONLY_PERMISSION).unwrap();
+        let mut gate = opencode::TOOL_GATE.denials(&declared(&[agent_type::TOOL_READ]));
+        gate.push(opencode::CODE_MODE_TOOL);
+        gate.sort();
+        let mut switch: Vec<&str> = read_only.keys().map(String::as_str).collect();
+        switch.sort();
+        assert_eq!(gate, switch);
+        // And with nothing declared the node is opencode's default, as it always was.
+        assert!(opencode::TOOL_GATE.denials(&[]).is_empty());
+        assert_eq!(
+            acp_adapter().compiled_permissions(&acp_spec()).unwrap(),
+            [acp::NO_TOOL_AVAILABILITY_SURFACE]
+        );
+    }
+
+    /// **A row whose headless lane moves to an ACP agent answers every declaration the same on
+    /// both lanes**, read-only or not: `marion workflow check` and `marion trust allow` map a
+    /// type's tools on its own row, before any release is read, and that answer has to be the one
+    /// the launch on the installed release will give, and stay one when the release is unread.
+    #[test]
+    fn a_rows_two_headless_lanes_accept_the_same_tool_declarations() {
+        for h in Harness::ALL {
+            let spec::HeadlessLane::AcpFrom { agent, .. } = harness_spec(h).headless_lane else {
+                continue;
+            };
+            let own = adapter_for_type(h, None).unwrap();
+            let lane = adapter_for_type(Harness::Acp, Some(agent)).unwrap();
+            for mask in 0..(1 << agent_type::TOOL_VOCABULARY.len()) {
+                let tools: Vec<String> = agent_type::TOOL_VOCABULARY
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, t)| t.to_string())
+                    .collect();
+                for read_only in [false, true] {
+                    assert_eq!(
+                        own.map_tools(&tools, read_only).is_ok(),
+                        lane.map_tools(&tools, read_only).is_ok(),
+                        "{h} {tools:?} read-only {read_only}"
+                    );
+                }
+                let mut unknown = tools.clone();
+                unknown.push("invented".into());
+                assert!(lane.map_tools(&unknown, false).is_err(), "{h} {unknown:?}");
+            }
+        }
+    }
+
+    /// **An ACP agent runs on the profiles of the binary it runs, carried by that binary's own
+    /// variable**: `opencode acp` on an `opencode` profile, through `XDG_DATA_HOME`, as `opencode
+    /// run` is, and under live auth only. An agent with no built-in twin names the protocol, which
+    /// states no carrier, so a profile there is refused as on any carrier-less harness.
+    #[test]
+    fn an_acp_agent_runs_on_its_binarys_profiles_through_that_rows_carrier() {
+        let carrier = opencode::SPEC.profile.expect("opencode states a carrier");
+        assert_eq!(acp_adapter().profile_harness(), Harness::OpenCode);
+        assert_eq!(
+            adapter_for_type(Harness::Acp, Some("zed --acp"))
+                .unwrap()
+                .profile_harness(),
+            Harness::Acp
+        );
+        for h in Harness::ALL {
+            if h != Harness::Acp {
+                assert_eq!(launch_adapter(h).unwrap().profile_harness(), h);
+            }
+        }
+        let profiled = |auth| LaunchSpec {
+            auth,
+            extra: Extras {
+                profile_dir: Some("~/profiles/opencode-work".into()),
+                ..acp_spec().extra
+            },
+            ..acp_spec()
+        };
+        let var = |inv: &Invocation| {
+            inv.env
+                .iter()
+                .filter(|(k, _)| k == carrier.env)
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+        let live = acp_adapter()
+            .compile(&profiled(Auth::Inherited), &ctx())
+            .unwrap();
+        assert_eq!(
+            var(&live),
+            ["~/profiles/opencode-work"],
+            "the directory exactly as stored, once"
+        );
+        let canned = acp_adapter()
+            .compile(&profiled(Auth::Canned), &ctx())
+            .unwrap();
+        assert!(
+            !var(&canned).contains(&"~/profiles/opencode-work".to_string()),
+            "a canned node keeps its own isolation: {:?}",
+            canned.env
+        );
+        let unprofiled = acp_adapter().compile(&acp_spec(), &ctx()).unwrap();
+        assert!(var(&unprofiled).is_empty(), "{:?}", unprofiled.env);
+    }
+
+    /// **An `opencode acp` node is wrapped by marion's sandbox as an `opencode run` node is**: its
+    /// recipe renders the env opencode's row was measured under the sandbox with, so it takes that
+    /// row's rule, and a headless opencode type is contained alike on either lane. An agent with no
+    /// recipe keeps the protocol's refusal, and is uncontained where it acts.
+    #[test]
+    fn an_opencode_acp_node_takes_its_rows_sandbox_and_is_contained_as_on_run() {
+        use crate::containment::{Containment, Host};
+        assert_eq!(acp_adapter().os_sandbox_rule(), opencode::SPEC.os_sandbox);
+        assert_eq!(
+            os_sandbox_rule(Harness::Acp, Some(acp::OPENCODE.id)),
+            opencode::SPEC.os_sandbox
+        );
+        assert_eq!(
+            os_sandbox_rule(Harness::Acp, Some("zed --acp")),
+            acp::SPEC.os_sandbox
+        );
+        let host = Host::here(Auth::Canned, true);
+        if !crate::os_sandbox::support().available() {
+            return;
+        }
+        let run = agent_type::builtin("opencode").unwrap();
+        let lane = agent_type::AgentType {
+            harness: Harness::Acp,
+            acp_agent: Some(acp::OPENCODE.id.into()),
+            ..run.clone()
+        };
+        assert_eq!(
+            crate::containment::on(&run, host, typed_acts(&run)),
+            Containment::WorkspaceWrites
+        );
+        assert_eq!(
+            crate::containment::on(&lane, host, typed_acts(&lane)),
+            Containment::WorkspaceWrites
+        );
+        let generic = agent_type::AgentType {
+            acp_agent: Some("zed --acp".into()),
+            ..lane.clone()
+        };
+        assert_eq!(
+            crate::containment::on(&generic, host, typed_acts(&generic)),
+            Containment::Uncontained
+        );
+        let spec = LaunchSpec {
+            auth: Auth::Canned,
+            extra: Extras {
+                os_sandbox: true,
+                ..acp_spec().extra
+            },
+            ..acp_spec()
+        };
+        // What `compile` attaches the plan on; the plan itself resolves real directories.
+        assert!(crate::os_sandbox::applies(
+            acp_adapter().os_sandbox_rule(),
+            &spec
+        ));
     }
 
     /// **The copilot refinement: the bridge on argv, the session block empty.** S25 measured copilot
@@ -7797,11 +8393,7 @@ mod tests {
         // The measured one: a launch, an isolated home, and the document that points it at marion.
         let inv = acp_adapter().compile(&canned_acp_spec(), &ctx()).unwrap();
         assert_eq!(inv.program, "opencode");
-        assert_eq!(
-            inv.args,
-            vec!["acp", "--print-logs", "--log-level", "ERROR"],
-            "still the agent's own argv"
-        );
+        assert_eq!(inv.args, vec!["acp"], "still the agent's own argv");
         let env: std::collections::BTreeMap<&str, &str> = inv
             .env
             .iter()
@@ -8087,10 +8679,7 @@ mod tests {
         };
         let inv = acp_adapter().compile(&spec, &ctx()).unwrap();
         assert_eq!(inv.program, "opencode");
-        assert_eq!(
-            inv.args,
-            vec!["acp", "--print-logs", "--log-level", "ERROR"]
-        );
+        assert_eq!(inv.args, vec!["acp"]);
         assert_eq!(
             inv.model.as_deref(),
             Some("anthropic/claude-opus-5"),
@@ -8294,6 +8883,15 @@ mod tests {
     #[test]
     fn every_committed_fixture_reads_the_same_through_the_grammar() {
         use crate::grammar;
+        // The report calls a typed report is chosen from are the reports the narrative was read
+        // from: the last one carries that narrative. Checked here, then left out of the comparison.
+        fn calls_checked(mut s: StreamOutcome) -> StreamOutcome {
+            if let Some(last) = s.reports.last() {
+                assert_eq!(last["narrative"].as_str(), s.narrative.as_deref(), "{s:?}");
+            }
+            s.reports.clear();
+            s
+        }
         macro_rules! fixture {
             ($p:literal) => {
                 include_str!(concat!(
@@ -8346,7 +8944,7 @@ mod tests {
         let exec_grammar = codex::EXEC.stream.expect("the exec row reads its JSONL");
         for (name, stdout, expected_outcome, expected_calls) in exec_cases {
             assert_eq!(
-                grammar::parse_stream(exec_grammar, stdout, ""),
+                calls_checked(grammar::parse_stream(exec_grammar, stdout, "")),
                 expected_outcome,
                 "codex exec {name}"
             );
@@ -8579,7 +9177,7 @@ mod tests {
         for (h, name, stdout, expected_outcome, expected_calls) in cases {
             let a = adapter_for(h).unwrap();
             assert_eq!(
-                a.parse_stream(stdout, ChildExit::default()),
+                calls_checked(a.parse_stream(stdout, ChildExit::default())),
                 expected_outcome,
                 "{h} {name}: the adapter's reading"
             );
@@ -8593,7 +9191,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{h}: no stream grammar on its row"));
             let prefix = a.marion_tool_name("");
             assert_eq!(
-                grammar::parse_stream(g, stdout, &prefix),
+                calls_checked(grammar::parse_stream(g, stdout, &prefix)),
                 expected_outcome,
                 "{h} {name}: the grammar's reading"
             );
@@ -9240,6 +9838,9 @@ mod tests {
             "OFFLINE",
             "VERTEX",
             "USE_GCA",
+            // A switch that drops the operator's plugins, an auth plugin among them: opencode's
+            // `OPENCODE_PURE`, what 1.x's `--pure` sets.
+            "PURE",
         ];
         !key.starts_with("MARION_")
             && (key.starts_with("XDG_")
@@ -9249,13 +9850,8 @@ mod tests {
 
     /// Switches that keep the operator's own configuration — and so, possibly, their login — out
     /// of a node. Canned-only on every row that has one.
-    const CONFIG_EXCLUDING_FLAGS: &[&str] = &[
-        "--setting-sources",
-        "--settings",
-        "--pure",
-        "--config",
-        "--data-dir",
-    ];
+    const CONFIG_EXCLUDING_FLAGS: &[&str] =
+        &["--setting-sources", "--settings", "--config", "--data-dir"];
 
     /// The values a live launch **in a repository the operator has not trusted** may pass a
     /// [`CONFIG_EXCLUDING_FLAGS`] switch, allowed deliberately: each drops the repository's own
@@ -9478,6 +10074,7 @@ mod tests {
             "QWEN_HOME",
             "CLAUDE_CONFIG_DIR",
             "GOOGLE_GENAI_USE_VERTEXAI",
+            "OPENCODE_PURE",
         ] {
             assert!(is_credential_or_relocation(key), "{key}");
         }
@@ -9505,7 +10102,7 @@ mod tests {
                     .args
             })
             .collect();
-        for flag in ["--setting-sources", "--pure", "--config", "--data-dir"] {
+        for flag in ["--setting-sources", "--config", "--data-dir"] {
             assert!(canned.iter().any(|a| a == flag), "{flag} in {canned:?}");
         }
     }
@@ -10465,8 +11062,9 @@ mod tests {
 
     /// **What a message written mid-turn does is row data, refined per ACP agent** (S31): Claude
     /// Code's stream-json folds it, the protocol-generic ACP row queues it, and an ACP binding
-    /// takes its refinement row's measurement — opencode and claude-agent-acp fold, codex-acp and
-    /// copilot queue — while a command no row names keeps the generic queue.
+    /// takes its refinement row's measurement — claude-agent-acp folds; opencode (whose 2.x refuses
+    /// a second prompt), codex-acp and copilot queue — while a command no row names keeps the
+    /// generic queue.
     #[test]
     fn a_typed_turns_mid_turn_behaviour_is_the_rows_and_an_acp_agent_refines_it() {
         use crate::spec::{MidTurn, NodeShape, TurnDelivery};
@@ -10480,7 +11078,7 @@ mod tests {
         );
         assert_eq!(mid(&AcpAdapter::unbound()), MidTurn::Queue);
         for (id, want) in [
-            ("opencode", MidTurn::Fold),
+            ("opencode", MidTurn::Queue),
             ("claude-acp", MidTurn::Fold),
             ("codex-acp", MidTurn::Queue),
             ("copilot", MidTurn::Queue),
@@ -10741,8 +11339,10 @@ mod tests {
     /// **Every row states how a read-only node is kept from writing** — a reviewer's launch — and
     /// the launch carries it. The supervisor drops `write` from a read-only node's tools on every
     /// row, so a `tools-axis` row must compile `write` into something (else dropping it changes
-    /// nothing); a `pair` or `env-var` row must put its switch on the read-only launch and never on
-    /// a writable one, the pair last so it wins; a `scope-only` row adds nothing and says why.
+    /// nothing); a `pair`, `env-var` or `declaration-key` row must put its switch on the read-only
+    /// launch (a `declaration-key` one in a document the launch carries) and never on a writable
+    /// one, the pair
+    /// last so it wins; a `scope-only` row adds nothing and says why.
     #[test]
     fn every_row_states_how_a_read_only_node_is_kept_from_writing() {
         use crate::spec::ReadOnly;
@@ -10750,12 +11350,14 @@ mod tests {
         let document_dir = PathBuf::from("/state/agents/019f-reviewer");
         for h in Harness::ALL {
             let row = harness_spec(h);
-            let ro = row.read_only;
+            let a = launch_adapter(h).unwrap();
+            // The launch adapter's: on ACP the bound agent's (`opencode acp`'s documents carry
+            // its row's switch), the row's everywhere else.
+            let ro = a.read_only_rule();
             assert!(
                 !ro.note().trim().is_empty(),
                 "{h}: a read-only switch without the measurement behind it"
             );
-            let a = launch_adapter(h).unwrap();
             let writes = row
                 .tool_names
                 .iter()
@@ -10854,6 +11456,31 @@ mod tests {
                             "{h} ({auth:?}): a writable launch must not carry `{key}`"
                         );
                     }
+                    ReadOnly::DeclarationKey { key, value, .. } => {
+                        let want: serde_json::Map<String, serde_json::Value> =
+                            serde_json::from_str(value).expect("the switch is a JSON object");
+                        // Every document the launch carries: the files it writes, and the
+                        // variables whose values are JSON.
+                        let documents = |l: &LaunchSpec, inv: &Invocation| {
+                            a.config_files(l, &ctx())
+                                .unwrap()
+                                .into_iter()
+                                .map(|(_, text)| text)
+                                .chain(inv.env.iter().map(|(_, v)| v.clone()))
+                                .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                                .collect::<Vec<_>>()
+                        };
+                        let carries =
+                            |d: &serde_json::Value| want.iter().all(|(k, v)| d[key][k] == *v);
+                        assert!(
+                            documents(&read_only, &r).iter().any(carries),
+                            "{h} ({auth:?}): no document carries `{key}: {value}`"
+                        );
+                        assert!(
+                            !documents(&writable, &w).iter().any(carries),
+                            "{h} ({auth:?}): a writable launch must not carry the switch"
+                        );
+                    }
                     ReadOnly::ScopeOnly { .. } => assert_eq!(
                         (u.args, u.env),
                         (r.args, r.env),
@@ -10871,7 +11498,7 @@ mod tests {
             [
                 ("claude-code", "tools-axis"),
                 ("codex", "pair"),
-                ("opencode", "env-var"),
+                ("opencode", "declaration-key"),
                 ("copilot", "tools-axis"),
                 ("goose", "tools-axis"),
                 ("cline", "scope-only"),
@@ -10926,11 +11553,22 @@ mod tests {
                 // v0.22.2 `stream_json.py` (read from source, not captured)
                 Harness::Hermes => json!({"type": "system", "subtype": "init",
                     "model": "claude-haiku-4-5-20251001", "session_id": ""}),
-                Harness::Codex
-                | Harness::OpenCode
-                | Harness::Goose
-                | Harness::Cline
-                | Harness::Acp => {
+                // conformance codex-0.163.0: the `thread/start` answer
+                Harness::Codex => json!({"id": 1, "result": {"thread": {"id": "t"},
+                    "model": "claude-haiku-4-5-20251001"}}),
+                // s26: an assistant message's inference metadata
+                Harness::Goose => json!({"type": "message", "message": {"role": "assistant",
+                    "metadata": {"inference": {"provider": "openai",
+                        "requestedModel": "claude-haiku-4-5-20251001"}}}}),
+                // s27, conformance cline-3.0.66: the terminal `run_result`
+                Harness::Cline => json!({"type": "run_result",
+                    "model": {"id": "claude-haiku-4-5-20251001", "provider": "anthropic"}}),
+                // s22, conformance acp-opencode-1.19.3: a `session/new` answer's model select
+                Harness::Acp => json!({"id": 2, "result": {"sessionId": "s", "configOptions": [
+                    {"id": "mode", "category": "mode", "currentValue": "build"},
+                    {"id": "model", "category": "model",
+                        "currentValue": "claude-haiku-4-5-20251001"}]}}),
+                Harness::OpenCode => {
                     assert!(
                         a.model_rule().is_none(),
                         "{h}: no frame was measured naming it"

@@ -1,15 +1,15 @@
 ---
 source: crates/marion-tui/tests/home_screens.rs
-assertion_line: 579
+assertion_line: 616
 expression: "at_every_size(&screen(Body::Agents(&v), ended_keys()))"
 ---
 --- 80x24 ---
  marion  ~/code/acme-api                       2 running  2 need you  1 to land
-  ⠋ ship the rate limiter                           claude opus       12m  312k
+  ● ship the rate limiter                           claude opus       12m  312k
   ├ ◐ wire the limiter into ci                      codex gpt-5        3m   41k
   ├ ✗ add bucket tests                              codex gpt-5        5m  120k
   ├ ✓ add token-bucket limiter                      codex gpt-5        7m  197k
-  └ ⠹ implement the bucket                          codex gpt-5        2m   88k
+  └ ● implement the bucket                          codex gpt-5        2m   88k
   ✓ review the orders api                           claude sonnet      9m   54k
   ○ port invoices to the new schema                 opencode           4m   63k
 ────────────────────────────────────────────────────────────────────────────────
@@ -35,59 +35,59 @@ expression: "at_every_size(&screen(Body::Agents(&v), ended_keys()))"
    13  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "j/kentern:,q?"
    22  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "addtoken-bucketlimiter"
    18  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├✓codexgpt-57m197k"
-   11  Style::new().green().bg(Color::Reset)  "⠋⠹+84ok4.1s"
+   11  Style::new().green().bg(Color::Reset)  "●●+84ok4.1s"
     4  Style::new().red().bg(Color::Reset)  "✗-12"
     1  Style::new().yellow().bg(Color::Reset)  "◐"
 
 --- 100x30 ---
  marion  ~/code/acme-api                                           2 running  2 need you  1 to land
-  ⠋ ship the rate limiter       claude opus       12m  312k │ codex 3c33  add token-bucket limiter
-  ├ ◐ wire the limiter into ci  codex gpt-5        3m   41k │
-  ├ ✗ add bucket tests          codex gpt-5        5m  120k │ done in 6m41s  184k in  12.9k out
-  ├ ✓ add token-bucket limiter  codex gpt-5        7m  197k │ limiter in, tests green
-  └ ⠹ implement the bucket      codex gpt-5        2m   88k │ marion/t-3c33  +84 -12  3 files
-  ✓ review the orders api       claude sonnet      9m   54k │
-  ○ port invoices to the new …  opencode           4m   63k │ 14:24:00  read src/limits/mod.rs
-                                                            │ 14:24:07  $ cargo test -q limits
-                                                            │ 14:24:14  ok 4.1s
-                                                            │ 14:24:21  I'll add a token bucket ke…
-                                                            │ 14:24:28  ~ …api/src/limits/bucket.rs
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
-                                                            │
+  ● ship the rate limiter                                               claude opus       12m  312k
+  ├ ◐ wire the limiter into ci                                          codex gpt-5        3m   41k
+  ├ ✗ add bucket tests                                                  codex gpt-5        5m  120k
+  ├ ✓ add token-bucket limiter                                          codex gpt-5        7m  197k
+  └ ● implement the bucket                                              codex gpt-5        2m   88k
+  ✓ review the orders api                                               claude sonnet      9m   54k
+  ○ port invoices to the new schema                                     opencode           4m   63k
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ codex 3c33  add token-bucket limiter
+
+ done in 6m41s  184k in  12.9k out
+ limiter in, tests green
+ marion/t-3c33  +84 -12  3 files
+
+ 14:24:00  read src/limits/mod.rs
+ 14:24:07  $ cargo test -q limits
+ 14:24:14  ok 4.1s
+ 14:24:21  I'll add a token bucket keyed by API key.
+ 14:24:28  ~ crates/api/src/limits/bucket.rs
+
+
+
+
+
+
+
+
+
  j/k move  enter output  n new  : command  , setup  q quit  ? help
 --- styles ---
-  228  Style::new().fg(Color::Reset).bg(Color::Reset)  "shiptheratelimiteraddtok"
+  239  Style::new().fg(Color::Reset).bg(Color::Reset)  "shiptheratelimiterwireth"
    28  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marioncodex3c33marion/t-"
-  278  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-api2running2"
+  361  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-api2running2"
    13  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "j/kentern:,q?"
    22  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "addtoken-bucketlimiter"
    18  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├✓codexgpt-57m197k"
-   11  Style::new().green().bg(Color::Reset)  "⠋⠹+84ok4.1s"
+   11  Style::new().green().bg(Color::Reset)  "●●+84ok4.1s"
     4  Style::new().red().bg(Color::Reset)  "✗-12"
     1  Style::new().yellow().bg(Color::Reset)  "◐"
 
 --- 160x50 ---
  marion  ~/code/acme-api                                                                                                       2 running  2 need you  1 to land
-  ⠋ ship the rate limiter                                           claude opus       12m  312k │ codex 3c33  add token-bucket limiter
+  ● ship the rate limiter                                           claude opus       12m  312k │ codex 3c33  add token-bucket limiter
   ├ ◐ wire the limiter into ci                                      codex gpt-5        3m   41k │
   ├ ✗ add bucket tests                                              codex gpt-5        5m  120k │ done in 6m41s  184k in  12.9k out
   ├ ✓ add token-bucket limiter                                      codex gpt-5        7m  197k │ limiter in, tests green
-  └ ⠹ implement the bucket                                          codex gpt-5        2m   88k │ marion/t-3c33  +84 -12  3 files
+  └ ● implement the bucket                                          codex gpt-5        2m   88k │ marion/t-3c33  +84 -12  3 files
   ✓ review the orders api                                           claude sonnet      9m   54k │
   ○ port invoices to the new schema                                 opencode           4m   63k │ 14:24:00  read src/limits/mod.rs
                                                                                                 │ 14:24:07  $ cargo test -q limits
@@ -139,6 +139,79 @@ expression: "at_every_size(&screen(Body::Agents(&v), ended_keys()))"
    13  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "j/kentern:,q?"
    22  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "addtoken-bucketlimiter"
    18  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├✓codexgpt-57m197k"
-   11  Style::new().green().bg(Color::Reset)  "⠋⠹+84ok4.1s"
+   11  Style::new().green().bg(Color::Reset)  "●●+84ok4.1s"
     4  Style::new().red().bg(Color::Reset)  "✗-12"
     1  Style::new().yellow().bg(Color::Reset)  "◐"
+
+--- 60x20 ---
+ marion  ~/code/acme-api   2 running  2 need you  1 to land
+  ● ship the rate limiter       claude opus       12m  312k
+  ├ ◐ wire the limiter into ci  codex gpt-5        3m   41k
+  ├ ✗ add bucket tests          codex gpt-5        5m  120k
+  ├ ✓ add token-bucket limiter  codex gpt-5        7m  197k
+  └ ● implement the bucket      codex gpt-5        2m   88k
+  ✓ review the orders api       claude sonnet      9m   54k
+  ○ port invoices to the new …  opencode           4m   63k
+────────────────────────────────────────────────────────────
+ codex 3c33  add token-bucket limiter
+
+ done in 6m41s  184k in  12.9k out
+ limiter in, tests green
+ marion/t-3c33  +84 -12  3 files
+
+ 14:24:14  ok 4.1s
+ 14:24:21  I'll add a token bucket keyed by API key.
+ 14:24:28  ~ crates/api/src/limits/bucket.rs
+                                                   +2 above
+ j/k move  enter output  n new  : command  , setup  ? help
+--- styles ---
+  195  Style::new().fg(Color::Reset).bg(Color::Reset)  "shiptheratelimiterwireth"
+   28  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marioncodex3c33marion/t-"
+  308  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-api2running2"
+   12  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "j/kentern:,?"
+   22  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "addtoken-bucketlimiter"
+   18  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├✓codexgpt-57m197k"
+   11  Style::new().green().bg(Color::Reset)  "●●+84ok4.1s"
+    4  Style::new().red().bg(Color::Reset)  "✗-12"
+    1  Style::new().yellow().bg(Color::Reset)  "◐"
+
+--- 40x12 ---
+ mari… 2 running  2 need you  1 to land
+  ● ship the rate limiter           12m
+  ├ ◐ wire the limiter into ci       3m
+  ├ ✗ add bucket tests               5m
+  ├ ✓ add token-bucket limiter       7m
+  └ ● implement the bucket           2m
+  ✓ review the orders api      +1 below
+────────────────────────────────────────
+ codex 3c33  add token-bucket limiter
+
+ done in 6m41s  184k in  12.9k out
+ j/k move  enter output  n new  ? help
+--- styles ---
+  122  Style::new().fg(Color::Reset).bg(Color::Reset)  "shiptheratelimiterwireth"
+   14  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "mari…codex3c33"
+  113  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "2running2needyou1toland1"
+   10  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "j/kentern?"
+   22  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "addtoken-bucketlimiter"
+    4  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├✓7m"
+    2  Style::new().green().bg(Color::Reset)  "●●"
+    1  Style::new().red().bg(Color::Reset)  "✗"
+    1  Style::new().yellow().bg(Color::Reset)  "◐"
+
+--- 80x3 ---
+ marion  ~/code/acme-api                       2 running  2 need you  1 to land
+  ├ ✓ add token-bucket limiter                      codex gpt-5        7m  197k
+ j/k move  enter output  n new  : command  , setup  q quit  ? help
+--- styles ---
+    6  Style::new().fg(Color::Reset).bg(Color::Reset).bold()  "marion"
+   71  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "~/code/acme-api2running2"
+   13  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "j/kentern:,q?"
+   22  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold().reversed()  "addtoken-bucketlimiter"
+   18  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).reversed()  "├✓codexgpt-57m197k"
+
+--- 80x1 ---
+ j/k move  enter output  n new  : command  , setup  q quit  ? help
+--- styles ---
+   33  Style::new().fg(Color::Reset).bg(Color::Reset).dim()  "moveoutputnewcommandsetu"
+   13  Style::new().fg(Color::Rgb(193, 95, 60)).bg(Color::Reset).bold()  "j/kentern:,q?"

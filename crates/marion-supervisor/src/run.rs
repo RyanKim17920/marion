@@ -12,7 +12,6 @@
 //! `ProcessExit.description`, never silent.
 
 use std::io::Read;
-use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -80,18 +79,31 @@ pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 pub const MAX_VERIFICATION_BYTES: usize = 8 * 1024;
 const _: () = assert!(MAX_VERIFICATION_BYTES * 2 <= marion_core::journal::MAX_RECORD_BYTES);
 
-/// Refuses `verification` whose encoded size exceeds [`MAX_VERIFICATION_BYTES`].
+/// Refuses `verification` whose encoded size exceeds [`MAX_VERIFICATION_BYTES`], and a
+/// `report_schema` that with it would: both ride the intent, so they share the one cap.
 ///
 /// The encoded size rather than the raw one, because the record carries the escaped bytes: a NUL
 /// is one byte raw and six on disk, so a raw-length guard would pass an intent the journal drops.
-pub(crate) fn check_verification_size(verification: &[String]) -> Result<(), SpawnError> {
-    if verification.is_empty() {
-        return Ok(());
-    }
-    let bytes = serde_json::to_vec(verification)?.len();
+/// The schema is journaled as the compact JSON it is measured as.
+pub(crate) fn check_verification_size(
+    verification: &[String],
+    schema: Option<&marion_core::report_schema::ReportSchema>,
+) -> Result<(), SpawnError> {
+    let bytes = match verification {
+        [] => 0,
+        lines => serde_json::to_vec(lines)?.len(),
+    };
     if bytes > MAX_VERIFICATION_BYTES {
         return Err(SpawnError::VerificationTooLarge {
             bytes,
+            cap: MAX_VERIFICATION_BYTES,
+        });
+    }
+    let schema = schema.map_or(0, |s| s.to_json().len());
+    if bytes + schema > MAX_VERIFICATION_BYTES {
+        return Err(SpawnError::IntentPayloadTooLarge {
+            verification: bytes,
+            schema,
             cap: MAX_VERIFICATION_BYTES,
         });
     }
@@ -214,7 +226,7 @@ pub struct SpawnRequest {
     /// `profiles.toml`'s `[default]` — a spawn's own choice, or, on a resume, the profile the
     /// node's session was recorded under. `None` resolves as `profiles::resolve` says.
     pub profile: Option<String>,
-    /// **The node's token budget, resolved** by the caller ([`marion_core::budget::resolve`]) —
+    /// **The node's dollar budget, resolved** by the caller ([`marion_core::budget::resolve`]) —
     /// or, on a resume, the budget its intent recorded. Journaled on the intent.
     pub budget: Option<marion_core::budget::Budget>,
     /// **A review, or ordinary work** — `Some` makes this child a reviewer of an ended node
@@ -228,6 +240,20 @@ pub struct SpawnRequest {
     pub read_only: bool,
     /// The workflow step this node runs, journaled on its intent ([`SpawnIntent::workflow`]).
     pub workflow: Option<StepLaunch>,
+    /// **The run this node joins** ([`marion_core::runs`]), journaled on its intent. Set by the
+    /// handler's launch from the spawn's `run` or the parent's own.
+    pub run: Option<marion_core::runs::RunId>,
+    /// **The commit its worktree is cut from**, in place of `HEAD`: the spawn's `base`, resolved
+    /// (`landing::resolve_commit`). `None` on every other launch.
+    pub base: Option<marion_core::contract::Oid>,
+    /// The spawn's `base` as the caller named it, for the intent and the contract's `base_ref`.
+    pub base_ref: Option<String>,
+    /// **The schema the child's report must carry `data` for**: the spawn's `report_schema`,
+    /// checked. Shown to the child in its prompt, written where its bridge reads it
+    /// ([`marion_core::paths::AgentDir::report_schema`]), and held against its reports when its
+    /// contract is built ([`crate::spawn::ChildOutcome::from_stream`]). `None` on every other
+    /// launch.
+    pub report_schema: Option<marion_core::report_schema::ReportSchema>,
 }
 
 /// **A workflow step's node, as launched**: its seat (journaled on its intent) and the commit its
@@ -236,6 +262,9 @@ pub struct SpawnRequest {
 pub struct StepLaunch {
     pub seat: marion_core::workflow::WorkflowSeat,
     pub base: Option<marion_core::contract::Oid>,
+    /// The operator's task the run was given ([`crate::workflow::Spec::task`]), which the step's
+    /// prompt wraps in its role's words: what the node's branch is named from.
+    pub task: Option<String>,
 }
 
 impl SpawnRequest {
@@ -251,8 +280,11 @@ impl SpawnRequest {
 pub struct ChildResume {
     /// The node's own id, reused so the relaunch is a second lifetime and not a second node.
     pub agent_id: AgentId,
-    /// The harness's own name for the conversation, handed back verbatim.
-    pub session: String,
+    /// The harness's own name for the conversation, handed back verbatim — or `None` where the
+    /// harness has none to hand back: a row whose session exists only once the model has replied
+    /// ([`marion_harness::spec::Resume::written_once_replied`]), for a node lost before its first
+    /// reply. That node starts again in place, under its id and in its tree, with its task.
+    pub session: Option<String>,
     /// The tree the session was created in, from the node's `SessionObserved`. A harness resumes a
     /// session only from the cwd that created it, and the caller has already proved this one is
     /// still on disk.
@@ -448,6 +480,9 @@ pub struct CommandOutput {
     pub code: Option<i32>,
     pub signal: Option<i32>,
     pub timed_out: bool,
+    /// The run was ended at an instant a line's hook asked for ([`LineStep::EndBy`]), before its
+    /// own bound.
+    pub ended_early: bool,
     /// A pipe was still open when the drain bound expired, so the captured bytes are a prefix of
     /// what the child wrote. Recorded, never silent (design §6.7).
     pub capture_truncated: bool,
@@ -747,7 +782,11 @@ pub fn run_verification(
 /// §5.4's evidence for one child: [`run_verification`] over `commands`, or nothing at all for a
 /// child marion cut short.
 ///
-/// **The condition is `timed_out`, and only that.** It is the one field both child drivers set
+/// **A child that had reported is verified however marion then stopped it**
+/// ([`ChildOutcome::stop_after_report`]): the work it reported is what the commands judge, and a
+/// turn that ran on after the report is not a reason to leave the contract without evidence.
+///
+/// **Otherwise the condition is `timed_out`, and only that.** It is the one field both child drivers set
 /// exactly when marion ended the run for its own reasons: `run_bounded` sets it on the deadline
 /// kill of a pty or headless child, and `acp_child::finish` sets it from `marion_cut_it_short`,
 /// the caller's attributed statement that the turn did not finish. Such a workspace is whatever
@@ -766,7 +805,7 @@ pub fn verification_evidence(
     commands: &[Command],
     under: Option<VerifyUnder<'_>>,
 ) -> Vec<CommandOutcome> {
-    if outcome.timed_out {
+    if outcome.timed_out && outcome.stop_after_report() == crate::spawn::StopAfterReport::No {
         vec![]
     } else {
         run_verification(commands, under)
@@ -786,8 +825,22 @@ pub fn verification_evidence(
 /// its capture: the harness names its session in its first frame, and a node whose supervisor is
 /// lost mid-run is exactly the node a resume needs that name for. Called on the caller's thread,
 /// between polls of the child, so the capture returned afterwards is still whole.
-/// A live stdout line's hook: `Break` ends the run now (marion kills the tree).
-pub(crate) type LineHook<'a> = &'a dyn Fn(&str) -> ControlFlow<()>;
+/// A live stdout line's hook, which says what the line asks of the run ([`LineStep`]).
+pub(crate) type LineHook<'a> = &'a dyn Fn(&str) -> LineStep;
+
+/// **What a live stdout line asks of the run it was read from** ([`LineHook`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineStep {
+    /// Nothing: the run goes on.
+    Continue,
+    /// End the run now (marion kills the tree).
+    Stop,
+    /// End the run at this instant if it has not ended by then and it is earlier than the run's
+    /// own bound (marion kills the tree, and the run's output says it ended so,
+    /// [`CommandOutput::ended_early`]): the grace a turn has after its report
+    /// ([`crate::inbox::AfterReport`]). The earliest one asked for holds.
+    EndBy(Instant),
+}
 
 pub(crate) fn run_bounded_watched(
     command: &mut SysCommand,
@@ -857,13 +910,18 @@ fn run_bounded_with(
     let lines_wake = on_line.map(|_| crate::wake::Pipe::new().ok().map(Arc::new));
     let stdout_drain = Drain::start_with_lines(stdout, lines_tx, lines_wake.clone().flatten());
     let stderr_drain = Drain::start(stderr);
-    // `Break` from the hook: the caller read a line that ends the run now. Every line is still
-    // delivered, so the live view misses nothing said before the kill.
-    let deliver_lines = || {
+    // `Stop` from the hook: the caller read a line that ends the run now; `EndBy`, one that ends
+    // it by an earlier instant than its bound. Every line is still delivered, so the live view
+    // misses nothing said before the kill.
+    let deliver_lines = |by: &mut Option<Instant>| {
         let mut stop = false;
         if let (Some(hook), Some(rx)) = (on_line, &lines_rx) {
             for line in rx.try_iter() {
-                stop |= hook(&line).is_break();
+                match hook(&line) {
+                    LineStep::Continue => {}
+                    LineStep::Stop => stop = true,
+                    LineStep::EndBy(at) => *by = Some(by.map_or(at, |b| b.min(at))),
+                }
             }
         }
         stop
@@ -890,25 +948,33 @@ fn run_bounded_with(
     // The child is waited on unreaped until the loop ends, so its pid names it alone while the
     // kill below, and a node's session sweep, address it.
     let mut exited = false;
-    let timed_out = loop {
+    // The earlier end a line asked for, if one did.
+    let mut early: Option<Instant> = None;
+    let (timed_out, ended_early) = loop {
         if let Some(Some(wake)) = &lines_wake {
             wake.drain();
         }
-        if deliver_lines() {
+        if deliver_lines(&mut early) {
             kill_tree(child.id() as i32);
-            break false;
+            break (false, false);
         }
         if exited {
-            break false;
+            break (false, false);
         }
-        if Instant::now() >= deadline {
+        let bound = early.filter(|e| *e < deadline);
+        if Instant::now() >= bound.unwrap_or(deadline) {
             kill_tree(child.id() as i32);
-            break true;
+            break (bound.is_none(), bound.is_some());
         }
         let lines = lines_wake
             .as_ref()
             .map(|wake| wake.as_ref().map(|w| w.fd()));
-        exited = crate::wake::step_child(&child, &exit, lines.as_slice(), Some(deadline))?;
+        exited = crate::wake::step_child(
+            &child,
+            &exit,
+            lines.as_slice(),
+            Some(bound.unwrap_or(deadline)),
+        )?;
     };
     // **A node is over, so is everything in its session.** The leader led a session of its own
     // (above), and a child it left behind keeps that session: copilot's npm launcher exits on
@@ -925,13 +991,14 @@ fn run_bounded_with(
     let (stderr, stderr_complete) = stderr_drain.finish(drain_deadline);
     // Whatever landed between the last poll and the drain's end, including a final unterminated
     // line: the live view sees every line the capture does.
-    let _ = deliver_lines();
+    let _ = deliver_lines(&mut early);
     Ok(CommandOutput {
         stdout,
         stderr,
         code: status.code(),
         signal: status.signal(),
         timed_out,
+        ended_early,
         capture_truncated: !(stdout_complete && stderr_complete),
     })
 }
@@ -1109,6 +1176,114 @@ pub(crate) fn harness_version(program: &str, harness: marion_core::harness::Harn
     harness_version_within(program, harness, HARNESS_VERSION_TIMEOUT)
 }
 
+/// **The release a launch is compiled against** ([`marion_harness::adapter::Extras::release`]):
+/// the row's program's [`harness_version`], asked only of a row that renders a token some releases
+/// take and others refuse ([`marion_harness::spec::Arg::FromRelease`]), and
+/// [`Release::Unread`](marion_harness::spec::Release::Unread) for every other row and wherever the
+/// probe did not answer. Reading it never fails, so a launch can be prepared on a machine without
+/// the program; starting the process is what an unread release refuses, on a row that reads one
+/// ([`marion_harness::adapter::launchable_at`], asked by [`declare_and_compile`] and by a root's
+/// launch). The same cached probe the audit record reads, so the release compiled against is the
+/// one recorded.
+pub fn launch_release(
+    adapter: &dyn marion_harness::HarnessAdapter,
+) -> marion_harness::spec::Release {
+    let spec = adapter.spec();
+    match spec.program.filter(|_| spec.reads_release()) {
+        Some(program) => release_in(&harness_version(program, adapter.harness())),
+        None => marion_harness::spec::Release::Unread,
+    }
+}
+
+/// **The agent type a headless launch of `ty` runs as**: `ty` itself, unless its row drives a
+/// headless node of the installed release through an ACP agent on the same binary
+/// ([`marion_harness::spec::HeadlessLane`]) — opencode 2.x through `opencode acp` — and then `ty`
+/// bound to that agent under the protocol's row, its name and every other field unchanged, so the
+/// journal, the contract and a resume all name the lane the node ran on. The release is the row's
+/// program's cached `--version` ([`harness_version`]); one that did not answer keeps the row's
+/// own lane, whose launch refuses it. Asked once per launch, before anything reads the harness.
+pub fn on_headless_lane(
+    ty: marion_core::agent_type::AgentType,
+) -> marion_core::agent_type::AgentType {
+    on_headless_lane_at(ty, &LaneRelease::Installed)
+}
+
+/// **The release a headless launch's lane is chosen at** ([`on_headless_lane_at`]): the one
+/// installed, which every launch asks, or one stated, which a test pins so the lane it prepares
+/// on does not depend on the release of a harness the machine running it has on `PATH`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LaneRelease {
+    /// The row's program's cached `--version` ([`harness_version`]).
+    #[default]
+    Installed,
+    /// This release, whatever is installed.
+    Stated(marion_harness::spec::Release),
+}
+
+/// [`on_headless_lane`] at the release `at` names.
+pub fn on_headless_lane_at(
+    ty: marion_core::agent_type::AgentType,
+    at: &LaneRelease,
+) -> marion_core::agent_type::AgentType {
+    let row = marion_harness::adapter::harness_spec(ty.harness);
+    if ty.acp_agent.is_some() || row.headless_lane == marion_harness::spec::HeadlessLane::Own {
+        return ty;
+    }
+    let release = lane_release_read(ty.harness, at);
+    on_lane_at(ty, &release)
+}
+
+/// **The release `at` names for a row of `harness`**: the stated one, or the row's program's cached
+/// `--version` ([`harness_version`]), unread where the row has no program or the probe did not
+/// answer. What [`on_headless_lane_at`] picks a lane at, and what a refusal that names the lane
+/// quotes.
+pub(crate) fn lane_release_read(
+    harness: marion_core::harness::Harness,
+    at: &LaneRelease,
+) -> marion_harness::spec::Release {
+    match at {
+        LaneRelease::Stated(release) => release.clone(),
+        LaneRelease::Installed => marion_harness::adapter::harness_spec(harness)
+            .program
+            .map_or(marion_harness::spec::Release::Unread, |p| {
+                release_in(&harness_version(p, harness))
+            }),
+    }
+}
+
+/// [`on_headless_lane`] at a release already read.
+pub(crate) fn on_lane_at(
+    ty: marion_core::agent_type::AgentType,
+    release: &marion_harness::spec::Release,
+) -> marion_core::agent_type::AgentType {
+    let lane = marion_harness::adapter::harness_spec(ty.harness).headless_lane;
+    match lane
+        .acp_agent_at(release)
+        .filter(|_| ty.acp_agent.is_none())
+    {
+        Some(agent) => marion_core::agent_type::AgentType {
+            harness: marion_core::harness::Harness::Acp,
+            acp_agent: Some(agent.to_string()),
+            ..ty
+        },
+        None => ty,
+    }
+}
+
+/// **The release a `--version` answer names, as an [`Arg::FromRelease`] floor compares it**: the
+/// `major.minor.patch` token ([`marion_harness::probe::version_in`], the reading every version gate
+/// makes), not the whole line. opencode 2.x answers `opencode v2.2.6`, which no floor parses, so
+/// carrying the line rendered every 2.x launch without its `--standalone` and attached the node to
+/// the operator's background service. An answer with no such token, or none at all (`"unknown"`),
+/// is unread.
+///
+/// [`Arg::FromRelease`]: marion_harness::spec::Arg::FromRelease
+pub(crate) fn release_in(answer: &str) -> marion_harness::spec::Release {
+    use marion_harness::spec::Release;
+    marion_harness::probe::version_in(answer)
+        .map_or(Release::Unread, |r| Release::Known(r.to_string()))
+}
+
 /// [`harness_version`] under `bound` rather than [`HARNESS_VERSION_TIMEOUT`]. The bound is a
 /// parameter so a test of what the probe carries or caches is not also a test of how fast the
 /// machine schedules a shell: under a loaded machine a fake `--version` can miss a 5 s bound,
@@ -1263,6 +1438,12 @@ struct ChildRun {
     /// Where in `stdout` the process's last delivered turn begins: 0 for a process that took one
     /// turn, later for a typed lane that took more. What the last turn said is from here on.
     last_turn_at: usize,
+    /// Where the last turn stood toward the node's report when its lane left it
+    /// ([`crate::inbox::AfterReport`]).
+    after_report: crate::inbox::AfterReport,
+    /// When the last report a turn of this process made arrived: the instant its lane's
+    /// [`crate::inbox::AfterReport`] armed. `None` where no turn reported.
+    reported_at: Option<SystemTime>,
 }
 
 impl ChildRun {
@@ -1441,6 +1622,56 @@ pub(crate) fn clear_ready_marker(marker: Option<&Path>) {
     }
 }
 
+/// **The one turn of a `LaunchOnly` process, held to the rule every turn lane shares after a report**
+/// ([`crate::inbox::AfterReport`]): its stream is kept until it reports (and only until then), and
+/// the line that carries the report gives the instant the run must have ended by.
+pub(crate) struct ReportWatch {
+    grace: StdDuration,
+    after: std::cell::Cell<crate::inbox::AfterReport>,
+    turn: std::cell::RefCell<String>,
+    reported_at: std::cell::Cell<Option<SystemTime>>,
+}
+
+impl ReportWatch {
+    pub(crate) fn new(grace: StdDuration) -> Self {
+        ReportWatch {
+            grace,
+            after: Default::default(),
+            turn: Default::default(),
+            reported_at: Default::default(),
+        }
+    }
+
+    /// When the turn's report arrived: the instant the grace armed. `None` where it has not.
+    pub(crate) fn reported_at(&self) -> Option<SystemTime> {
+        self.reported_at.get()
+    }
+
+    /// Take `line`: the grace's end, the one time a line arms it (`reported` reads the turn's
+    /// stream the row's way), and `None` otherwise.
+    pub(crate) fn line(&self, line: &str, reported: impl FnOnce(&str) -> bool) -> Option<Instant> {
+        let was = self.after.get();
+        if was != crate::inbox::AfterReport::Unreported {
+            return None;
+        }
+        let mut turn = self.turn.borrow_mut();
+        turn.push_str(line);
+        turn.push('\n');
+        let now = was.after_line(line, self.grace, || reported(&turn));
+        self.after.set(now);
+        self.reported_at
+            .set(now.reported_at().or(self.reported_at.get()));
+        match now {
+            crate::inbox::AfterReport::Grace { until, .. } => {
+                // Read for the last time: what the turn says from here on is not kept twice.
+                *turn = String::new();
+                Some(until)
+            }
+            crate::inbox::AfterReport::Unreported | crate::inbox::AfterReport::Spent => None,
+        }
+    }
+}
+
 /// The `LaunchOnly` child, **unchanged**: the prompt is already in argv, so there is nothing to
 /// withhold and nothing to steer. codex, gemini and opencode all declare
 /// `launch_only_with_protocol_events()` and all take this path; §6.1 step 8 asserts their MCP
@@ -1466,20 +1697,23 @@ fn launch_only_child(
     // An endpoint node's key is scrubbed by the sink itself (`EventSink::scrub_key`), on this
     // live seam as on every other, before a line is kept.
     let stopped: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    let watch = ReportWatch::new(crate::inbox::REPORT_GRACE);
     let on_line = |line: &str| {
         if let Some(es) = events {
             es.record_line(line);
         }
         session.observe_line(line);
+        let armed = watch.line(line, |turn| adapter.reported(turn));
         let refusal = serde_json::from_str::<serde_json::Value>(line.trim())
             .ok()
             .and_then(|frame| adapter.auth_refusal(&frame));
-        match refusal {
-            Some(why) => {
+        match (refusal, armed) {
+            (Some(why), _) => {
                 stopped.borrow_mut().get_or_insert(why);
-                ControlFlow::Break(())
+                LineStep::Stop
             }
-            None => ControlFlow::Continue(()),
+            (None, Some(until)) => LineStep::EndBy(until),
+            (None, None) => LineStep::Continue,
         }
     };
     let output = run_bounded_watched(&mut cmd, bound, on_started, Some(&on_line));
@@ -1504,6 +1738,11 @@ fn launch_only_child(
         stopped: stopped.into_inner(),
         // One turn per process on this path: a next one is a new generation.
         last_turn_at: 0,
+        after_report: match output.ended_early {
+            true => crate::inbox::AfterReport::Spent,
+            false => crate::inbox::AfterReport::Unreported,
+        },
+        reported_at: watch.reported_at(),
     })
 }
 
@@ -1630,6 +1869,8 @@ fn duplex_child(inv: &Invocation, child: ChildDuplex<'_>) -> Result<ChildRun, Sp
         denied_permissions: out.denied_permissions,
         stopped: out.stopped,
         last_turn_at: out.last_turn_at,
+        after_report: out.after_report,
+        reported_at: out.reported_at,
     })
 }
 
@@ -1777,8 +2018,17 @@ pub trait SpawnObserver: Sync {
     /// Asking also settles the race the other way: once this has answered `false`, the owner
     /// refuses a kill of the node rather than signalling a process already reaped. Defaulted to
     /// `false` for an owner that cannot be asked to kill anything.
-    fn process_ended(&self, _agent_id: &AgentId) -> bool {
+    ///
+    /// `reported`: the node's stream holds its report. A budget's stop that arrives after it is an
+    /// overrun beside the node's result, not a cancellation of it ([`Self::marion_end`]).
+    fn process_ended(&self, _agent_id: &AgentId, _reported: bool) -> bool {
         false
+    }
+    /// **How marion ended the node** — who for, and the signal it sent — or the budget stop its
+    /// report overtook, settling nothing: what the contract says of the end. `None` for a node
+    /// marion did not end.
+    fn marion_end(&self, _agent_id: &AgentId) -> Option<MarionEnd> {
+        None
     }
     /// **Who marion ended the node for** — an operator's kill, or a cancel and who asked for it —
     /// **without** settling anything: the check between one launch attempt and the next (a key
@@ -1996,9 +2246,12 @@ pub const RUN_FLAGS: &[(&str, bool)] = &[
     ("--model", true),
     ("--timeout", true),
     ("--profile", true),
-    ("--budget-tokens", true),
+    ("--budget-usd", true),
     ("--worktree", false),
     ("--verify", true),
+    ("--run", true),
+    ("--base", true),
+    ("--report-schema", true),
     ("--pane", false),
     ("--detach", false),
     ("--no-change-record", false),
@@ -2065,8 +2318,39 @@ pub fn agent_types_text(path: PathBuf, text: &str) -> Result<AgentTypes, SpawnEr
         error: e.to_string(),
     })?;
     check_providers(&types, crate::credentials::user_registry)
+        .and_then(|()| check_tools(&types))
         .map_err(|error| SpawnError::AgentTypesFile { path, error })?;
     Ok(types)
+}
+
+/// Every row's `tools` are ones its harness provides, by the rule its launch maps them with
+/// ([`marion_harness::HarnessAdapter::map_tools`]): read-only for a type that may only read, as it
+/// is always launched, else writable. Without this a type whose harness cannot provide a tool is
+/// trusted, listed and checked as ready, and refused only at spawn. A harness this process cannot
+/// build an adapter for (an unloaded row, an ACP type naming no agent) is left to the launch,
+/// which says why in its own words.
+fn check_tools(types: &AgentTypes) -> Result<(), String> {
+    for t in types.user() {
+        let Ok(adapter) = marion_harness::adapter_for_type(t.harness, t.acp_agent.as_deref())
+        else {
+            continue;
+        };
+        if let Err(e @ marion_harness::HarnessError::UnsupportedTool { .. }) =
+            adapter.map_tools(&t.tools, launches_read_only(t, false))
+        {
+            return Err(format!(
+                "agent type {:?} declares tools = [{}], which its harness cannot launch: {e}. \
+                 Drop the tool from the row or put the type on a harness that provides it",
+                t.name,
+                t.tools
+                    .iter()
+                    .map(|x| format!("\"{x}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every row's `provider` is one the user's registry knows. `registry` is called only when some
@@ -2124,9 +2408,28 @@ pub fn prefixed_prompt(ty: &AgentType, prompt: &str) -> String {
 /// A child and not a root: §9 gives a root no contract and no `report`, so `root::prepare_watched`
 /// keeps [`prefixed_prompt`] alone. Applied once, where the child's type resolves, so the launch,
 /// the frame and the contract all read the text the node actually saw.
-pub fn child_prompt(ty: &AgentType, prompt: &str) -> String {
+///
+/// A worktree child is told next that marion commits its work and it must not
+/// ([`crate::bridge::WORKTREE_COMMIT_INSTRUCTION`]); a shared-cwd child writes the operator's own
+/// directory, where marion commits nothing, so it is told nothing about commits.
+///
+/// A child asked for a typed report is also told the schema its `data` must match
+/// ([`crate::bridge::typed_report_instruction`]), after the report instruction.
+pub fn child_prompt(
+    ty: &AgentType,
+    prompt: &str,
+    isolation: Isolation,
+    schema: Option<&marion_core::report_schema::ReportSchema>,
+) -> String {
+    let commits = match isolation {
+        Isolation::Worktree => format!(" {}", crate::bridge::WORKTREE_COMMIT_INSTRUCTION),
+        Isolation::SharedCwd => String::new(),
+    };
+    let typed = schema
+        .map(|s| format!(" {}", crate::bridge::typed_report_instruction(s)))
+        .unwrap_or_default();
     format!(
-        "{}\n\n{}",
+        "{}\n\n{}{commits}{typed}",
         prefixed_prompt(ty, prompt),
         crate::bridge::REPORT_INSTRUCTION
     )
@@ -2139,6 +2442,7 @@ fn node_authority(
     snapshot: &crate::types_snapshot::TypesSnapshot,
     caller: &Caller,
     agent_type: &AgentType,
+    child_authority: &marion_harness::authority::Authority,
     req: &SpawnRequest,
     host: marion_harness::containment::Host,
 ) -> Result<(Vec<marion_core::contract::Glob>, Vec<String>), SpawnError> {
@@ -2185,24 +2489,18 @@ fn node_authority(
         (Some(granted), true) => granted.to_vec(),
         _ => requested_scope(req),
     };
-    // The caller's authority as it stands: its type's, or none to delegate writes with where the
-    // operator started its session in a read-only mode.
+    // **The caller's authority as its launch recorded it** — what marion enforced on it, never
+    // what its type declares: a type declaring only `read` on a row that grants writing without a
+    // declaration is read-only because its launch held it so, a reviewer or read-only step is
+    // read-only whatever its type, and an operator's read-only session delegates nothing that
+    // writes. The child's is the same function over its own launch, decided by the caller of
+    // this; both on this tree's `host`, where marion's own sandbox contains a node it runs.
     let caller_type = snapshot.bounded(caller.agent_type.clone())?;
-    // Both judged on this tree's `host`: marion's own sandbox contains a node wherever it will run
-    // the node under it ([`marion_harness::containment::on`]).
-    let mut caller_authority = marion_harness::authority::Authority::on(&caller_type, host);
-    if snapshot.read_only_session() {
-        caller_authority = caller_authority.in_read_only_session();
-    }
-    // A reviewer runs read-only whatever its type, so that is the authority it is judged by.
-    let mut child_authority = marion_harness::authority::Authority::on(agent_type, host);
-    if req.is_read_only() {
-        child_authority = child_authority.in_read_only_session();
-    }
+    let caller_authority = snapshot.caller_authority(&caller_type, host);
     let mut refused = marion_harness::authority::permits_between(
         &caller_authority,
         &caller_type.name,
-        &child_authority,
+        child_authority,
         &agent_type.name,
     )
     .err();
@@ -2270,7 +2568,8 @@ pub fn run_spawn_watched(
             *allow_wider_children,
         )?,
     };
-    let agent_type = snapshot.launch_type(&req.agent_type)?;
+    // A child is always headless, so its row's lane for the installed release decides how it runs.
+    let agent_type = on_headless_lane(snapshot.launch_type(&req.agent_type)?);
     // What the operator passes this type's nodes past the inherit filter, read now so a broken
     // file refuses before any side effect.
     let passthrough =
@@ -2278,18 +2577,28 @@ pub fn run_spawn_watched(
     // The type's standing instruction and marion's report instruction, once, here — and `req` is
     // the child's full request from this line on, so the four places that read its prompt read
     // one value.
+    let task: &str = &req.prompt;
+    // **How this launch holds the child, decided once**: what its launch renders (the row's
+    // read-only switch, its tools) and the authority it is judged by and recorded with, from one
+    // function over the type as it will run — so the two cannot disagree.
+    let hold = read_only_launch(&agent_type, req.is_read_only(), req.review.is_some())?;
+    let host = marion_harness::containment::Host::here(env.auth, env.os_sandbox);
+    let authority = marion_harness::authority::Authority::launched(&agent_type, host, hold);
     let req = &SpawnRequest {
-        prompt: child_prompt(&agent_type, &req.prompt),
+        prompt: child_prompt(
+            &agent_type,
+            &req.prompt,
+            req.isolation,
+            req.report_schema.as_ref(),
+        ),
+        // A type that may only read runs read-only, so its row's switch holds it to that.
+        read_only: hold.is_read_only(),
         ..req.clone()
     };
     let (requested, widened) = match requester {
-        Requester::Node(caller) => node_authority(
-            &snapshot,
-            caller,
-            &agent_type,
-            req,
-            marion_harness::containment::Host::here(env.auth, env.os_sandbox),
-        )?,
+        Requester::Node(caller) => {
+            node_authority(&snapshot, caller, &agent_type, &authority, req, host)?
+        }
         // No caller to gate by or to bound it: the requested type's own authority, held to its
         // scope ceiling below like every other node's.
         Requester::Operator { .. } => (requested_scope(req), Vec::new()),
@@ -2297,14 +2606,14 @@ pub fn run_spawn_watched(
     check_spawn_scope(&agent_type.scope_ceiling, &requested)?;
     // The verification lines ride on the intent below, so a set too large to journal is refused
     // here, with the other refusals and before the node has an identity at all.
-    check_verification_size(&req.verification)?;
+    check_verification_size(&req.verification, req.report_schema.as_ref())?;
     // **Which of the operator's own logins this node runs on**, refused here — before the node
     // exists — when a named profile is unknown, belongs to another harness, or has lost its
     // directory. Empty under canned auth and wherever nothing names a profile.
     let profiles = crate::profiles::Launch::resolve(
         env.auth,
         &env.state,
-        agent_type.harness,
+        crate::profiles::harness_of(&agent_type),
         req.profile.as_deref(),
         req.resume.is_some(),
         &agent_type.profiles,
@@ -2390,6 +2699,13 @@ pub fn run_spawn_watched(
             race: req.race.clone(),
             workflow: req.workflow.as_ref().map(|w| w.seat.clone()),
             trust: trust_record.clone(),
+            run: req.run.clone(),
+            base: req.base_ref.clone(),
+            // What a resume holds its reports to, sized with the verification lines above.
+            report_schema: req
+                .report_schema
+                .as_ref()
+                .map(|s| Box::new(s.as_value().clone())),
         }),
     )
     .map_err(|source| SpawnError::SpawnIntentBarrier {
@@ -2430,11 +2746,23 @@ pub fn run_spawn_watched(
     let agent_dir = env.project_dir.agent(&agent_id);
     let ch = agent_dir.config_dir();
     crate::agent_fs::AgentFs::open(agent_dir.path())?.dir(&ch)?;
+    // The task as the caller asked it, kept for a node that has to start again: one lost before
+    // its harness wrote a session has nothing to resume but this. A resume's message is not the
+    // task and leaves it alone. Kept where the node cannot write it, so it is the task it was given.
+    if req.resume.is_none() {
+        crate::node_detail::persist_prompt(&env.project_dir, &agent_id, task);
+    }
+    // The node's bridge states the schema in `report`'s own and refuses data that does not match,
+    // so the child can correct a report within its turn. Before the process exists, so the first
+    // `tools/list` sees it.
+    if let Some(schema) = &req.report_schema {
+        crate::private_fs::write_atomic(&agent_dir.report_schema(), schema.to_json().as_bytes())?;
+    }
     // The child's children resolve through the same table, and are held inside the scope this
     // child was granted: handed down before the child exists.
     snapshot
         .clone()
-        .granting(requested.clone())
+        .granting(requested.clone(), authority)
         .write(&env.project_dir, &agent_id)?;
     // Everything that can be refused is refused before this line — see [`select_workspace`] for
     // why a worktree is the first irreversible thing a spawn does.
@@ -2444,8 +2772,11 @@ pub fn run_spawn_watched(
         &agent_type,
         &env.project_dir,
         &env.project_root,
-        task_id,
         &agent_id,
+        &[
+            worktree_branch(&agent_id, branch_words(req, task)),
+            legacy_worktree_branch(task_id),
+        ],
         carry_branch.as_deref(),
     )?;
     // The tree this child's own children branch from is the one it runs in.
@@ -2536,7 +2867,10 @@ pub fn run_spawn_watched(
         adapter.harness(),
         init_request_id(&agent_id),
     )
-    .map(|es| es.publishing_to(&agent_id, observer.spending()));
+    .map(|es| {
+        es.publishing_to(&agent_id, observer.spending())
+            .journaling_to(&env.project_dir, &agent_id)
+    });
     // The opening bookend, before the process exists — the stream begins where marion started
     // watching, not where the node first spoke, so a node that says nothing at all is still
     // distinguishable from one that was never recorded.
@@ -2594,7 +2928,7 @@ pub fn run_spawn_watched(
     ) {
         (LaunchPath::LaunchOnly, marion_harness::spec::TurnDelivery::Continuation { .. }) => turns
             .as_ref()
-            .map(|feed| crate::continuation::Turns::attach(Arc::clone(&feed.source))),
+            .map(|feed| crate::continuation::Turns::attach(feed.clone())),
         _ => None,
     };
     // **§6.1 step 7's confirmation, moved to the instant it becomes true.**
@@ -2748,6 +3082,7 @@ pub fn run_spawn_watched(
             for key in inv.credential_values() {
                 es.scrub_key(&key);
             }
+            es.asked_for(inv.model.as_deref());
         }
         profiles.used(at);
         // **§6.1 step 3's position, and it is a move rather than a new call.** The version used to be
@@ -2846,6 +3181,8 @@ pub fn run_spawn_watched(
                 // ACP's reader is code, and no refused-credential frame was measured on it.
                 stopped: None,
                 last_turn_at: r.last_turn_at,
+                after_report: r.after_report,
+                reported_at: r.reported_at,
             })
             .map_err(SpawnError::from),
             // **codex over app-server**: the same driver as ACP under a thread vocabulary. The
@@ -2880,6 +3217,8 @@ pub fn run_spawn_watched(
                 denied_permissions: vec![],
                 stopped: r.stopped,
                 last_turn_at: r.last_turn_at,
+                after_report: r.after_report,
+                reported_at: r.reported_at,
             })
             .map_err(SpawnError::from),
             LaunchPath::Duplex => duplex_child(
@@ -2970,10 +3309,6 @@ pub fn run_spawn_watched(
     };
     let announce_started =
         |pid: i32| announce(pid, &version, inv.model.as_deref(), endpoint.as_ref());
-    // **The process has ended; nothing terminal is written yet.** The one instant at which "did
-    // marion end this on a kill?" can be asked and answered for good — see
-    // [`SpawnObserver::process_ended`].
-    let ended_by_kill = observer.process_ended(&agent_id);
     // **Every permission marion refused on this child's behalf**, through the same emitter the root
     // uses (`journal::record_permission_denials`), which is also where the argument for the journal
     // being the *only* destination lives. Until this call existed `duplex_child` discarded
@@ -2995,15 +3330,28 @@ pub fn run_spawn_watched(
     let mut parsed = adapter.parse_stream(&run.stdout, run.exit);
     // A resume the harness answered with a fresh session (agy's unknown `--conversation`, exit 0)
     // is a run with none of the resumed node's history: the more specific claim, so it wins.
-    if let Some(why) =
-        adapter.resume_refusal(&run.stdout, req.resume.as_ref().map(|r| r.session.as_str()))
-    {
+    if let Some(why) = adapter.resume_refusal(
+        &run.stdout,
+        req.resume.as_ref().and_then(|r| r.session.as_deref()),
+    ) {
         parsed.failure = Some(why);
     }
     let row = marion_harness::adapter::harness_spec(adapter.harness());
-    let mut outcome = ChildOutcome::from_stream(parsed, run.exit, row.quiet_stderr(&run.stderr));
+    let mut outcome = ChildOutcome::from_stream(
+        parsed,
+        run.exit,
+        row.quiet_stderr(&run.stderr),
+        req.report_schema.as_ref(),
+    );
     outcome.unreported_tail = unreported_tail(adapter.as_ref(), run.last_turn());
+    outcome.after_report = run.after_report;
+    outcome.reported_at = run.reported_at;
     note_stopped(&mut outcome, &run);
+    // **The process has ended; nothing terminal is written yet.** The one instant at which "did
+    // marion end this on a kill?" can be asked and answered for good — see
+    // [`SpawnObserver::process_ended`] — told whether the node had reported, which a budget's
+    // stop does not undo.
+    let ended_by_kill = observer.process_ended(&agent_id, outcome.narrative.is_some());
     // **§7.6's descendant gate, at the only moment it can run**: the process has stopped and
     // nothing terminal is written yet — no `Exited`, no contract, no closing bookend. A voluntary,
     // unreported stop with a live descendant is *held* here, on the remainder of `bound`, and the
@@ -3126,9 +3474,12 @@ pub fn run_spawn_watched(
                 adapter.parse_stream(&next.stdout, next.exit),
                 next.exit,
                 row.quiet_stderr(&next.stderr),
+                req.report_schema.as_ref(),
             );
             note_stopped(&mut later, &next);
             later.unreported_tail = unreported_tail(adapter.as_ref(), next.last_turn());
+            later.after_report = next.after_report;
+            later.reported_at = next.reported_at;
             outcome = crate::continuation::fold(outcome, later);
             run = ChildRun {
                 capture_truncated: run.capture_truncated || next.capture_truncated,
@@ -3199,6 +3550,8 @@ pub fn run_spawn_watched(
     } else {
         verification_evidence(&outcome, &verification, under)
     };
+    // Every lane and generation handed its lines to the one session watch, which kept the first.
+    outcome.first_output = session.first_output();
     let mut contract = build_contract(
         task_id.clone(),
         requester.id(),
@@ -3229,6 +3582,7 @@ pub fn run_spawn_watched(
         verification,
         evidence,
     );
+    contract.base_ref = req.base_ref.clone();
     let held = repo_config_held.into_inner();
     contract.repo_config_held = held.paths;
     contract.repo_config_unverified = held.unverified;
@@ -3253,7 +3607,8 @@ pub fn run_spawn_watched(
         let stream = adapter.parse_stream(&run.stdout, run.exit);
         profiles.settle(
             at,
-            adapter.harness(),
+            // Named as its profiles are: `opencode`, on either lane.
+            adapter.profile_harness(),
             &mut contract,
             attempt_cause(
                 adapter.as_ref(),
@@ -3303,13 +3658,18 @@ pub fn run_spawn_watched(
     let tally = req
         .review
         .as_ref()
-        .and_then(|t| record_review(&mut contract, t, adapter.spec().read_only));
+        .and_then(|t| record_review(&mut contract, t, adapter.read_only_rule()));
     // §7.6's flags, from the gate that ran above — `reported_early`, `held_to_timeout`,
     // `died_before_gate` and the live set — written onto the completion before it reaches disk.
     gated.apply(&mut contract);
     landed.apply(&mut contract);
-    if ended_by_kill {
-        record_cancelled(&mut contract, observer.ended_by(&agent_id).as_ref());
+    // How marion ended it, read once and matched whole: the contract says what the journal does.
+    match observer.marion_end(&agent_id) {
+        Some(MarionEnd::Ended { by, signal }) if ended_by_kill => {
+            record_cancelled(&mut contract, &by, signal)
+        }
+        Some(MarionEnd::Overrun { by }) => record_overrun(&mut contract, &by),
+        Some(MarionEnd::Ended { .. }) | None => {}
     }
     // **What the node spent, from the stream as it was recorded** — every generation's, added —
     // into the contract, and into the journal's one record of it, before the terminal records.
@@ -3427,31 +3787,132 @@ fn record_review(
     }
 }
 
-fn record_cancelled(contract: &mut TaskContract, by: Option<&marion_core::journal::CancelBy>) {
+/// **How marion ended a node**, as its thread writes it into the contract: one value read under the
+/// nodes lock, so the contract and the cancel's `KillConfirmed` say the same thing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarionEnd {
+    /// Marion ended it for `by`. `signal` is the signal marion sent, where it sent one: then that
+    /// signal is the node's end, not the exit the thread happened to read.
+    Ended {
+        by: marion_core::journal::CancelBy,
+        signal: Option<i32>,
+    },
+    /// A budget stop arrived after the node had reported: its result stands, and the stop is said
+    /// beside it as an overrun.
+    Overrun { by: marion_core::journal::CancelBy },
+}
+
+fn record_cancelled(
+    contract: &mut TaskContract,
+    by: &marion_core::journal::CancelBy,
+    signal: Option<i32>,
+) {
     if let Some(completion) = contract.completion.as_mut() {
         completion.status = ExitStatus::Cancelled;
+        // **The end is the signal marion sent, where it sent one**, as its `KillConfirmed` says:
+        // what the thread read off the exit raced that signal (a codex child read "exited with
+        // code 0" under a SIGKILL the journal recorded).
+        if let Some(signal) = signal {
+            completion.exit.code = None;
+            completion.exit.signal = Some(signal);
+            completion.exit.description =
+                format!("marion sent SIGKILL (signal {signal}) to end its process");
+        }
         // A budget that stopped the run is its cause, for a parent to read without parsing words.
-        if let Some(marion_core::journal::CancelBy::Budget {
+        if let marion_core::journal::CancelBy::Budget {
             owner,
             scope,
             spent,
             limit,
-        }) = by
+            basis,
+            priced,
+        } = by
         {
             completion.failure_cause = Some(marion_core::contract::FailureCause::Budget {
                 owner: owner.clone(),
                 scope: *scope,
                 spent: *spent,
                 limit: *limit,
+                basis: *basis,
+                priced: priced.clone(),
             });
         }
-        let who = by.map_or_else(|| "the operator".to_string(), |b| b.describe());
+        completion.exit.description = ended_on_cancel("node", by, &completion.exit.description);
+    }
+}
+
+/// **A budget's stop that arrived after the node had reported**: the result stands — status,
+/// evidence and all — and the stop is said beside it as an overrun.
+fn record_overrun(contract: &mut TaskContract, by: &marion_core::journal::CancelBy) {
+    if let Some(completion) = contract.completion.as_mut() {
         completion.exit.description = format!(
-            "marion ended this node on a cancel by {who} (node/cancel, node/kill or session/quit \
-             KillTree); {}",
-            completion.exit.description
+            "{}; its report had landed when marion stopped it on {} — an overrun after finished \
+             work, so its result is kept",
+            completion.exit.description,
+            by.describe()
         );
     }
+}
+
+/// **The words for a `what` (a node, a root) marion ended for `by`**, then what marion observed of
+/// its process: the one sentence both paths write, so a budget's stop is never told as the
+/// operator's kill.
+pub(crate) fn ended_on_cancel(
+    what: &str,
+    by: &marion_core::journal::CancelBy,
+    observed: &str,
+) -> String {
+    format!(
+        "marion ended this {what} on a cancel by {}; {observed}",
+        by.describe()
+    )
+}
+
+/// **Whether a launch of `agent_type` runs read-only**: asked for (a read-only step) or a type
+/// that may only read ([`marion_harness::authority::Hold::of`]). One function for a root, a child
+/// and the checks that judge a type before either launches, so the three cannot disagree about it.
+pub fn launches_read_only(agent_type: &AgentType, asked: bool) -> bool {
+    marion_harness::authority::Hold::of(agent_type, asked).is_read_only()
+}
+
+/// [`marion_harness::authority::Hold::of`] for a launch about to happen, **refused on a row that
+/// cannot refuse a write**: such a node is never run with more than it was given, since a write
+/// would land before marion could only record it. A reviewer is the one exception, chosen
+/// explicitly and told so (`crate::review::UNGUARDED`) — and its authority says it writes
+/// ([`marion_harness::authority::acts`]).
+pub fn read_only_launch(
+    agent_type: &AgentType,
+    asked: bool,
+    reviewer: bool,
+) -> Result<marion_harness::authority::Hold, SpawnError> {
+    let hold = marion_harness::authority::Hold::of(agent_type, asked);
+    let rule = marion_harness::adapter::read_only_rule(
+        agent_type.harness,
+        agent_type.acp_agent.as_deref(),
+    );
+    if hold.is_read_only() && !reviewer && !rule.blocks_writes() {
+        return Err(SpawnError::Harness(
+            marion_harness::HarnessError::CannotBeReadOnly {
+                harness: agent_type.harness,
+                agent_type: agent_type.name.clone(),
+                note: rule.note(),
+            },
+        ));
+    }
+    Ok(hold)
+}
+
+/// The availability axis a node is launched with, in marion's vocabulary: its type's tools, and
+/// for a read-only node (a reviewer, a read-only step, a type that may only read) none that
+/// changes anything — not `write`, and not `edit` or `bash` either, each of which changes files
+/// on a tools-axis row. Its row's `ReadOnly` switch does the rest.
+fn launch_tools(req: &SpawnRequest, agent_type: &AgentType) -> Vec<String> {
+    agent_type
+        .tools
+        .iter()
+        .filter(|t| !req.is_read_only() || t.as_str() == marion_core::agent_type::TOOL_READ)
+        .cloned()
+        .collect()
 }
 
 /// The scope a child asked for, in §5.4's vocabulary: an empty `writable_scope` is the whole
@@ -3489,8 +3950,8 @@ fn select_workspace(
     agent_type: &AgentType,
     project: &ProjectDir,
     project_root: &Path,
-    task_id: &TaskId,
     agent_id: &AgentId,
+    branches: &[String],
     carry_branch: Option<&str>,
 ) -> Result<
     (
@@ -3545,7 +4006,9 @@ fn select_workspace(
                 .review
                 .as_ref()
                 .and_then(|t| t.commit.as_ref())
-                .or_else(|| req.workflow.as_ref().and_then(|w| w.base.as_ref()));
+                .or_else(|| req.workflow.as_ref().and_then(|w| w.base.as_ref()))
+                // A spawn's own `base`, resolved by its handler.
+                .or(req.base.as_ref());
             // A caller in a worktree marion made (under this project's agent dirs) hands its child
             // its current state, committed onto the branch marion recorded for it; the operator's
             // own checkout is never committed to. See `make_worktree`.
@@ -3553,10 +4016,7 @@ fn select_workspace(
             let (base, branch) = crate::spawn::make_worktree_at(
                 tree_in(project, project_root, &req.repo),
                 &wt,
-                &[
-                    worktree_branch(agent_id, &req.prompt),
-                    legacy_worktree_branch(task_id),
-                ],
+                branches,
                 at,
                 carry_onto,
             )?;
@@ -3705,6 +4165,7 @@ pub(crate) fn app_server_spec<'a>(
         on_line: Some(on_line),
         turns,
         stop_on: Some(stop_on),
+        abort: adapter.spec().abort.headless,
     })
 }
 
@@ -3784,13 +4245,7 @@ pub fn child_launch_spec(
         // — `changed_paths: []`, `scope_violations: []`, `scope_enforced: true` — was byte-identical
         // to a child whose write escaped its worktree. Empty on every built-in, so nothing marion
         // spawns today is launched any differently.
-        // A reviewer declares no `write` on any row; its row's `ReadOnly` switch does the rest.
-        tools: agent_type
-            .tools
-            .iter()
-            .filter(|t| !req.is_read_only() || t.as_str() != marion_core::agent_type::TOOL_WRITE)
-            .cloned()
-            .collect(),
+        tools: launch_tools(req, agent_type),
         // The **permission** axis (§3.1), in marion's vocabulary translated by the adapter that is
         // about to run. A child's one load-bearing call is `report`; on Claude Code an unlisted
         // tool is auto-denied *in process*, and on a `LaunchOnly` child there is no control plane
@@ -3852,7 +4307,7 @@ pub fn child_launch_spec(
         // The session this launch resumes, handed to the row's measured resume flag — or `None` on
         // every fresh spawn. A row whose caps refuse resume refuses the launch by name here rather
         // than starting fresh under a resumed node's id.
-        resume: req.resume.as_ref().map(|r| r.session.clone()),
+        resume: req.resume.as_ref().and_then(|r| r.session.clone()),
         // Filled by endpoint resolution, where the child names a provider.
         wire: None,
         provider: None,
@@ -3871,6 +4326,7 @@ pub fn child_launch_spec(
             acp_agent: agent_type.acp_agent.clone(),
             // The type's ACP session mode; any non-ACP adapter refuses a launch carrying one.
             approval_mode: agent_type.approval_mode.clone(),
+            release: launch_release(adapter),
             ..Extras::default()
         },
     }
@@ -3898,6 +4354,17 @@ pub(crate) fn worktree_branch(agent_id: &AgentId, prompt: &str) -> String {
         s if s.is_empty() => format!("marion/{short}"),
         s => format!("marion/{short}-{s}"),
     }
+}
+
+/// **What a node's branch is named from: the operator's task, never the words wrapped round it.**
+/// A workflow step's is the run's task, which its prompt wraps in the step's role; anyone else's is
+/// `task`, the prompt as the caller asked it, before the agent type's `prompt_prefix` and marion's
+/// own instructions are added.
+fn branch_words<'a>(req: &'a SpawnRequest, task: &'a str) -> &'a str {
+    req.workflow
+        .as_ref()
+        .and_then(|w| w.task.as_deref())
+        .unwrap_or(task)
 }
 
 /// The branch a task's worktree was cut on before names were readable, and the fallback when a
@@ -3938,11 +4405,15 @@ fn slug(prompt: &str) -> String {
 /// then its invocation compiled from the same spec. A node's first generation and every
 /// continuation of it (`crate::continuation`) go through this one step, so a relaunch is declared
 /// exactly as the launch it resumes was.
+///
+/// A process is started from what this returns, so it is where a child passes the release gate
+/// ([`marion_harness::adapter::launchable_at`]): before any document is written.
 fn declare_and_compile(
     adapter: &dyn marion_harness::HarnessAdapter,
     launch: &LaunchSpec,
     ctx: &SpawnCtx,
 ) -> Result<Invocation, SpawnError> {
+    marion_harness::adapter::launchable_at(adapter.spec(), &launch.extra.release)?;
     write_config_documents(&launch.config_dir, adapter.launch_documents(launch, ctx)?)?;
     Ok(adapter.compile(launch, ctx)?)
 }

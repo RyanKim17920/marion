@@ -11,6 +11,9 @@ use marion_tui::home::{Footer, Ink, ProfileRow, SetupLine};
 
 fn node(id: &str, parent: Option<&str>, state: NodeState) -> NodeSummary {
     NodeSummary {
+        spent_usd: None,
+        spent_basis: None,
+        run: None,
         widened: vec![],
         budget: None,
         changed: None,
@@ -440,7 +443,7 @@ fn screen_of(h: &Home, page: Page, w: u16, rows: u16) -> String {
         body: f.body(page),
         footer: f.footer.clone(),
         notice: None,
-        frame: 0,
+        notice_sticky: false,
     };
     let area = ratatui::layout::Rect::new(0, 0, w, rows);
     let mut buf = ratatui::buffer::Buffer::empty(area);
@@ -516,7 +519,11 @@ fn only_a_moving_screen_asks_for_a_clock() {
     h.page = Page::Setup;
     assert!(!h.animating());
     h.checking = true;
-    assert!(h.animating(), "a harness still being checked spins");
+    h.setup.profiles = vec![profile("claude", "work", true)];
+    assert!(
+        !h.animating(),
+        "a probe still out keeps no clock: its glyph is still and its answer wakes the screen"
+    );
 }
 
 // ------------------------------------------------------------------ the footer
@@ -858,6 +865,13 @@ fn x_on_a_node_being_cancelled_asks_to_kill_it() {
             "--force".into()
         ])
     );
+    // Declined, the notice says the kill is what did not happen: the cancel is still under way.
+    assert_eq!(h.key(Key::Char('x')), Effect::None);
+    assert_eq!(h.key(Key::Char('n')), Effect::None);
+    assert_eq!(
+        h.notice.as_deref(),
+        Some("not killed; its cancel still waits out the grace")
+    );
 }
 
 /// **No destructive effect is reachable without a `y`**: every key on every page, from a fresh
@@ -978,13 +992,18 @@ fn colon_runs_any_command_on_the_selected_agent() {
 
 /// **A `:` line asks first where the commands table says so**, as the key for the same action
 /// does: `merge` and `cancel` wait for a `y` and show the exact line, any other key runs nothing;
-/// `diff` and `ls` run at once, and `key` asks only for `rm`.
+/// `diff` and `ls` run at once, and `key` asks only for `rm`, `runs` only for `cancel`.
 #[test]
 fn colon_asks_first_where_the_commands_table_says() {
     let mut h = home();
     let words = |w: &[&str]| Effect::Command(w.iter().map(|s| s.to_string()).collect());
     for (text, run, shown) in [
         ("merge", words(&["merge", "root"]), "marion merge root"),
+        (
+            "merge --onto main",
+            words(&["merge", "root", "--onto", "main"]),
+            "marion merge root --onto main",
+        ),
         (
             "cancel --force",
             words(&["cancel", "root", "--force"]),
@@ -994,6 +1013,11 @@ fn colon_asks_first_where_the_commands_table_says() {
             "key remove openrouter:work",
             words(&["key", "remove", "openrouter:work"]),
             "marion key remove openrouter:work",
+        ),
+        (
+            "runs cancel r-1",
+            words(&["runs", "cancel", "r-1"]),
+            "marion runs cancel r-1",
         ),
     ] {
         for no in [Key::Char('n'), Key::Esc] {
@@ -1015,6 +1039,9 @@ fn colon_asks_first_where_the_commands_table_says() {
         ("diff", words(&["diff", "root"])),
         ("ls", words(&["ls", "root"])),
         ("key ls", words(&["key", "ls"])),
+        ("runs get r-1", words(&["runs", "get", "r-1"])),
+        ("runs list", words(&["runs", "list"])),
+        ("runs open", words(&["runs", "open"])),
     ] {
         assert_eq!(colon(&mut h, text), run, "{text} runs at once");
         assert_eq!(h.mode, Mode::Normal, "{text}");
@@ -1100,7 +1127,47 @@ fn tab_completes_the_command_word() {
     assert_eq!(tab(&mut h, "steer x"), "steer x");
     assert_eq!(tab(&mut h, "z"), "z");
     assert_eq!(h.notice.as_deref(), Some("no command starts `z`"));
-    assert_eq!(completions("").len(), crate::verbs::SPECS.len() - 3);
+    assert_eq!(
+        completions("").len(),
+        crate::verbs::SPECS.len() - 3 + crate::verbs::native_commands().len()
+    );
+}
+
+/// **`marion <harness>` has a `:` path**: every native command the facade registry turns on runs
+/// from the `:` line as typed, with no agent id put in, its note saying what it does, and `tab`
+/// completes it, the same as from a shell. No harness is named here: the registry is the list.
+#[test]
+fn the_colon_line_runs_every_native_command() {
+    let natives = crate::verbs::native_commands();
+    assert!(!natives.is_empty(), "the registry turns at least one on");
+    let mut h = home();
+    for native in natives {
+        assert_eq!(
+            h.command_line(&format!("{native} --resume")),
+            Ok(vec![native.to_string(), "--resume".to_string()]),
+            "the selected agent's id is not put in"
+        );
+        h.mode = Mode::Normal;
+        h.key(Key::Char(':'));
+        h.key(Key::Paste(format!("{native} ")));
+        assert!(
+            matches!(frame(&h).footer, Footer::Input { note, .. } if note == crate::verbs::NATIVE_SUMMARY)
+        );
+        h.key(Key::Esc);
+        h.key(Key::Char(':'));
+        h.key(Key::Paste(native.to_string()));
+        h.key(Key::Tab);
+        let completed = completions(native).len() == 1;
+        if completed {
+            assert!(matches!(&h.mode, Mode::Typing { text, .. } if *text == format!("{native} ")));
+        }
+        assert_eq!(
+            h.key(Key::Enter),
+            Effect::Command(vec![native.to_string()]),
+            "it runs as `marion {native}` does, with the terminal"
+        );
+        assert!(!Effect::Command(vec![native.to_string()]).destructive());
+    }
 }
 
 /// **The `:` line's note teaches it**: the commands the word typed could be, then — once it is a
@@ -1187,6 +1254,15 @@ fn a_blocked_agents_preview_says_what_it_needs() {
     };
     assert_eq!(needs(said).as_deref(), Some("approve `rm -rf build`?"));
     assert_eq!(needs(node("root", None, NodeState::Running)), None);
+    // A launch that failed says so, then why: never `spawning`, never an orphan to resume.
+    let failed = NodeSummary {
+        attention: Some("codex: no mapping for marion tool `read`".into()),
+        ..node("root", None, NodeState::LaunchFailed)
+    };
+    assert_eq!(
+        needs(failed).as_deref(),
+        Some("launch failed: codex: no mapping for marion tool `read`")
+    );
 }
 
 // ------------------------------------------------------------------ the preview
@@ -1525,6 +1601,42 @@ fn an_ended_agents_preview_shows_its_tokens_and_the_diff_it_landed() {
     assert_eq!(lines[2], "marion/t-1  +84 -12  3 files");
 }
 
+/// **The preview's spend adds up to the total a budget counts**: cache reads and writes are
+/// named beside input and output where a harness reported them. A codex child showed `52.1k in
+/// 1.4k out` beside `476k tokens`, and the 423k of cache reads between them was nowhere.
+#[test]
+fn an_ended_agents_preview_names_its_cache_tokens() {
+    let mut h = home();
+    h.set_nodes(vec![node("a", None, NodeState::Exited(ExitStatus::Ok))]);
+    h.absorb_detail(
+        AgentId("a".into()),
+        NodeDetail {
+            usage: Some(marion_core::contract::TokenUsage {
+                input: 10,
+                output: 5,
+                cache_read: 400,
+                cache_write: 7,
+                reasoning: None,
+            }),
+            completion: Some(CompletionSummary {
+                status: ExitStatus::Ok,
+                narrative: None,
+                branch: None,
+                commit: None,
+                changed_paths: 0,
+                exit: String::new(),
+                diff: None,
+            }),
+            ..Default::default()
+        },
+    );
+    let lines: Vec<String> = facts(&h).into_iter().map(|(t, _)| t).collect();
+    assert!(
+        lines[0].ends_with("  10 in  5 out  400 cached  7 cache written"),
+        "{lines:?}"
+    );
+}
+
 /// **A node a trusted repository's config was held back from says so in its preview**, dim, and
 /// one with nothing held back says nothing about it.
 #[test]
@@ -1585,14 +1697,17 @@ fn an_endpoint_node_shows_its_provider_and_model() {
 fn a_parents_preview_shows_its_subtree_against_its_budget() {
     let mut h = home();
     let mut root = node("root", None, NodeState::Running);
+    let usd = marion_core::price::Usd::from_micros;
     root.tokens = Some(1_000);
+    root.spent_usd = Some(usd(1_000_000));
     root.changed = Some(2);
     root.budget = Some(marion_core::budget::Budget {
-        tree_tokens: Some(1_500),
+        tree_usd: Some(usd(1_500_000)),
         ..Default::default()
     });
     let mut child = node("child", Some("root"), NodeState::Exited(ExitStatus::Ok));
     child.tokens = Some(400);
+    child.spent_usd = Some(usd(400_000));
     child.changed = Some(3);
     h.set_nodes(vec![root, child]);
     h.select("root");
@@ -1601,15 +1716,46 @@ fn a_parents_preview_shows_its_subtree_against_its_budget() {
         .find(|(t, _)| t.contains("agents,"))
         .expect("a subtree line");
     assert!(
-        subtree.0.starts_with("1.4k tokens  5 files")
+        subtree.0.starts_with("1.4k tokens $1.40  5 files")
             && subtree.0.contains("2 agents, 1 running")
-            && subtree.0.ends_with("budget 1.4k of 1.5k"),
+            && subtree.0.ends_with("budget $1.40 of $1.50"),
         "{}",
         subtree.0
     );
     assert_eq!(subtree.1, [Ink::Warn], "past its tree budget's line");
     h.select("child");
     assert!(!facts(&h).iter().any(|(t, _)| t.contains("agents,")));
+}
+
+/// **A subtree whose dollars rest on the fallback rate says it is an estimate** where the preview
+/// states them, and `marion ls` prints the same words: a child on a model with no price row is
+/// over-counted, and the operator reads that before any budget stops on it.
+#[test]
+fn a_subtree_priced_at_the_fallback_rate_reads_as_an_estimate() {
+    let mut h = home();
+    let usd = marion_core::price::Usd::from_micros;
+    let mut root = node("root", None, NodeState::Running);
+    root.tokens = Some(1_000);
+    root.spent_usd = Some(usd(1_000_000));
+    root.spent_basis = Some(marion_core::price::Basis::Listed);
+    let mut child = node("child", Some("root"), NodeState::Running);
+    child.tokens = Some(400);
+    child.spent_usd = Some(usd(400_000));
+    child.spent_basis = Some(marion_core::price::Basis::Fallback);
+    h.set_nodes(vec![root.clone(), child.clone()]);
+    h.select("root");
+    let subtree = facts(&h)
+        .into_iter()
+        .find(|(t, _)| t.contains("agents,"))
+        .expect("a subtree line");
+    assert!(
+        subtree.0.starts_with("1.4k tokens $1.40 (estimate)  "),
+        "{}",
+        subtree.0
+    );
+    let rollup = crate::rollup::Rollup::build(&[root, child]);
+    let words = crate::tree::subtree_words(rollup.get(&AgentId("root".into())).unwrap());
+    assert!(words.starts_with("Σ1.4k $1.40 (estimate) "), "{words}");
 }
 
 // ------------------------------------------------------------------ races and workflows
@@ -1737,9 +1883,10 @@ fn step(
             name: "ship".into(),
             steps: 4,
             step_id: step_id.into(),
-            budget_tokens: Some(2_000_000),
+            budget_usd: Some(marion_core::price::Usd::from_micros(2_000_000)),
         }),
         tokens: Some(tokens),
+        spent_usd: Some(marion_core::price::Usd::from_micros(tokens)),
         ..node(id, None, state)
     }
 }
@@ -1780,7 +1927,7 @@ fn a_workflow_is_one_header_row_over_its_steps() {
     assert!(row(&f, "gate2").title.ends_with("step gate r2"));
     h.watch.tree.select(&header);
     assert!(
-        facts(&h).iter().any(|(t, _)| t == "budget 1.4M of 2M"),
+        facts(&h).iter().any(|(t, _)| t == "budget $1.40 of $2.00"),
         "{:?}",
         facts(&h)
     );
@@ -1791,6 +1938,176 @@ fn a_workflow_is_one_header_row_over_its_steps() {
         h.selected().map(|n| n.agent_id.0.as_str()),
         Some("gate2"),
         "Enter on the header goes to the step running now"
+    );
+}
+
+/// **A workflow's budget line says when its spend is an estimate**, as `marion ls` and a node's
+/// preview do: one step priced at the fallback rate marks the run's sum, and listed steps alone
+/// do not.
+#[test]
+fn a_workflow_preview_marks_a_spend_resting_on_the_fallback_rate() {
+    use marion_core::price::Basis;
+    let priced = |id: &str, basis: Basis, tokens: u64| NodeSummary {
+        spent_basis: Some(basis),
+        ..step(id, 0, 0, "plan", NodeState::Running, tokens)
+    };
+    let budget_line = |nodes: Vec<NodeSummary>| {
+        let mut h = home();
+        h.set_nodes(nodes);
+        h.watch.tree.select(&format!("workflow:{WF}"));
+        facts(&h)
+            .into_iter()
+            .map(|(t, _)| t)
+            .find(|t| t.starts_with("budget "))
+    };
+    assert_eq!(
+        budget_line(vec![
+            priced("a", Basis::Listed, 400_000),
+            priced("b", Basis::Fallback, 1_000_000),
+        ])
+        .as_deref(),
+        Some("budget $1.40 (estimate) of $2.00")
+    );
+    assert_eq!(
+        budget_line(vec![
+            priced("a", Basis::Listed, 400_000),
+            priced("b", Basis::Listed, 1_000_000),
+        ])
+        .as_deref(),
+        Some("budget $1.40 of $2.00")
+    );
+}
+
+/// **`marion workflow status` (and `ls <wf id>`) prints what the header row and preview show**:
+/// the run's line, its spend against its budget in the preview's words, then each step's node in
+/// step order. A run is named by its id or a start of it only it has.
+#[test]
+fn the_workflow_status_lines_are_the_header_row_and_preview_as_text() {
+    use crate::tree::{resolve_workflow, workflow_status_lines};
+    use marion_core::workflow::WorkflowId;
+    let nodes = vec![
+        step("gate2", 2, 1, "gate", NodeState::Running, 1_000_000),
+        step(
+            "plan",
+            0,
+            0,
+            "plan",
+            NodeState::Exited(ExitStatus::Ok),
+            400_000,
+        ),
+    ];
+    let wf = WorkflowId(WF.into());
+    let lines = workflow_status_lines(&wf, &nodes, std::time::SystemTime::now(), &[]);
+    assert_eq!(
+        lines[0],
+        format!("● running workflow ship · 3/4 gate r2 · Σ$1.40/$2.00 {WF}")
+    );
+    assert_eq!(lines[1], "  budget $1.40 of $2.00");
+    assert_eq!(
+        lines[2],
+        format!("  step 1/4 plan  {}", crate::tree::list_line(&nodes[1]))
+    );
+    assert!(
+        lines[3].starts_with("  step 3/4 gate r2  ● running "),
+        "{lines:?}"
+    );
+    assert_eq!(lines.len(), 4, "{lines:?}");
+
+    assert_eq!(resolve_workflow(WF, &nodes), Some(wf.clone()));
+    assert_eq!(resolve_workflow(&WF[..8], &nodes), Some(wf.clone()));
+    assert_eq!(resolve_workflow("nope", &nodes), None);
+    let other = |id: &str| NodeSummary {
+        workflow: step(id, 0, 0, "plan", NodeState::Running, 0)
+            .workflow
+            .map(|b| marion_core::proto::model::WorkflowBadge {
+                wf_id: WorkflowId(format!("{WF}-{id}")),
+                budget_usd: None,
+                ..b
+            }),
+        ..step(id, 0, 0, "plan", NodeState::Running, 0)
+    };
+    let two = vec![other("a"), other("b")];
+    assert_eq!(resolve_workflow(WF, &two), None, "a start two runs share");
+    let unbudgeted = crate::tree::WorkflowSummary::of(
+        &WorkflowId(format!("{WF}-a")),
+        &two,
+        std::time::SystemTime::now(),
+    );
+    assert_eq!(unbudgeted.spend_words(), "spent $0.00 (no budget)");
+}
+
+/// **Every step of the recipe is in the status, with its state, in `workflow run`'s words**: a
+/// step that ran is followed by its nodes, a skipped step and a land step (which runs no node)
+/// say so, a step that has started a node and not been decided is running, and one not started
+/// is pending. Was: only the steps that ran a node.
+#[test]
+fn the_workflow_status_shows_every_step_of_the_recipe() {
+    use crate::tree::workflow_status_lines;
+    use marion_core::workflow::{StepRow, StepVerdict, WorkflowId};
+    let row = |id: &str, kind: &str, verdict, nodes: Vec<&str>, note: Option<&str>| StepRow {
+        id: id.into(),
+        kind: kind.into(),
+        verdict,
+        nodes: nodes.into_iter().map(|n| AgentId(n.into())).collect(),
+        branch: None,
+        note: note.map(str::to_string),
+        work: None,
+    };
+    let nodes = vec![
+        step("gate2", 2, 1, "gate", NodeState::Running, 1_000_000),
+        step(
+            "plan",
+            0,
+            0,
+            "plan",
+            NodeState::Exited(ExitStatus::Ok),
+            400_000,
+        ),
+    ];
+    let steps = vec![
+        row(
+            "plan",
+            "agent",
+            Some(StepVerdict::Succeeded),
+            vec!["plan"],
+            None,
+        ),
+        row("build", "agent", Some(StepVerdict::Skipped), vec![], None),
+        row("gate", "review", None, vec!["gate2"], None),
+        row("ship", "land", None, vec![], None),
+    ];
+    let wf = WorkflowId(WF.into());
+    let lines = workflow_status_lines(&wf, &nodes, std::time::SystemTime::now(), &steps);
+    let mut want = vec![
+        format!("● running workflow ship · 3/4 gate r2 · Σ$1.40/$2.00 {WF}"),
+        "  budget $1.40 of $2.00".to_string(),
+    ];
+    want.extend(steps[0].lines(1, "?"));
+    want.push(format!("   {}", crate::tree::list_line(&nodes[1])));
+    want.extend(steps[1].lines(2, "?"));
+    want.extend(steps[2].lines(3, "running"));
+    want.push(format!("   r2 {}", crate::tree::list_line(&nodes[0])));
+    want.extend(steps[3].lines(4, "pending"));
+    assert_eq!(lines, want);
+    assert_eq!(lines[2], " 1 plan         agent    succeeded");
+    assert_eq!(lines[4], " 2 build        agent    skipped");
+    assert_eq!(lines[7], " 4 ship         land     pending");
+
+    // Once the run closed, a step it never reached says so as `workflow run` does.
+    let closed: Vec<NodeSummary> = nodes
+        .iter()
+        .cloned()
+        .map(|mut n| {
+            if let Some(b) = n.workflow.as_mut() {
+                b.closed = Some(marion_core::workflow::Outcome::Cancelled);
+            }
+            n
+        })
+        .collect();
+    let lines = workflow_status_lines(&wf, &closed, std::time::SystemTime::now(), &steps);
+    assert_eq!(
+        lines.last().unwrap(),
+        " 4 ship         land     not reached"
     );
 }
 
@@ -2570,7 +2887,6 @@ fn a_logged_out_login_shows_its_login_command_and_a_logged_in_one_does_not() {
     );
     h.setup.profiles[1].login = None;
     assert_eq!(rows(&h)[1].note, "checking…");
-    assert!(h.animating(), "a probe still out keeps the spinner turning");
 }
 
 #[test]
@@ -2595,4 +2911,173 @@ fn a_new_listing_selects_the_login_just_added_and_keeps_the_cursor_on_a_real_row
     h.set_profiles(Vec::new(), harnesses, None);
     assert!(h.selected_item().is_some());
     assert!(h.setup.cursor < h.setup_items().len());
+}
+
+/// **The footers `marion-tui`'s snapshots spell by hand are the real ones.** Its
+/// `tests/home_screens.rs` cannot call [`view::frame`] (`marion-tui` sits under this crate, and a
+/// dev-dependency back on it would build a second `marion-tui` whose types do not match), so it
+/// writes each footer out; this pins every one of them to what the frame gives for the same state.
+#[test]
+fn the_footers_the_tui_snapshots_spell_out_are_the_real_ones() {
+    let pairs = |h: &Home| match frame(h).footer {
+        Footer::Keys(k) => k.into_iter().map(|x| (x.key, x.verb)).collect::<Vec<_>>(),
+        other => panic!("not a key row: {other:?}"),
+    };
+    let want = |p: &[(&str, &str)]| {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let tail = [
+        (":", "command"),
+        (",", "setup"),
+        ("q", "quit"),
+        ("?", "help"),
+    ];
+    let mut h = home();
+    h.select("root");
+    let live = [
+        ("j/k", "move"),
+        ("enter", "output"),
+        ("n", "new"),
+        ("x", "cancel"),
+    ];
+    assert_eq!(
+        pairs(&h),
+        want(&[&live[..], &tail[..]].concat()),
+        "live_keys"
+    );
+    h.select("child");
+    let ended = [("j/k", "move"), ("enter", "output"), ("n", "new")];
+    assert_eq!(
+        pairs(&h),
+        want(&[&ended[..], &tail[..]].concat()),
+        "ended_keys"
+    );
+    h.key(Key::Enter);
+    let full = [("j/k", "move"), ("esc", "back"), ("n", "new")];
+    assert_eq!(
+        pairs(&h),
+        want(&[&full[..], &tail[..]].concat()),
+        "agents_output_full"
+    );
+    let mut none = Home::new();
+    none.set_nodes(vec![]);
+    assert_eq!(
+        pairs(&none),
+        want(&[&[("n", "new")][..], &tail[..]].concat()),
+        "agents_none_yet"
+    );
+    h.setup.profile_harnesses = vec!["claude".into()];
+    h.key(Key::Esc);
+    h.key(Key::Char(','));
+    assert_eq!(h.selected_item(), Some(SetupItem::Harness(0)));
+    let setup = [
+        ("enter", "details"),
+        ("a", marion_tui::home::setup::ADD_LOGIN),
+        ("r", "re-check"),
+        ("esc", "back"),
+    ];
+    assert_eq!(pairs(&h), want(&setup), "setup_keys");
+}
+
+/// **An empty agents page says how to start one**, and tells apart a project with no supervisor
+/// yet from one whose supervisor has no agents, and both from a search that hides every row.
+#[test]
+fn an_empty_agents_page_says_how_to_start_one() {
+    let mut h = Home::new();
+    let empty = |h: &Home| frame(h).agents.empty;
+    assert_eq!(
+        empty(&h),
+        "no supervisor for this project yet; `n` starts an agent and its supervisor"
+    );
+    h.set_nodes(vec![]);
+    assert_eq!(empty(&h), "no agents yet; `n` starts one");
+    let mut h = home();
+    h.key(Key::Char('/'));
+    typed(&mut h, "nothing is called this");
+    assert!(frame(&h).agents.rows.is_empty());
+    assert_eq!(empty(&h), "no agent matches the search");
+    h.key(Key::Esc);
+    h.lost_supervisor();
+    assert!(empty(&h).starts_with("no supervisor"));
+}
+
+/// **A quit with agents still running says so**, once the screen has gone, and how to come back;
+/// over a forest with nothing running it says nothing.
+#[test]
+fn a_quit_names_the_agents_still_running() {
+    let mut h = home();
+    assert_eq!(
+        h.quit_line().as_deref(),
+        Some("marion: 1 agent still running; `marion` opens them again")
+    );
+    h.set_nodes(vec![
+        node("a", None, NodeState::Running),
+        node("b", None, NodeState::Running),
+    ]);
+    assert_eq!(
+        h.quit_line().as_deref(),
+        Some("marion: 2 agents still running; `marion` opens them again")
+    );
+    h.set_nodes(vec![node("a", None, NodeState::Exited(ExitStatus::Ok))]);
+    assert_eq!(h.quit_line(), None);
+    h.lost_supervisor();
+    assert_eq!(h.quit_line(), None);
+}
+
+/// **Typing on a line reads nothing**: the session reads `node/get` again only where a key leaves
+/// [`Home::previewed`] on another agent, and no character typed on the `n` or `:` line does. A
+/// key that does move the selection, or comes back to the agents, does.
+#[test]
+fn typing_on_a_line_leaves_the_preview_and_moving_changes_it() {
+    let mut h = home();
+    let first = h.previewed().cloned();
+    assert!(first.is_some());
+    for open in [Key::Char('n'), Key::Char(':')] {
+        h.key(open);
+        for c in "steer use the shared limiter".chars() {
+            h.key(Key::Char(c));
+            assert_eq!(
+                h.previewed(),
+                first.as_ref(),
+                "typing `{c}` moved the preview"
+            );
+        }
+        h.key(Key::Backspace);
+        h.key(Key::Paste("more text".into()));
+        assert_eq!(h.previewed(), first.as_ref());
+        h.key(Key::Esc);
+        assert_eq!(h.previewed(), first.as_ref());
+    }
+    h.key(Key::Char('j'));
+    assert_ne!(h.previewed(), first.as_ref(), "a move is a new preview");
+    h.key(Key::Char(','));
+    assert_eq!(h.previewed(), None, "Setup previews nothing");
+    h.key(Key::Esc);
+    assert!(
+        h.previewed().is_some(),
+        "back on the agents, the preview is read"
+    );
+}
+
+/// **A tick re-reads only a running preview**: with one agent still running the screen ticks,
+/// but an ended agent under the cursor has nothing new for the clock to fetch.
+#[test]
+fn a_tick_rereads_the_preview_only_while_its_agent_runs() {
+    let mut h = home();
+    h.select("root");
+    assert!(h.animating() && h.previewed_running());
+    h.select("child");
+    assert!(h.animating(), "root still runs, so the screen still ticks");
+    assert!(
+        !h.previewed_running(),
+        "an ended agent is not read again on a tick"
+    );
+    h.page = Page::Setup;
+    h.select("root");
+    assert!(
+        !h.previewed_running(),
+        "nothing is previewed off the agents page"
+    );
 }

@@ -87,8 +87,8 @@ fn node(out: &mut String, i: usize, n: &NodeReport) {
         out,
         "<section id=\"n{i}\">\n<h2>{}<span class=\"st {}\">{}</span></h2>",
         esc(&n.label),
-        tone(&n.status),
-        esc(&n.status)
+        tone(n.status),
+        esc(&n.status.to_string())
     );
     out.push_str("<dl>");
     let mut fact = |k: &str, v: &str| {
@@ -267,7 +267,7 @@ fn node(out: &mut String, i: usize, n: &NodeReport) {
 
 fn action(out: &mut String, l: &ActionLine) {
     match l.kind {
-        ActionKind::Call | ActionKind::Files => {
+        ActionKind::Call | ActionKind::Files | ActionKind::Retry => {
             let _ = writeln!(out, "{:>8}  {}", esc(&l.at), esc(&l.text));
         }
         // A call's end, under the call it ends: its outcome and how long it took.
@@ -285,13 +285,30 @@ fn action(out: &mut String, l: &ActionLine) {
     }
 }
 
-/// The badge colour for a state word: ended well, ended badly, waiting on someone, or running.
-fn tone(status: &str) -> &'static str {
-    match status {
-        "exited:ok" => "ok",
-        s if s.starts_with("exited:") || s == "orphaned" || s == "reaped" => "bad",
-        s if s.starts_with("blocked") => "warn",
-        _ => "live",
+/// The badge colour for a state: ended well, ended badly, waiting on someone, or running. An exit
+/// outranks the reap state, as it does in the state's word.
+fn tone(status: super::model::NodeStatus) -> &'static str {
+    use marion_core::contract::ExitStatus;
+    use marion_core::node::{NodeState, ReapState};
+    match (status.state, status.reap) {
+        (NodeState::Exited(ExitStatus::Ok), _) => "ok",
+        (
+            NodeState::Exited(
+                ExitStatus::Failed
+                | ExitStatus::Cancelled
+                | ExitStatus::Unreported
+                | ExitStatus::TimedOut
+                | ExitStatus::Killed,
+            ),
+            _,
+        )
+        | (NodeState::LaunchFailed, _)
+        | (_, ReapState::Orphaned | ReapState::ReapedIdle) => "bad",
+        (NodeState::Blocked(_), ReapState::Live) => "warn",
+        (
+            NodeState::Spawning | NodeState::Ready | NodeState::Running | NodeState::Idle,
+            ReapState::Live,
+        ) => "live",
     }
 }
 
@@ -324,11 +341,34 @@ mod tests {
     }
 
     #[test]
-    fn a_state_word_picks_its_badge() {
-        assert_eq!(tone("exited:ok"), "ok");
-        assert_eq!(tone("exited:timedout"), "bad");
-        assert_eq!(tone("orphaned"), "bad");
-        assert_eq!(tone("blocked:permission"), "warn");
-        assert_eq!(tone("running"), "live");
+    fn a_state_picks_its_badge() {
+        use marion_core::contract::ExitStatus;
+        use marion_core::node::{BlockReason, NodeState, ReapState};
+        let tone_of = |state, reap| tone(super::super::model::NodeStatus { state, reap });
+        let live = ReapState::Live;
+        assert_eq!(tone_of(NodeState::Exited(ExitStatus::Ok), live), "ok");
+        assert_eq!(
+            tone_of(NodeState::Exited(ExitStatus::Ok), ReapState::Orphaned),
+            "ok",
+            "an exit outranks the reap state, as in its word"
+        );
+        assert_eq!(
+            tone_of(NodeState::Exited(ExitStatus::TimedOut), live),
+            "bad"
+        );
+        assert_eq!(tone_of(NodeState::Running, ReapState::Orphaned), "bad");
+        assert_eq!(tone_of(NodeState::Idle, ReapState::ReapedIdle), "bad");
+        assert_eq!(
+            tone_of(NodeState::Blocked(BlockReason::Permission), live),
+            "warn"
+        );
+        assert_eq!(
+            tone_of(
+                NodeState::Blocked(BlockReason::Permission),
+                ReapState::Orphaned
+            ),
+            "bad"
+        );
+        assert_eq!(tone_of(NodeState::Running, live), "live");
     }
 }

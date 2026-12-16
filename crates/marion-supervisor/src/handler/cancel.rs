@@ -145,7 +145,7 @@ impl RegistryHandle {
                 "§2, §6.7",
             )
         })?;
-        if node.state.is_exited() || node.reap_state != ReapState::Live {
+        if node.state.is_terminal() || node.reap_state != ReapState::Live {
             return Err(RpcError::refused(
                 "agent_id",
                 format!(
@@ -271,7 +271,18 @@ impl RegistryHandle {
             for m in &level {
                 let straggler = !aborted.contains(&m.agent_id) || left.contains(&m.agent_id);
                 let forced = straggler && self.kill_straggler(m)?;
-                self.confirm(m, forced)?;
+                if m.owned {
+                    // The thread's reading of the end, before anything is confirmed over it: a
+                    // budget's stop that found the node's work reported is the thread's to record.
+                    self.wait_processes_gone(
+                        std::slice::from_ref(&m.agent_id),
+                        Instant::now() + FINISH_BOUND,
+                        &[],
+                    );
+                }
+                if !(m.owned && self.overrun(&m.agent_id)) {
+                    self.confirm(m, forced)?;
+                }
                 ended.push(CancelledNode {
                     agent_id: m.agent_id.clone(),
                     forced,
@@ -286,7 +297,9 @@ impl RegistryHandle {
     /// Kill a node still running at the end of its level's grace. `false` — nothing signalled —
     /// for an owned node whose process ended at the last moment: its pid may already be reaped.
     fn kill_straggler(&self, m: &Member) -> Result<bool, RpcError> {
-        if m.owned && self.process_gone(&m.agent_id) {
+        // Decided under the nodes lock with the thread's own reading of the end, so the contract
+        // it writes names this signal exactly when the `KillConfirmed` below does.
+        if m.owned && !self.claim_signal(&m.agent_id) {
             return Ok(false);
         }
         let pid = m.pid.expect("the freeze refused a member with no pid");
@@ -294,7 +307,8 @@ impl RegistryHandle {
             return Err(RpcError::internal(format!(
                 "marion journaled the cancel of `{}` and signalled its per-node process tree when \
                  its grace ended, but could not observe its PID dead; the intent remains \
-                 unconfirmed and the supervisor will not exit (§6.7, §5.7)",
+                 unconfirmed and the supervisor will not exit while it may still run. Check the \
+                 process yourself and stop it if it is still alive",
                 m.agent_id.0
             )));
         }
@@ -312,7 +326,7 @@ impl RegistryHandle {
         let exited = self.live.read(|r| {
             r.tree()
                 .get(&m.agent_id)
-                .is_some_and(|n| n.state.is_exited())
+                .is_some_and(|n| n.state.is_terminal())
         });
         if exited {
             return Ok(());
@@ -502,6 +516,9 @@ mod tests {
                 review_of: None,
                 workflow: None,
                 trust: Default::default(),
+                run: None,
+                base: None,
+                report_schema: None,
             }));
             self.write(RecordKind::Spawned(Spawned {
                 repo_config_held: Default::default(),
@@ -612,6 +629,13 @@ mod tests {
         assert_eq!(r.state, NodeState::Exited(ExitStatus::Cancelled));
         assert_eq!(ended(&r), [("root".to_string(), false)]);
         assert!(lock(&fx.runtime.killed).is_empty(), "nothing was signalled");
+        assert_eq!(
+            fx.handle.marion_end(&id("root")),
+            Some(crate::run::MarionEnd::Ended {
+                by: CancelBy::Operator,
+                signal: None,
+            })
+        );
         assert_eq!(*lock(&fx.aborted), [id("root")]);
         assert_eq!(
             fx.trail(),
@@ -644,16 +668,27 @@ mod tests {
         fx.honours("root", Duration::from_millis(20));
         fx.honours("child", Duration::from_millis(20));
         let crossing = |level| crate::budget::Crossing {
+            basis: marion_core::price::Basis::Listed,
             owner: id("root"),
             scope: BudgetScope::Tree,
             level,
-            spent: 1_050,
-            limit: 1_000,
+            spent: marion_core::price::Usd::from_micros(1_050),
+            limit: marion_core::price::Usd::from_micros(1_000),
         };
 
         fx.handle.budget_crossed(crossing(BudgetLevel::Warn));
         assert_eq!(fx.trail(), [("BudgetCrossed", "root".to_string())]);
 
+        // Each spending node's model, once: the owner's and the one below it.
+        for (node, model) in [("root", "o4-mini"), ("child", "gpt-5-codex")] {
+            fx.handle.spending.publish(
+                &id(node),
+                crate::spending::Spent {
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+            );
+        }
         fx.handle.budget_crossed(crossing(BudgetLevel::Stop));
         let trail = fx.trail();
         assert_eq!(trail[1], ("BudgetCrossed", "root".to_string()), "{trail:?}");
@@ -669,12 +704,97 @@ mod tests {
         assert_eq!(
             fx.node("root").cancel.map(|c| c.by),
             Some(CancelBy::Budget {
+                basis: marion_core::price::Basis::Listed,
+                // No spawn env here, so no node ran on the operator's own login.
+                priced: marion_core::price::Priced {
+                    models: vec!["gpt-5-codex".into(), "o4-mini".into()],
+                    subscription: false,
+                },
                 owner: id("root"),
                 scope: BudgetScope::Tree,
-                spent: 1_050,
-                limit: 1_000,
+                spent: marion_core::price::Usd::from_micros(1_050),
+                limit: marion_core::price::Usd::from_micros(1_000),
             })
         );
+    }
+
+    /// A driver whose node had already reported when the abort came: its process ends on it, and
+    /// its thread says the stream held a report.
+    struct Reported {
+        handle: Weak<RegistryHandle>,
+        agent: AgentId,
+    }
+
+    impl DeliveryPort for Reported {
+        fn wake(&self) {}
+        fn abort(&self) -> bool {
+            let (handle, agent) = (self.handle.clone(), self.agent.clone());
+            std::thread::spawn(move || {
+                if let Some(h) = handle.upgrade() {
+                    h.process_ended_reported(&agent, true);
+                    h.mark_finished(&agent, NodeOutcome::Root(Ok(())));
+                }
+            });
+            true
+        }
+    }
+
+    /// **A budget stop that lands on finished work keeps the work** (live: two runs stopped at
+    /// 106,701 of 80,000 and 214,624 of 200,000 after their child had reported, recorded
+    /// `Cancelled`). The stop still ends the process, the crossing and the intent are journaled,
+    /// and the result is the thread's: no `KillConfirmed` folds it into a cancellation. The same
+    /// report under an operator's cancel is still a cancellation.
+    #[test]
+    fn a_budget_stop_after_the_report_is_an_overrun_not_a_cancellation() {
+        use marion_core::budget::{BudgetLevel, BudgetScope};
+        let fx = Fx::new("cancel-budget-overrun");
+        fx.running("root", None, Harness::Pi, 101, true);
+        let port = Arc::new(Reported {
+            handle: Arc::downgrade(&fx.handle),
+            agent: id("root"),
+        });
+        assert!(fx.handle.inboxes.attach_port(&id("root"), port));
+        let by = CancelBy::Budget {
+            basis: marion_core::price::Basis::Listed,
+            priced: Default::default(),
+            owner: id("root"),
+            scope: BudgetScope::Node,
+            spent: marion_core::price::Usd::from_micros(106_701),
+            limit: marion_core::price::Usd::from_micros(80_000),
+        };
+        fx.handle.budget_crossed(crate::budget::Crossing {
+            basis: marion_core::price::Basis::Listed,
+            owner: id("root"),
+            scope: BudgetScope::Node,
+            level: BudgetLevel::Stop,
+            spent: marion_core::price::Usd::from_micros(106_701),
+            limit: marion_core::price::Usd::from_micros(80_000),
+        });
+        assert_eq!(
+            fx.trail(),
+            [
+                ("BudgetCrossed", "root".to_string()),
+                ("CancelRequested", "root".to_string())
+            ],
+            "the crossing and the stop are journaled, and nothing confirms a cancellation"
+        );
+        assert_eq!(
+            fx.handle.marion_end(&id("root")),
+            Some(crate::run::MarionEnd::Overrun { by })
+        );
+        assert_eq!(fx.handle.ended_by(&id("root")), None);
+
+        // An operator's cancel of a node that reported is still the operator's.
+        let fx = Fx::new("cancel-operator-reported");
+        fx.running("root", None, Harness::Pi, 101, true);
+        let port = Arc::new(Reported {
+            handle: Arc::downgrade(&fx.handle),
+            agent: id("root"),
+        });
+        assert!(fx.handle.inboxes.attach_port(&id("root"), port));
+        let r = fx.cancel("root", None).expect("cancelled");
+        assert_eq!(r.state, NodeState::Exited(ExitStatus::Cancelled));
+        assert_eq!(fx.handle.ended_by(&id("root")), Some(CancelBy::Operator));
     }
 
     /// **A row with no abort verb is killed at once**, with the intent still durable first — the
@@ -692,6 +812,14 @@ mod tests {
         );
         assert_eq!(ended(&r), [("root".to_string(), true)]);
         assert_eq!(*lock(&fx.runtime.killed), [id("root")]);
+        // The thread's contract reads the same end as the journal: marion's signal, for whom.
+        assert_eq!(
+            fx.handle.marion_end(&id("root")),
+            Some(crate::run::MarionEnd::Ended {
+                by: CancelBy::Operator,
+                signal: Some(9),
+            })
+        );
         let node = fx.node("root");
         assert_eq!(node.exit.as_ref().unwrap().signal, Some(9));
         assert!(node.cancel.unwrap().forced);
@@ -797,6 +925,72 @@ mod tests {
             "no KillIntent: the cancel owns the confirmation"
         );
         assert_eq!(fx.node("root").cancel.unwrap().by, CancelBy::Operator);
+    }
+
+    /// **A node that takes its abort and ignores it is killed when its grace ends** — the whole
+    /// grace waited out on the condvar, then `SIGKILL`, and the one confirmation, forced.
+    #[test]
+    fn a_node_that_ignores_its_abort_is_killed_when_its_grace_ends() {
+        let fx = Fx::new("cancel-grace-expires");
+        fx.running("root", None, Harness::Pi, 101, true);
+        assert!(
+            fx.handle
+                .inboxes
+                .attach_port(&id("root"), Arc::new(Ignores))
+        );
+        let started = Instant::now();
+        let r = fx.cancel("root", None).expect("cancelled");
+        assert!(
+            started.elapsed() >= Duration::from_millis(5_000),
+            "the grace was waited out"
+        );
+        assert_eq!(ended(&r), [("root".to_string(), true)]);
+        assert_eq!(*lock(&fx.runtime.killed), [id("root")]);
+        assert_eq!(
+            fx.trail(),
+            [
+                ("CancelRequested", "root".to_string()),
+                ("KillConfirmed", "root".to_string())
+            ]
+        );
+        let node = fx.node("root");
+        assert_eq!(node.exit.as_ref().unwrap().signal, Some(9));
+        assert!(node.cancel.unwrap().forced);
+    }
+
+    /// **A process that ended on its own before the cancel reached it**: the named node is
+    /// refused with nothing journaled or signalled, and a descendant in that state is passed over
+    /// — its thread records its own end — while the rest of the tree is cancelled.
+    #[test]
+    fn a_process_that_ended_before_the_cancel_is_its_threads_to_record() {
+        let fx = Fx::new("cancel-ended-first");
+        fx.running("root", None, Harness::Pi, 101, true);
+        fx.running("child", Some(("root", 1)), Harness::Pi, 102, true);
+        assert!(!fx.handle.process_ended(&id("root")));
+        let e = fx
+            .cancel("root", None)
+            .expect_err("its thread is recording its end");
+        assert_eq!(e.kind(), Some(FailureKind::Conflict), "{e}");
+        assert!(fx.trail().is_empty());
+        assert!(lock(&fx.runtime.killed).is_empty());
+        assert!(!fx.handle.cancelling(&id("root")));
+
+        let fx = Fx::new("cancel-child-ended-first");
+        fx.running("root", None, Harness::Pi, 101, true);
+        fx.running("child", Some(("root", 1)), Harness::Pi, 102, true);
+        fx.honours("root", Duration::from_millis(20));
+        assert!(!fx.handle.process_ended(&id("child")));
+        let r = fx.cancel("root", None).expect("cancelled");
+        assert_eq!(ended(&r), [("root".to_string(), false)]);
+        assert_eq!(
+            fx.trail(),
+            [
+                ("CancelRequested", "root".to_string()),
+                ("KillConfirmed", "root".to_string())
+            ]
+        );
+        assert!(!fx.handle.cancelling(&id("child")));
+        assert!(lock(&fx.runtime.killed).is_empty());
     }
 
     /// **A cancelling node spawns nothing**: the one check `agent/spawn` makes for a child and for
@@ -939,6 +1133,9 @@ mod tests {
             review_of: None,
             workflow: None,
             trust: Default::default(),
+            run: None,
+            base: None,
+            report_schema: None,
         }));
         fx.handle.live.refresh();
         let e = fx.cancel("root", None).expect_err("a node without a pid");

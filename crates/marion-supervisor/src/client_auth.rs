@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use marion_core::proto::params::SessionHelloParams;
-use marion_core::proto::{Call, Frame, Outcome, Request, RequestId, SpawnCaller};
+use marion_core::proto::{Call, Frame, Outcome, PROTOCOL_VERSION, Request, RequestId, SpawnCaller};
 
 use crate::socket::SocketPaths;
 
@@ -111,10 +111,12 @@ fn exchange(stream: &mut UnixStream, identity: &Identity) -> Result<(), HelloErr
         Identity::Operator(key) => SessionHelloParams {
             operator: Some(key.clone()),
             node: None,
+            protocol: Some(PROTOCOL_VERSION),
         },
         Identity::Node(caller) => SessionHelloParams {
             operator: None,
             node: Some(caller.clone()),
+            protocol: Some(PROTOCOL_VERSION),
         },
     };
     let frame = Frame::Request(Request::new(
@@ -265,6 +267,46 @@ mod tests {
         let foreign = served_by_us(Peer::Uid(ours.wrapping_add(1))).unwrap_err();
         assert!(foreign.contains("not by this user"), "{foreign}");
         assert!(served_by_us(Peer::Unknown).is_err());
+    }
+
+    /// **marion's own clients state the protocol number they speak**, for the operator and for a
+    /// node alike, and take the supervisor's answer.
+    #[test]
+    fn a_hello_states_the_protocol_number() {
+        use std::io::{BufRead, BufReader};
+        for identity in [
+            Identity::Operator(marion_core::secret::Secret::new("fake-operator-key")),
+            Identity::Node(SpawnCaller {
+                agent_id: marion_core::AgentId("a".into()),
+                node_token: marion_core::secret::Secret::new("fake-node-token"),
+            }),
+        ] {
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut line = String::new();
+                BufReader::new(&theirs).read_line(&mut line).unwrap();
+                let Ok(Frame::Request(r)) = Frame::from_line(line.trim_end()) else {
+                    panic!("not a request: {line}");
+                };
+                let Call::SessionHello(p) = r.call else {
+                    panic!("not a hello: {line}");
+                };
+                let answer = Frame::Response(marion_core::proto::Response::ok(
+                    r.id,
+                    &marion_core::proto::MethodResult::SessionHello(
+                        marion_core::proto::result::SessionHelloResult {
+                            principal: marion_core::proto::result::SessionPrincipal::Operator,
+                            protocol: Some(PROTOCOL_VERSION),
+                        },
+                    ),
+                ));
+                (&theirs).write_all(answer.to_line().as_bytes()).unwrap();
+                // Returned, not dropped: macOS refuses a read bound on a socket whose peer closed.
+                (p.protocol, theirs)
+            });
+            hello(&mut ours, &identity).expect("answered");
+            assert_eq!(server.join().unwrap().0, Some(PROTOCOL_VERSION));
+        }
     }
 
     /// **A socket nobody answers on is reported as silence, not waited on for ever** — the listener

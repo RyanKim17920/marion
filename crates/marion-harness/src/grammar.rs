@@ -252,7 +252,9 @@ pub struct SessionId {
 /// element states its id, its title and the directory the session was created in at the pointers.
 #[derive(Debug)]
 pub struct TitleLookup {
-    pub argv: &'static [&'static str],
+    /// Rendered as a launch's argv is ([`crate::spec::render_argv`]), so a token only some
+    /// releases take rides the listing exactly as it rides the node.
+    pub argv: &'static [crate::spec::Arg],
     pub id: &'static str,
     pub title: &'static str,
     pub directory: &'static str,
@@ -310,7 +312,7 @@ pub struct ModelName {
 ///
 /// Values are compared as text so that a boolean or a number can be matched (`("/is_error",
 /// "true")`, `("/exitCode", "0")`).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Where {
     /// What the **frame** must satisfy.
     pub frame: &'static [Cond],
@@ -454,11 +456,17 @@ pub enum Failure {
 /// fields (claude's `error_status` and `error: "authentication_failed"`), and the harness's words
 /// at the first non-empty of `words` (where a status the unit does not carry as a field is usually
 /// spelled out).
-#[derive(Debug)]
+///
+/// `attempt` is where a unit that announces a **retry** of the failed request states which
+/// attempt it is (opencode's `retry` frame and its ACP `_meta["opencode/retry"]`): a report with
+/// one is the harness still trying, which a live view shows as such ([`ErrorReport::shown`]),
+/// not the run's failure. `None` on a rule whose units are not retries.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ErrorRule {
     pub at: Where,
     pub status: Option<&'static str>,
     pub kind: Option<&'static str>,
+    pub attempt: Option<&'static str>,
     pub words: &'static [&'static str],
 }
 
@@ -470,7 +478,29 @@ pub struct ErrorReport {
     pub line: String,
     /// The harness's own sentence in the unit, where it wrote one — what a notice quotes.
     pub words: Option<String>,
+    /// Which retry of the request this report announces, where its rule reads one
+    /// ([`ErrorRule::attempt`]); `None` for an error that is not a retry.
+    pub attempt: Option<u64>,
     pub frame: Value,
+}
+
+impl ErrorReport {
+    /// **The line a live view shows for it**: a retry says it is one and which attempt, first,
+    /// so a cut line keeps it (`retrying (attempt 4): HTTP 503 provider.internal: …`); any other
+    /// error is its line.
+    pub fn shown(&self) -> String {
+        match self.attempt {
+            Some(n) => format!("retrying (attempt {n}): {}", self.line),
+            None => self.line.clone(),
+        }
+    }
+}
+
+/// **Every error rule that reads `harness`'s stream**, as its row answers
+/// ([`crate::adapter::HarnessAdapter::error_rules`]) to a reader that has only the harness's name:
+/// what the console, a node's status peek and its activity page all read retries by.
+pub fn stream_error_rules(harness: marion_core::harness::Harness) -> Vec<&'static ErrorRule> {
+    crate::adapter::adapter_for(harness).map_or_else(|_| Vec::new(), |a| a.error_rules())
 }
 
 /// Where a harness lists the paths it changed: the array at `list` in each unit of `at`, each
@@ -562,6 +592,21 @@ pub enum UsageFold {
     /// on 0.155.1 by `continuation.rs`: a resumed generation's turn reported both generations'
     /// responses).
     Session,
+    /// [`Self::Session`], for a stream that carries **several sessions' running totals
+    /// interleaved**, each unit naming its session at this pointer: the run is the sum of each
+    /// session's latest unit, so one session's frame never stands in for another's. codex 0.169.0's
+    /// app-server starts a thread of its own mid-turn and reports both threads' totals on one
+    /// stream (`tests/fixtures/codex-0.169.0/`). A resumed run subtracts what earlier runs
+    /// recorded from the sum, as [`Self::Session`] does; a session of an earlier run that does not
+    /// report again is then under-counted by what it spent, never over-counted.
+    SessionPer(&'static str),
+}
+
+impl UsageFold {
+    /// Whether each unit is a running total of a session rather than a spend of its own.
+    fn is_session(self) -> bool {
+        matches!(self, UsageFold::Session | UsageFold::SessionPer(_))
+    }
 }
 
 /// A counter at `ptr` as an unsigned integer, zero when absent or not one.
@@ -645,8 +690,12 @@ pub struct UsageMeter<'r> {
     rule: &'r UsageRule,
     /// Every generation already ended, added (`Last` and `Sum`).
     ended: Option<TokenUsage>,
-    /// The running generation folded under the rule — for a `Session` row, the latest total.
+    /// The running generation folded under the rule — for a `Session` row, the latest total; for a
+    /// `SessionPer` row, the sum of `sessions`.
     current: Option<TokenUsage>,
+    /// A `SessionPer` row's latest total of each session its stream named, in the order first
+    /// seen. Bounded by the sessions one run opens.
+    sessions: Vec<(String, TokenUsage)>,
     /// What the session had spent before this run began: the node's earlier runs, on a resume.
     baseline: Option<TokenUsage>,
     /// Each turn's total spend, oldest first, the latest [`MAX_RECORDED_TURNS`].
@@ -664,6 +713,7 @@ impl<'r> UsageMeter<'r> {
             rule,
             ended: None,
             current: None,
+            sessions: Vec::new(),
             baseline: None,
             turns: std::collections::VecDeque::new(),
             in_flight: (None, None),
@@ -690,12 +740,34 @@ impl<'r> UsageMeter<'r> {
         }
         // The turn's total has arrived, and it counts the requests the meter held for it.
         self.in_flight = (None, None);
-        for &unit in &units {
+        let keys: Vec<String> = match self.rule.fold {
+            UsageFold::SessionPer(ptr) => self::units(std::slice::from_ref(frame), &self.rule.at)
+                .into_iter()
+                .map(|u| text(u, ptr).unwrap_or_default())
+                .collect(),
+            UsageFold::Last | UsageFold::Sum | UsageFold::Session => Vec::new(),
+        };
+        for (i, &unit) in units.iter().enumerate() {
+            let before = self.current.or(self.baseline).map_or(0, |u| u.total());
+            let now = match (self.rule.fold, self.current) {
+                (UsageFold::Sum, Some(so_far)) => so_far + unit,
+                (UsageFold::SessionPer(_), _) => {
+                    let key = keys.get(i).cloned().unwrap_or_default();
+                    match self.sessions.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, latest)) => *latest = unit,
+                        None => self.sessions.push((key, unit)),
+                    }
+                    self.sessions
+                        .iter()
+                        .map(|(_, u)| *u)
+                        .fold(TokenUsage::default(), |a, b| a + b)
+                }
+                _ => unit,
+            };
             let turn = match self.rule.fold {
                 UsageFold::Sum => Some(unit.total()),
-                UsageFold::Session => {
-                    let before = self.current.or(self.baseline).map_or(0, |u| u.total());
-                    Some(unit.total().saturating_sub(before))
+                UsageFold::Session | UsageFold::SessionPer(_) => {
+                    Some(now.total().saturating_sub(before))
                 }
                 UsageFold::Last => None,
             };
@@ -705,10 +777,7 @@ impl<'r> UsageMeter<'r> {
                 }
                 self.turns.push_back(t);
             }
-            self.current = Some(match (self.rule.fold, self.current) {
-                (UsageFold::Sum, Some(so_far)) => so_far + unit,
-                _ => unit,
-            });
+            self.current = Some(now);
         }
         !units.is_empty()
     }
@@ -736,6 +805,12 @@ impl<'r> UsageMeter<'r> {
         !requests.is_empty()
     }
 
+    /// **Whether a turn is in flight**: its requests are counted and its total has not arrived, so
+    /// the figure is an estimate the total will replace — not one to keep as the run's so far.
+    pub fn mid_turn(&self) -> bool {
+        self.in_flight_total().is_some()
+    }
+
     /// The running turn's requests whose total has not arrived.
     fn in_flight_total(&self) -> Option<TokenUsage> {
         add_usage_claims(self.in_flight.0, self.in_flight.1.as_ref().map(|(_, u)| *u))
@@ -751,7 +826,7 @@ impl<'r> UsageMeter<'r> {
     /// belongs to the next generation. A `Session` row's next total continues this one's, so it
     /// keeps its latest.
     pub fn end_generation(&mut self) {
-        if self.rule.fold != UsageFold::Session {
+        if !self.rule.fold.is_session() {
             self.ended = add_usage_claims(self.ended, self.current.take());
         }
         self.stranded = add_usage_claims(self.stranded, self.in_flight_total());
@@ -762,7 +837,7 @@ impl<'r> UsageMeter<'r> {
     /// claim, which is not a claim of zero.
     pub fn usage(&self) -> Option<TokenUsage> {
         let totalled = match (self.rule.fold, self.baseline) {
-            (UsageFold::Session, Some(before)) => self.current.map(|now| now.since(before)),
+            (fold, Some(before)) if fold.is_session() => self.current.map(|now| now.since(before)),
             _ => add_usage_claims(self.ended, self.current),
         };
         add_usage_claims(
@@ -1300,6 +1375,7 @@ pub fn parse_stream(g: &StreamGrammar, stdout: &str, prefix: &str) -> StreamOutc
                 out.narrative = Some(n.to_string());
             }
             out.result_commits = report_commits(&call.args);
+            out.note_report(&call.args);
         }
         if let (
             CallOutcome::Refused(why),
@@ -1357,9 +1433,18 @@ pub fn error_lines(g: &StreamGrammar, stdout: &str) -> Vec<String> {
 
 /// [`error_reports`] over frames already parsed — a live reader's one frame at a time.
 pub fn frame_error_reports(g: &StreamGrammar, frames: &[Value]) -> Vec<ErrorReport> {
+    rule_error_reports(g.errors, frames)
+}
+
+/// [`frame_error_reports`] under `rules` alone, for a reader whose error rules are not a stream
+/// grammar's: an ACP agent's ([`crate::acp::Agent::errors`]), read off protocol frames.
+pub fn rule_error_reports<R: std::borrow::Borrow<ErrorRule>>(
+    rules: &[R],
+    frames: &[Value],
+) -> Vec<ErrorReport> {
     let mut out: Vec<ErrorReport> = Vec::new();
     for frame in frames {
-        for rule in g.errors {
+        for rule in rules.iter().map(R::borrow) {
             for unit in units(std::slice::from_ref(frame), &rule.at) {
                 let head: Vec<String> = [
                     rule.status
@@ -1382,6 +1467,10 @@ pub fn frame_error_reports(g: &StreamGrammar, frames: &[Value]) -> Vec<ErrorRepo
                     out.push(ErrorReport {
                         line,
                         words: said,
+                        attempt: rule
+                            .attempt
+                            .and_then(|p| unit.pointer(p))
+                            .and_then(Value::as_u64),
                         frame: frame.clone(),
                     });
                 }

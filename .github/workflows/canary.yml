@@ -6,19 +6,24 @@
 # workflow looks first. Each night it:
 #
 #   1. installs the latest release of every harness that installs without a prompt or a login
-#      (seven from npm, goose from Homebrew) — no credentials of any kind are configured;
+#      (eight from npm, the codex-acp adapter among them, goose from Homebrew) — no credentials of
+#      any kind are configured;
 #   2. reports which installed releases their rows' `verified` lists do not name (the harness_drift
 #      example), and runs `marion-supervisor doctor --capabilities`;
 #   3. runs the conformance battery — the basic tests, $0 against marion's canned provider — on
 #      every unlisted release, judging each against the cells its newest verified release scored
 #      in the committed matrix. Each verdict is recorded for that exact binary, and
-#      `harness_drift --admitted` names the releases admitted;
+#      `harness_drift --admitted` names the releases admitted. A row with no canned route (an ACP
+#      adapter such as codex-acp) is judged on the probes that need no model at all: its release
+#      read off its `initialize` answer, its help, and P-handshake's capability set;
 #   4. runs the whole workspace suite STRICT: the gate passes a listed release, and an unlisted one
 #      only on its admitting conformance record, so a release whose basics fail fails every test
 #      that drives it, naming the harness, the version and the probes. MARION_CI_NO_HARNESSES stays
-#      unset: a missing harness is a failure here, not a skip. The `--ignored` suites
-#      (restart_resume, acp_child) spend real tokens and stay out;
-#   5. after a wholly green run, `admit` adds every admitted release to its row's `verified` list
+#      unset: a missing harness is a failure here, not a skip. cross_product's ignored full
+#      square runs too ($0, canned); the other `--ignored` suites (restart_resume, acp_child,
+#      agy_live, os_sandbox_escape) stay out;
+#   5. after a run whose only red is the gate refusing releases the battery did not admit (a green
+#      run included), `admit` adds every admitted release to its row's `verified` list
 #      (`scripts/admit-harness.sh`) in one pull request — each release only once it is
 #      COOLDOWN_DAYS old (an npm publish, or a Homebrew formula's upstream GitHub release), each
 #      Homebrew one only as its formula's stable version, and only if newer than the row's newest
@@ -32,7 +37,7 @@
 # probes under spikes/ and the MILESTONES paragraphs a hand admission writes. Scheduled runs use
 # the default branch.
 #
-# Trust split. Steps 1-4 execute code this repository does not control: the newest release of eight
+# Trust split. Steps 1-4 execute code this repository does not control: the newest release of nine
 # third-party packages, straight from npm and Homebrew, plus whatever their install scripts run. So
 # they run in `run`, which holds a read-only token and keeps no credential in the checkout or its
 # environment; what leaves it is an artifact of plain files and two job outputs. Treat the
@@ -71,10 +76,13 @@ env:
   RUST_BACKTRACE: 1
   # `<program>=<npm package>` for every harness installed from npm: what `run` installs, and what
   # `admit` asks the registry about before it lists a release.
+  # An ACP adapter whose handshake states its release goes by its release program (its row's
+  # `acp::Release::Handshake`); the conformance target's
+  # `the_canary_installs_every_gated_adapter_in_the_matrix` holds this list to those rows.
   NPM_HARNESSES: >-
     claude=@anthropic-ai/claude-code codex=@openai/codex opencode=opencode-ai
     copilot=@github/copilot cline=cline qwen=@qwen-code/qwen-code
-    pi=@earendil-works/pi-coding-agent
+    pi=@earendil-works/pi-coding-agent codex-acp=@agentclientprotocol/codex-acp
   # A release is listed only once it is this many days old (its npm publish, or for a Homebrew
   # formula its upstream GitHub release): most hijacked releases are caught and pulled inside that
   # window.
@@ -149,7 +157,10 @@ jobs:
       # runner's state dir, keyed on the exact binary, and the strict gate below admits a release
       # on it. A cell that passed on the verified release and does not now fails this step; the
       # failure is held until the matrix has run, so one regressed harness does not hide what the
-      # others did.
+      # others did. The transcripts go to the runner's temp dir, never the checkout: the step below
+      # runs the suite against the committed fixtures, and a battery writing into
+      # tests/fixtures/conformance rewrote the transcripts and matrix the suite's own tests read
+      # (cline 3.0.74's new 429 transcript failed `every_rows_measured_provider_errors_...`).
       - name: Conformance on the unlisted releases
         id: conformance
         if: steps.drift.outputs.pairs != ''
@@ -164,6 +175,7 @@ jobs:
           # shellcheck disable=SC2086
           programs=$(printf '%s\n' $PAIRS | awk 'NR % 2 == 1' | paste -sd, -)
           MARION_CONFORMANCE="$programs" MARION_CONFORMANCE_BASELINE="$RUNNER_TEMP/verified-matrix.json" \
+            MARION_CONFORMANCE_OUT="$RUNNER_TEMP/conformance" \
             cargo test -p marion-supervisor --test conformance -- battery --nocapture 2>&1 | tee conformance.log
 
       - name: Releases the basic tests admitted
@@ -177,12 +189,18 @@ jobs:
       # Strict: a listed release passes the gate, an unlisted one only on its conformance record,
       # and one whose basics failed fails every test that drives it, naming the probes.
       - name: Matrix against the installed releases
-        env:
-          # The whole root×child square in cross_product, which a default run trims.
-          MARION_FULL_MATRIX: "1"
         run: |
           set -o pipefail
-          cargo test --workspace --no-fail-fast 2>&1 | tee matrix.log
+          status=0
+          cargo test --workspace --no-fail-fast 2>&1 | tee matrix.log || status=$?
+          # The rest of the root×child square in cross_product, `#[ignore]`d in a default run so it
+          # is not counted as passing there. Only that module: the other ignored suites spend tokens.
+          cargo test -p marion-supervisor --test it_live --no-fail-fast -- --ignored cross_product:: \
+            2>&1 | tee -a matrix.log || status=$?
+          # The line scripts/canary-refusals.sh reads as "the log is whole": a log without it was
+          # cut short, and nothing is listed on it.
+          echo "canary: cargo test exited $status" >> matrix.log
+          exit "$status"
 
       - name: Fail on a conformance regression
         if: steps.conformance.outcome == 'failure'
@@ -238,6 +256,14 @@ jobs:
             matrix.log
             issue.md
           if-no-files-found: ignore
+      # The battery's transcripts and matrix: what a person reads to see why a release was held.
+      - name: Keep the conformance transcripts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: canary-conformance
+          path: ${{ runner.temp }}/conformance
+          if-no-files-found: ignore
 
   # Lists the releases the basic tests admitted in their rows, opens (or updates) one pull request
   # with that commit and sets it to merge itself once main's rules pass. It takes nothing from
@@ -245,9 +271,15 @@ jobs:
   # `admit-harness.sh` (perl and rustfmt, no build) from its own checkout.
   admit:
     needs: run
-    # Only after a wholly green run: a release that trips any test is not listed, whatever its
-    # battery said, and the red reaches the issue through `report`.
-    if: ${{ needs.run.result == 'success' && needs.run.outputs.admitted != '' }}
+    # Each harness is judged on its own. `run` is red whenever any release fails its basic tests,
+    # since the strict gate then fails every test that drives it; that must not hold back the
+    # releases of every other harness. So this runs after a red `run` too, and lists the admitted
+    # releases only when every failing test in matrix.log is the gate refusing a release the
+    # battery did not admit (scripts/canary-refusals.sh). Any other failure is one this cannot pin
+    # on one harness, so nothing is listed, and the red reaches the issue through `report`.
+    # Admitted releases lose only the pairings with a refused one (a codex root with a claude
+    # child stops at codex's gate), which no run could judge either way.
+    if: ${{ !cancelled() && needs.run.outputs.admitted != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -261,18 +293,31 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
+      # matrix.log is plain text from `run`, read here by this checkout's script and never run.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        continue-on-error: true
+        with:
+          name: canary-report
+          path: ${{ runner.temp }}/report
       - name: List the admitted releases
         id: list
         env:
           PAIRS: ${{ needs.run.outputs.admitted }}
+          REPORT: ${{ runner.temp }}/report
           # For the release-date lookups: an unauthenticated call shares the runner IP's 60 an hour.
           GH_TOKEN: ${{ github.token }}
         run: |
           # `<harness> <version>` pairs and nothing else: they reach a commit message and a title,
           # and the script refuses a harness that is not a pinned program.
-          if ! [[ "$PAIRS" =~ ^[a-z]+\ [0-9]+(\.[0-9]+)+(\ [a-z]+\ [0-9]+(\.[0-9]+)+)*$ ]]; then
+          if ! [[ "$PAIRS" =~ ^[a-z][a-z-]*\ [0-9]+(\.[0-9]+)+(\ [a-z][a-z-]*\ [0-9]+(\.[0-9]+)+)*$ ]]; then
             echo "::error::admitted pairs from the run job are not <harness> <version> pairs"
             exit 1
+          fi
+          # A green suite passes; a red one only if the gate's refusals are its whole story.
+          # shellcheck disable=SC2086
+          if ! scripts/canary-refusals.sh "$REPORT/matrix.log" $PAIRS; then
+            echo "::warning::the suite failed on something no single harness's refusal explains; nothing is listed"
+            exit 0
           fi
           # The run job's output is chosen by whatever ran there, install scripts included, so
           # each release is checked from here against where `run` installed it from. An npm

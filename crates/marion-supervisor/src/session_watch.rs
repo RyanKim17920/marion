@@ -16,6 +16,10 @@
 //! session could not be journaled is a node that cannot be resumed later, and that is a loss to
 //! report — not a reason to kill a run that is otherwise fine.
 //!
+//! It also notes when the node's stream first said anything ([`SessionWatch::first_output`]):
+//! every lane hands it every line, across a failover's attempts and a continuation's generations,
+//! so it is the one place that sees the first.
+//!
 //! [`RecordKind::SessionObserved`]: marion_core::journal::RecordKind::SessionObserved
 
 use std::cell::{Cell, RefCell};
@@ -50,11 +54,15 @@ pub(crate) struct SessionWatch<'a> {
     reader: Option<Box<dyn HarnessAdapter + Send + Sync>>,
     /// The session journaled for this node, once a frame has named one.
     session: RefCell<Option<String>>,
+    /// **When a named session is journaled** — see [`Journals`].
+    journals: Journals,
     /// The node's profiles and which attempt is running: the profile's name rides the session
     /// record, and each frame's usage-window reading is kept for `marion profile list`. `None`
     /// on every launch that runs on no profile.
     profiles: Option<&'a crate::profiles::Launch>,
     attempt: Cell<usize>,
+    /// When the first line of the node's stream arrived: the contract's `timestamps.first_output`.
+    first_output: Cell<Option<marion_core::encoding::SystemTime>>,
 }
 
 impl<'a> SessionWatch<'a> {
@@ -72,8 +80,10 @@ impl<'a> SessionWatch<'a> {
             workspace: None,
             reader: adapter_for(harness).ok(),
             session: RefCell::new(None),
+            journals: Journals::for_row(marion_harness::adapter::harness_spec(harness)),
             profiles: None,
             attempt: Cell::new(0),
+            first_output: Cell::new(None),
         }
     }
 
@@ -89,6 +99,7 @@ impl<'a> SessionWatch<'a> {
     pub(crate) fn restart(&self, at: usize) {
         self.attempt.set(at);
         *self.session.borrow_mut() = None;
+        self.journals.forget();
     }
 
     /// **Name the tree this node runs in.** A separate step rather than a fifth constructor
@@ -101,8 +112,22 @@ impl<'a> SessionWatch<'a> {
         self
     }
 
+    /// **When the node's stream first said anything** — the first line or frame any lane handed
+    /// this watch. `None` for a node that wrote nothing.
+    pub(crate) fn first_output(&self) -> Option<marion_core::encoding::SystemTime> {
+        self.first_output.get()
+    }
+
+    fn heard(&self) {
+        if self.first_output.get().is_none() {
+            let now = marion_core::encoding::SystemTime(std::time::SystemTime::now());
+            self.first_output.set(Some(now));
+        }
+    }
+
     /// One stdout line as it landed. A line that is not JSON is not a frame and carries nothing.
     pub(crate) fn observe_line(&self, line: &str) {
+        self.heard();
         if self.session.borrow().is_some() && self.profiles.is_none() {
             return;
         }
@@ -113,6 +138,7 @@ impl<'a> SessionWatch<'a> {
 
     /// One frame of a duplex stream, as the driver hands it to every sink.
     pub(crate) fn observe_event(&self, ev: StreamEvent<'_>) {
+        self.heard();
         if let StreamEvent::Frame(frame) = ev {
             self.observe_frame(frame);
         }
@@ -128,7 +154,8 @@ impl<'a> SessionWatch<'a> {
             return;
         }
         let Some(reader) = &self.reader else { return };
-        if let Some(id) = reader.session_id(frame) {
+        let named = reader.session_id(frame);
+        if let Some(id) = self.journals.now(named, frame) {
             *self.session.borrow_mut() = Some(id.clone());
             crate::journal::record(
                 self.project,
@@ -157,6 +184,61 @@ impl<'a> SessionWatch<'a> {
     #[cfg(test)]
     pub(crate) fn seen(&self) -> bool {
         self.session.borrow().is_some()
+    }
+}
+
+/// **When a node's named session is journaled.** A harness's session can be resumed only once
+/// it exists, and on most rows it exists as it is named; a row whose harness writes it only once
+/// the model has replied ([`marion_harness::spec::Resume::written_once_replied`]) names an id
+/// before there is anything to resume, so the id waits, unjournaled, until a turn ends.
+enum Journals {
+    /// At the frame that names it.
+    AtNaming,
+    /// At the first frame of the row's dialect that ends a turn, holding the id named so far.
+    OnceReplied {
+        dialect: crate::duplex::Dialect,
+        named: RefCell<Option<String>>,
+    },
+}
+
+impl Journals {
+    fn for_row(row: &marion_harness::spec::HarnessSpec) -> Self {
+        match row.resume {
+            Some(resume) if resume.written_once_replied() => Journals::OnceReplied {
+                dialect: crate::duplex::Dialect::of(row),
+                named: RefCell::new(None),
+            },
+            Some(_) | None => Journals::AtNaming,
+        }
+    }
+
+    /// The session to journal at `frame`, given the id it `named`, if any. Once replied: the id
+    /// named so far, when `frame` ends a turn — a turn that ended had the model's reply, which is
+    /// what wrote the session to the harness's store.
+    fn now(&self, named: Option<String>, frame: &Value) -> Option<String> {
+        match self {
+            Journals::AtNaming => named,
+            Journals::OnceReplied {
+                dialect,
+                named: held,
+            } => {
+                if let Some(id) = named {
+                    *held.borrow_mut() = Some(id);
+                }
+                match dialect.seen(frame) {
+                    crate::duplex::Seen::TurnEnded => held.borrow_mut().take(),
+                    crate::duplex::Seen::TurnStarted | crate::duplex::Seen::Other => None,
+                }
+            }
+        }
+    }
+
+    /// A fresh process of the node names a new session: forget the one held.
+    fn forget(&self) {
+        match self {
+            Journals::AtNaming => {}
+            Journals::OnceReplied { named, .. } => *named.borrow_mut() = None,
+        }
     }
 }
 
@@ -217,6 +299,32 @@ mod tests {
         );
     }
 
+    /// **The first line is the node's first output, and it stays the first**: a later line, a
+    /// failover's fresh attempt or a frame after the session is journaled does not move it.
+    #[test]
+    fn the_first_line_any_lane_hands_it_is_the_nodes_first_output() {
+        let (_dir, project) = scratch_project("first-output");
+        let id = AgentId("n-4".into());
+        let watch = SessionWatch::new(&project, &id, Harness::Codex, false);
+        assert_eq!(watch.first_output(), None, "a node that said nothing");
+        let before = std::time::SystemTime::now();
+        watch.observe_line("Reading additional input from stdin...");
+        let first = watch.first_output().expect("noted on the first line");
+        assert!(first.0 >= before && first.0 <= std::time::SystemTime::now());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        watch.observe_line(r#"{"id":1,"result":{"thread":{"id":"t-1"}}}"#);
+        watch.restart(1);
+        watch.observe_event(StreamEvent::Unparsed("again"));
+        assert_eq!(watch.first_output(), Some(first));
+
+        let duplex = SessionWatch::new(&project, &id, Harness::ClaudeCode, false);
+        duplex.observe_event(StreamEvent::Unparsed("warming up"));
+        assert!(
+            duplex.first_output().is_some(),
+            "a duplex event is output too"
+        );
+    }
+
     /// A duplex frame is observed through the same rule as a line, and an ACP node's session is the
     /// one its `session/new` answered with — not the id a later `session/prompt` answer echoes.
     #[test]
@@ -239,6 +347,30 @@ mod tests {
         watch.observe_line(r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#);
         assert_eq!(sessions(&project), vec!["ses_1".to_string()]);
         assert_eq!(records(&project), 1);
+    }
+
+    /// **A session its harness writes only once replied is journaled at the turn's end**, never at
+    /// the frame that names it: pi 0.80.2 names its session on the `get_state` handshake, and a
+    /// child lost before its first reply left an id no `--session` could open.
+    #[test]
+    fn a_session_written_once_replied_is_journaled_when_the_turn_ends() {
+        let (_dir, project) = scratch_project("once-replied");
+        let id = AgentId("n-5".into());
+        let watch = SessionWatch::new(&project, &id, Harness::Pi, false);
+        watch.observe_line(
+            r#"{"id":"i","type":"response","command":"get_state","success":true,"data":{"sessionId":"p-1"}}"#,
+        );
+        watch.observe_line(r#"{"type":"agent_start"}"#);
+        assert_eq!(
+            records(&project),
+            0,
+            "named, but nothing exists to resume yet"
+        );
+        assert_eq!(watch.session(), None);
+        watch.observe_line(r#"{"type":"agent_end","willRetry":false,"messages":[]}"#);
+        assert_eq!(sessions(&project), vec!["p-1".to_string()]);
+        assert_eq!(records(&project), 1);
+        assert_eq!(watch.session().as_deref(), Some("p-1"));
     }
 
     /// **The workspace the launch chose reaches the record**, so a resume reads where the node ran

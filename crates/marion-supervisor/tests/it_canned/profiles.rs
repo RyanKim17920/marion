@@ -311,6 +311,8 @@ fn bed(tag: &str, work_mode: &str, cwork_mode: &str) -> Bed {
     };
     let root = bed.spawn(AgentSpawnParams {
         review_of: None,
+        run: None,
+        base: None,
         agent_type: "codex".into(),
         prompt: format!("{ROOT_MARKER}: hold"),
         repo: Some(bed.repo.clone()),
@@ -345,9 +347,12 @@ fn root_token(root_argv: &Path) -> String {
 
 fn params() -> AgentSpawnParams {
     AgentSpawnParams {
+        report_schema: None,
         wider_children: None,
-        budget_tokens: None,
+        budget_usd: None,
         review_of: None,
+        run: None,
+        base: None,
         agent_type: String::new(),
         prompt: String::new(),
         native_launch: None,
@@ -405,6 +410,8 @@ impl Bed {
     fn child(&self, agent_type: &str) -> (AgentId, TaskContract) {
         let (id, task) = self.spawn(AgentSpawnParams {
             review_of: None,
+            run: None,
+            base: None,
             agent_type: agent_type.into(),
             prompt: "do the task".into(),
             caller: Some(SpawnCaller {
@@ -682,6 +689,8 @@ fn a_root_runs_on_the_named_profile_and_a_node_may_not_choose_one() {
     let root = |profile: Option<&str>| {
         bed.spawn(AgentSpawnParams {
             review_of: None,
+            run: None,
+            base: None,
             agent_type: "two-accounts".into(),
             prompt: "root".into(),
             repo: Some(bed.repo.clone()),
@@ -710,6 +719,8 @@ fn a_root_runs_on_the_named_profile_and_a_node_may_not_choose_one() {
     let refused = bed
         .call(Call::AgentSpawn(AgentSpawnParams {
             review_of: None,
+            run: None,
+            base: None,
             agent_type: "two-accounts".into(),
             prompt: "x".into(),
             caller: Some(SpawnCaller {

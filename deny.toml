@@ -1,0 +1,37 @@
+# cargo-deny's configuration, run by the `supply chain` job in .github/workflows/ci.yml:
+#
+#   cargo deny check advisories licenses bans sources
+#
+# The licence list is what the locked dependency tree actually uses, read from
+# `cargo metadata`. A new dependency under another licence fails the check until it is added here.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+# Duplicate versions are common in a tree this size and are not a supply-chain risk on their own.
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace's own crates depend on each other by path.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -41,11 +41,19 @@
 
 name: CI
 
+# Pushes run CI only on main and on `ci-scratch/` branches, which are how a change gets a run before
+# it lands without opening a pull request. Any other branch gets CI from its pull request or by hand.
 on:
   push:
-    branches: ["**"]
+    branches: [main, "ci-scratch/**"]
   pull_request:
   workflow_dispatch:
+
+# A newer push to the same branch or pull request cancels the run it supersedes. main keeps every
+# run, so a red result still names the commit that caused it.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # Read the code and nothing else. No step pushes, comments or publishes, and the checkout keeps no
 # credential behind for a build script or test to find.
@@ -71,14 +79,18 @@ jobs:
       # difference and pinning harder would not have caught it.
       # The shell this repository runs outside cargo: shellcheck over scripts/ at warning and above
       # (style and info findings are advice), actionlint over every workflow with the same
-      # shellcheck pass over each run block, and the canary's release-cooldown rule against canned
-      # registry dates. actionlint is a pinned release, checked against its published digest.
+      # shellcheck pass over each run block, the canary's release-cooldown rule against canned
+      # registry dates, its refusal reading against canned test logs, and its listing against
+      # scratch rows. actionlint is a pinned release, checked against its published digest.
       - name: Shell and workflow checks
         env:
           SHELLCHECK_OPTS: --severity=warning
         run: |
           shellcheck --severity=warning scripts/*.sh
           scripts/release-cooldown.test.sh
+          scripts/canary-refusals.test.sh
+          scripts/admit-harness.test.sh
+          scripts/fixture-privacy.test.sh
           curl -fsSL --max-time 60 -o "$RUNNER_TEMP/actionlint.tgz" \
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tgz" \
@@ -94,13 +106,83 @@ jobs:
       # Nothing else compiles that feature set, so a client-only item the daemon side starts to
       # reach, or one the gate leaves dead, would otherwise go unseen until someone built it.
       - run: cargo clippy -p marion-supervisor --no-default-features --all-targets -- -D warnings
-      # Harness generality, efficiency and security over every shipped source file, against the
-      # ratchet allowlists in checks/. It only parses source — no harness, no process — so it sits
+      # Harness generality, efficiency, security and shape over every shipped source file, against
+      # the ratchet allowlists in checks/. It only parses source — no harness, no process — so it sits
       # with the other static checks on one runner. `cargo test --workspace --lib` in the test job
       # does not reach it: it is an integration target, named here explicitly like every other.
       - run: test -x scripts/three-axis.sh
-      - name: Three-axis checks (generality, efficiency, security)
+      - name: Three-axis checks (generality, efficiency, security, shape)
         run: scripts/three-axis.sh
+
+  # Advisories, licences, bans and sources of the locked dependency tree, against deny.toml.
+  # cargo-deny is a pinned release, checked against its published digest, like actionlint above.
+  supply-chain:
+    name: supply chain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: cargo deny
+        run: |
+          curl -fsSL --max-time 60 -o "$RUNNER_TEMP/cargo-deny.tgz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/cargo-deny.tgz" \
+            | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 \
+            cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
+          "$RUNNER_TEMP/cargo-deny" --locked check advisories licenses bans sources
+
+  # The Python SDK's unit tests, with the runner's own python3: the package has no dependencies,
+  # so there is nothing to install. They replay the golden frames in sdk/fixtures/, which the Rust
+  # tests in the test job check against the protocol types, so a wire change that breaks the SDK
+  # fails one job or the other. The integration test skips here: no supervisor is built.
+  python-sdk:
+    name: python sdk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        working-directory: sdk/python
+        env:
+          PYTHONPATH: src:tests
+        run: |
+          python3 --version
+          python3 -m unittest discover -s tests -v
+
+  # The TypeScript SDK's type check and unit tests. The only install is the compiler and Node's
+  # types, pinned by the committed lockfile. The type check fails when the wire types and their name
+  # tables disagree, and a unit test fails when those tables and sdk/protocol.json disagree. The
+  # integration test skips here: no supervisor is built.
+  typescript-sdk:
+    name: typescript sdk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # The tests are .ts run directly by node, which needs 22.18 or newer; the package itself
+      # targets Node 20.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.x'
+      - name: Install the compiler
+        working-directory: sdk/typescript
+        run: npm ci --ignore-scripts
+      - name: Type check
+        working-directory: sdk/typescript
+        run: npm run check
+      - name: Build
+        working-directory: sdk/typescript
+        run: npm run build
+      - name: Unit tests
+        working-directory: sdk/typescript
+        run: |
+          node --version
+          npm test
 
   test:
     name: tests (${{ matrix.os }})

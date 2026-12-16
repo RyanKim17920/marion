@@ -144,6 +144,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
         (agent_type::TOOL_EDIT, "edit"),
         (agent_type::TOOL_BASH, "bash"),
     ],
+    read_granted_by: &[],
     // The names marion's own extension registers: Claude Code's spelling, passed to the provider
     // verbatim and repeated in `tool_execution_start.toolName` (item 2).
     spelling: Spelling::Fixed(ToolSpelling::McpDoubleUnderscore),
@@ -172,7 +173,9 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     token: TokenCarriers::DECLARED_FILE,
     // The `--tools` list itself, prefixed with its axis.
     constraint: Constraint::Allowed { prefix: "tools:" },
-    resume: Some(Resume::Flag("--session")),
+    // Written once replied: a `--session` naming a node that never replied exits 1 (s34
+    // `pi-resume-unknown`; live, a child lost on its first request could not resume).
+    resume: Some(Resume::FlagOnceReplied("--session")),
     // `pi [options] [@files...] [messages...]` (0.80.2 `--help`): an `@path` argument is a file to attach.
     prompt_specials: &['@'],
     // pi never replaces itself (`pi update` is manual); the one startup update traffic is the
@@ -315,6 +318,7 @@ pub const SPEC: HarnessSpec = HarnessSpec {
     // S34 item 12 measured `--mode rpc`'s steer (folded into the running turn) and abort (the
     // turn ends `aborted`, the process stays up). `--session <id>` is the row's `resume`
     // grammar, not this table's capability.
+    headless_lane: crate::spec::HeadlessLane::Own,
     advertised: Advertised {
         always: Capabilities {
             steer: true,
@@ -491,6 +495,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/errorMessage"],
         },
         ErrorRule {
@@ -504,6 +509,7 @@ pub const STREAM: StreamGrammar = StreamGrammar {
             },
             status: None,
             kind: None,
+            attempt: None,
             words: &["/message/errorMessage"],
         },
     ],
